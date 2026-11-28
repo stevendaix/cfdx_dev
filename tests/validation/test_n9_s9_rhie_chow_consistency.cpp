@@ -638,6 +638,51 @@ int main()
         const std::size_t rank_G = basis_rows.size();
         EXPECT_TRUE(rank_G > 0);
 
+        // Independent necessary-condition check for C=L*G: every right-null
+        // vector n of G must also satisfy C*n=0. Build one unit vector in the
+        // orthogonal complement of the selected row space. This obstruction
+        // does not construct L and does not rely on the least-squares residual.
+        std::vector<double> pressure_null_direction(np_factor, 0.0);
+        double best_null_norm = 0.0;
+        for (std::size_t coordinate = 0; coordinate < np_factor; ++coordinate) {
+            std::vector<double> candidate(np_factor, 0.0);
+            candidate[coordinate] = 1.0;
+            for (int pass = 0; pass < 2; ++pass) {
+                for (const auto& basis : orthonormal_rows) {
+                    double projection = 0.0;
+                    for (std::size_t j = 0; j < np_factor; ++j)
+                        projection += candidate[j] * basis[j];
+                    for (std::size_t j = 0; j < np_factor; ++j)
+                        candidate[j] -= projection * basis[j];
+                }
+            }
+            double norm_sq = 0.0;
+            for (double value : candidate) norm_sq += value * value;
+            const double norm = std::sqrt(norm_sq);
+            if (norm > best_null_norm) {
+                best_null_norm = norm;
+                pressure_null_direction = std::move(candidate);
+            }
+        }
+        EXPECT_TRUE(best_null_norm > 1e-12);
+        for (double& value : pressure_null_direction) value /= best_null_norm;
+        double G_null_linf = 0.0;
+        for (const auto& row : original_rows) {
+            double action = 0.0;
+            for (std::size_t j = 0; j < np_factor; ++j)
+                action += row[j] * pressure_null_direction[j];
+            G_null_linf = std::max(G_null_linf, std::abs(action));
+        }
+        double C_null_linf = 0.0;
+        for (std::size_t row = 0; row < np_factor; ++row) {
+            double action = 0.0;
+            for (std::size_t k = C.row_offsets_data()[row];
+                 k < C.row_offsets_data()[row + 1]; ++k)
+                action += C.values_data()[k] *
+                          pressure_null_direction[C.columns_data()[k]];
+            C_null_linf = std::max(C_null_linf, std::abs(action));
+        }
+
         // Report rank sensitivity without changing the production diagnostic
         // threshold. Each count uses the same two-pass orthogonalization.
         const auto rank_at_relative_threshold = [&](double relative_threshold) {
@@ -762,6 +807,8 @@ int main()
                   << " rank_G_rel_1e-12=" << rank_rel_1e_12
                   << " rank_G_rel_1e-14=" << rank_rel_1e_14
                   << " MGS_orthogonality_defect=" << orthogonality_defect
+                  << " G_right_null_linf=" << G_null_linf
+                  << " C_right_null_action_linf=" << C_null_linf
                   << " gram_condition_frobenius_bound="
                   << gram_condition_frobenius_bound
                   << " L_nnz_thresholded=" << left_nnz
