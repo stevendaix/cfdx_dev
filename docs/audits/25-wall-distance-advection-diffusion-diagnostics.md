@@ -1,75 +1,90 @@
 # FICHE MÉTHODE 25 — Diagnostic de convergence advection-diffusion du wall-distance
 
-**Statut : DRAFT — instrumentation en attente de validation exacte sur CI.**
+**En-tête d'évidence**
+- Scope : opérateur advection-diffusion de distance aux parois, ses conditions aux limites, son critère de convergence et son instrumentation diagnostique opt-in.
+- Statut : DRAFT — instrumentation en attente de validation exacte sur CI ; aucune qualification géométrique ou production n'est revendiquée.
+- Issue / PR liées : issue #946 ; PR #1231.
+- HEAD de référence du défaut : run 46180393013, HEAD `6019d84fb30a20145c11475759fdc4ad31f21b6d`, job 141089321316.
+- Registre autoritaire : `docs/validation/CFDX_QUALIFICATION_REGISTRY.json` et `docs/validation/NUMERICAL_METHOD_REQUIREMENTS_AUDIT.json`.
 
-## 1. Objet et périmètre
+## 1. Références sources
 
-Cette fiche décrit l'instrumentation diagnostique de la méthode `ADVECTION_DIFFUSION` du calcul de distance aux parois dans `src/cfdx/physics/wall_distance.h`.
+1. P. G. Tucker, C. L. Rumsey, R. E. Bartels, R. T. Biedron, “Transport Equation Based Wall Distance Computations Aimed at Flows With Time-Dependent Geometry”, NASA/TM-2003-212680, December 2003. Rapport NASA NTRS 20040034184.
+2. P. G. Tucker, “Differential equation-based wall distance computation for DES and RANS”, *Journal of Computational Physics*, 190(1), 229–248 (2003). DOI: 10.1016/S0021-9991(03)00272-9.
+3. J. L. Xu, C. Yan, J. J. Fan, “Computations of wall distances by solving a transport equation”, *Applied Mathematics and Mechanics*, 32(2), 141–150 (2011). DOI: 10.1007/s10483-011-1401-8.
+4. OpenFOAM, `Foam::patchDistMethods::advectionDiffusion`, documentation de la méthode d'advection-diffusion avec lissage diffusif et initialisation prédictive.
 
-Le travail vise le défaut observé sur le benchmark contrôlé du cube à N=128 : 64 000/64 000 itérations, `residual_inf=1.02412278175`, 50 064 violations de monotonie et `stopping_reason=max_iter` (run 46180393013, job 141089321316).
+## 2. Formulation continue
 
-Cette fiche ne qualifie ni la méthode géométriquement, ni son aptitude à la production SST. Elle ne modifie pas l'équation, le stencil, la diffusivité, le budget ou les seuils.
+La forme de transport documentée pour la propagation de distance est :
 
-## 2. Équation et opérateur discret actuel
+`U · ∇d = 1 + Γ ∇²d`
 
-La forme continue visée est :
+où `d` est le champ de distance, `U` une direction de propagation reconstruite depuis le gradient upwind courant et `Γ` un coefficient diffusif de dimension longueur. Lorsque le gradient reconstruit est non nul, la direction est normalisée ; lorsque sa norme est sous le seuil numérique, la vitesse est nulle.
 
-`U · grad(d) = 1 + gamma laplacian(d)`
+Cette équation régularisée n'est pas identique à l'équation eikonale `|∇d|=1`. Une convergence vers la solution de l'équation régularisée ne démontre donc pas, à elle seule, la précision géométrique du champ de distance. La comparaison à l'oracle BVH/analytique reste une vérification indépendante.
 
-La direction `U` est reconstruite à partir du gradient upwind signé courant et normalisée lorsque sa norme dépasse le seuil numérique. L'advection est upwind au premier ordre.
+## 3. Discrétisation Volume Fini
 
-Sur chaque axe cartésien, le stencil diffusif de production utilise, lorsqu'il existe un voisin de chaque côté, les poids de face `gamma/(h*delta_face)`. Les voisins solides ont la valeur de champ nulle et utilisent l'offset géométrique de face coupée ; les voisins fluides utilisent le pas `h`. Ce stencil est un choix discret explicite du solveur, déjà couvert par `tests/unit/test_wall_distance_advection_residual.cpp`. Il ne doit pas être remplacé par une autre formule de différences finies sans redéfinir et requalifier l'équation discrète.
+La mise à jour et le résidu utilisent une advection upwind au premier ordre. Pour chaque axe cartésien `a`, la contribution advective est :
 
-Les graines exactes BVH et les nœuds de frontière externe imposés sont fixes et exclus de l'ensemble des lignes PDE actives.
+- si `U_a > 0` : `|U_a| (d_P - d_{P-a}) / delta_a^-` ;
+- si `U_a < 0` : `|U_a| (d_P - d_{P+a}) / delta_a^+` ;
+- si `U_a = 0` : contribution nulle.
 
-## 3. Itération et critère d'acceptation
+Lorsque les deux voisins cartésiens existent, le terme diffusif de production ajoute les deux contributions de face `Γ (d_P-d_Q)/(h_a delta_{P,Q})`. Pour un voisin fluide, `delta=h_a`. Pour un voisin solide, `delta` est l'offset de face coupée fourni par `WallDistanceCutFaceOffsetCache`.
 
-Le solveur utilise une mise à jour non linéaire de type Gauss-Seidel, avec ordre de parcours alterné à chaque itération. Le champ de vitesse est reconstruit à partir du champ courant. Le résidu global est évalué aux points de contrôle existants (toutes les quatre itérations, ou lorsque le changement maximal devient très faible).
+Le coefficient `Γ/(h_a delta)` définit le stencil discret actuellement testé. Il s'agit du choix de discrétisation du solveur CFDX ; sa différence avec une formule standard de différences finies non uniformes ne constitue pas, isolément, une preuve d'erreur. Le remplacer par Shortley–Weller ou par un autre opérateur nécessiterait de redéfinir le modèle discret, de modifier les tests de référence et de refaire une étude de précision.
 
-L'acceptation continue d'exiger simultanément :
-- `residual_inf < wall_distance_transport_residual_tolerance` (valeur 1e-8) ;
-- `max_change < 1e-8*h`.
+L'itération calcule une ligne locale `diag*d_P = rhs` à partir de la vitesse courante, puis met à jour `d_P`. Le parcours alterne le sens avant/arrière. La direction `U` dépend du champ courant : le problème global est donc non linéaire même si la ligne locale gelée est résolue algébriquement.
 
-Le budget N=128 reste celui de la campagne totale : 64 000 itérations. Aucun relâchement de seuil ni prolongement du budget n'est autorisé par cette instrumentation.
+Le résidu doit représenter le même opérateur upwind et diffusif que la mise à jour. Le test `tests/unit/test_wall_distance_advection_residual.cpp` vérifie les cas manufacturés stationnaires, le champ nul et une face fractionnaire coupée.
 
-## 4. Diagnostic opt-in
+## 4. Traitement des frontières
 
-La variable d'environnement `CFDX_WALL_DISTANCE_ADVECTION_TRACE` active l'export d'un CSV annexe par le benchmark contrôlé. Sans cette variable, la collecte détaillée est désactivée.
+- Nœuds solides : valeur de distance nulle ; ils ne sont pas des inconnues fluides actives.
+- Graines murales : valeurs exactes BVH fixées pendant le transport et exclues du résidu PDE actif.
+- Frontière externe de la grille : condition de Dirichlet géométrique imposée par `set_distance_outer_boundary`, fixée pendant les itérations et exclue du résidu actif.
+- Faces fluide-fluide : distance `h_a`.
+- Faces fluide-solide : offset géométrique `delta` obtenu par BVH/cache ; aucune substitution silencieuse par `h_a`.
+- Axes sans les deux voisins cartésiens : le terme diffusif correspondant n'est pas ajouté par le stencil actuel.
 
-À chaque évaluation de résidu déjà effectuée par le solveur, le trace retient :
+Les diagnostics distinguent les lignes selon le nombre d'axes ayant au moins un voisin solide. Cette catégorie est topologique au stencil et ne doit pas être interprétée comme une classification physique exacte en faces, arêtes et coins pour des surfaces courbes ou obliques.
+
+## 5. Pièges connus
+
+- Le défaut observé sur le benchmark cube N=128 est une non-convergence explicite : 64 000/64 000 itérations, `residual_inf=1.02412278175`, 50 064 violations de monotonie, L2 relatif 3,21 %, arrêt `max_iter` (run 46180393013).
+- L'erreur géométrique L2 de 3,21 % ne permet pas de déclarer l'EDP convergée ; inversement, un résidu PDE faible ne suffit pas à qualifier la distance géométrique.
+- Le résidu global seul ne permet pas d'identifier si le maximum vient des lignes intérieures ou des régions coupées.
+- La dépendance de `U` au champ `d` rend l'itération non linéaire ; une faible mise à jour locale ne remplace jamais le contrôle du résidu PDE.
+- Ne pas augmenter arbitrairement le budget, modifier `Γ`, changer le facteur de relaxation ou élargir le seuil `1e-8` pour faire passer le benchmark.
+- Ne pas remplacer le stencil `Γ/(h delta)` sur la seule base de sa différence avec un stencil non uniforme classique : l'opérateur choisi est explicitement testé.
+- La monotonie mesurée par comparaison à l'oracle est un observable géométrique distinct du résidu algébrique.
+
+## 6. Validation et instrumentation diagnostique
+
+Le benchmark N=128 doit conserver le budget officiel de 64 000 itérations et le seuil strict `wall_distance_transport_residual_tolerance = 1e-8`. L'acceptation requiert simultanément un résidu PDE inférieur au seuil et un changement maximal inférieur à `1e-8*h`.
+
+La variable d'environnement `CFDX_WALL_DISTANCE_ADVECTION_TRACE` active l'export d'un CSV annexe aux points de contrôle de résidu déjà existants. Sans cette variable, la classification détaillée et l'historique sont désactivés.
+
+Chaque ligne du trace enregistre :
 - numéro d'itération ;
-- changement maximal et identifiant de la ligne qui le porte ;
+- changement maximal et identifiant de la ligne correspondante ;
 - résidu global ;
-- maximum du résidu pour les lignes ayant 0, 1, 2 ou 3 axes cartésiens adjacents à au moins un nœud solide ;
-- nombre d'échantillons actifs dans chaque classe ;
+- maximum du résidu pour les classes 0, 1, 2 et 3 axes cartésiens coupés ;
+- nombre de lignes actives dans chaque classe ;
 - identifiant de la ligne portant le maximum global.
 
-Les classes « 1/2/3 cut axes » sont des catégories du stencil cartésien. Elles ne doivent pas être interprétées comme une classification géométrique certaine en faces, arêtes et coins, notamment pour une paroi oblique ou courbe.
+Le trace doit permettre de déterminer si le résidu O(1) est dominé par l'intérieur ou par les régions coupées, si les maxima sont persistants/spatialisés et si le résidu stagne ou oscille avec le changement maximal. Il s'agit d'une instrumentation de diagnostic, pas d'un certificat de convergence.
 
-Le calcul des catégories et l'historique ne sont exécutés que lorsque le pointeur de diagnostic est explicitement fourni. Le chemin par défaut conserve le calcul du résidu global sans classification.
+Tests ciblés : `test_wall_distance_advection_residual`. Validation exacte attendue : Pre-commit, Release, DebugSanitizers, test unitaire, audit gate, documentation, puis campagne `validation-total` sur le HEAD exact avec récupération et analyse du CSV annexe.
 
-## 5. Questions scientifiques auxquelles le trace doit répondre
+## 7. Statut d'implémentation
 
-1. Le résidu O(1) est-il dominé par les lignes intérieures ou par les lignes proches des faces coupées ?
-2. Les régions à deux ou trois axes coupés portent-elles les maxima ?
-3. Le résidu décroît-il, stagne-t-il ou oscille-t-il avec le changement maximal ?
-4. Le maximum reste-t-il attaché à la même région ou se déplace-t-il au cours des balayages ?
-
-Le trace n'est qu'un outil de localisation. Il ne prouve ni convergence, ni monotonie, ni précision géométrique.
-
-## 6. Tests et preuve attendue
-
-Le test unitaire `test_wall_distance_advection_residual` vérifie :
-- la classification d'une ligne intérieure ;
-- la classification d'une ligne à un axe coupé ;
-- la provenance de l'identifiant de la ligne portant le résidu maximal ;
-- la conservation des valeurs de résidu déjà établies pour les stencils manufacturés.
-
-La validation exacte doit confirmer la compilation, les tests ciblés, le CSV annexe sur le job N=128 et le maintien du résultat bloquant tant que la convergence n'est pas démontrée.
-
-## 7. Limites et statut
-
-Aucune correction numérique de la non-convergence n'est revendiquée dans cette fiche. Les résultats NACA raw-face/accepted-state sont indépendants de ce défaut. La qualification géométrique de la méthode AD reste séparée de son statut de convergence PDE.
-
-Issue de suivi : [#946](https://github.com/stevendaix/cfdx_dev/issues/946).  
-PR d'instrumentation : [#1231](https://github.com/stevendaix/cfdx_dev/pull/1231).
+- Fichier numérique : `src/cfdx/physics/wall_distance.h`.
+- Benchmark : `apps/verification/wall_distance_controlled_benchmark.cpp`.
+- Workflow : `.github/workflows/cfdx-validation.yml`, trace activée uniquement pour la matrice N=128 `advection_diffusion`.
+- Test : `tests/unit/test_wall_distance_advection_residual.cpp`.
+- PR d'instrumentation : #1231, Draft.
+- Écart code ↔ fiche : à vérifier sur CI exacte. Le correctif n'est pas déclaré qualifié tant que la compilation, les tests et la campagne N=128 ne sont pas terminés.
+- Décision actuelle : conserver l'opérateur, le coefficient de diffusivité, le budget et les seuils ; diagnostiquer spatialement et temporellement avant toute proposition de correction numérique.
