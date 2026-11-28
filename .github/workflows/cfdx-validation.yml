@@ -400,6 +400,9 @@ jobs:
         shell: bash
         run: |
           set -o pipefail
+          if [[ "${{ matrix.method }}" == "advection_diffusion" ]]; then
+            export CFDX_WALL_DISTANCE_ADVECTION_TRACE=build-validation/wall_distance_advection_diffusion_trace.csv
+          fi
           ./build-validation/cfdx_wall_distance_controlled_benchmark \
             build-validation/wall_distance_controlled_benchmark_fine_${{ matrix.method }}.csv 128 \
             --method=${{ matrix.method }}
