@@ -777,12 +777,49 @@ int main()
         const double gram_condition_frobenius_bound =
             std::sqrt(gram_frobenius_sq * inverse_gram_frobenius_sq);
         EXPECT_TRUE(std::isfinite(gram_condition_frobenius_bound));
+        // Reconstruct the fixed-pressure boundary diagonal B from the
+        // same face coefficient used by coupled assembly. This separates
+        // C = C_internal + B without changing the production operator.
+        std::vector<double> boundary_pressure_anchor(np_factor, 0.0);
+        for (std::size_t face = 0; face < mesh.n_faces(); ++face) {
+            if (mesh.ownership().neighbour(face) >= 0) continue;
+            const auto owner = static_cast<std::size_t>(mesh.ownership().owner(face));
+            const auto patch = geometry.face_patch[face];
+            if (owner >= np_factor || patch >= mesh.boundary().n_patches()) continue;
+            const auto& patch_name = mesh.boundary().patch(patch).name;
+            const auto pbc = pbc.find(patch_name);
+            if (pbc == pbc.end() || pbc->second.type != ScalarBoundaryType::FIXED_VALUE)
+                continue;
+            const Vec3 rawSf = geometry.face_area_vectors[face];
+            const Vec3 dvec = geometry.face_centres[face] - geometry.cell_centres[owner];
+            const auto momentum_diagonal = [&](std::size_t row) {
+                double diagonal = 0.0;
+                for (std::size_t k = M.row_offsets_data()[row];
+                     k < M.row_offsets_data()[row + 1]; ++k)
+                    if (M.columns_data()[k] == row) diagonal += M.values_data()[k];
+                return diagonal;
+            };
+            const double ax = momentum_diagonal(owner);
+            const double ay = momentum_diagonal(np_factor + owner);
+            const double az = momentum_diagonal(2 * np_factor + owner);
+            if (!(ax > 0.0) || !(ay > 0.0) || !(az > 0.0))
+                throw std::runtime_error("N9 boundary-anchor audit: invalid momentum diagonal");
+            const double rAUx = geometry.cell_volumes[owner] / ax;
+            const double rAUy = geometry.cell_volumes[owner] / ay;
+            const double rAUz = geometry.cell_volumes[owner] / az;
+            const double D_boundary = controls.density *
+                pressure_face_orthogonal_coefficient(rawSf, dvec, {rAUx, rAUy, rAUz});
+            if (!(D_boundary > 0.0) || !std::isfinite(D_boundary))
+                throw std::runtime_error("N9 boundary-anchor audit: invalid pressure coefficient");
+            boundary_pressure_anchor[owner] += D_boundary;
+        }
         std::vector<double> left_factor(np_factor * nu_factor, 0.0);
         for (std::size_t pressure_row = 0; pressure_row < np_factor; ++pressure_row) {
             Vector c_row(np_factor, 0.0), rhs(rank_G, 0.0), coefficient(rank_G, 0.0);
             for (std::size_t k = C.row_offsets_data()[pressure_row];
                  k < C.row_offsets_data()[pressure_row + 1]; ++k)
                 c_row(C.columns_data()[k]) += C.values_data()[k];
+            c_row(pressure_row) -= boundary_pressure_anchor[pressure_row];
             for (std::size_t i = 0; i < rank_G; ++i)
                 for (std::size_t j = 0; j < np_factor; ++j)
                     rhs(i) += basis_rows[i][j] * c_row(j);
