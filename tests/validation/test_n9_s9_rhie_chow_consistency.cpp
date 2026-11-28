@@ -683,6 +683,27 @@ int main()
             C_null_linf = std::max(C_null_linf, std::abs(action));
         }
 
+        // A fixed-pressure boundary anchors the constant pressure mode in C,
+        // while the cell-centred gradient G still annihilates constants:
+        // internal Rhie-Chow pressure-face pairs cancel in each row sum, but
+        // Dirichlet boundary-face coefficients remain on the diagonal.
+        double null_mean = 0.0;
+        for (double value : pressure_null_direction) null_mean += value;
+        null_mean /= static_cast<double>(np_factor);
+        double null_constant_deviation_linf = 0.0;
+        for (double value : pressure_null_direction)
+            null_constant_deviation_linf = std::max(
+                null_constant_deviation_linf, std::abs(value - null_mean));
+        double C_constant_row_sum_linf = 0.0;
+        for (std::size_t row = 0; row < np_factor; ++row) {
+            double row_sum = 0.0;
+            for (std::size_t k = C.row_offsets_data()[row];
+                 k < C.row_offsets_data()[row + 1]; ++k)
+                row_sum += C.values_data()[k];
+            C_constant_row_sum_linf = std::max(
+                C_constant_row_sum_linf, std::abs(row_sum));
+        }
+
         // Report rank sensitivity without changing the production diagnostic
         // threshold. Each count uses the same two-pass orthogonalization.
         const auto rank_at_relative_threshold = [&](double relative_threshold) {
@@ -809,6 +830,9 @@ int main()
                   << " MGS_orthogonality_defect=" << orthogonality_defect
                   << " G_right_null_linf=" << G_null_linf
                   << " C_right_null_action_linf=" << C_null_linf
+                  << " right_null_constant_deviation_linf="
+                  << null_constant_deviation_linf
+                  << " C_constant_row_sum_linf=" << C_constant_row_sum_linf
                   << " gram_condition_frobenius_bound="
                   << gram_condition_frobenius_bound
                   << " L_nnz_thresholded=" << left_nnz
