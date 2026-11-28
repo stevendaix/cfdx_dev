@@ -2279,7 +2279,8 @@ inline std::vector<double> advection_diffusion_distance(const WallSurface& s,con
         if((it&3u)==3u || max_change<1e-10*h) {
             WallDistanceAdvectionDiffusionResidualBreakdown breakdown;
             final_residual=wall_distance_pde_residual_inf(
-                WallDistanceMethod::ADVECTION_DIFFUSION,d,g,&fixed,gamma,&bvh,0.25,&breakdown);
+                WallDistanceMethod::ADVECTION_DIFFUSION,d,g,&fixed,gamma,&bvh,0.25,
+                diagnostics_out ? &breakdown : nullptr);
             if(diagnostics_out)
                 diagnostics_out->history.push_back(
                     {it+1,max_change,max_change_cell,final_residual,breakdown});
