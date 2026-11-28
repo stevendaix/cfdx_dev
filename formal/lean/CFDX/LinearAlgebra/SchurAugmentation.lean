@@ -93,4 +93,63 @@ theorem pressure_block_row_elimination_equiv
         rw [h_elimination, h_transformed_continuity]
       _ = g := by abel
 
+
+/-- The residual continuity operator after eliminating the factorizable
+    pressure coupling while retaining an explicit boundary/remainder block B. -/
+def schurBoundaryEliminatedResidual
+    (A : U →ₗ[ℝ] V) (D : U →ₗ[ℝ] P)
+    (L : V →ₗ[ℝ] P) (B : P →ₗ[ℝ] P)
+    (u : U) (p : P) : P :=
+  schurEliminatedD A D L u + B p
+
+/-- Boundary-aware row elimination. If C = L ∘ G + B, subtracting L
+    times the momentum row removes only the factorized part of C and
+    leaves B p explicitly. This is the exact algebraic form needed when
+    a fixed-pressure boundary anchor prevents C = L ∘ G. -/
+theorem pressure_block_row_elimination_with_boundary
+    (A : U →ₗ[ℝ] V) (G : P →ₗ[ℝ] V)
+    (D : U →ₗ[ℝ] P) (C : P →ₗ[ℝ] P)
+    (L : V →ₗ[ℝ] P) (B : P →ₗ[ℝ] P)
+    (hC : C = L.comp G + B) (u : U) (p : P) :
+    D u + C p - L (A u + G p) =
+      schurBoundaryEliminatedResidual A D L B u p := by
+  rw [hC]
+  simp only [LinearMap.add_apply, LinearMap.comp_apply,
+    schurBoundaryEliminatedResidual, schurEliminatedD,
+    LinearMap.sub_apply]
+  abel
+
+/-- The boundary-aware row operation preserves the solution set when the
+    RHS is transformed consistently. Unlike the zero-C theorem, it retains
+    the boundary/remainder contribution B p in the transformed continuity
+    equation. -/
+theorem pressure_block_row_elimination_with_boundary_equiv
+    (A : U →ₗ[ℝ] V) (G : P →ₗ[ℝ] V)
+    (D : U →ₗ[ℝ] P) (C : P →ₗ[ℝ] P)
+    (L : V →ₗ[ℝ] P) (B : P →ₗ[ℝ] P)
+    (hC : C = L.comp G + B) (u : U) (p : P)
+    (f : V) (g : P) :
+    (A u + G p = f ∧ D u + C p = g) ↔
+      (A u + G p = f ∧
+        schurBoundaryEliminatedResidual A D L B u p = g - L f) := by
+  constructor
+  · rintro ⟨h_momentum, h_continuity⟩
+    refine ⟨h_momentum, ?_⟩
+    have h_elimination :=
+      pressure_block_row_elimination_with_boundary
+        A G D C L B hC u p
+    rw [h_momentum, h_continuity] at h_elimination
+    exact h_elimination.symm
+  · rintro ⟨h_momentum, h_transformed_continuity⟩
+    refine ⟨h_momentum, ?_⟩
+    have h_elimination :=
+      pressure_block_row_elimination_with_boundary
+        A G D C L B hC u p
+    rw [h_momentum] at h_elimination
+    calc
+      D u + C p = (D u + C p - L f) + L f := by abel
+      _ = (g - L f) + L f := by
+        rw [h_elimination, h_transformed_continuity]
+      _ = g := by abel
+
 end CFDX.LinearAlgebra
