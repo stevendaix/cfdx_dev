@@ -94,3 +94,22 @@ Conserver le code retour, le hash du binaire, le hash du maillage, la configurat
 Suite : (1) valider les tests unitaires et CI de #1229 sur son HEAD exact, (2) ajouter une campagne solver end-to-end avec le callback activé sur un cas manufacturé et un cas de référence, (3) vérifier la convergence maillage/temps et les bilans de puissance globaux/locaux, puis (4) formaliser dans Lean la correspondance entre les contrats d'incidence abstraits et la topologie runtime.
 
 La relation à Lean reste limitée aux contrats abstraits owner/neighbour, incidence et travail. Les tests C++ vérifient des maillages runtime déterministes ; la correspondance générale entre topologie Lean, `Mesh::ownership()` et sorties des opérateurs de production reste à formaliser.
+
+
+### Campagne NACA accepted-state — résultats audités sur le HEAD f3be98dd (2026-11-28)
+
+L'artefact du shard long 1/4 (run GitHub Actions 46168151127, job 141051511127, artefact 15274973244) a été téléchargé et relu indépendamment. Le test `test_naca0012_qualification` a terminé avec succès ; le CSV contient **3 698 lignes acceptées** réparties sur les trois maillages attendus : 3 096, 12 336 et 49 248 cellules. Le contrôle CI confirme le schéma, la finitude des valeurs, les indices d'itération et `qualified=0`.
+
+| Maillage | Itérations acceptées | Résidu puissance brut final | Résidu scatter cellule final | Cd | Cd pression | Cd visqueux |
+|---:|---:|---:|---:|---:|---:|---:|
+| N64 (3 096) | 341 | 1.83244e-9 | 1.83244e-9 | 0.08691296 | 0.03260974 | 0.05430322 |
+| N128 (12 336) | 891 | 1.63029e-8 | 1.63029e-8 | 0.12804463 | 0.04591243 | 0.08213220 |
+| N256 (49 248) | 2 466 | 2.08447e-8 | 2.08447e-8 | 0.13505267 | 0.04095582 | 0.09409685 |
+
+**Audit indépendant face/scatter :** pour chacune des 3 698 lignes, les puissances face et scatter ont été comparées canal par canal. Écarts absolus maximaux observés : convection 6.02e-14 W, viscosité 1.94e-14 W, viscosité transposée 0 W ; pression, force extérieure et accumulation sont des sources cellulaires et leurs colonnes `*_source` / `*_cell` coïncident exactement. Le callback du solveur a accepté chaque ligne uniquement après ses six contrôles fail-closed avec échelle construite sur les travaux élémentaires absolus. La somme signée des six canaux reproduit également `physical_residual_raw` à l'arrondi flottant ; le résidu brut et le résidu scatter final coïncident aux chiffres affichés.
+
+**Interprétation aérodynamique séparée :** Cd évolue de 0.08691 à 0.12804 puis 0.13505 ; les écarts successifs sont 0.04113 et 0.00701. La dernière valeur reste supérieure à la référence indicative de littérature Cd≈0.12. La campagne établit la convergence numérique du solveur selon le critère du test et la cohérence du bilan de puissance, mais ne valide ni la convergence maillage du coefficient, ni la référence aérodynamique, ni une qualification NACA. Le log marque explicitement `DIAGNOSTIC ... forces_conservation_symmetry_reference_gate_pending`.
+
+**État global CI du même HEAD :** Release, DebugSanitizers, fast regression (539 tests, 0 échec), les quatre shards longs, thermique/radiation, E2E, wall-distance coarse, audit gate, documentation, GUI, N10, maturité numérique et profil de qualification sont SUCCESS. Le workflow `CFDX total validation` est néanmoins en échec : le benchmark fin wall-distance `advection_diffusion` à N=128 atteint 64 000/64 000 itérations avec résidu infini 1.02412, 50 064 violations de monotonie et `stopping_reason=max_iter`. Le gate total échoue donc sur `wall-distance-fine`, pas sur le shard NACA. Ce benchmark doit être diagnostiqué séparément ; aucune tolérance ni gate n'est à relâcher.
+
+La preuve NACA est désormais disponible sur ce HEAD exact, mais les résultats restent diagnostics. La validation globale n'est pas verte et la PR reste Draft/non fusionnée.
