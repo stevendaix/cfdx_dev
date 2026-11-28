@@ -35,9 +35,7 @@ _GLOBAL_FAILURE = re.compile(
     re.IGNORECASE,
 )
 
-_PREFLIGHT_FAILURE = re.compile(
-    r"CFDX production solver error: ([^\r\n]+)"
-)
+_PREFLIGHT_FAILURE = re.compile(r"CFDX production solver error: ([^\r\n]+)")
 
 
 def classify_log(content: str, *, execution: str, exit_code: int | None) -> dict:
