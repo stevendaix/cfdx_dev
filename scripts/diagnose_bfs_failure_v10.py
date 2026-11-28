@@ -36,7 +36,7 @@ _GLOBAL_FAILURE = re.compile(
 )
 
 _PREFLIGHT_FAILURE = re.compile(
-    r"CFDX production solver error: ([^\\r\\n]+)"
+    r"CFDX production solver error: ([^\r\n]+)"
 )
 
 
