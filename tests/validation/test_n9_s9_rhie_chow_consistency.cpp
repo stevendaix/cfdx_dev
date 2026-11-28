@@ -787,8 +787,8 @@ int main()
             const auto patch = geometry.face_patch[face];
             if (owner >= np_factor || patch >= mesh.boundary().n_patches()) continue;
             const auto& patch_name = mesh.boundary().patch(patch).name;
-            const auto pbc = pbc.find(patch_name);
-            if (pbc == pbc.end() || pbc->second.type != ScalarBoundaryType::FIXED_VALUE)
+            const auto pressure_bc = pbc.find(patch_name);
+            if (pressure_bc == pbc.end() || pressure_bc->second.type != ScalarBoundaryType::FIXED_VALUE)
                 continue;
             const Vec3 rawSf = geometry.face_area_vectors[face];
             const Vec3 dvec = geometry.face_centres[face] - geometry.cell_centres[owner];
@@ -819,7 +819,6 @@ int main()
             for (std::size_t k = C.row_offsets_data()[pressure_row];
                  k < C.row_offsets_data()[pressure_row + 1]; ++k)
                 c_row(C.columns_data()[k]) += C.values_data()[k];
-            c_row(pressure_row) -= boundary_pressure_anchor[pressure_row];
             for (std::size_t i = 0; i < rank_G; ++i)
                 for (std::size_t j = 0; j < np_factor; ++j)
                     rhs(i) += basis_rows[i][j] * c_row(j);
@@ -828,6 +827,29 @@ int main()
                 left_factor[pressure_row * nu_factor + basis_velocity_rows[i]] =
                     coefficient(i);
         }
+        // Repeat the least-squares fit after removing only the independently
+        // reconstructed Dirichlet boundary diagonal. Keep the original full-C
+        // fit above as the primary diagnostic and acceptance criterion.
+        std::vector<double> left_factor_internal(np_factor * nu_factor, 0.0);
+        for (std::size_t pressure_row = 0; pressure_row < np_factor; ++pressure_row) {
+            Vector c_row(np_factor, 0.0), rhs(rank_G, 0.0), coefficient(rank_G, 0.0);
+            for (std::size_t k = C.row_offsets_data()[pressure_row];
+                 k < C.row_offsets_data()[pressure_row + 1]; ++k)
+                c_row(C.columns_data()[k]) += C.values_data()[k];
+            c_row(pressure_row) -= boundary_pressure_anchor[pressure_row];
+            for (std::size_t i = 0; i < rank_G; ++i)
+                for (std::size_t j = 0; j < np_factor; ++j)
+                    rhs(i) += basis_rows[i][j] * c_row(j);
+            EXPECT_TRUE(basis_lu.solve(rhs, coefficient));
+            for (std::size_t i = 0; i < rank_G; ++i)
+                left_factor_internal[pressure_row * nu_factor + basis_velocity_rows[i]] =
+                    coefficient(i);
+        }
+        double internal_factor_residual = 0.0;
+        double internal_c_scale = 0.0;
+        double boundary_anchor_linf = 0.0;
+        for (double value : boundary_pressure_anchor)
+            boundary_anchor_linf = std::max(boundary_anchor_linf, std::abs(value));
         double factor_residual=0.0, c_scale=0.0, l_scale=0.0;
         std::size_t left_nnz=0;
         for (std::size_t row=0; row<np_factor; ++row) {
@@ -846,6 +868,20 @@ int main()
                 factor_residual=std::max(factor_residual,
                                          std::abs(reconstructed-actual));
                 c_scale=std::max(c_scale,std::abs(actual));
+                double reconstructed_internal = 0.0;
+                for (std::size_t velocity_row = 0; velocity_row < nu_factor; ++velocity_row)
+                    for (std::size_t k = G.row_offsets_data()[velocity_row];
+                         k < G.row_offsets_data()[velocity_row + 1]; ++k)
+                        if (G.columns_data()[k] == col)
+                            reconstructed_internal +=
+                                left_factor_internal[row * nu_factor + velocity_row] *
+                                G.values_data()[k];
+                const double actual_internal =
+                    actual - (row == col ? boundary_pressure_anchor[row] : 0.0);
+                internal_factor_residual = std::max(
+                    internal_factor_residual,
+                    std::abs(reconstructed_internal - actual_internal));
+                internal_c_scale = std::max(internal_c_scale, std::abs(actual_internal));
             }
             for (std::size_t velocity_row=0; velocity_row<nu_factor; ++velocity_row) {
                 const double value=left_factor[row*nu_factor+velocity_row];
@@ -877,6 +913,9 @@ int main()
                   << " max_abs_L=" << l_scale
                   << " max_abs_C=" << c_scale
                   << " max_abs_C_minus_LG=" << factor_residual
+                  << " fixed_pressure_anchor_linf=" << boundary_anchor_linf
+                  << " max_abs_Cinternal_minus_LG=" << internal_factor_residual
+                  << " Cinternal_scale=" << internal_c_scale
                   << '\n';
         EXPECT_TRUE(factor_residual <= 1e-10 + 1e-10*c_scale);
 
