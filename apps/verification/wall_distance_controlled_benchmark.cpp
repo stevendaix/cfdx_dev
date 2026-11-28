@@ -432,7 +432,7 @@ int main(int argc, char** argv)
                     trace << "N,iteration,max_change,max_change_cell,residual_inf,"
                              "interior_inf,one_cut_axis_inf,two_cut_axes_inf,"
                              "three_cut_axes_inf,interior_samples,one_cut_axis_samples,"
-                             "two_cut_axes_samples,three_cut_axes_samples,max_residual_cell\\n";
+                             "two_cut_axes_samples,three_cut_axes_samples,max_residual_cell\n";
                 trace << std::setprecision(16);
                 for(const auto& sample:advection_diagnostics.history) {
                     const auto& b=sample.residual;
@@ -442,7 +442,7 @@ int main(int argc, char** argv)
                           << ',' << b.two_cut_axes_inf << ',' << b.three_cut_axes_inf
                           << ',' << b.interior_samples << ',' << b.one_cut_axis_samples
                           << ',' << b.two_cut_axes_samples << ',' << b.three_cut_axes_samples
-                          << ',' << b.max_residual_cell << '\\n';
+                          << ',' << b.max_residual_cell << '\n';
                 }
                 advection_trace_header_written=true;
             }
