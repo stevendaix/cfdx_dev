@@ -64,9 +64,9 @@ def test_first_failure_before_later_retry():
 
 def test_production_preflight_rejection_is_not_misclassified_as_unknown():
     message = (
-        "Case under-relaxation alpha_u=0.7 alpha_p=0.3\\n"
+        "Case under-relaxation alpha_u=0.7 alpha_p=0.3\n"
         "CFDX production solver error: SST pressure outlet 'outlet' requires "
-        "fixed-value k: zero-gradient k evolves with the owner cell\\n"
+        "fixed-value k: zero-gradient k evolves with the owner cell\n"
     )
     diagnostic = classify_log(message, execution="FAILED", exit_code=2)
     assert diagnostic["first_blocker"] == "PRODUCTION_PREFLIGHT_REJECTED"
