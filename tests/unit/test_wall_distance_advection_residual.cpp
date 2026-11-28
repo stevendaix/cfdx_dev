@@ -15,9 +15,15 @@ int main() {
     for(std::size_t id=0;id<d.size();++id)
         if(!g.solid[id]) d[id]=g.points[id].x==.5 ? .875 : .25;
     const auto centre=g.index(2,1,1);fixed[centre]=0;
+    WallDistanceAdvectionDiffusionResidualBreakdown interior_breakdown;
     const double stationary=wall_distance_pde_residual_inf(
-        WallDistanceMethod::ADVECTION_DIFFUSION,d,g,&fixed,.05);
+        WallDistanceMethod::ADVECTION_DIFFUSION,d,g,&fixed,.05,nullptr,.25,
+        &interior_breakdown);
     expect(stationary<1e-13,"stationary transport row was measured with another operator");
+    expect(interior_breakdown.interior_samples==1 &&
+           interior_breakdown.one_cut_axis_samples==0 &&
+           interior_breakdown.max_residual_cell==centre,
+           "interior residual classification or maximum-cell provenance is wrong");
     // Zero field must retain the unit source even when U is undefined/zero.
     std::fill(d.begin(),d.end(),0.0);
     expect(std::abs(wall_distance_pde_residual_inf(
@@ -37,9 +43,15 @@ int main() {
     for(std::size_t id=0;id<quadratic.size();++id)
         if(!cut.solid[id])quadratic[id]=std::pow(cut.points[id].x-.1,2);
     mask[cut.index(1,1,1)]=0;
+    WallDistanceAdvectionDiffusionResidualBreakdown cut_breakdown;
     const double fractional=wall_distance_pde_residual_inf(
-        WallDistanceMethod::ADVECTION_DIFFUSION,quadratic,cut,&mask,.05,&bvh);
+        WallDistanceMethod::ADVECTION_DIFFUSION,quadratic,cut,&mask,.05,&bvh,.25,
+        &cut_breakdown);
     expect(std::abs(fractional-.93)<1e-13,"fractional-wall residual changed the assembled diffusion stencil");
+    expect(cut_breakdown.one_cut_axis_samples==1 &&
+           cut_breakdown.interior_samples==0 &&
+           cut_breakdown.max_residual_cell==cut.index(1,1,1),
+           "fractional cut residual classification or maximum-cell provenance is wrong");
     // A stationary fractional-cut row with nonzero U also distinguishes the
     // operators without relying on the old zero-gradient skip: d_P=.2,
     // d_E=.95 gives transport=4/3 and the assembled Laplacian=20/3.
