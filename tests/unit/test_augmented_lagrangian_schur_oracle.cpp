@@ -368,7 +368,7 @@ void check_general_grad_div_woodbury_with_C() {
                 throw std::runtime_error(
                     name + ": general C-aware Woodbury Schur mismatch");
             std::cout << name << " gamma=" << gamma
-                      << " max_abs_error=" << error << '\\n';
+                      << " max_abs_error=" << error << '\n';
         }
     };
 
