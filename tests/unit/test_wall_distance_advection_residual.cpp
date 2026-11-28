@@ -61,6 +61,32 @@ int main() {
     const double stationary_cut=wall_distance_pde_residual_inf(
         WallDistanceMethod::ADVECTION_DIFFUSION,quadratic,cut,&mask,.05,&bvh);
     expect(stationary_cut<1e-13,"stationary cut row was certified with a different diffusion operator");
+
+    // Exercise the remaining cut-axis classes independently. Only the centre
+    // node is active, so the sample count and maximum-cell provenance are exact.
+    for(unsigned int expected_cut_axes:{2u,3u}) {
+        const auto classified=make_wall_distance_grid(3,3,3,{0,0,0},{1,1,1},
+            [expected_cut_axes](const WallDistanceVec3& p) {
+                return p.x<1.0 || p.y<1.0 ||
+                       (expected_cut_axes==3u && p.z<1.0);
+            });
+        std::vector<double> field(classified.points.size(),0.25);
+        std::vector<unsigned char> fixed_rows(classified.points.size(),1);
+        const auto active=classified.index(1,1,1);
+        fixed_rows[active]=0;
+        WallDistanceAdvectionDiffusionResidualBreakdown classified_breakdown;
+        (void)wall_distance_pde_residual_inf(
+            WallDistanceMethod::ADVECTION_DIFFUSION,field,classified,&fixed_rows,
+            .05,nullptr,.25,&classified_breakdown);
+        const std::size_t two_axis_samples=
+            expected_cut_axes==2u ? classified_breakdown.two_cut_axes_samples : 0u;
+        const std::size_t three_axis_samples=
+            expected_cut_axes==3u ? classified_breakdown.three_cut_axes_samples : 0u;
+        expect(two_axis_samples+three_axis_samples==1 &&
+               classified_breakdown.max_residual_cell==active,
+               "two/three cut-axis residual classification or provenance is wrong");
+    }
+
     std::cout<<"stationary_residual="<<stationary<<" fractional_residual="<<fractional
              <<" stationary_cut_residual="<<stationary_cut<<" failed="<<failed<<'\n';
     return failed==0?0:1;
