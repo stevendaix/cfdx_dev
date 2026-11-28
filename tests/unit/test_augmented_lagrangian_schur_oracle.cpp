@@ -303,6 +303,82 @@ void check_general_cross_augmentation() {
 }
 
 
+void check_general_grad_div_woodbury_with_C() {
+    const Matrix<3, 3> A{{
+        {{4.0, 1.0, 0.0}},
+        {{1.0, 3.0, 0.2}},
+        {{0.0, 0.2, 2.0}}
+    }};
+    const Matrix<2, 3> D{{
+        {{1.0, -1.0, 0.0}},
+        {{0.0, 1.0, -1.0}}
+    }};
+    // Deliberately non-adjoint: the general identity must not require
+    // G = -D^T. C is retained in the Schur operator throughout.
+    const Matrix<3, 2> G{{
+        {{-0.98, -0.01}},
+        {{1.03, -0.985}},
+        {{-0.02, 1.025}}
+    }};
+    const Matrix<2, 2> W{{
+        {{2.0, 0.2}},
+        {{0.2, 1.5}}
+    }};
+    const Matrix<2, 2> C_nonzero{{
+        {{0.10, 0.025}},
+        {{-0.015, 0.08}}
+    }};
+    require_spd(A, "general C-aware Woodbury A");
+    require_spd(W, "general C-aware Woodbury W");
+
+    const auto A_inverse = inverse(A);
+    const auto W_inverse = inverse(W);
+    const auto D_transpose = transpose(D);
+    const auto R = multiply(multiply(D, A_inverse), D_transpose);
+    const auto X = multiply(multiply(D, A_inverse), G);
+    const auto grad_div = multiply(
+        multiply(D_transpose, W_inverse), D);
+    require_spd(R, "general C-aware Woodbury R");
+
+    const auto verify = [&](const Matrix<2, 2>& C, const std::string& name) {
+        const auto S = add(C, scaled(-1.0, X));
+        for (double gamma : {1.0e-3, 0.05, 0.7, 5.0, 40.0}) {
+            const auto A_gamma = add(A, scaled(gamma, grad_div));
+            require_spd(A_gamma, name + " augmented A");
+            const auto direct_schur = add(
+                C, scaled(-1.0, multiply(
+                    multiply(D, inverse(A_gamma)), G)));
+
+            // Woodbury: A_gamma^{-1}=A^{-1}-A^{-1}D^T
+            // (gamma^{-1}W + D A^{-1}D^T)^{-1} D A^{-1}.
+            // Therefore S_gamma = S + R T^{-1} X, where
+            // S=C-D A^{-1}G, R=D A^{-1}D^T, X=D A^{-1}G.
+            // No inverse of S is required; this remains meaningful when S
+            // is singular. Only A, W and T must be invertible.
+            const auto T = add(scaled(1.0 / gamma, W), R);
+            require_spd(T, name + " Woodbury T");
+            const auto expected_schur = add(
+                S, multiply(multiply(R, inverse(T)), X));
+            const double error = max_difference(direct_schur, expected_schur);
+            double scale = 1.0;
+            for (const auto& row : direct_schur)
+                for (double value : row)
+                    scale = std::max(scale, std::abs(value));
+            if (error > 2.0e-10 * scale)
+                throw std::runtime_error(
+                    name + ": general C-aware Woodbury Schur mismatch");
+            std::cout << name << " gamma=" << gamma
+                      << " max_abs_error=" << error << '\\n';
+        }
+    };
+
+    verify(C_nonzero, "general_nonzero_C");
+    // Choose C=X so the unaugmented Schur S is exactly zero. The general
+    // Schur update remains well-defined without ever inverting S.
+    verify(X, "singular_unaugmented_S");
+}
+
+
 void check_C_aware_row_elimination() {
     const Matrix<3, 3> A{{
         {{4.0, 1.0, 0.0}},
@@ -457,6 +533,7 @@ int main() {
 
         check_singular_pressure_rejected();
         check_general_cross_augmentation();
+        check_general_grad_div_woodbury_with_C();
         check_C_aware_row_elimination();
         std::cout << "Augmented-Lagrangian Schur oracle: PASS\n";
         return 0;
