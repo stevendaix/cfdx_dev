@@ -34,7 +34,7 @@ La mise à jour et le résidu utilisent une advection upwind au premier ordre. P
 
 Lorsque les deux voisins cartésiens existent, le terme diffusif de production ajoute les deux contributions de face `Γ (d_P-d_Q)/(h_a delta_{P,Q})`. Pour un voisin fluide, `delta=h_a`. Pour un voisin solide, `delta` est l'offset de face coupée fourni par `WallDistanceCutFaceOffsetCache`.
 
-Le coefficient `Γ/(h_a delta)` définit le stencil discret actuellement testé. Il s'agit du choix de discrétisation du solveur CFDX ; sa différence avec une formule standard de différences finies non uniformes ne constitue pas, isolément, une preuve d'erreur. Le remplacer par Shortley–Weller ou par un autre opérateur nécessiterait de redéfinir le modèle discret, de modifier les tests de référence et de refaire une étude de précision.
+Le coefficient `Γ/(h_a delta)` définit le stencil discret face-based actuellement testé. Cette fiche ne le qualifie pas de stencil FV général ni de formule standard de différences finies non uniformes : elle décrit le contrat discret effectivement implémenté et testé. Sa différence avec une autre formule ne constitue pas, isolément, une preuve d'erreur. Le remplacer par Shortley–Weller ou par un autre opérateur nécessiterait de redéfinir le modèle discret, de modifier les tests de référence et de refaire une étude de précision.
 
 L'itération calcule une ligne locale `diag*d_P = rhs` à partir de la vitesse courante, puis met à jour `d_P`. Le parcours alterne le sens avant/arrière. La direction `U` dépend du champ courant : le problème global est donc non linéaire même si la ligne locale gelée est résolue algébriquement.
 
