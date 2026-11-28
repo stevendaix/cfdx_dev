@@ -2271,7 +2271,10 @@ inline std::vector<double> advection_diffusion_distance(const WallSurface& s,con
             if(diag>0.0) {
                 const double nd=rhs/diag;
                 const double change=std::abs(nd-d[id]);
-                if(change>=max_change) { max_change=change; max_change_cell=id; }
+                if(change>max_change) {
+                    max_change=change;
+                    if(diagnostics_out) max_change_cell=id;
+                }
                 d[id]=nd;
             }
         }
