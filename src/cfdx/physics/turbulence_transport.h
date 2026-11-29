@@ -72,6 +72,11 @@ struct TurbulenceTransportControls {
     // 6: original face Dirichlet approximation; 60: Menter first-cell
     // spacing estimate applied as a face Dirichlet (requires qualification).
     double sst_wall_omega_factor = 6.0;
+    // Use the owner cell's effective dynamic viscosity (mu + nut) at wall
+    // faces in the momentum equation, instead of molecular viscosity only.
+    // Essential at y+ >> 30 where turbulent drag dominates wall shear.
+    bool wall_nut_momentum = false;
+    double wall_nut_momentum_relaxation = 1.0;
     // Opt-in damping for the OUTER nonlinear k/omega/F1/F2 Picard iteration.
     // One means the historical algorithm; this never changes equation gates.
     double sst_picard_damping = 1.0;

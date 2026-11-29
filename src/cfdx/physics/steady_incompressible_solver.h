@@ -7313,6 +7313,30 @@ inline IncompressibleSolveResult solve_steady_incompressible(
         const auto* active_wall_face_mu_v17 =
             (controls.sst_runtime && controls.sst_runtime->active_openfoam_wall_operator_v17)
             ? &active_wall_operator_v17->momentum_face_mu : nullptr;
+        // Opt-in: use the owner cell's effective viscosity (mu + nut) at wall
+        // faces in the momentum equation.  Without this, the wall sees only
+        // molecular viscosity, which is wrong at y+ >> 30 where nut/nu ~ 100+.
+        // This is a simpler alternative to V17 that does not require kqR.
+        std::vector<double> wall_nut_mu_override;
+        if (controls.sst_runtime && controls.sst_runtime->transport.wall_nut_momentum &&
+            !active_wall_face_mu_v17) {
+            wall_nut_mu_override.assign(mesh.n_faces(), -1.0);
+            const double wall_nut_relax =
+                controls.sst_runtime->transport.wall_nut_momentum_relaxation;
+            const double molecular_mu =
+                controls.density * controls.kinematic_viscosity;
+            for (std::size_t face = 0; face < mesh.n_faces(); ++face) {
+                if (mesh.ownership().neighbour(face) >= 0) continue;
+                const auto patch_id = geometry.face_patch[face];
+                if (patch_id >= mesh.boundary().n_patches()) continue;
+                if (mesh.boundary().patch(patch_id).type != cfdx::core::PatchType::WALL)
+                    continue;
+                const auto owner = mesh.ownership().owner(face);
+                wall_nut_mu_override[face] =
+                    molecular_mu + wall_nut_relax * (mu_eff[owner] - molecular_mu);
+            }
+            active_wall_face_mu_v17 = &wall_nut_mu_override;
+        }
         Field<double, Location::CELL> transpose_force;
         if (include_transpose_stress) {
             const auto stress_flux = transpose_viscous_stress_flux(

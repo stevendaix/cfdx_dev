@@ -2071,6 +2071,33 @@ int main(int argc, char** argv)
             std::cout << "SST molecular boundary diffusion: "
                       << (sst_controls.sst_molecular_wall_diffusion ? "experimental" : "legacy")
                       << " (only fixed-value wall faces; no wall function)\n";
+            {
+                const auto wnm = case_setup.numerics.raw_settings.find(
+                    "sst_wall_nut_momentum");
+                if (wnm != case_setup.numerics.raw_settings.end()) {
+                    if (wnm->second != "true" && wnm->second != "false")
+                        throw std::invalid_argument("sst_wall_nut_momentum must be true or false");
+                    sst_controls.wall_nut_momentum = wnm->second == "true";
+                    experimental_sst_runtime.transport.wall_nut_momentum =
+                        sst_controls.wall_nut_momentum;
+                }
+                if (sst_controls.wall_nut_momentum)
+                    std::cout << "SST wall momentum: effective viscosity (mu+nut) at wall faces\n";
+                const auto wnmr = case_setup.numerics.raw_settings.find(
+                    "sst_wall_nut_momentum_relaxation");
+                if (wnmr != case_setup.numerics.raw_settings.end()) {
+                    char* end = nullptr;
+                    const double val = std::strtod(wnmr->second.c_str(), &end);
+                    if (end != wnmr->second.c_str() + wnmr->second.size() ||
+                        !std::isfinite(val) || val <= 0.0 || val > 1.0)
+                        throw std::invalid_argument(
+                            "sst_wall_nut_momentum_relaxation must be in (0, 1]");
+                    sst_controls.wall_nut_momentum_relaxation = val;
+                    experimental_sst_runtime.transport.wall_nut_momentum_relaxation = val;
+                    if (sst_controls.wall_nut_momentum)
+                        std::cout << "SST wall momentum relaxation=" << val << "\n";
+                }
+            }
             const auto correction_v19=case_setup.numerics.raw_settings.find(
                 "v19_sst_equilibrated_defect_correction_experimental");
             if (correction_v19!=case_setup.numerics.raw_settings.end()) {
