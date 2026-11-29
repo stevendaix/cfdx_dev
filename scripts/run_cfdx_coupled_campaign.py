@@ -48,9 +48,7 @@ BFS_VARIANT_RAW_SETTINGS = {
     # Controlled SIMPLE-only experiment for the observed persistent SST
     # two-cycle. V41 changes Picard damping only; all physical gates stay fixed.
     "simple_v41_two_cycle": {"sst_two_cycle_rescue_v41_experimental": "true"},
-    "pcd_lumped_mass_commutator": {
-        "pcd_lumped_mass_commutator_experimental": "true"
-    },
+    "pcd_lumped_mass_commutator": {"pcd_lumped_mass_commutator_experimental": "true"},
 }
 # Keep experimental action variants explicitly selectable but out of the
 # default campaign until their cost and convergence are independently assessed.
