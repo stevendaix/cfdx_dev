@@ -31,6 +31,9 @@ BFS_VARIANTS = {
     "simple_v41_two_cycle": ("simple", None, None),
     "simplec": ("simplec", None, None),
     "pcd_auto": ("coupled", "pcd", "auto"),
+    # Same COUPLED/PCD setup, but explicitly selects the research commutator
+    # action -Mp^-1 Fp Kp^-1. Kept opt-in: it is not part of the default matrix.
+    "pcd_lumped_mass_commutator": ("coupled", "pcd", "auto"),
     "block_local_amg": ("coupled", "block_local", "coupled_block_schur"),
     "lsc_amg": ("coupled", "lsc", "coupled_block_schur"),
     "bfbt_amg": ("coupled", "bfbt", "coupled_block_schur"),
@@ -45,7 +48,15 @@ BFS_VARIANT_RAW_SETTINGS = {
     # Controlled SIMPLE-only experiment for the observed persistent SST
     # two-cycle. V41 changes Picard damping only; all physical gates stay fixed.
     "simple_v41_two_cycle": {"sst_two_cycle_rescue_v41_experimental": "true"},
+    "pcd_lumped_mass_commutator": {
+        "pcd_lumped_mass_commutator_experimental": "true"
+    },
 }
+# Keep experimental action variants explicitly selectable but out of the
+# default campaign until their cost and convergence are independently assessed.
+DEFAULT_BFS_VARIANTS = tuple(
+    name for name in BFS_VARIANTS if name != "pcd_lumped_mass_commutator"
+)
 
 
 def apply_bfs_variant_settings(case_path: Path, variant: str) -> None:
@@ -399,8 +410,11 @@ def main(argv: list[str] | None = None) -> int:
         "--bfs-variants",
         choices=tuple(BFS_VARIANTS),
         nargs="+",
-        default=list(BFS_VARIANTS),
-        help="BFS debug campaign: six Schur plus SIMPLE/SIMPLEC and alternative block PCs",
+        default=list(DEFAULT_BFS_VARIANTS),
+        help=(
+            "BFS debug campaign; experimental PCD actions remain opt-in "
+            "via an explicit --bfs-variants selection"
+        ),
     )
     p.add_argument("--bfs-upstream", type=int, default=4)
     p.add_argument("--bfs-downstream", type=int, default=16)
