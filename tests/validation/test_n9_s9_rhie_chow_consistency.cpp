@@ -667,11 +667,17 @@ int main()
         EXPECT_TRUE(best_null_norm > 1e-12);
         for (double& value : pressure_null_direction) value /= best_null_norm;
         double G_null_linf = 0.0;
+        double G_constant_action_linf = 0.0;
         for (const auto& row : original_rows) {
             double action = 0.0;
-            for (std::size_t j = 0; j < np_factor; ++j)
+            double constant_action = 0.0;
+            for (std::size_t j = 0; j < np_factor; ++j) {
                 action += row[j] * pressure_null_direction[j];
+                constant_action += row[j];
+            }
             G_null_linf = std::max(G_null_linf, std::abs(action));
+            G_constant_action_linf = std::max(
+                G_constant_action_linf, std::abs(constant_action));
         }
         double C_null_linf = 0.0;
         for (std::size_t row = 0; row < np_factor; ++row) {
@@ -813,6 +819,32 @@ int main()
                 throw std::runtime_error("N9 boundary-anchor audit: invalid pressure coefficient");
             boundary_pressure_anchor[owner] += D_boundary;
         }
+        // Separate the two nullspace tests after removing only the
+        // independently reconstructed fixed-pressure diagonal. C_internal
+        // should retain the internal-face graph-Laplacian constant mode.
+        // Do not assume that G has the same nullspace: fixed-value pressure
+        // faces are known data moved to the momentum RHS, so their boundary
+        // closure is absent from the pressure-unknown columns of G.
+        double C_internal_null_action_linf = 0.0;
+        double C_internal_constant_row_sum_linf = 0.0;
+        for (std::size_t row = 0; row < np_factor; ++row) {
+            double null_action = 0.0;
+            double constant_row_sum = 0.0;
+            for (std::size_t k = C.row_offsets_data()[row];
+                 k < C.row_offsets_data()[row + 1]; ++k) {
+                const std::size_t column = C.columns_data()[k];
+                const double value = C.values_data()[k];
+                null_action += value * pressure_null_direction[column];
+                constant_row_sum += value;
+            }
+            null_action -= boundary_pressure_anchor[row] *
+                           pressure_null_direction[row];
+            constant_row_sum -= boundary_pressure_anchor[row];
+            C_internal_null_action_linf = std::max(
+                C_internal_null_action_linf, std::abs(null_action));
+            C_internal_constant_row_sum_linf = std::max(
+                C_internal_constant_row_sum_linf, std::abs(constant_row_sum));
+        }
         std::vector<double> left_factor(np_factor * nu_factor, 0.0);
         for (std::size_t pressure_row = 0; pressure_row < np_factor; ++pressure_row) {
             Vector c_row(np_factor, 0.0), rhs(rank_G, 0.0), coefficient(rank_G, 0.0);
@@ -902,7 +934,12 @@ int main()
                   << " rank_G_rel_1e-14=" << rank_rel_1e_14
                   << " MGS_orthogonality_defect=" << orthogonality_defect
                   << " G_right_null_linf=" << G_null_linf
+                  << " G_constant_action_linf=" << G_constant_action_linf
                   << " C_right_null_action_linf=" << C_null_linf
+                  << " C_internal_right_null_action_linf="
+                  << C_internal_null_action_linf
+                  << " C_internal_constant_row_sum_linf="
+                  << C_internal_constant_row_sum_linf
                   << " right_null_constant_deviation_linf="
                   << null_constant_deviation_linf
                   << " C_constant_row_sum_linf=" << C_constant_row_sum_linf
