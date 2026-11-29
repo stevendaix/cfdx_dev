@@ -415,7 +415,7 @@ void check_general_grad_div_woodbury_with_C() {
                 throw std::runtime_error(
                     name + ": nonsymmetric-A C-aware Woodbury mismatch");
             std::cout << name << " gamma=" << gamma
-                      << " max_abs_error=" << error << '\\n';
+                      << " max_abs_error=" << error << '\n';
         }
     };
     verify_oseen(C_nonzero, "oseen_nonzero_C");
