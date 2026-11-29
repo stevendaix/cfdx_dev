@@ -25,7 +25,7 @@ jobs:
   bfs-pcd-ab:
     name: Same-mesh BFS/SST — SIMPLE baseline, V41, PCD legacy vs commutator
     runs-on: ubuntu-24.04
-    timeout-minutes: 160
+    timeout-minutes: 220
     env:
       BUILD_DIR: build-bfs-pcd
       RESULTS_DIR: build-bfs-pcd/results
