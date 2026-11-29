@@ -71,6 +71,24 @@ def apply_bfs_variant_settings(case_path: Path, variant: str) -> None:
         del h5.attrs["case_setup_json"]
         h5.attrs["case_setup_json"] = json.dumps(setup)
 
+    # Read back the serialized case contract before launching the solver.
+    # This prevents a campaign label from being mistaken for an applied knob.
+    with h5py.File(case_path, "r") as h5:
+        persisted_setup = json.loads(h5.attrs["case_setup_json"])
+    persisted_settings = (
+        persisted_setup.get("numerics", {}).get("raw_settings", {})
+    )
+    mismatches = {
+        key: {"expected": value, "actual": persisted_settings.get(key)}
+        for key, value in settings.items()
+        if persisted_settings.get(key) != value
+    }
+    if mismatches:
+        raise RuntimeError(
+            f"{variant}: experimental settings did not persist in {case_path}: "
+            f"{mismatches}"
+        )
+
 
 CTESTS = {
     "bfs": ("test_bfs_quick",),
@@ -175,6 +193,38 @@ def execute(
         result["log_sha256"] = sha256(logfile) if logfile.exists() else None
         variant = tag.removeprefix("bfs_")
         algorithm, schur, preconditioner = BFS_VARIANTS[variant]
+        result["bfs_variant_raw_settings"] = BFS_VARIANT_RAW_SETTINGS.get(
+            variant, {}
+        )
+        if variant in ("pcd_auto", "pcd_lumped_mass_commutator"):
+            action_trace = (
+                "PCD research pcd_lumped_mass_commutator_experimental="
+            )
+            expected_trace = variant == "pcd_lumped_mass_commutator"
+            trace_enabled = f"{action_trace}1" in content
+            trace_present = action_trace in content
+            trace_ok = (
+                trace_enabled
+                if expected_trace
+                else not trace_present
+            )
+            result["pcd_action_runtime_trace"] = {
+                "expected": (
+                    "LumpedMassCommutator"
+                    if expected_trace
+                    else "LegacySingleConvectionDiffusionInverse"
+                ),
+                "trace_present": trace_present,
+                "trace_enabled": trace_enabled,
+                "verified": trace_ok,
+            }
+            if not trace_ok:
+                result["execution"] = (
+                    "EXIT_ZERO_BUT_PCD_ACTION_TRACE_INVALID"
+                    if result["execution"] == "EXIT_ZERO"
+                    else result["execution"]
+                )
+                result["reason"] = "pcd_action_runtime_trace_mismatch"
         from qualify_bfs_schur_evidence import validate_bfs_evidence
 
         output_flag = cmd.index("--output-dir") + 1 if "--output-dir" in cmd else -1
