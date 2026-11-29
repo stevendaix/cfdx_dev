@@ -376,6 +376,50 @@ void check_general_grad_div_woodbury_with_C() {
     // Choose C=X so the unaugmented Schur S is exactly zero. The general
     // Schur update remains well-defined without ever inverting S.
     verify(X, "singular_unaugmented_S");
+
+    // Oseen-like momentum block: retain a small nonsymmetric convective part.
+    // The Woodbury identity requires A and T to be invertible, not SPD.
+    // W remains SPD, but R, T and A_gamma are intentionally not subjected
+    // to symmetry/positive-definiteness assertions.
+    const Matrix<3, 3> A_oseen{{
+        {{4.0, 1.2, 0.0}},
+        {{0.8, 3.0, 0.2}},
+        {{0.0, 0.2, 2.0}}
+    }};
+    const auto A_oseen_inverse = inverse(A_oseen);
+    const auto R_oseen = multiply(
+        multiply(D, A_oseen_inverse), D_transpose);
+    const auto X_oseen = multiply(
+        multiply(D, A_oseen_inverse), G);
+    const auto S_oseen_base = scaled(-1.0, X_oseen);
+    const auto grad_div_oseen = multiply(
+        multiply(D_transpose, W_inverse), D);
+    const auto verify_oseen = [&](const Matrix<2, 2>& C,
+                                  const std::string& name) {
+        const auto S = add(C, S_oseen_base);
+        for (double gamma : {1.0e-3, 0.05, 0.7, 5.0, 40.0}) {
+            const auto A_gamma = add(
+                A_oseen, scaled(gamma, grad_div_oseen));
+            const auto direct_schur = add(
+                C, scaled(-1.0, multiply(
+                    multiply(D, inverse(A_gamma)), G)));
+            const auto T = add(scaled(1.0 / gamma, W), R_oseen);
+            const auto expected_schur = add(
+                S, multiply(multiply(R_oseen, inverse(T)), X_oseen));
+            const double error = max_difference(direct_schur, expected_schur);
+            double scale = 1.0;
+            for (const auto& row : direct_schur)
+                for (double value : row)
+                    scale = std::max(scale, std::abs(value));
+            if (error > 2.0e-10 * scale)
+                throw std::runtime_error(
+                    name + ": nonsymmetric-A C-aware Woodbury mismatch");
+            std::cout << name << " gamma=" << gamma
+                      << " max_abs_error=" << error << '\\n';
+        }
+    };
+    verify_oseen(C_nonzero, "oseen_nonzero_C");
+    verify_oseen(X_oseen, "oseen_singular_unaugmented_S");
 }
 
 
