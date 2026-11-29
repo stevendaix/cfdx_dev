@@ -689,10 +689,13 @@ int main()
             C_null_linf = std::max(C_null_linf, std::abs(action));
         }
 
-        // A fixed-pressure boundary anchors the constant pressure mode in C,
-        // while the cell-centred gradient G still annihilates constants:
-        // internal Rhie-Chow pressure-face pairs cancel in each row sum, but
-        // Dirichlet boundary-face coefficients remain on the diagonal.
+        // Do not infer a shared constant-pressure null mode for G and C.
+        // On fixed-value pressure patches, prescribed boundary pressure is
+        // moved to the momentum RHS, so the unknown-pressure columns of G
+        // need not annihilate the cellwise constant vector. C is assembled
+        // independently from Rhie-Chow face fluxes. The measured nullspaces
+        // below, rather than a boundary-only explanation, decide whether
+        // either operator factors through the other.
         double null_mean = 0.0;
         for (double value : pressure_null_direction) null_mean += value;
         null_mean /= static_cast<double>(np_factor);
@@ -845,6 +848,106 @@ int main()
             C_internal_constant_row_sum_linf = std::max(
                 C_internal_constant_row_sum_linf, std::abs(constant_row_sum));
         }
+        // Independent row-space audit: normalize every nonzero row of G,
+        // then use residual-norm-pivoted two-pass MGS. This removes the
+        // original row-order / row-scale dependence from the diagnostic
+        // nullspace construction. It is an independent stability cross-check,
+        // not a replacement for the original production factorization test.
+        std::vector<std::vector<double>> normalized_G_rows;
+        normalized_G_rows.reserve(original_rows.size());
+        for (const auto& source_row : original_rows) {
+            double row_norm_sq = 0.0;
+            for (double value : source_row) row_norm_sq += value * value;
+            const double row_norm = std::sqrt(row_norm_sq);
+            if (row_norm > 0.0 && std::isfinite(row_norm)) {
+                auto normalized = source_row;
+                for (double& value : normalized) value /= row_norm;
+                normalized_G_rows.push_back(std::move(normalized));
+            }
+        }
+        std::vector<bool> pivoted_row_used(normalized_G_rows.size(), false);
+        std::vector<std::vector<double>> pivoted_orthonormal_rows;
+        while (pivoted_orthonormal_rows.size() < np_factor) {
+            std::size_t best_row = normalized_G_rows.size();
+            double best_residual_norm = 0.0;
+            std::vector<double> best_residual;
+            for (std::size_t source = 0; source < normalized_G_rows.size(); ++source) {
+                if (pivoted_row_used[source]) continue;
+                auto candidate = normalized_G_rows[source];
+                for (int pass = 0; pass < 2; ++pass) {
+                    for (const auto& basis : pivoted_orthonormal_rows) {
+                        double projection = 0.0;
+                        for (std::size_t j = 0; j < np_factor; ++j)
+                            projection += candidate[j] * basis[j];
+                        for (std::size_t j = 0; j < np_factor; ++j)
+                            candidate[j] -= projection * basis[j];
+                    }
+                }
+                double norm_sq = 0.0;
+                for (double value : candidate) norm_sq += value * value;
+                const double residual_norm = std::sqrt(norm_sq);
+                if (residual_norm > best_residual_norm) {
+                    best_residual_norm = residual_norm;
+                    best_row = source;
+                    best_residual = std::move(candidate);
+                }
+            }
+            if (best_row == normalized_G_rows.size() ||
+                best_residual_norm <= 1e-12) break;
+            pivoted_row_used[best_row] = true;
+            for (double& value : best_residual) value /= best_residual_norm;
+            pivoted_orthonormal_rows.push_back(std::move(best_residual));
+        }
+        std::vector<double> pivoted_null_direction(np_factor, 0.0);
+        double pivoted_best_null_norm = 0.0;
+        for (std::size_t coordinate = 0; coordinate < np_factor; ++coordinate) {
+            std::vector<double> candidate(np_factor, 0.0);
+            candidate[coordinate] = 1.0;
+            for (int pass = 0; pass < 2; ++pass) {
+                for (const auto& basis : pivoted_orthonormal_rows) {
+                    double projection = 0.0;
+                    for (std::size_t j = 0; j < np_factor; ++j)
+                        projection += candidate[j] * basis[j];
+                    for (std::size_t j = 0; j < np_factor; ++j)
+                        candidate[j] -= projection * basis[j];
+                }
+            }
+            double norm_sq = 0.0;
+            for (double value : candidate) norm_sq += value * value;
+            const double norm = std::sqrt(norm_sq);
+            if (norm > pivoted_best_null_norm) {
+                pivoted_best_null_norm = norm;
+                pivoted_null_direction = std::move(candidate);
+            }
+        }
+        EXPECT_TRUE(pivoted_best_null_norm > 1e-12);
+        for (double& value : pivoted_null_direction)
+            value /= pivoted_best_null_norm;
+        double pivoted_G_null_linf = 0.0;
+        double pivoted_C_null_linf = 0.0;
+        double pivoted_C_internal_null_linf = 0.0;
+        double nullspace_alignment_abs = 0.0;
+        double nullspace_dot = 0.0;
+        for (std::size_t j = 0; j < np_factor; ++j)
+            nullspace_dot += pressure_null_direction[j] * pivoted_null_direction[j];
+        nullspace_alignment_abs = std::abs(nullspace_dot);
+        for (const auto& row : original_rows) {
+            double action = 0.0;
+            for (std::size_t j = 0; j < np_factor; ++j)
+                action += row[j] * pivoted_null_direction[j];
+            pivoted_G_null_linf = std::max(pivoted_G_null_linf, std::abs(action));
+        }
+        for (std::size_t row = 0; row < np_factor; ++row) {
+            double c_action = 0.0;
+            for (std::size_t k = C.row_offsets_data()[row];
+                 k < C.row_offsets_data()[row + 1]; ++k)
+                c_action += C.values_data()[k] *
+                            pivoted_null_direction[C.columns_data()[k]];
+            pivoted_C_null_linf = std::max(pivoted_C_null_linf, std::abs(c_action));
+            c_action -= boundary_pressure_anchor[row] * pivoted_null_direction[row];
+            pivoted_C_internal_null_linf = std::max(
+                pivoted_C_internal_null_linf, std::abs(c_action));
+        }
         std::vector<double> left_factor(np_factor * nu_factor, 0.0);
         for (std::size_t pressure_row = 0; pressure_row < np_factor; ++pressure_row) {
             Vector c_row(np_factor, 0.0), rhs(rank_G, 0.0), coefficient(rank_G, 0.0);
@@ -935,6 +1038,11 @@ int main()
                   << " MGS_orthogonality_defect=" << orthogonality_defect
                   << " G_right_null_linf=" << G_null_linf
                   << " G_constant_action_linf=" << G_constant_action_linf
+                  << " pivoted_row_normalized_rank=" << pivoted_orthonormal_rows.size()
+                  << " pivoted_G_right_null_linf=" << pivoted_G_null_linf
+                  << " pivoted_C_right_null_linf=" << pivoted_C_null_linf
+                  << " pivoted_C_internal_right_null_linf=" << pivoted_C_internal_null_linf
+                  << " nullspace_alignment_abs=" << nullspace_alignment_abs
                   << " C_right_null_action_linf=" << C_null_linf
                   << " C_internal_right_null_action_linf="
                   << C_internal_null_action_linf
