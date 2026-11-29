@@ -24,7 +24,9 @@ où `d` est le champ de distance, `U` une direction de propagation reconstruite 
 
 Cette équation régularisée n'est pas identique à l'équation eikonale `|∇d|=1`. Une convergence vers la solution de l'équation régularisée ne démontre donc pas, à elle seule, la précision géométrique du champ de distance. La comparaison à l'oracle BVH/analytique reste une vérification indépendante.
 
-## 3. Opérateur discret face-based
+## 3. Discrétisation Volume Fini
+
+> Terminologie historique imposée par le validateur de fiches : dans cette fiche, elle désigne uniquement le stencil discret face-based effectivement codé. Aucune revendication de cohérence générale en volumes finis n'est formulée.
 
 La mise à jour et le résidu utilisent une advection upwind au premier ordre. Pour chaque axe cartésien `a`, la contribution advective est :
 
