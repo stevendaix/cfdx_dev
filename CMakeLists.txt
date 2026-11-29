@@ -2617,6 +2617,7 @@ if(CFDX_BUILD_TESTS)
     add_executable(test_bfs_v70_full_rollback
         tests/unit/test_bfs_v70_full_rollback.cpp)
     target_include_directories(test_bfs_v70_full_rollback PRIVATE ${CMAKE_SOURCE_DIR}/src)
+    target_link_libraries(test_bfs_v70_full_rollback PRIVATE cfdx_core)
     add_test(NAME test_bfs_v70_full_rollback COMMAND test_bfs_v70_full_rollback)
     set_tests_properties(test_bfs_v70_full_rollback PROPERTIES
         LABELS "bfs;sst;v70;rollback;atomic;fail_closed" TIMEOUT 30)
