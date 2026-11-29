@@ -129,6 +129,15 @@ struct WallDistanceAdvectionDiffusionResidualBreakdown {
     std::size_t three_cut_axes_samples{0};
     std::size_t max_residual_cell{std::numeric_limits<std::size_t>::max()};
     double max_residual_inf{0.0};
+    double max_residual_advection{0.0};
+    double max_residual_diffusion{0.0};
+    double max_residual_lhs{0.0};
+    std::size_t max_residual_i{0}, max_residual_j{0}, max_residual_k{0};
+    double max_residual_x{0.0}, max_residual_y{0.0}, max_residual_z{0.0};
+    double max_residual_distance{0.0};
+    std::size_t fixed_wall_seed_samples{0};
+    std::size_t fixed_outer_boundary_samples{0};
+    std::size_t active_wall_adjacent_samples{0};
 };
 
 struct WallDistanceAdvectionDiffusionIteration {
@@ -2211,6 +2220,25 @@ inline std::vector<double> advection_diffusion_distance(const WallSurface& s,con
             if(!g.solid[id] && !fixed[id] && std::isfinite(d[id])) ++*active_nodes_out;
     }
     if(seed_count_out) *seed_count_out=seeds.size();
+    std::size_t fixed_outer_boundary_samples=0;
+    std::size_t active_wall_adjacent_samples=0;
+    if(diagnostics_out) {
+        for(std::size_t id=0;id<d.size();++id) {
+            if(g.solid[id]) continue;
+            const std::size_t k=id/(g.nx*g.ny), rem=id%(g.nx*g.ny);
+            const std::size_t j=rem/g.nx, i=rem%g.nx;
+            const bool outer=i==0 || i+1==g.nx || j==0 || j+1==g.ny || k==0 || k+1==g.nz;
+            if(fixed[id] && outer) ++fixed_outer_boundary_samples;
+            if(fixed[id] || !std::isfinite(d[id])) continue;
+            const bool cut_x=(i>0 && g.solid[g.index(i-1,j,k)]) ||
+                             (i+1<g.nx && g.solid[g.index(i+1,j,k)]);
+            const bool cut_y=(j>0 && g.solid[g.index(i,j-1,k)]) ||
+                             (j+1<g.ny && g.solid[g.index(i,j+1,k)]);
+            const bool cut_z=(k>0 && g.solid[g.index(i,j,k-1)]) ||
+                             (k+1<g.nz && g.solid[g.index(i,j,k+1)]);
+            if(cut_x || cut_y || cut_z) ++active_wall_adjacent_samples;
+        }
+    }
     std::size_t used=max_iter;
     double final_residual=std::numeric_limits<double>::infinity();
     for(std::size_t it=0;it<max_iter;++it) {
@@ -2284,9 +2312,13 @@ inline std::vector<double> advection_diffusion_distance(const WallSurface& s,con
             final_residual=wall_distance_pde_residual_inf(
                 WallDistanceMethod::ADVECTION_DIFFUSION,d,g,&fixed,gamma,&bvh,0.25,
                 diagnostics_out ? &breakdown : nullptr);
-            if(diagnostics_out)
+            if(diagnostics_out) {
+                breakdown.fixed_wall_seed_samples=seeds.size();
+                breakdown.fixed_outer_boundary_samples=fixed_outer_boundary_samples;
+                breakdown.active_wall_adjacent_samples=active_wall_adjacent_samples;
                 diagnostics_out->history.push_back(
                     {it+1,max_change,max_change_cell,final_residual,breakdown});
+            }
             if(final_residual<wall_distance_transport_residual_tolerance && max_change<1e-8*h) {
                 used=it+1;
                 break;
@@ -2603,16 +2635,17 @@ inline double wall_distance_pde_residual_inf(WallDistanceMethod method,
             // first-order face transport, and gamma/(h*delta) diffusion.
             // Godunov |grad d| plus a Shortley-Weller Laplacian is a different
             // operator and can stay O(1) after this solve reaches roundoff.
-            double lhs=0.0;
+            double advection_lhs=0.0;
+            double diffusion_lhs=0.0;
             const auto face=[&](std::size_t q,bool exists,bool minus_side,double h,double u,bool two_sided) {
                 if(!exists) return;
                 const double delta=(bvh && g.solid[q])
                     ? poisson_wall_offset(*bvh,g.points[id],g.points[q],h) : h;
                 const double difference=d[id]-value(q);
                 if(two_sided)
-                    lhs+=advection_diffusion_gamma*difference/(h*delta);
+                    diffusion_lhs+=advection_diffusion_gamma*difference/(h*delta);
                 if((minus_side && u>0.0) || (!minus_side && u<0.0))
-                    lhs+=std::abs(u)*difference/delta;
+                    advection_lhs+=std::abs(u)*difference/delta;
             };
             face(i>0?g.index(i-1,j,k):0,i>0,true,g.spacing.x,ux,i+1<g.nx);
             face(i+1<g.nx?g.index(i+1,j,k):0,i+1<g.nx,false,g.spacing.x,ux,i>0);
@@ -2620,6 +2653,7 @@ inline double wall_distance_pde_residual_inf(WallDistanceMethod method,
             face(j+1<g.ny?g.index(i,j+1,k):0,j+1<g.ny,false,g.spacing.y,uy,j>0);
             face(k>0?g.index(i,j,k-1):0,k>0,true,g.spacing.z,uz,k+1<g.nz);
             face(k+1<g.nz?g.index(i,j,k+1):0,k+1<g.nz,false,g.spacing.z,uz,k>0);
+            const double lhs=advection_lhs+diffusion_lhs;
             const double row_residual=lhs-1.0;
             accumulate(row_residual);
             if(breakdown) {
@@ -2633,9 +2667,20 @@ inline double wall_distance_pde_residual_inf(WallDistanceMethod method,
                     static_cast<unsigned int>(cut_y)+static_cast<unsigned int>(cut_z);
                 const double magnitude=std::isfinite(row_residual)
                     ? std::abs(row_residual) : std::numeric_limits<double>::infinity();
-                breakdown->max_residual_inf=std::max(breakdown->max_residual_inf,magnitude);
-                if(magnitude>=breakdown->max_residual_inf)
+                if(magnitude>=breakdown->max_residual_inf) {
+                    breakdown->max_residual_inf=magnitude;
                     breakdown->max_residual_cell=id;
+                    breakdown->max_residual_advection=advection_lhs;
+                    breakdown->max_residual_diffusion=diffusion_lhs;
+                    breakdown->max_residual_lhs=lhs;
+                    breakdown->max_residual_i=i;
+                    breakdown->max_residual_j=j;
+                    breakdown->max_residual_k=k;
+                    breakdown->max_residual_x=g.points[id].x;
+                    breakdown->max_residual_y=g.points[id].y;
+                    breakdown->max_residual_z=g.points[id].z;
+                    breakdown->max_residual_distance=d[id];
+                }
                 const auto record=[&](double& maximum,std::size_t& samples) {
                     ++samples;
                     maximum=std::max(maximum,magnitude);
