@@ -2295,6 +2295,41 @@ int main(int argc, char** argv)
                         sst_controls.sst_max_k_floor_events;
                 }
             }
+            {
+                const auto urf_it = case_setup.numerics.raw_settings.find(
+                    "sst_simple_relaxation");
+                if (urf_it != case_setup.numerics.raw_settings.end()) {
+                    char* end = nullptr;
+                    const double parsed = std::strtod(
+                        urf_it->second.c_str(), &end);
+                    if (end != urf_it->second.c_str() + urf_it->second.size() ||
+                        !(parsed > 0.0 && parsed <= 1.0) || !std::isfinite(parsed))
+                        throw std::invalid_argument(
+                            "sst_simple_relaxation must be a finite value in (0,1]");
+                    sst_controls.sst_simple_relaxation = parsed;
+                    experimental_sst_runtime.transport.sst_simple_relaxation =
+                        parsed;
+                    std::cout << "SST simple k/omega relaxation urf="
+                              << parsed << "\n";
+                }
+            }
+            {
+                const auto nut_it = case_setup.numerics.raw_settings.find(
+                    "sst_nu_t_relaxation");
+                if (nut_it != case_setup.numerics.raw_settings.end()) {
+                    char* end = nullptr;
+                    const double parsed = std::strtod(
+                        nut_it->second.c_str(), &end);
+                    if (end != nut_it->second.c_str() + nut_it->second.size() ||
+                        !(parsed > 0.0 && parsed <= 1.0) || !std::isfinite(parsed))
+                        throw std::invalid_argument(
+                            "sst_nu_t_relaxation must be a finite value in (0,1]");
+                    sst_controls.sst_nu_t_relaxation = parsed;
+                    experimental_sst_runtime.transport.sst_nu_t_relaxation =
+                        parsed;
+                    std::cout << "SST nu_t relaxation urf=" << parsed << "\n";
+                }
+            }
             const auto provisional = case_setup.numerics.raw_settings.find(
                 "sst_outer_provisional");
             if (provisional != case_setup.numerics.raw_settings.end()) {
