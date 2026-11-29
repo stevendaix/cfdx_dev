@@ -2296,6 +2296,25 @@ int main(int argc, char** argv)
                 }
             }
             {
+                const auto of_it = case_setup.numerics.raw_settings.find(
+                    "sst_max_omega_floor_events");
+                if (of_it != case_setup.numerics.raw_settings.end()) {
+                    std::size_t end = 0;
+                    unsigned long parsed = 0;
+                    try { parsed = std::stoul(of_it->second, &end, 10); }
+                    catch (const std::exception&) {
+                        throw std::invalid_argument("invalid sst_max_omega_floor_events");
+                    }
+                    if (end != of_it->second.size() || parsed > 100000)
+                        throw std::invalid_argument(
+                            "sst_max_omega_floor_events must be a non-negative integer");
+                    sst_controls.sst_max_omega_floor_events =
+                        static_cast<std::size_t>(parsed);
+                    experimental_sst_runtime.transport.sst_max_omega_floor_events =
+                        sst_controls.sst_max_omega_floor_events;
+                }
+            }
+            {
                 const auto urf_it = case_setup.numerics.raw_settings.find(
                     "sst_simple_relaxation");
                 if (urf_it != case_setup.numerics.raw_settings.end()) {

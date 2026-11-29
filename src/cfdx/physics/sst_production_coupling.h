@@ -297,7 +297,7 @@ inline SSTProductionStepResult advance_sst_transport_transactionally(
         const bool finite_undistorted =
             step.transport.nonfinite_bound_events == 0 &&
             step.transport.k_floor_events <= controls.sst_max_k_floor_events &&
-            step.transport.second_floor_events == 0 &&
+            step.transport.second_floor_events <= controls.sst_max_omega_floor_events &&
             std::isfinite(step.transport.k_residual) &&
             std::isfinite(step.transport.second_residual);
         step.provisional = allow_bounded_provisional &&

@@ -11634,6 +11634,41 @@ inline IncompressibleSolveResult solve_steady_incompressible(
                 }
             }
 
+            // Direct strain-rate under-relaxation: the momentum -> strain_rate
+            // -> k/omega -> nut -> momentum feedback loop is the root cause of
+            // the BFS limit cycle.  k/omega relaxation alone is insufficient
+            // because nut = a1*k / max(a1*omega, |S|*S2) still sees the full
+            // current |S| from the latest momentum solve.  Blending |S| with
+            // the previous-iteration value (stored in sst_attempt_snapshot)
+            // and recomputing nut keeps the k/omega <-> nut closure consistent
+            // while damping the loop.  Uses sst_nu_t_relaxation as the urf.
+            {
+                const double strain_urf =
+                    controls.sst_runtime->transport.sst_nu_t_relaxation;
+                if (strain_urf < 1.0 && sst_attempt_snapshot) {
+                    const auto& old_state = *sst_attempt_snapshot;
+                    auto& state = *controls.sst_runtime->state;
+                    for (std::size_t cell = 0; cell < mesh.n_cells(); ++cell) {
+                        state.strain_rate(cell) =
+                            strain_urf * state.strain_rate(cell)
+                            + (1.0 - strain_urf) * old_state.strain_rate(cell);
+                    }
+                    for (std::size_t cell = 0; cell < mesh.n_cells(); ++cell) {
+                        const auto blend = compute_sst_blending(
+                            state.k(cell), state.omega(cell),
+                            state.wall_distance(cell),
+                            controls.kinematic_viscosity,
+                            controls.sst_runtime->transport.beta_star,
+                            0.0, controls.density,
+                            controls.sst_runtime->transport.sst_sigma_w2);
+                        state.nu_t(cell) =
+                            controls.sst_runtime->transport.a1 * state.k(cell)
+                            / std::max(controls.sst_runtime->transport.a1 * state.omega(cell),
+                                       state.strain_rate(cell) * blend.second);
+                    }
+                }
+            }
+
             sst_nu_t_relative_change = sst_relative_eddy_viscosity_change(
                 *sst_attempt_snapshot, *controls.sst_runtime->state,
                 controls.kinematic_viscosity);

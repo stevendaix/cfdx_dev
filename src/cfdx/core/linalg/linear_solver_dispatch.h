@@ -488,6 +488,14 @@ inline LinearSolveReport solve_linear_system(
         (!std::isfinite(report.physical_residual_relative) ||
          report.physical_residual_relative > tolerance))
         report.result.status = SolverStatus::MAX_ITER_REACHED;
+    // Physical certificate overrides a MAX_ITER_REACHED status when the
+    // original unscaled system is actually solved to the requested tolerance.
+    // Krylov methods can exhaust their iteration budget due to recursive
+    // residual drift while the true FP64 residual is already below tolerance.
+    if (report.result.status == SolverStatus::MAX_ITER_REACHED &&
+        std::isfinite(report.physical_residual_relative) &&
+        report.physical_residual_relative <= tolerance)
+        report.result.status = SolverStatus::CONVERGED;
     return report;
 }
 

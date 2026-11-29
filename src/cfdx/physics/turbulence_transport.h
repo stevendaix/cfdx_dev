@@ -136,6 +136,7 @@ struct TurbulenceTransportControls {
     // positive bound permits physically-correct k->0 in separated/recirculation
     // regions (OpenFOAM-style bounded k) without failing the outer SIMPLE step.
     std::size_t sst_max_k_floor_events = 0;
+    std::size_t sst_max_omega_floor_events = 0;
     // OpenFOAM-style SIMPLE outer under-relaxation for k and omega. After the
     // SST transport returns a new (k, omega), the caller blends:
     //   k_new = k_old + alpha * (k_sst - k_old)
