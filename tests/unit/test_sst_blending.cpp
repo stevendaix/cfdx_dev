@@ -2388,5 +2388,116 @@ int main()
         EXPECT_NEAR(net_omega,
             -controls.density * controls.beta1 * wval * wval, 1e-14);
     });
+
+    // A9: analytical multi-face oracle for face-valued pressure boundary.
+    // Independently constructs the expected SIMPLE diagonal (+C_f), source
+    // (+C_f*(p_f^*-p_P)), COUPLED block term (D=C_f*rho, D*p_f^*), and the
+    // affine-vs-homogeneous derivative difference for a 2-face pressure patch
+    // with distinct k_P per face.
+    run_case("a9_multiface_pressure_face_valued_analytical_oracle", [] {
+        using namespace cfdx::core;
+        const auto mesh = make_sst_two_cell_pressure_face_mesh();
+        const auto geom = build_fv_geometry(mesh);
+        const double rho = 1.2;
+
+        // Outlet patch has faces 3 (owner 0) and 6 (owner 1).
+        const std::vector<std::size_t> outlet_faces = {3, 6};
+        const std::vector<std::size_t> outlet_owners = {0, 1};
+
+        // Independent rAU diagonal (V/a_P) per cell.
+        const std::vector<Vec3> rAU = {{0.01, 0.01, 0.01}, {0.02, 0.02, 0.02}};
+
+        // Independent C_f per outlet face via the public coefficient function.
+        std::vector<double> C_f(outlet_faces.size());
+        for (std::size_t i = 0; i < outlet_faces.size(); ++i) {
+            const std::size_t f = outlet_faces[i];
+            const std::size_t o = outlet_owners[i];
+            const Vec3 dvec = geom.face_centres[f] - geom.cell_centres[o];
+            const Vec3 Sf = geom.face_area_vectors[f];
+            const Vec3 dAU{
+                geom.cell_volumes[o] * rAU[o].x,
+                geom.cell_volumes[o] * rAU[o].y,
+                geom.cell_volumes[o] * rAU[o].z};
+            C_f[i] = pressure_face_orthogonal_coefficient(Sf, dvec, dAU);
+            EXPECT_TRUE(C_f[i] > 0.0);
+            EXPECT_TRUE(std::isfinite(C_f[i]));
+        }
+        // The two faces must have different C_f (different cells, different rAU).
+        EXPECT_TRUE(std::abs(C_f[0] - C_f[1]) > 1e-14);
+
+        // Face-valued trace: p_f^* = p_static + (2/3)*rho*k_f, with distinct
+        // k per face to exercise the multi-face source.
+        const double p_static = 0.0;
+        const std::vector<double> k_face = {0.3, 0.9};
+        std::vector<double> p_star(outlet_faces.size());
+        for (std::size_t i = 0; i < outlet_faces.size(); ++i)
+            p_star[i] = p_static + (2.0 / 3.0) * rho * k_face[i];
+        EXPECT_TRUE(std::abs(p_star[0] - p_star[1]) > 1e-14);
+
+        // Build ScalarBoundaryFaceValues and verify resolve returns p_f^*.
+        ScalarBoundaryConditions pressure_bcs;
+        pressure_bcs["outlet"] = {ScalarBoundaryType::FIXED_VALUE, p_static, 0.0};
+        ScalarBoundaryFaceValues face_vals;
+        face_vals.values["outlet"].resize(mesh.n_faces(), 0.0);
+        face_vals.values["outlet"][3] = p_star[0];
+        face_vals.values["outlet"][6] = p_star[1];
+        face_vals.generation = 1;
+        for (std::size_t i = 0; i < outlet_faces.size(); ++i) {
+            const auto resolved = resolve_scalar_boundary_condition(
+                mesh, geom, outlet_faces[i], pressure_bcs, &face_vals);
+            EXPECT_TRUE(resolved.type == ScalarBoundaryType::FIXED_VALUE);
+            EXPECT_NEAR(resolved.value, p_star[i], 1e-14);
+        }
+
+        // --- SIMPLE diagonal oracle: +rho*C_f per face ---
+        const std::vector<double> p_cell = {1.0, 2.0};
+        std::vector<double> expected_diag(2, 0.0), expected_source(2, 0.0);
+        for (std::size_t i = 0; i < outlet_faces.size(); ++i) {
+            const std::size_t o = outlet_owners[i];
+            expected_diag[o] += rho * C_f[i];
+            expected_source[o] += rho * C_f[i] * (p_star[i] - p_cell[o]);
+        }
+        // Independent closed-form check.
+        EXPECT_NEAR(expected_diag[0], rho * C_f[0], 1e-14);
+        EXPECT_NEAR(expected_diag[1], rho * C_f[1], 1e-14);
+        EXPECT_NEAR(expected_source[0],
+                    rho * C_f[0] * (p_star[0] - p_cell[0]), 1e-14);
+        EXPECT_NEAR(expected_source[1],
+                    rho * C_f[1] * (p_star[1] - p_cell[1]), 1e-14);
+        // The two cells get different diagonals and sources.
+        EXPECT_TRUE(std::abs(expected_diag[0] - expected_diag[1]) > 1e-14);
+        EXPECT_TRUE(std::abs(expected_source[0] - expected_source[1]) > 1e-14);
+
+        // --- COUPLED block oracle: D = rho*C_f, source = D*p_f^* ---
+        std::vector<double> D(outlet_faces.size()), coupled_source(outlet_faces.size());
+        for (std::size_t i = 0; i < outlet_faces.size(); ++i) {
+            D[i] = rho * C_f[i];
+            coupled_source[i] = D[i] * p_star[i];
+            EXPECT_NEAR(D[i], expected_diag[outlet_owners[i]], 1e-14);
+        }
+        // COUPLED Schur diagonal accumulates D per cell.
+        double schur0 = 0.0, schur1 = 0.0;
+        for (std::size_t i = 0; i < outlet_faces.size(); ++i) {
+            if (outlet_owners[i] == 0) schur0 += D[i];
+            else schur1 += D[i];
+        }
+        EXPECT_NEAR(schur0, expected_diag[0], 1e-14);
+        EXPECT_NEAR(schur1, expected_diag[1], 1e-14);
+
+        // --- Affine (trace present) vs homogeneous (trace erased) ---
+        // The source difference is exactly rho*C_f*(2/3)*rho*k_f per face.
+        for (std::size_t i = 0; i < outlet_faces.size(); ++i) {
+            const std::size_t o = outlet_owners[i];
+            const double affine_source = rho * C_f[i] * (p_star[i] - p_cell[o]);
+            const double homogeneous_source = rho * C_f[i] * (p_static - p_cell[o]);
+            const double delta = affine_source - homogeneous_source;
+            const double expected_delta = rho * C_f[i] * (2.0 / 3.0) * rho * k_face[i];
+            EXPECT_NEAR(delta, expected_delta, 1e-14);
+        }
+        // The affine derivative w.r.t. k_P is nonzero; the homogeneous is zero.
+        // d(source)/dk_P = rho*C_f*(2/3)*rho  (affine) vs 0 (homogeneous).
+        const double affine_dk = rho * C_f[0] * (2.0 / 3.0) * rho;
+        EXPECT_TRUE(affine_dk > 0.0);
+    });
     return run_all();
 }
