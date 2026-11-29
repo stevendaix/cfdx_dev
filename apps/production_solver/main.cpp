@@ -2059,6 +2059,21 @@ int main(int argc, char** argv)
                 sst_controls.sst_implicit_production_experimental = true;
                 std::cout << "SST implicit production: enabled (CLI override)\n";
             }
+            {
+                const auto pl = case_setup.numerics.raw_settings.find(
+                    "sst_production_limiter");
+                if (pl != case_setup.numerics.raw_settings.end()) {
+                    char* end = nullptr;
+                    const double val = std::strtod(pl->second.c_str(), &end);
+                    if (end != pl->second.c_str() + pl->second.size() ||
+                        !std::isfinite(val) || val <= 0.0)
+                        throw std::invalid_argument(
+                            "sst_production_limiter must be a positive finite number");
+                    sst_controls.sst_production_limiter = val;
+                    experimental_sst_runtime.transport.sst_production_limiter = val;
+                    std::cout << "SST production limiter=" << val << "\n";
+                }
+            }
             const auto molecular_wall_diffusion = case_setup.numerics.raw_settings.find(
                 "sst_molecular_wall_diffusion");
             if (molecular_wall_diffusion != case_setup.numerics.raw_settings.end()) {
