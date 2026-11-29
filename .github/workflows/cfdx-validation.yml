@@ -56,7 +56,7 @@ jobs:
         run: |
           python3 -m venv "$VENV_DIR"
           "$VENV_DIR/bin/python" -m pip install --upgrade pip
-          "$VENV_DIR/bin/python" -m pip install h5py meshio pytest numpy matplotlib pydantic gmsh pyyaml
+          "$VENV_DIR/bin/python" -m pip install h5py meshio pytest numpy scipy matplotlib pydantic gmsh pyyaml
           "$VENV_DIR/bin/python" -m pip install -e .
 
       - name: Configure
@@ -121,7 +121,7 @@ jobs:
         run: |
           python3 -m venv "$VENV_DIR"
           "$VENV_DIR/bin/python" -m pip install --upgrade pip
-          "$VENV_DIR/bin/python" -m pip install h5py meshio pytest numpy matplotlib pydantic gmsh pyyaml
+          "$VENV_DIR/bin/python" -m pip install h5py meshio pytest numpy scipy matplotlib pydantic gmsh pyyaml
           "$VENV_DIR/bin/python" -m pip install -e .
       - uses: actions/download-artifact@v7
         with:
@@ -218,7 +218,7 @@ jobs:
       - name: Install Python dependencies for CTest fixtures
         run: |
           python3 -m venv "$VENV_DIR"
-          "$VENV_DIR/bin/python" -m pip install h5py meshio pytest numpy matplotlib pydantic gmsh pyyaml
+          "$VENV_DIR/bin/python" -m pip install h5py meshio pytest numpy scipy matplotlib pydantic gmsh pyyaml
           "$VENV_DIR/bin/python" -m pip install -e .
       - uses: actions/download-artifact@v7
         with:
@@ -434,7 +434,7 @@ jobs:
         run: |
           python3 -m venv "$VENV_DIR"
           "$VENV_DIR/bin/python" -m pip install --upgrade pip
-          "$VENV_DIR/bin/python" -m pip install h5py meshio pytest numpy matplotlib pydantic gmsh pyyaml
+          "$VENV_DIR/bin/python" -m pip install h5py meshio pytest numpy scipy matplotlib pydantic gmsh pyyaml
           "$VENV_DIR/bin/python" -m pip install -e .
       - uses: actions/download-artifact@v7
         with:
@@ -481,7 +481,7 @@ jobs:
         run: |
           python3 -m venv "$VENV_DIR"
           "$VENV_DIR/bin/python" -m pip install --upgrade pip
-          "$VENV_DIR/bin/python" -m pip install h5py meshio pytest numpy matplotlib pydantic gmsh pyyaml
+          "$VENV_DIR/bin/python" -m pip install h5py meshio pytest numpy scipy matplotlib pydantic gmsh pyyaml
           "$VENV_DIR/bin/python" -m pip install -e .
       - uses: actions/download-artifact@v7
         with:
@@ -523,7 +523,7 @@ jobs:
         run: |
           python3 -m venv "$VENV_DIR"
           "$VENV_DIR/bin/python" -m pip install --upgrade pip
-          "$VENV_DIR/bin/python" -m pip install h5py meshio pytest numpy matplotlib pydantic gmsh pyyaml
+          "$VENV_DIR/bin/python" -m pip install h5py meshio pytest numpy scipy matplotlib pydantic gmsh pyyaml
           "$VENV_DIR/bin/python" -m pip install -e .
       - uses: actions/download-artifact@v7
         with:
