@@ -24,6 +24,11 @@ int main() {
            interior_breakdown.one_cut_axis_samples==0 &&
            interior_breakdown.max_residual_cell==centre,
            "interior residual classification or maximum-cell provenance is wrong");
+    expect(std::abs(interior_breakdown.max_residual_lhs-
+                    interior_breakdown.max_residual_advection-
+                    interior_breakdown.max_residual_diffusion)<1e-14 &&
+           std::abs(interior_breakdown.max_residual_lhs-1.0)<1e-13,
+           "interior worst-row advection/diffusion balance is inconsistent");
     // Zero field must retain the unit source even when U is undefined/zero.
     std::fill(d.begin(),d.end(),0.0);
     expect(std::abs(wall_distance_pde_residual_inf(
@@ -52,6 +57,12 @@ int main() {
            cut_breakdown.interior_samples==0 &&
            cut_breakdown.max_residual_cell==cut.index(1,1,1),
            "fractional cut residual classification or maximum-cell provenance is wrong");
+    expect(std::abs(cut_breakdown.max_residual_lhs-
+                    cut_breakdown.max_residual_advection-
+                    cut_breakdown.max_residual_diffusion)<1e-14 &&
+           std::abs(cut_breakdown.max_residual_inf-
+                    std::abs(cut_breakdown.max_residual_lhs-1.0))<1e-13,
+           "cut-cell worst-row advection/diffusion balance is inconsistent");
     // A stationary fractional-cut row with nonzero U also distinguishes the
     // operators without relying on the old zero-gradient skip: d_P=.2,
     // d_E=.95 gives transport=4/3 and the assembled Laplacian=20/3.
