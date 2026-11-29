@@ -422,7 +422,7 @@ int main()
             EXPECT_NEAR(divergence, 0.0, 1e-12);
     });
 
-    run_case("n9_s9_coupled_block_continuity_matches_flux_divergence", [] {
+    run_case("n9_s9_coupled_block_continuity_flux_and_schur_obstruction", [] {
         const Mesh mesh = make_four_cell_channel(
             {0.0, 0.5, 2.0, 4.0, 7.0}, true);
         const auto geometry = build_fv_geometry(mesh);
@@ -1026,7 +1026,7 @@ int main()
         const double left_threshold=1e-12*std::max(1.0,l_scale);
         for (double value:left_factor)
             if (std::abs(value)>left_threshold) ++left_nnz;
-        std::cerr << "N9_SCHUR_C_FACTOR_PRODUCTION"
+        std::cerr << "N9_SCHUR_C_FACTOR_OBSTRUCTION"
                   << " pressure_dofs=" << np_factor
                   << " velocity_dofs=" << nu_factor
                   << " G_nnz=" << G.nnz()
@@ -1062,7 +1062,27 @@ int main()
                   << " max_abs_Cinternal_minus_LG=" << internal_factor_residual
                   << " Cinternal_scale=" << internal_c_scale
                   << '\n';
-        EXPECT_TRUE(factor_residual <= 1e-10 + 1e-10*c_scale);
+        // C = L*G is not a production or physical conservation contract.
+        // For this fixed-pressure collocated fixture, test the necessary
+        // right-kernel condition directly: if C (or C_internal) factored
+        // through G, every right-null vector of G would also be annihilated.
+        // The pivoted, row-normalized construction independently confirms
+        // that this is a genuine obstruction, not a row-order artifact.
+        const double factor_tolerance = 1e-10 + 1e-10 * c_scale;
+        const double internal_factor_tolerance =
+            1e-10 + 1e-10 * internal_c_scale;
+        EXPECT_TRUE(rank_G == np_factor - 1);
+        EXPECT_TRUE(rank_rel_1e_10 == rank_G);
+        EXPECT_TRUE(rank_rel_1e_12 == rank_G);
+        EXPECT_TRUE(rank_rel_1e_14 == rank_G);
+        EXPECT_TRUE(pivoted_orthonormal_rows.size() == rank_G);
+        EXPECT_TRUE(pivoted_G_null_linf <= 1e-10 * std::max(1.0, max_row_norm));
+        EXPECT_TRUE(nullspace_alignment_abs >= 1.0 - 1e-10);
+        EXPECT_TRUE(pivoted_C_null_linf > 1e-6 * std::max(1.0, c_scale));
+        EXPECT_TRUE(pivoted_C_internal_null_linf >
+                    1e-6 * std::max(1.0, internal_c_scale));
+        EXPECT_TRUE(factor_residual > factor_tolerance);
+        EXPECT_TRUE(internal_factor_residual > internal_factor_tolerance);
 
         SmallDenseExactSchurInverse schur_oracle(64);
         EXPECT_TRUE(schur_oracle.setup(production_blocks));
