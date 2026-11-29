@@ -75,9 +75,7 @@ def apply_bfs_variant_settings(case_path: Path, variant: str) -> None:
     # This prevents a campaign label from being mistaken for an applied knob.
     with h5py.File(case_path, "r") as h5:
         persisted_setup = json.loads(h5.attrs["case_setup_json"])
-    persisted_settings = (
-        persisted_setup.get("numerics", {}).get("raw_settings", {})
-    )
+    persisted_settings = persisted_setup.get("numerics", {}).get("raw_settings", {})
     mismatches = {
         key: {"expected": value, "actual": persisted_settings.get(key)}
         for key, value in settings.items()
@@ -193,21 +191,13 @@ def execute(
         result["log_sha256"] = sha256(logfile) if logfile.exists() else None
         variant = tag.removeprefix("bfs_")
         algorithm, schur, preconditioner = BFS_VARIANTS[variant]
-        result["bfs_variant_raw_settings"] = BFS_VARIANT_RAW_SETTINGS.get(
-            variant, {}
-        )
+        result["bfs_variant_raw_settings"] = BFS_VARIANT_RAW_SETTINGS.get(variant, {})
         if variant in ("pcd_auto", "pcd_lumped_mass_commutator"):
-            action_trace = (
-                "PCD research pcd_lumped_mass_commutator_experimental="
-            )
+            action_trace = "PCD research pcd_lumped_mass_commutator_experimental="
             expected_trace = variant == "pcd_lumped_mass_commutator"
             trace_enabled = f"{action_trace}1" in content
             trace_present = action_trace in content
-            trace_ok = (
-                trace_enabled
-                if expected_trace
-                else not trace_present
-            )
+            trace_ok = trace_enabled if expected_trace else not trace_present
             result["pcd_action_runtime_trace"] = {
                 "expected": (
                     "LumpedMassCommutator"
