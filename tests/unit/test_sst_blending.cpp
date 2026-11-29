@@ -518,7 +518,9 @@ int main()
         outlet.patch_name = "x1";
         outlet.type = cfdx::io::BCType::PRESSURE_OUTLET;
         outlet.value_type = cfdx::io::BCValueType::OUTLET_PRESSURE;
-        outlet.pressure = 101325.0;
+        // A3: gauge pressure near zero avoids catastrophic cancellation when
+        // the ~0.24 Pa modified-pressure increment is checked at 1e-12.
+        outlet.pressure = 0.0;
         outlet.sst_scalar_conditions = {
             {"k", cfdx::io::SSTScalarBoundaryType::FIXED_VALUE, 0.3},
             {"omega", cfdx::io::SSTScalarBoundaryType::ZERO_GRADIENT, 0.0}};
@@ -526,12 +528,14 @@ int main()
         SSTProductionState state(mesh.n_cells());
         state.k.fill(0.4);
         ScalarBoundaryConditions pressure_bcs;
-        pressure_bcs["x1"] = {ScalarBoundaryType::FIXED_VALUE, 101325.0, 0.0};
+        pressure_bcs["x1"] = {ScalarBoundaryType::FIXED_VALUE, 0.0, 0.0};
         pressure_bcs["x0"] = {ScalarBoundaryType::ZERO_GRADIENT, 0.0, 0.0};
         apply_sst_static_pressure_boundary_contract(
             mesh, setup, state, 1.2, pressure_bcs);
-        EXPECT_NEAR(pressure_bcs.at("x1").value,
-                    101325.0 + (2.0 / 3.0) * 1.2 * 0.3, 1e-12);
+        // Independent formula assertion: p* = p + (2/3)*rho*k.
+        const double expected_increment = (2.0 / 3.0) * 1.2 * 0.3;
+        EXPECT_NEAR(pressure_bcs.at("x1").value, expected_increment, 1e-12);
+        EXPECT_NEAR(pressure_bcs.at("x1").value - 0.0, expected_increment, 1e-12);
         EXPECT_NEAR(pressure_bcs.at("x0").value, 0.0, 0.0);
     });
     run_case("sst_pressure_face_snapshot_is_rebuilt_from_restored_state", [] {
@@ -540,21 +544,24 @@ int main()
         SSTProductionState state(mesh.n_cells());
         state.k.fill(0.3);
         ScalarBoundaryConditions pressure_bcs, k_bcs;
-        pressure_bcs["x1"] = {ScalarBoundaryType::FIXED_VALUE, 101325.0, 0.0};
+        // A3: gauge pressure near zero for 1e-12 increment assertions.
+        pressure_bcs["x1"] = {ScalarBoundaryType::FIXED_VALUE, 0.0, 0.0};
         k_bcs["x1"] = {ScalarBoundaryType::ZERO_GRADIENT, 0.0, 0.0};
 
         ScalarBoundaryFaceValues shared;
         update_sst_static_pressure_face_values(
             mesh, state, 1.2, pressure_bcs, k_bcs, shared, 4);
-        const double accepted_pressure = 101325.0 + (2.0 / 3.0) * 1.2 * 0.3;
+        // Independent formula: p_f^* = p + (2/3)*rho*k.
+        const double accepted_pressure = (2.0 / 3.0) * 1.2 * 0.3;
         EXPECT_NEAR(shared.values.at("x1").at(5), accepted_pressure, 1e-12);
+        EXPECT_NEAR(shared.values.at("x1").at(5) - 0.0, accepted_pressure, 1e-12);
 
         // A rejected SST candidate publishes a different trace.
         state.k.fill(0.9);
         update_sst_static_pressure_face_values(
             mesh, state, 1.2, pressure_bcs, k_bcs, shared, 5);
         EXPECT_NEAR(shared.values.at("x1").at(5),
-                    101325.0 + (2.0 / 3.0) * 1.2 * 0.9, 1e-12);
+                    (2.0 / 3.0) * 1.2 * 0.9, 1e-12);
 
         // Restore k, then rebuild the shared object with a fresh generation.
         state.k.fill(0.3);
@@ -575,14 +582,17 @@ int main()
     run_case("sst_initial_static_pressure_is_converted_cellwise_and_atomically", [] {
         using namespace cfdx::core;
         Field<double,Location::CELL> pressure(2,"p","Pa",1);
-        pressure(0)=100000.0;
-        pressure(1)=100250.0;
+        // A3: gauge pressure near zero avoids cancellation at 1e-12.
+        pressure(0)=0.0;
+        pressure(1)=1.0;
         SSTProductionState state(2);
         state.k(0)=0.0;
         state.k(1)=0.75;
         convert_sst_static_pressure_initial_field(pressure,state,1.2);
-        EXPECT_NEAR(pressure(0),100000.0,0.0);
-        EXPECT_NEAR(pressure(1),100250.0+(2.0/3.0)*1.2*0.75,1e-12);
+        // Independent formula: p* = p + (2/3)*rho*k.
+        EXPECT_NEAR(pressure(0),0.0,0.0);
+        EXPECT_NEAR(pressure(1),1.0+(2.0/3.0)*1.2*0.75,1e-12);
+        EXPECT_NEAR(pressure(1)-1.0,(2.0/3.0)*1.2*0.75,1e-12);
 
         const double before0=pressure(0), before1=pressure(1);
         state.k(1)=std::numeric_limits<double>::quiet_NaN();
