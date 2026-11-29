@@ -195,7 +195,10 @@ def execute(
         if variant in ("pcd_auto", "pcd_lumped_mass_commutator"):
             action_trace = "PCD research pcd_lumped_mass_commutator_experimental="
             expected_trace = variant == "pcd_lumped_mass_commutator"
-            trace_enabled = f"{action_trace}1" in content
+            trace_enabled = (
+                f"{action_trace}1 (preconditioner only, physics criteria unchanged)"
+                in content
+            )
             trace_present = action_trace in content
             trace_ok = trace_enabled if expected_trace else not trace_present
             result["pcd_action_runtime_trace"] = {
