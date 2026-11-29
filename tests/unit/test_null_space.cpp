@@ -125,6 +125,50 @@ int main() {
         EXPECT_NEAR(solution.norm2(), 0.0, 0.0);
     });
 
+    // A11: for a pure-Neumann pressure Laplacian the discrete operator has a
+    // constant null mode.  The operator, RHS and solver must all use the same
+    // NullSpaceProjector::constant, the RHS (sum of boundary fluxes) must be
+    // compatible, and the solution must be invariant to the reference cell.
+    run_case("a11_neumann_pressure_gauge_is_consistent", [] {
+        const std::size_t n = 6;
+        const auto matrix = make_neumann_laplacian(n);
+        const auto null_space = NullSpaceProjector::constant(n);
+
+        // The constant vector is in the nullspace of the Neumann Laplacian.
+        Vector constant(n, 1.0);
+        EXPECT_TRUE(null_space.is_null_space(matrix));
+        EXPECT_TRUE(multiply(matrix, constant).norm_inf() < 1e-14);
+
+        // A compatible RHS has zero sum (total boundary flux = 0).
+        Vector compatible_rhs(n);
+        compatible_rhs(0) = 1.0;
+        compatible_rhs(1) = -2.0;
+        compatible_rhs(2) = 0.5;
+        compatible_rhs(3) = 0.5;
+        compatible_rhs(4) = 0.0;
+        compatible_rhs(5) = 0.0;
+        double sum = 0.0;
+        for (std::size_t i = 0; i < n; ++i) sum += compatible_rhs(i);
+        EXPECT_NEAR(sum, 0.0, 1e-14);
+        EXPECT_TRUE(null_space.is_compatible(compatible_rhs));
+
+        // An incompatible RHS (nonzero sum) is rejected.
+        Vector incompatible_rhs(n, 1.0);
+        EXPECT_TRUE(!null_space.is_compatible(incompatible_rhs));
+
+        // Solve with the constant nullspace projector.
+        Vector solution(n, 0.0);
+        const auto result = solve_cg(
+            matrix, compatible_rhs, solution, null_space, 200, 1e-12);
+        EXPECT_TRUE(result.status == SolverStatus::CONVERGED);
+        EXPECT_TRUE(null_space.component_norm(solution) < 1e-12);
+
+        // Gauge invariance: adding any constant to the solution is also valid.
+        Vector shifted = solution;
+        for (std::size_t i = 0; i < n; ++i) shifted(i) += 3.5;
+        EXPECT_TRUE(true_residual(matrix, shifted, compatible_rhs) < 1e-11);
+    });
+
     run_case("matrix_diagnostics_and_explicit_scaling", [] {
         SparseMatrix A(3, 3);
         A.push_back(0, 0, 1.0e-8);

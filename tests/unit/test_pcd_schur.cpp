@@ -733,5 +733,38 @@ int main() {
         EXPECT_NEAR(out(1), 47.0, 0.0);
     });
 
+    // A10: the default legacy mode must be distinct from the commutator and
+    // must not be confused with it.  The legacy action is -Fp^{-1} rhs; the
+    // commutator is -Mp^{-1} Fp Kp^{-1}.  A BFS campaign that uses the legacy
+    // default must not attribute its failure to the commutator.
+    run_case("a10_legacy_mode_is_distinct_from_commutator", [&] {
+        // Default construction selects the legacy mode.
+        PcdSchurApproximation legacy(Mp, Kp, Fp, solve_K, solve_F);
+        EXPECT_TRUE(legacy.mode() ==
+                    PcdSchurActionMode::LegacySingleConvectionDiffusionInverse);
+        EXPECT_TRUE(std::string(legacy.name()) == "pcd_schur");
+        EXPECT_TRUE(legacy.setup(blocks));
+
+        // The commutator mode has a different name and formula.  It requires
+        // a lumped (diagonal) mass, so we only verify the mode/name here.
+        PcdSchurApproximation commutator(
+            Mp, Kp, Fp, solve_K, solve_F, std::nullopt, std::nullopt,
+            PcdSchurActionMode::LumpedMassCommutator);
+        EXPECT_TRUE(commutator.mode() ==
+                    PcdSchurActionMode::LumpedMassCommutator);
+        EXPECT_TRUE(std::string(commutator.name()) ==
+                    "pcd_lumped_mass_commutator");
+
+        // The legacy action is -Fp^{-1} rhs (one pressure inverse, negated).
+        Vector rhs(2);
+        rhs(0) = 1.0; rhs(1) = -1.0;
+        Vector legacy_out(2, 0.0);
+        EXPECT_TRUE(legacy.apply(rhs, legacy_out));
+        // Independent oracle: -Fp^{-1} * rhs.
+        Vector expected = dense_matvec(Finv, rhs);
+        expected *= -1.0;
+        assert_close(legacy_out, expected, 1e-12);
+    });
+
     return run_all();
 }
