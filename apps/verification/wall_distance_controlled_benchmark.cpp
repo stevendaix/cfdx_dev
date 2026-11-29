@@ -432,7 +432,12 @@ int main(int argc, char** argv)
                     trace << "N,iteration,max_change,max_change_cell,residual_inf,"
                              "interior_inf,one_cut_axis_inf,two_cut_axes_inf,"
                              "three_cut_axes_inf,interior_samples,one_cut_axis_samples,"
-                             "two_cut_axes_samples,three_cut_axes_samples,max_residual_cell\n";
+                             "two_cut_axes_samples,three_cut_axes_samples,max_residual_cell,"
+                             "max_residual_advection,max_residual_diffusion,max_residual_lhs,"
+                             "max_residual_i,max_residual_j,max_residual_k,"
+                             "max_residual_x,max_residual_y,max_residual_z,max_residual_distance,"
+                             "fixed_wall_seed_samples,fixed_outer_boundary_samples,"
+                             "active_wall_adjacent_samples\n";
                 trace << std::setprecision(16);
                 for(const auto& sample:advection_diagnostics.history) {
                     const auto& b=sample.residual;
@@ -442,7 +447,12 @@ int main(int argc, char** argv)
                           << ',' << b.two_cut_axes_inf << ',' << b.three_cut_axes_inf
                           << ',' << b.interior_samples << ',' << b.one_cut_axis_samples
                           << ',' << b.two_cut_axes_samples << ',' << b.three_cut_axes_samples
-                          << ',' << b.max_residual_cell << '\n';
+                          << ',' << b.max_residual_cell << ',' << b.max_residual_advection
+                          << ',' << b.max_residual_diffusion << ',' << b.max_residual_lhs
+                          << ',' << b.max_residual_i << ',' << b.max_residual_j << ',' << b.max_residual_k
+                          << ',' << b.max_residual_x << ',' << b.max_residual_y << ',' << b.max_residual_z
+                          << ',' << b.max_residual_distance << ',' << b.fixed_wall_seed_samples
+                          << ',' << b.fixed_outer_boundary_samples << ',' << b.active_wall_adjacent_samples << '\n';
                 }
                 advection_trace_header_written=true;
             }
