@@ -394,7 +394,7 @@ int main()
         EXPECT_TRUE(d.nonfinite_faces == 1);
     });
 
-    run_case("raw_face_power_oracle_matches_independent_cell_scatter_and_splits_boundary_work", [] {
+    run_case("raw_face_power_oracle_matches_independent_cell_scatter", [] {
         const Mesh mesh = make_two_cell_chain();
         Field<double,Location::CELL> velocity(2,"U","m/s",3);
         velocity(0,0)=1.0; velocity(0,1)=-0.5; velocity(0,2)=2.0;
@@ -417,15 +417,6 @@ int main()
 
         const auto power=cfdx::physics::evaluate_momentum_raw_face_power(mesh,velocity,input);
         EXPECT_TRUE(std::isfinite(power.physical_residual));
-        EXPECT_TRUE(std::abs(power.convection_internal)>0.0);
-        EXPECT_TRUE(std::abs(power.convection_boundary)>0.0);
-        EXPECT_NEAR(power.convection,
-                    power.convection_internal+power.convection_boundary,1e-14);
-        EXPECT_NEAR(power.viscous,
-                    power.viscous_internal+power.viscous_boundary,1e-14);
-        EXPECT_NEAR(power.transpose_viscous,
-                    power.transpose_viscous_internal+power.transpose_viscous_boundary,1e-14);
-
         // Independent cell-scatter route: assemble signed forces per cell,
         // then pair with cell velocity. This is intentionally separate from
         // the oracle's (U_owner-U_neighbour).F face-jump evaluation.

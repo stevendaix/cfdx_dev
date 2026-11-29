@@ -4,6 +4,7 @@
 #include <array>
 #include <cctype>
 #include <chrono>
+#include <cstdlib>
 #include <cmath>
 #include <fstream>
 #include <iomanip>
@@ -297,6 +298,9 @@ int main(int argc, char** argv)
     const std::string output = argc > 1
         ? argv[1]
         : "wall_distance_controlled_benchmark.csv";
+    const char* advection_trace_path =
+        std::getenv("CFDX_WALL_DISTANCE_ADVECTION_TRACE");
+    bool advection_trace_header_written=false;
 
     // Usage: <output.csv> [n ...] [--method=name[,name ...]]
     // Without --method= the benchmark runs every method, exactly as
@@ -410,8 +414,48 @@ int main(int argc, char** argv)
         for (const auto method : run_methods) {
             const std::size_t budget = wall_distance_iteration_budget(method, n);
             const auto t0 = std::chrono::steady_clock::now();
-            const auto result = compute_wall_distance(method, surface, grid, budget);
+            WallDistanceAdvectionDiffusionDiagnostics advection_diagnostics;
+            auto* diagnostics =
+                method==WallDistanceMethod::ADVECTION_DIFFUSION &&
+                advection_trace_path && *advection_trace_path
+                    ? &advection_diagnostics : nullptr;
+            const auto result = compute_wall_distance(
+                method,surface,grid,budget,diagnostics);
             const auto t1 = std::chrono::steady_clock::now();
+            if(diagnostics) {
+                const auto mode=advection_trace_header_written
+                    ? std::ios::app : std::ios::trunc;
+                std::ofstream trace(advection_trace_path,std::ios::out|mode);
+                if(!trace)
+                    throw std::runtime_error("cannot open wall-distance AD trace output");
+                if(!advection_trace_header_written)
+                    trace << "N,iteration,max_change,max_change_cell,residual_inf,"
+                             "interior_inf,one_cut_axis_inf,two_cut_axes_inf,"
+                             "three_cut_axes_inf,interior_samples,one_cut_axis_samples,"
+                             "two_cut_axes_samples,three_cut_axes_samples,max_residual_cell,"
+                             "max_residual_advection,max_residual_diffusion,max_residual_lhs,"
+                             "max_residual_i,max_residual_j,max_residual_k,"
+                             "max_residual_x,max_residual_y,max_residual_z,max_residual_distance,"
+                             "fixed_wall_seed_samples,fixed_outer_boundary_samples,"
+                             "active_wall_adjacent_samples\n";
+                trace << std::setprecision(16);
+                for(const auto& sample:advection_diagnostics.history) {
+                    const auto& b=sample.residual;
+                    trace << n << ',' << sample.iteration << ',' << sample.max_change
+                          << ',' << sample.max_change_cell << ',' << sample.residual_inf
+                          << ',' << b.interior_inf << ',' << b.one_cut_axis_inf
+                          << ',' << b.two_cut_axes_inf << ',' << b.three_cut_axes_inf
+                          << ',' << b.interior_samples << ',' << b.one_cut_axis_samples
+                          << ',' << b.two_cut_axes_samples << ',' << b.three_cut_axes_samples
+                          << ',' << b.max_residual_cell << ',' << b.max_residual_advection
+                          << ',' << b.max_residual_diffusion << ',' << b.max_residual_lhs
+                          << ',' << b.max_residual_i << ',' << b.max_residual_j << ',' << b.max_residual_k
+                          << ',' << b.max_residual_x << ',' << b.max_residual_y << ',' << b.max_residual_z
+                          << ',' << b.max_residual_distance << ',' << b.fixed_wall_seed_samples
+                          << ',' << b.fixed_outer_boundary_samples << ',' << b.active_wall_adjacent_samples << '\n';
+                }
+                advection_trace_header_written=true;
+            }
 
             const auto m = compare_wall_distance(
                 grid, analytic, result.distance, 2.0 * h);

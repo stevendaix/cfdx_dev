@@ -230,6 +230,8 @@ inline MomentumRawFacePower evaluate_momentum_raw_face_power(
                 throw std::invalid_argument("raw momentum face power: invalid owner");
             const auto owner_velocity = velocity_at(owner);
             const auto neighbour = ownership.neighbour(face);
+            if (neighbour < -1)
+                throw std::invalid_argument("raw momentum face power: invalid boundary neighbour sentinel");
             if (neighbour >= 0) {
                 const auto neighbour_cell = static_cast<std::size_t>(neighbour);
                 if (neighbour_cell >= nc || neighbour_cell == owner)
