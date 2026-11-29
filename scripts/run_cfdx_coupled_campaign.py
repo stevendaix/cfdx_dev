@@ -28,8 +28,12 @@ N9_MODELS = SCHUR_MODELS
 # All runs use the same debug geometry, IC/BC and SST experiment settings.
 BFS_VARIANTS = {
     "simple": ("simple", None, None),
+    "simple_v41_two_cycle": ("simple", None, None),
     "simplec": ("simplec", None, None),
     "pcd_auto": ("coupled", "pcd", "auto"),
+    # Same COUPLED/PCD setup, but explicitly selects the research commutator
+    # action -Mp^-1 Fp Kp^-1. Kept opt-in: it is not part of the default matrix.
+    "pcd_lumped_mass_commutator": ("coupled", "pcd", "auto"),
     "block_local_amg": ("coupled", "block_local", "coupled_block_schur"),
     "lsc_amg": ("coupled", "lsc", "coupled_block_schur"),
     "bfbt_amg": ("coupled", "bfbt", "coupled_block_schur"),
@@ -40,6 +44,50 @@ BFS_VARIANTS = {
     "block_local_mgr": ("coupled", "block_local", "mgr"),
     "block_local_braess": ("coupled", "block_local", "braess_sarazin"),
 }
+BFS_VARIANT_RAW_SETTINGS = {
+    # Controlled SIMPLE-only experiment for the observed persistent SST
+    # two-cycle. V41 changes Picard damping only; all physical gates stay fixed.
+    "simple_v41_two_cycle": {"sst_two_cycle_rescue_v41_experimental": "true"},
+    "pcd_lumped_mass_commutator": {"pcd_lumped_mass_commutator_experimental": "true"},
+}
+# Keep experimental action variants explicitly selectable but out of the
+# default campaign until their cost and convergence are independently assessed.
+DEFAULT_BFS_VARIANTS = tuple(
+    name for name in BFS_VARIANTS if name != "pcd_lumped_mass_commutator"
+)
+
+
+def apply_bfs_variant_settings(case_path: Path, variant: str) -> None:
+    """Apply explicitly opted-in experimental settings to a generated case."""
+    settings = BFS_VARIANT_RAW_SETTINGS.get(variant)
+    if not settings:
+        return
+    import h5py
+
+    with h5py.File(case_path, "r+") as h5:
+        setup = json.loads(h5.attrs["case_setup_json"])
+        raw_settings = setup.setdefault("numerics", {}).setdefault("raw_settings", {})
+        raw_settings.update(settings)
+        del h5.attrs["case_setup_json"]
+        h5.attrs["case_setup_json"] = json.dumps(setup)
+
+    # Read back the serialized case contract before launching the solver.
+    # This prevents a campaign label from being mistaken for an applied knob.
+    with h5py.File(case_path, "r") as h5:
+        persisted_setup = json.loads(h5.attrs["case_setup_json"])
+    persisted_settings = persisted_setup.get("numerics", {}).get("raw_settings", {})
+    mismatches = {
+        key: {"expected": value, "actual": persisted_settings.get(key)}
+        for key, value in settings.items()
+        if persisted_settings.get(key) != value
+    }
+    if mismatches:
+        raise RuntimeError(
+            f"{variant}: experimental settings did not persist in {case_path}: "
+            f"{mismatches}"
+        )
+
+
 CTESTS = {
     "bfs": ("test_bfs_quick",),
     "sst_thermal": (
@@ -143,6 +191,33 @@ def execute(
         result["log_sha256"] = sha256(logfile) if logfile.exists() else None
         variant = tag.removeprefix("bfs_")
         algorithm, schur, preconditioner = BFS_VARIANTS[variant]
+        result["bfs_variant_raw_settings"] = BFS_VARIANT_RAW_SETTINGS.get(variant, {})
+        if variant in ("pcd_auto", "pcd_lumped_mass_commutator"):
+            action_trace = "PCD research pcd_lumped_mass_commutator_experimental="
+            expected_trace = variant == "pcd_lumped_mass_commutator"
+            trace_enabled = (
+                f"{action_trace}1 (preconditioner only, physics criteria unchanged)"
+                in content
+            )
+            trace_present = action_trace in content
+            trace_ok = trace_enabled if expected_trace else not trace_present
+            result["pcd_action_runtime_trace"] = {
+                "expected": (
+                    "LumpedMassCommutator"
+                    if expected_trace
+                    else "LegacySingleConvectionDiffusionInverse"
+                ),
+                "trace_present": trace_present,
+                "trace_enabled": trace_enabled,
+                "verified": trace_ok,
+            }
+            if not trace_ok:
+                result["execution"] = (
+                    "EXIT_ZERO_BUT_PCD_ACTION_TRACE_INVALID"
+                    if result["execution"] == "EXIT_ZERO"
+                    else result["execution"]
+                )
+                result["reason"] = "pcd_action_runtime_trace_mismatch"
         from qualify_bfs_schur_evidence import validate_bfs_evidence
 
         output_flag = cmd.index("--output-dir") + 1 if "--output-dir" in cmd else -1
@@ -290,6 +365,7 @@ def build_commands(args: argparse.Namespace):
                     preconditioner=preconditioner,
                     iterations=args.iterations,
                 )
+            apply_bfs_variant_settings(case_file, variant)
             fingerprint = (generated["topology_hash"], generated["geometry_hash"])
             if reference is None:
                 reference = fingerprint
@@ -306,6 +382,11 @@ def build_commands(args: argparse.Namespace):
                 if key.startswith(("CFDX_NACA_", "CFDX_PCD_FP_CAPTURE_")):
                     env.pop(key)
             env["CFDX_BFS_STAGE_TRACE"] = "1"
+            # On the existing fail-closed SST fixed-point stall, emit the
+            # exact worst k/omega FV rows and their convection/diffusion/
+            # production/destruction/cross-diffusion decomposition. This is
+            # read-only and does not alter the acceptance predicate.
+            env["CFDX_SST_STALL_FORENSICS_V42"] = "1"
             yield (
                 tag,
                 [
@@ -318,6 +399,10 @@ def build_commands(args: argparse.Namespace):
                     str(args.iterations),
                     "--experimental-sst",
                     "--benchmark-export",
+                    "--momentum-budget-csv",
+                    "momentum_budget.csv",
+                    "--momentum-budget-every",
+                    "5",
                 ],
                 env,
             )
@@ -366,8 +451,11 @@ def main(argv: list[str] | None = None) -> int:
         "--bfs-variants",
         choices=tuple(BFS_VARIANTS),
         nargs="+",
-        default=list(BFS_VARIANTS),
-        help="BFS debug campaign: six Schur plus SIMPLE/SIMPLEC and alternative block PCs",
+        default=list(DEFAULT_BFS_VARIANTS),
+        help=(
+            "BFS debug campaign; experimental PCD actions remain opt-in "
+            "via an explicit --bfs-variants selection"
+        ),
     )
     p.add_argument("--bfs-upstream", type=int, default=4)
     p.add_argument("--bfs-downstream", type=int, default=16)

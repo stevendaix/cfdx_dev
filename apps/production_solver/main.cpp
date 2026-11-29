@@ -4,6 +4,7 @@
 #include "cfdx/physics/coupled_matrix_capture_v16.h"
 #include "cfdx/physics/coupled_fingerprint_v40.h"
 #include "cfdx/physics/production_boundary_contract.h"
+#include "cfdx/core/boundary/profile_csv.h"
 #include "cfdx/physics/continuation.h"
 #include "cfdx/physics/production_energy_stage.h"
 #include "cfdx/physics/production_turbulence_contract.h"
@@ -26,6 +27,7 @@
 #include <algorithm>
 #include <array>
 #include <cmath>
+#include <cstddef>
 #include <csignal>
 #include <filesystem>
 #include <fstream>
@@ -119,6 +121,9 @@ struct Options {
     bool probe_stream = false;    bool cell_hotspots = false;
     bool cell_map_full = false;
     std::size_t cell_hotspots_every = 5;
+    std::filesystem::path momentum_budget_csv;
+    std::size_t momentum_budget_every = 5;
+    bool momentum_budget_all_cells = false;
 
 };
 
@@ -799,6 +804,21 @@ Options parse(int argc, char** argv)
             if (used != raw.size() || o.cell_hotspots_every < 1 || o.cell_hotspots_every > 100000)
                 throw std::invalid_argument("--cell-hotspots-every must be in [1,100000]");
         }
+        else if (arg == "--momentum-budget-csv")
+            o.momentum_budget_csv = value("--momentum-budget-csv");
+        else if (arg == "--momentum-budget-every") {
+            const auto raw = value("--momentum-budget-every");
+            std::size_t used = 0;
+            try { o.momentum_budget_every = std::stoull(raw, &used); }
+            catch (const std::exception&) {
+                throw std::invalid_argument("invalid --momentum-budget-every");
+            }
+            if (used != raw.size() || o.momentum_budget_every < 1 ||
+                o.momentum_budget_every > 100000)
+                throw std::invalid_argument("--momentum-budget-every must be in [1,100000]");
+        }
+        else if (arg == "--momentum-budget-all-cells")
+            o.momentum_budget_all_cells = true;
         else if (arg == "--help") {
             std::cout << "cfdx_production_solver --mesh PATH --output-dir DIR "
                          "[--restart DAT] [--iterations N] [--adaptive-convergence]\n"
@@ -832,6 +852,9 @@ Options parse(int argc, char** argv)
             std::cout << "  --cell-hotspots [--cell-hotspots-every N] (accepted-state residual trace)\n"
                           "  --cell-map-full (opt-in bounded binary per-cell residual maps)\n";
             std::cout << "  --probe-stream emits committed samples as CFDX_PROBE_SAMPLE_V1 stdout records\n";
+            std::cout << "  --momentum-budget-csv FILE [--momentum-budget-every N]\n"
+                         "    (accepted-state signed face/CSR momentum budget; top 12 cells by default)\n"
+                         "  --momentum-budget-all-cells (export every cell; requires --momentum-budget-csv)\n";
             std::exit(0);
         } else {
             throw std::invalid_argument("unknown option: " + arg);
@@ -843,6 +866,14 @@ Options parse(int argc, char** argv)
     // empty file, or worse a file with a header and no data.
     if (!o.probe_csv.empty() && o.probes.empty())
         throw std::invalid_argument("--probe-csv requires at least one --probe");
+    if (o.momentum_budget_all_cells && o.momentum_budget_csv.empty())
+        throw std::invalid_argument("--momentum-budget-all-cells requires --momentum-budget-csv");
+    if (!o.momentum_budget_csv.empty() &&
+        (o.momentum_budget_csv.is_absolute() ||
+         o.momentum_budget_csv.has_parent_path() ||
+         o.momentum_budget_csv.filename() != o.momentum_budget_csv))
+        throw std::invalid_argument(
+            "--momentum-budget-csv must be a filename inside --output-dir");
     if (o.probe_stream && o.probes.empty())
         throw std::invalid_argument("--probe-stream requires at least one --probe");
     if (o.pressure_replay_prefix.empty() != o.pressure_replay_iterations.empty())
@@ -864,33 +895,7 @@ Options parse(int argc, char** argv)
 // ---------------------------------------------------------------------------
 static std::shared_ptr<const cfdx::core::ValueProvider>
 read_inlet_profile(const std::string& path, int axis) {
-    std::ifstream in(path);
-    if (!in.is_open())
-        throw std::invalid_argument("inlet profile: cannot open CSV '" + path + "'");
-    std::vector<double> coords, values;
-    std::string line;
-    bool header = true;
-    while (std::getline(in, line)) {
-        if (line.empty()) continue;
-        std::istringstream iss(line);
-        double a = 0.0, b = 0.0;
-        std::string ta, tb;
-        if (!(std::getline(iss, ta, ',') && std::getline(iss, tb, ','))) continue;
-        try {
-            a = std::stod(ta);
-            b = std::stod(tb);
-            header = false;
-        } catch (...) {
-            if (header) { header = false; continue; }  // skip header line
-            continue;
-        }
-        coords.push_back(a);
-        values.push_back(b);
-    }
-    if (coords.size() < 2)
-        throw std::invalid_argument("inlet profile: CSV '" + path + "' needs at least two rows");
-    return std::make_shared<const cfdx::core::TableOverSpaceValueProvider>(
-        std::move(coords), std::move(values), axis);
+    return cfdx::core::read_spatial_profile_csv(path, axis);
 }
 
 int main(int argc, char** argv)
@@ -1156,11 +1161,23 @@ int main(int argc, char** argv)
                 bc->value_type == BCValueType::WALL_NO_SLIP ||
                 bc->value_type == BCValueType::WALL_THERMAL) {
                 // Non-uniform inlet profile (e.g. Driver-Seegmiller BL u(y) from CSV)
-                if (bc->inlet_profile.has_value() && bc->inlet_profile->enabled &&
-                    !bc->inlet_profile->profile_file.empty()) {
-                    auto ux_provider = read_inlet_profile(bc->inlet_profile->profile_file,
-                                                          bc->inlet_profile->axis);
-                    auto zero_provider = std::make_shared<const cfdx::core::ConstantValueProvider>(0.0);
+                if (bc->inlet_profile.has_value() && bc->inlet_profile->enabled) {
+                    const auto& profile = *bc->inlet_profile;
+                    std::shared_ptr<const cfdx::core::ValueProvider> ux_provider;
+                    if (!profile.profile_file.empty()) {
+                        ux_provider = read_inlet_profile(profile.profile_file, profile.axis);
+                    } else if (profile.coords.size() >= 2 &&
+                               profile.coords.size() == profile.values.size()) {
+                        ux_provider = std::make_shared<
+                            const cfdx::core::TableOverSpaceValueProvider>(
+                                profile.coords, profile.values, profile.axis);
+                    } else {
+                        throw std::invalid_argument(
+                            "production solver: enabled inlet profile on patch '" +
+                            patch.name + "' requires a CSV file or at least two inline samples");
+                    }
+                    auto zero_provider =
+                        std::make_shared<const cfdx::core::ConstantValueProvider>(0.0);
                     VelocityBoundaryCondition prof_bc;
                     prof_bc.type = VelocityBoundaryCondition::Type::PROFILE;
                     prof_bc.ux_provider = std::move(ux_provider);
@@ -2233,9 +2250,40 @@ int main(int argc, char** argv)
                 }
             }
 
+            // A case/HDF5 initial pressure is physical static pressure, but
+            // the SST momentum unknown is p* = p_static + 2/3 rho k. The
+            // imported/declared U and p fields are now made explicit so the
+            // solver's generic uniform initializer cannot overwrite this
+            // cell-wise modified-pressure state. DAT restart pressure is
+            // already p* and deliberately bypasses this conversion.
+            if (options.restart.empty()) {
+                if (!options.initial_velocity_field) {
+                    for (std::size_t cell = 0; cell < mesh.n_cells(); ++cell)
+                        U.set(cell, initialization.uniform_velocity.x,
+                              initialization.uniform_velocity.y,
+                              initialization.uniform_velocity.z);
+                }
+                if (!options.initial_pressure_field)
+                    p.fill(case_setup.initial_condition.pressure);
+                convert_sst_static_pressure_initial_field(
+                    p, *experimental_sst_state, sst_controls.density);
+                initialization.mode = InitializationMode::Provided;
+            }
+
+            // Keep pressure BCs as physical static pressure. Build a face-wise
+            // modified-pressure snapshot; ZERO_GRADIENT k uses each face owner.
             experimental_sst_runtime.state = &*experimental_sst_state;
             experimental_sst_runtime.transport = sst_controls;
             experimental_sst_runtime.k_boundary_conditions = boundary_contract.k;
+            update_sst_static_pressure_face_values(
+                mesh, *experimental_sst_state, sst_controls.density,
+                pbc, experimental_sst_runtime.k_boundary_conditions,
+                *experimental_sst_runtime.pressure_face_values, 1);
+            for (auto& [patch_name, pressure_bc] : pbc) {
+                (void)patch_name;
+                if (pressure_bc.type == ScalarBoundaryType::FIXED_VALUE)
+                    pressure_bc.face_values = experimental_sst_runtime.pressure_face_values;
+            }
             experimental_sst_runtime.omega_boundary_conditions = boundary_contract.omega;
             experimental_sst_runtime.wall_patch_names = wall_patch_names;
             experimental_sst_runtime.wall_omega_sst_patches =
@@ -3216,6 +3264,118 @@ int main(int argc, char** argv)
                           << " alpha_u=" << controls.coupling.alpha_u
                           << " alpha_p=" << controls.coupling.alpha_p << "\n";
             }
+        std::ofstream momentum_budget_output;
+        if (!options.momentum_budget_csv.empty()) {
+            const auto budget_path = options.output_dir / options.momentum_budget_csv;
+            if (std::filesystem::is_symlink(
+                    std::filesystem::symlink_status(budget_path)))
+                throw std::invalid_argument(
+                    "momentum budget output must not be a symbolic link");
+            momentum_budget_output.open(budget_path, std::ios::out | std::ios::trunc);
+            if (!momentum_budget_output)
+                throw std::runtime_error("cannot open momentum budget CSV");
+            momentum_budget_output << std::setprecision(17)
+                << "iteration,component,rank,selection_reason,cell,x,y,z,convection,viscous,"
+                   "transpose_viscous,pressure,body_force,bounded_divergence,"
+                   "mass_divergence,collocated_difference,physical_residual,"
+                   "bounded_operator_residual,worst_absolute_residual,"
+                   "independent_face_residual_linf,independent_face_residual_difference,temporal,"
+                   "algebraic_residual,matrix_face_difference,matrix_face_scale,"
+                   "matrix_closure_linf,matrix_closure_relative_linf,"
+                   "matrix_closure_checked,matrix_closure_consistent,"
+                   "matrix_closure_worst_cell\n";
+            if (!momentum_budget_output)
+                throw std::runtime_error("cannot write momentum budget CSV header");
+            controls.momentum_face_budget_every = options.momentum_budget_every;
+            controls.momentum_face_budget_callback =
+                [&momentum_budget_output, &options](
+                    std::size_t iteration, std::size_t component,
+                    const MomentumFaceBudget& budget, const FvGeometry& geometry) {
+                    if (!budget.matrix_closure_checked)
+                        throw std::runtime_error(
+                            "production momentum budget requires the face/CSR comparison to be evaluated");
+                    const bool matrix_closure_consistent =
+                        momentum_matrix_face_closure_consistent(budget);
+                    if (!matrix_closure_consistent)
+                        std::cerr
+                            << "MOMENTUM_FACE_BUDGET_CLOSURE_WARNING iteration="
+                            << iteration << " component=" << component
+                            << " linf=" << budget.matrix_closure_linf
+                            << " relative_linf=" << budget.matrix_closure_relative_linf
+                            << " worst_cell=" << budget.matrix_closure_worst_cell
+                            << " (diagnostic exported; solver state unchanged)\n";
+                    if (budget.cells.size() != geometry.cell_centres.size())
+                        throw std::runtime_error(
+                            "production momentum budget cell/geometry size mismatch");
+                    std::vector<std::size_t> order(budget.cells.size());
+                    for (std::size_t cell = 0; cell < order.size(); ++cell)
+                        order[cell] = cell;
+                    const std::size_t ranked_count = options.momentum_budget_all_cells
+                        ? order.size()
+                        : std::min<std::size_t>(12, order.size());
+                    std::partial_sort(
+                        order.begin(),
+                        order.begin() + static_cast<std::ptrdiff_t>(ranked_count),
+                        order.end(),
+                        [&budget](std::size_t lhs, std::size_t rhs) {
+                            const double a = std::abs(budget.cells[lhs].physical_residual);
+                            const double b = std::abs(budget.cells[rhs].physical_residual);
+                            return a == b ? lhs < rhs : a > b;
+                        });
+                    std::size_t count = ranked_count;
+                    if (!options.momentum_budget_all_cells &&
+                        budget.matrix_closure_worst_cell < order.size() &&
+                        std::find(
+                            order.begin(),
+                            order.begin() + static_cast<std::ptrdiff_t>(ranked_count),
+                            budget.matrix_closure_worst_cell) ==
+                            order.begin() + static_cast<std::ptrdiff_t>(ranked_count))
+                        order[count++] = budget.matrix_closure_worst_cell;
+                    for (std::size_t rank = 0; rank < count; ++rank) {
+                        const std::size_t cell = order[rank];
+                        const auto& centre = geometry.cell_centres[cell];
+                        const auto& term = budget.cells[cell];
+                        const double values[] = {
+                            centre.x, centre.y, centre.z, term.convection, term.viscous,
+                            term.transpose_viscous, term.pressure, term.body_force,
+                            term.bounded_divergence, term.mass_divergence,
+                            term.collocated_difference, term.physical_residual,
+                            term.bounded_operator_residual, budget.worst_absolute_residual,
+                            budget.independent_face_residual_linf,
+                            budget.independent_face_residual_difference,
+                            term.temporal, term.algebraic_residual,
+                            term.matrix_face_difference, term.matrix_face_scale,
+                            budget.matrix_closure_linf,
+                            budget.matrix_closure_relative_linf};
+                        for (const double value : values)
+                            if (!std::isfinite(value))
+                                throw std::runtime_error(
+                                    "production momentum budget contains a nonfinite value");
+                        const char* selection_reason =
+                            options.momentum_budget_all_cells ? "all_cells" :
+                            (rank < ranked_count ? "physical_residual_top12" :
+                                                   "matrix_closure_worst");
+                        momentum_budget_output
+                            << iteration << ',' << component << ',' << rank << ','
+                            << selection_reason << ',' << cell;
+                        for (const double value : values)
+                            momentum_budget_output << ',' << value;
+                        momentum_budget_output << ','
+                            << (budget.matrix_closure_checked ? 1 : 0) << ','
+                            << (matrix_closure_consistent ? 1 : 0) << ','
+                            << budget.matrix_closure_worst_cell << '\n';
+                    }
+                    momentum_budget_output.flush();
+                    if (!momentum_budget_output)
+                        throw std::runtime_error("cannot write momentum budget CSV");
+                };
+            std::cout << "MOMENTUM_FACE_BUDGET enabled file="
+                      << options.momentum_budget_csv.string()
+                      << " every=" << options.momentum_budget_every
+                      << " all_cells=" << (options.momentum_budget_all_cells ? 1 : 0)
+                      << " accepted_state=1\n";
+        }
+
             result = solve_steady_incompressible(
                 mesh, U, p, ubc, pbc, controls, options.restart.string(),
                 solver_restart_fields);

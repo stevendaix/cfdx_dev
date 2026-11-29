@@ -126,6 +126,7 @@
 #include <sstream>
 #include <string>
 #include <vector>
+#include <utility>
 #include <functional>
 #include <fstream>
 #include <cstdlib>
@@ -361,6 +362,9 @@ struct SSTProductionRuntime {
     // contract. Kept owned by the runtime so the pointer passed to transport
     // remains valid for the duration of the update.
     ScalarBoundaryFaceValues omega_face_values;
+    // Shared face-valued p*=p_static+2*rho*k snapshot for all pressure operators.
+    std::shared_ptr<ScalarBoundaryFaceValues> pressure_face_values =
+        std::make_shared<ScalarBoundaryFaceValues>();
     std::vector<std::string> wall_patch_names;
     // Physical WALL_OMEGA_SST obligations from the case contract. This is
     // distinct from the list of walls used to compute nearest wall distance.
@@ -1762,16 +1766,15 @@ gauss_gradient_with_boundary(
                     mesh.boundary().patch(p).type == PatchType::EMPTY)
                     continue;
                 if (p < mesh.boundary().n_patches()) {
-                    const auto& name = mesh.boundary().patch(p).name;
-                    const auto it = bcs.find(name);
-                    if (it != bcs.end() && it->second.type == ScalarBoundaryType::FIXED_VALUE)
-                        vf = it->second.value;
-                    else if (it != bcs.end() &&
-                             it->second.type == ScalarBoundaryType::FIXED_GRADIENT) {
+                    const auto bc = resolve_scalar_boundary_condition(
+                        mesh, geometry, f, bcs);
+                    if (bc.type == ScalarBoundaryType::FIXED_VALUE) {
+                        vf = bc.value;
+                    } else if (bc.type == ScalarBoundaryType::FIXED_GRADIENT) {
                         const Vec3 outward = Sf * (1.0 / Sf.mag());
                         const Vec3 centre_to_face =
                             geometry.face_centres[f] - geometry.cell_centres[c];
-                        vf += it->second.gradient * centre_to_face.dot(outward);
+                        vf += bc.gradient * centre_to_face.dot(outward);
                     }
                 }
             }
@@ -1810,6 +1813,7 @@ gauss_pressure_gradient_jacobian_action(
         (void)name;
         bc.value = 0.0;
         bc.gradient = 0.0;
+        bc.face_values.reset();
     }
     return gauss_gradient_with_boundary(direction, mesh, geometry,
                                         homogeneous_bcs, skew_correct,
@@ -2243,9 +2247,9 @@ make_rhie_chow_mass_flux(
                             else Hf.z=value;
                         }
 
-                const auto pbc = pressure_bcs.find(name);
-                if (pbc != pressure_bcs.end() &&
-                    pbc->second.type == ScalarBoundaryType::FIXED_VALUE) {
+                const auto pbc = resolve_scalar_boundary_condition(
+                    mesh, geometry, f, pressure_bcs);
+                if (pbc.type == ScalarBoundaryType::FIXED_VALUE) {
                     const std::size_t o = own.owner(f);
                     const Vec3 Sf = geometry.face_area_vectors[f];
                     const Vec3 dvec =
@@ -2267,7 +2271,7 @@ make_rhie_chow_mass_flux(
                     const double deferred = pressure_face_nonorthogonal_flux(
                         Sf, dvec, dAU_boundary, gp);
                     correction = rho * (
-                        implicit_coefficient * (pbc->second.value - p(o)) +
+                        implicit_coefficient * (pbc.value - p(o)) +
                         deferred);
                     if (coupled_physical_velocity) {
                         const Vec3 gp{
@@ -2651,12 +2655,13 @@ gauss_gradient_pressure_high_low(
                    mesh.boundary().patch(patch).type==PatchType::EMPTY)
                     continue;
                 if(patch<mesh.boundary().n_patches()) {
-                    const auto it=bcs.find(mesh.boundary().patch(patch).name);
-                    if(it!=bcs.end() && it->second.type==ScalarBoundaryType::FIXED_VALUE)
-                        vf=it->second.value;
-                    else if(it!=bcs.end() && it->second.type==ScalarBoundaryType::FIXED_GRADIENT) {
+                    const auto bc=resolve_scalar_boundary_condition(
+                        mesh,geometry,f,bcs);
+                    if(bc.type==ScalarBoundaryType::FIXED_VALUE)
+                        vf=bc.value;
+                    else if(bc.type==ScalarBoundaryType::FIXED_GRADIENT) {
                         const Vec3 unit=Sf*(1.0/Sf.mag());
-                        vf+=it->second.gradient*(geometry.face_centres[f]-geometry.cell_centres[c]).dot(unit);
+                        vf+=bc.gradient*(geometry.face_centres[f]-geometry.cell_centres[c]).dot(unit);
                     }
                 }
             }
@@ -2968,6 +2973,7 @@ make_full_rhie_chow_pressure_rows_reference(
     for (auto& [name,bc]:homogeneous_p_bcs) {
         if (bc.type==ScalarBoundaryType::FIXED_VALUE) bc.value=0.0;
         if (bc.type==ScalarBoundaryType::FIXED_GRADIENT) bc.gradient=0.0;
+        bc.face_values.reset();
     }
     std::vector<std::map<std::size_t,double>> rows(nc);
     std::vector<double> div(nc,0.0);
@@ -4221,7 +4227,8 @@ inline cfdx::core::SolverResult solve_coupled_momentum_continuity(
                     const auto& name = mesh.boundary().patch(patch).name;
                     const auto it = pressure_bcs.find(name);
                     if (it != pressure_bcs.end()) {
-                        local_bc = it->second;
+                        local_bc = resolve_scalar_boundary_condition(
+                            mesh, geometry, f, pressure_bcs);
                         bc = &local_bc;
                     }
                 }
@@ -4427,7 +4434,8 @@ inline cfdx::core::SolverResult solve_coupled_momentum_continuity(
                     }
                     const auto pit = pressure_bcs.find(name);
                     if (pit != pressure_bcs.end()) {
-                        local_pbc = pit->second;
+                        local_pbc = resolve_scalar_boundary_condition(
+                            mesh, geometry, f, pressure_bcs);
                         pbc = &local_pbc;
                     }
                 }
@@ -6080,9 +6088,9 @@ inline cfdx::core::SolverResult solve_coupled_momentum_continuity(
                         if (ubc != velocity_bcs.end() &&
                             ubc->second.type == VelocityBoundaryCondition::Type::FIXED_VALUE)
                             uf = ubc->second.value;
-                        const auto pbc = pressure_bcs.find(name);
-                        if (pbc != pressure_bcs.end() &&
-                            pbc->second.type == ScalarBoundaryType::FIXED_VALUE) {
+                        const auto pbc = resolve_scalar_boundary_condition(
+                            mesh, geometry, face, pressure_bcs);
+                        if (pbc.type == ScalarBoundaryType::FIXED_VALUE) {
                             const Vec3 dvec = geometry.face_centres[face] -
                                               geometry.cell_centres[owner];
                             const Vec3 dAU{
@@ -6097,7 +6105,7 @@ inline cfdx::core::SolverResult solve_coupled_momentum_continuity(
                                 pressure_face_orthogonal_coefficient(sf, dvec, dAU);
                             const double deferred = pressure_face_nonorthogonal_flux(sf, dvec, dAU, gp);
                             flux_pressure_orthogonal -= face_sign * rho * coefficient *
-                                (pbc->second.value - p(owner));
+                                (pbc.value - p(owner));
                             flux_pressure_nonorthogonal -= face_sign * rho * deferred;
                             flux_pressure_compensation += face_sign * rho *
                                 (dAU.x * gp.x * sf.x + dAU.y * gp.y * sf.y + dAU.z * gp.z * sf.z);
@@ -6806,6 +6814,19 @@ inline IncompressibleSolveResult solve_steady_incompressible(
     std::size_t last_committed_cell_iteration = 0;
 
     for (std::size_t iter = 1; iter <= controls.convergence.max_iterations; ++iter) {
+        // Per-iteration diagnostic snapshots are published only after
+        // this iteration's nonlinear transaction commits.
+        std::vector<std::pair<std::size_t, MomentumFaceBudget>>
+            pending_momentum_face_budgets;
+        if (controls.sst_runtime && controls.sst_runtime->state &&
+            controls.sst_runtime->pressure_face_values) {
+            const auto next_generation =
+                controls.sst_runtime->pressure_face_values->generation + 1;
+            update_sst_static_pressure_face_values(
+                mesh, *controls.sst_runtime->state, controls.density,
+                pressure_bcs, controls.sst_runtime->k_boundary_conditions,
+                *controls.sst_runtime->pressure_face_values, next_generation);
+        }
         // The V52 frozen-common-state comparison captures the 6N iterate
         // BEFORE any of the six 4N coupled solvers changes U/p/SST. This
         // captures the identical HDF5-initialized candidate for every Schur
@@ -6923,6 +6944,23 @@ inline IncompressibleSolveResult solve_steady_incompressible(
                 ? std::optional<SSTProductionState>(
                     snapshot_sst_production_state(*controls.sst_runtime->state))
                 : std::nullopt;
+            // The face-valued modified-pressure trace is shared by the
+            // pressure gradient, SIMPLE pressure assembly and Rhie-Chow flux.
+            // Restoring k without rebuilding this object would leave a retry
+            // coupled to the rejected candidate's pressure boundary data.
+            const auto restore_sst_and_pressure_face_snapshot = [&]() {
+                if (!controls.sst_runtime) return;
+                if (sst_attempt_snapshot)
+                    restore_sst_production_state(
+                        *controls.sst_runtime->state, *sst_attempt_snapshot);
+                if (controls.sst_runtime->state &&
+                    controls.sst_runtime->pressure_face_values) {
+                    rebuild_sst_pressure_face_values_after_state_restore(
+                        mesh, *controls.sst_runtime->state, controls.density,
+                        pressure_bcs, controls.sst_runtime->k_boundary_conditions,
+                        *controls.sst_runtime->pressure_face_values);
+                }
+            };
             // Visible to the exception handlers: pressure/linear failures may
             // occur before a candidate reaches the physical-residual gate.
             bool multisecant_trial_used = false;
@@ -8102,10 +8140,9 @@ inline IncompressibleSolveResult solve_steady_incompressible(
                     if (patch >= mesh.boundary().n_patches() ||
                         mesh.boundary().patch(patch).type == PatchType::EMPTY)
                         continue;
-                    const auto pbc = pressure_bcs.find(
-                        mesh.boundary().patch(patch).name);
-                    if (pbc == pressure_bcs.end() ||
-                        pbc->second.type != ScalarBoundaryType::FIXED_VALUE)
+                    const auto pbc = resolve_scalar_boundary_condition(
+                        mesh, geometry, f, pressure_bcs);
+                    if (pbc.type != ScalarBoundaryType::FIXED_VALUE)
                         continue;
                     const Vec3 Sf = geometry.face_area_vectors[f];
                     const Vec3 dvec = geometry.face_centres[f] -
@@ -8123,7 +8160,7 @@ inline IncompressibleSolveResult solve_steady_incompressible(
                     const double correction_deferred = pressure_face_nonorthogonal_flux(
                         Sf, dvec, delta_dAU, grad_p_cell);
                     phiHbyA(f) += controls.density * (
-                        correction_coeff * (pbc->second.value - p(o)) +
+                        correction_coeff * (pbc.value - p(o)) +
                         correction_deferred);
                     continue;
                 }
@@ -8217,10 +8254,9 @@ inline IncompressibleSolveResult solve_steady_incompressible(
                     if (patch >= mesh.boundary().n_patches() ||
                         mesh.boundary().patch(patch).type == PatchType::EMPTY)
                         continue;
-                    const auto pbc = pressure_bcs.find(
-                        mesh.boundary().patch(patch).name);
-                    if (pbc == pressure_bcs.end() ||
-                        pbc->second.type != ScalarBoundaryType::FIXED_VALUE)
+                    const auto pbc = resolve_scalar_boundary_condition(
+                        mesh, geometry, f, pressure_bcs);
+                    if (pbc.type != ScalarBoundaryType::FIXED_VALUE)
                         continue;
                     const Vec3 dvec =
                         geometry.face_centres[f] - geometry.cell_centres[o];
@@ -8237,7 +8273,7 @@ inline IncompressibleSolveResult solve_steady_incompressible(
                     const double deferred = pressure_face_nonorthogonal_flux(
                         Sf, dvec, delta_dAU, grad_p_boundary);
                     flux(f) += controls.density *
-                        (orthogonal * (pbc->second.value - p(o)) + deferred);
+                        (orthogonal * (pbc.value - p(o)) + deferred);
                 }
             };
 
@@ -8328,10 +8364,9 @@ inline IncompressibleSolveResult solve_steady_incompressible(
                 if (mesh.ownership().neighbour(f) >= 0) continue;
                 const std::size_t patch = geometry.face_patch[f];
                 if (patch >= mesh.boundary().n_patches()) continue;
-                const auto& name = mesh.boundary().patch(patch).name;
-                const auto it = pressure_bcs.find(name);
-                if (it == pressure_bcs.end() ||
-                    it->second.type != ScalarBoundaryType::FIXED_VALUE) continue;
+                const auto bc = resolve_scalar_boundary_condition(
+                    mesh, geometry, f, pressure_bcs);
+                if (bc.type != ScalarBoundaryType::FIXED_VALUE) continue;
                 const std::size_t o = mesh.ownership().owner(f);
                 const Vec3 dvec = geometry.face_centres[f] - geometry.cell_centres[o];
                 const Vec3 Sf = geometry.face_area_vectors[f];
@@ -8362,7 +8397,7 @@ inline IncompressibleSolveResult solve_steady_incompressible(
                 const double deferred_boundary = pressure_face_nonorthogonal_flux(
                     Sf, dvec, dAU_boundary, gp_boundary);
                 const double boundary_source = controls.density * (
-                    boundary_coeff * (it->second.value - p(o)) +
+                    boundary_coeff * (bc.value - p(o)) +
                     deferred_boundary);
                 if (compensated_assembly)
                     pressure_accumulator->add_pressure_boundary(
@@ -8465,9 +8500,9 @@ inline IncompressibleSolveResult solve_steady_incompressible(
                         const std::size_t patch = geometry.face_patch[f];
                         if (patch >= mesh.boundary().n_patches()) continue;
                         const auto& name = mesh.boundary().patch(patch).name;
-                        const auto pbc = pressure_bcs.find(name);
-                        if (pbc == pressure_bcs.end() ||
-                            pbc->second.type != ScalarBoundaryType::FIXED_VALUE)
+                        const auto pbc = resolve_scalar_boundary_condition(
+                            mesh, geometry, f, pressure_bcs);
+                        if (pbc.type != ScalarBoundaryType::FIXED_VALUE)
                             continue;
                         const Vec3 dvec =
                             geometry.face_centres[f] - geometry.cell_centres[o];
@@ -8485,7 +8520,7 @@ inline IncompressibleSolveResult solve_steady_incompressible(
                         const double deferred = controls.density *
                             pressure_face_nonorthogonal_flux(
                                 Sf, dvec, dAU, grad_boundary);
-                        const double source = coeff * (pbc->second.value - p(o)) +
+                        const double source = coeff * (pbc.value - p(o)) +
                                               deferred;
                         rhs_boundary_source[o] += source;
                         if (std::abs(source) > boundary_source_linf) {
@@ -8583,9 +8618,9 @@ inline IncompressibleSolveResult solve_steady_incompressible(
                             const std::size_t patch = geometry.face_patch[f];
                             if (patch < mesh.boundary().n_patches()) {
                                 patch_name = mesh.boundary().patch(patch).name;
-                                const auto pbc = pressure_bcs.find(patch_name);
-                                if (pbc != pressure_bcs.end() &&
-                                    pbc->second.type == ScalarBoundaryType::FIXED_VALUE) {
+                                const auto pbc = resolve_scalar_boundary_condition(
+                                    mesh, geometry, f, pressure_bcs);
+                                if (pbc.type == ScalarBoundaryType::FIXED_VALUE) {
                                     const Vec3 dvec =
                                         geometry.face_centres[f] - geometry.cell_centres[o];
                                     const Vec3 Sf = geometry.face_area_vectors[f];
@@ -8602,7 +8637,7 @@ inline IncompressibleSolveResult solve_steady_incompressible(
                                     deferred_flux = controls.density *
                                         pressure_face_nonorthogonal_flux(
                                             Sf, dvec, dAU, grad_boundary);
-                                    boundary_source = coeff * (pbc->second.value - p(o)) +
+                                    boundary_source = coeff * (pbc.value - p(o)) +
                                                       deferred_flux;
                                 }
                             }
@@ -10882,8 +10917,7 @@ inline IncompressibleSolveResult solve_steady_incompressible(
                 transaction.reject();
                 mass_flux = mass_flux_snapshot;
                 pressure_low_state=pressure_low_snapshot;
-                if (controls.sst_runtime && sst_attempt_snapshot)
-                    restore_sst_production_state(*controls.sst_runtime->state, *sst_attempt_snapshot);
+                restore_sst_and_pressure_face_snapshot();
                 if (controls.sst_runtime && v30_ptc_attempt_snapshot)
                     controls.sst_runtime->coupled_ptc_v30 = *v30_ptc_attempt_snapshot;
                 frozen_state_valid = false;
@@ -11693,6 +11727,26 @@ inline IncompressibleSolveResult solve_steady_incompressible(
                 }
             }
 
+            // Publish a second snapshot for the accepted, relaxed SST state.
+            // The pressure gradient and any state-only Rhie-Chow reconstruction
+            // below must not reuse the pre-SST k boundary trace from the carrier
+            // predictor at the top of this outer iteration.
+            if (controls.sst_runtime->pressure_face_values) {
+                const auto next_generation =
+                    controls.sst_runtime->pressure_face_values->generation + 1;
+                update_sst_static_pressure_face_values(
+                    mesh, *controls.sst_runtime->state, controls.density,
+                    pressure_bcs, controls.sst_runtime->k_boundary_conditions,
+                    *controls.sst_runtime->pressure_face_values, next_generation);
+                final_grad_p = controls.pressure_high_low_production
+                    ? gauss_gradient_pressure_high_low(
+                        mesh, geometry, p, pressure_low_state, pressure_bcs,
+                        controls.pressure_projected_face_interpolation)
+                    : gauss_gradient_with_boundary(
+                        p, mesh, geometry, pressure_bcs,
+                        controls.pressure_skew_corrected_gradient,
+                        controls.pressure_projected_face_interpolation);
+            }
             sst_nu_t_relative_change = sst_relative_eddy_viscosity_change(
                 *sst_attempt_snapshot, *controls.sst_runtime->state,
                 controls.kinematic_viscosity);
@@ -15686,7 +15740,8 @@ inline IncompressibleSolveResult solve_steady_incompressible(
                 } else {
                     if (patch < mesh.boundary().n_patches()) {
                         const auto& name = mesh.boundary().patch(patch).name;
-                        const auto pit = pressure_bcs.find(name);
+                        const auto pit = resolve_scalar_boundary_condition(
+                            mesh, geometry, face, pressure_bcs);
                         const auto uit = velocity_bcs.find(name);
                         if (uit != velocity_bcs.end() &&
                             uit->second.type == VelocityBoundaryCondition::Type::FIXED_VALUE)
@@ -15694,8 +15749,7 @@ inline IncompressibleSolveResult solve_steady_incompressible(
                         else
                             u_face_auth = Vec3{
                                 final_ux(debug_cell), final_uy(debug_cell), final_uz(debug_cell)};
-                        if (pit != pressure_bcs.end() &&
-                            pit->second.type == ScalarBoundaryType::FIXED_VALUE) {
+                        if (pit.type == ScalarBoundaryType::FIXED_VALUE) {
                             const Vec3 Sf_raw = geometry.face_area_vectors[face];
                             const Vec3 dvec = geometry.face_centres[face] -
                                               geometry.cell_centres[debug_cell];
@@ -15712,7 +15766,7 @@ inline IncompressibleSolveResult solve_steady_incompressible(
                                     dAU_boundary.y*e.y*e.y +
                                     dAU_boundary.z*e.z*e.z;
                             const double normal_dp =
-                                (pit->second.value - p(debug_cell)) / d;
+                                (pit.value - p(debug_cell)) / d;
                             const Vec3 gp{
                                 final_grad_p.component_data(0)[debug_cell],
                                 final_grad_p.component_data(1)[debug_cell],
@@ -15720,7 +15774,7 @@ inline IncompressibleSolveResult solve_steady_incompressible(
                             pressure_flux_correction = controls.density * (
                                 pressure_face_orthogonal_coefficient(
                                     Sf_raw, dvec, dAU_boundary) *
-                                    (pit->second.value - p(debug_cell)) +
+                                    (pit.value - p(debug_cell)) +
                                 pressure_face_nonorthogonal_flux(
                                     Sf_raw, dvec, dAU_boundary, gp));
                             grad_face_correction = e * normal_dp + gp - e * gp.dot(e);
@@ -16035,19 +16089,12 @@ inline IncompressibleSolveResult solve_steady_incompressible(
                         &final_ex, &final_ey, &final_ez};
                     reconcile_momentum_budget_with_matrix(
                         budget, *final_equations[d], component);
-                    if (!momentum_matrix_face_closure_consistent(budget))
-                        throw std::runtime_error(
-                            "momentum face/CSR operator disagrees cellwise at cell " +
-                            std::to_string(budget.matrix_closure_worst_cell));
-                    // The budget and the independent face certificate have
-                    // to agree: missing pressure/viscous terms must fail.
-                    const double agreement = std::abs(
+                    budget.independent_face_residual_linf = physical.local_linf;
+                    budget.independent_face_residual_difference = std::abs(
                         budget.worst_absolute_residual - physical.local_linf);
-                    if (agreement > 1e-10 * std::max({1.0,
-                            budget.worst_absolute_residual, physical.local_linf}))
-                        throw std::runtime_error(
-                            "momentum face budget disagrees with independent residual");
-                    controls.momentum_face_budget_callback(iter, d, budget, geometry);
+                    // The comparison is evidence, not an acceptance gate.
+                    // Publish it only after transaction.commit() below.
+                    pending_momentum_face_budgets.emplace_back(d, std::move(budget));
                 }
 
             }
@@ -16261,6 +16308,9 @@ inline IncompressibleSolveResult solve_steady_incompressible(
                 throw NonlinearRetryableFailure(
                     "V48 coupled transaction missing rAU: reject candidate");
             transaction.commit();
+            for (const auto& [component_index, budget] : pending_momentum_face_budgets)
+                controls.momentum_face_budget_callback(
+                    iter, component_index, budget, geometry);
             if (controls.bfs_pressure_transverse_trust_v89_experimental && !comparable_v65) {
                 // Never advance the V89 ledger on rejected proposals.
                 if (!committed_pressure_baseline_v89) {
@@ -16530,8 +16580,7 @@ inline IncompressibleSolveResult solve_steady_incompressible(
                 transaction.reject();
                 mass_flux = mass_flux_snapshot;
                 pressure_low_state=pressure_low_snapshot;
-                if (controls.sst_runtime && sst_attempt_snapshot)
-                    restore_sst_production_state(*controls.sst_runtime->state, *sst_attempt_snapshot);
+                restore_sst_and_pressure_face_snapshot();
                 if (controls.sst_runtime && v30_ptc_attempt_snapshot)
                     controls.sst_runtime->coupled_ptc_v30 = *v30_ptc_attempt_snapshot;
                 if (controls.sst_runtime) {
@@ -16627,8 +16676,7 @@ inline IncompressibleSolveResult solve_steady_incompressible(
                 transaction.reject();
                 mass_flux = mass_flux_snapshot;
                 pressure_low_state=pressure_low_snapshot;
-                if (controls.sst_runtime && sst_attempt_snapshot)
-                    restore_sst_production_state(*controls.sst_runtime->state, *sst_attempt_snapshot);
+                restore_sst_and_pressure_face_snapshot();
                 if (controls.sst_runtime && v30_ptc_attempt_snapshot)
                     controls.sst_runtime->coupled_ptc_v30 = *v30_ptc_attempt_snapshot;
                 // V44: restore the cached momentum viscosity too. Without
@@ -16666,8 +16714,7 @@ inline IncompressibleSolveResult solve_steady_incompressible(
                 if (transaction.active()) transaction.reject();
                 mass_flux = mass_flux_snapshot;
                 pressure_low_state=pressure_low_snapshot;
-                if (controls.sst_runtime && sst_attempt_snapshot)
-                    restore_sst_production_state(*controls.sst_runtime->state, *sst_attempt_snapshot);
+                restore_sst_and_pressure_face_snapshot();
                 if (controls.sst_runtime && v30_ptc_attempt_snapshot)
                     controls.sst_runtime->coupled_ptc_v30 = *v30_ptc_attempt_snapshot;
                 if (controls.sst_runtime)

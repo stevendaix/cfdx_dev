@@ -4,6 +4,7 @@
 // momentum, Rhie-Chow flux and SST transport from the trial state alone.
 // No accepted/lagged state is read. Residual layout:
 //   [momentum_x(N), momentum_y(N), momentum_z(N), continuity(N), k(N), omega(N)]
+#include "cfdx/physics/steady_incompressible_solver.h"
 #include "cfdx/physics/physical_six_candidate_v51.h"
 #include "cfdx/physics/state_only_rhie_chow_v49.h"
 #include "cfdx/physics/state_only_six_residual_v50.h"
@@ -24,6 +25,106 @@
 #include <vector>
 
 namespace cfdx::physics {
+
+// Convert the three scalar velocity BC maps into the vector BC contract used
+// by mass-flux reconstruction. The current vector API supports only a single
+// FIXED_VALUE/ZERO_GRADIENT type per patch; unsupported scalar types and
+// component-wise mixed types must fail rather than be silently reinterpreted.
+inline VelocityBoundaryConditions make_jfnk_velocity_boundary_conditions(
+    const ScalarBoundaryConditions& ubc_x,
+    const ScalarBoundaryConditions& ubc_y,
+    const ScalarBoundaryConditions& ubc_z)
+{
+    VelocityBoundaryConditions velocity_bcs;
+    std::set<std::string> patch_names;
+    for (const auto& [name, _] : ubc_x) patch_names.insert(name);
+    for (const auto& [name, _] : ubc_y) patch_names.insert(name);
+    for (const auto& [name, _] : ubc_z) patch_names.insert(name);
+
+    const std::array<const ScalarBoundaryConditions*, 3> component_bcs{{
+        &ubc_x, &ubc_y, &ubc_z}};
+    for (const auto& name : patch_names) {
+        VelocityBoundaryCondition vbc;
+        vbc.type = VelocityBoundaryCondition::Type::ZERO_GRADIENT;
+        vbc.value = ::cfdx::core::Vec3{0.0, 0.0, 0.0};
+        std::array<bool, 3> has_fixed_value{};
+        std::array<double, 3> prescribed_values{};
+        for (std::size_t comp = 0; comp < component_bcs.size(); ++comp) {
+            const auto it = component_bcs[comp]->find(name);
+            if (it == component_bcs[comp]->end())
+                continue;
+            switch (it->second.type) {
+            case ScalarBoundaryType::FIXED_VALUE:
+                has_fixed_value[comp] = true;
+                prescribed_values[comp] = it->second.value;
+                if (!std::isfinite(prescribed_values[comp]))
+                    throw std::invalid_argument(
+                        "JFNK residual: nonfinite fixed velocity on patch '" + name + "'");
+                break;
+            case ScalarBoundaryType::ZERO_GRADIENT:
+                break;
+            default:
+                throw std::invalid_argument(
+                    "JFNK residual: scalar velocity BC type is not representable "
+                    "by VelocityBoundaryCondition on patch '" + name + "'");
+            }
+        }
+        if (has_fixed_value[0] != has_fixed_value[1] ||
+            has_fixed_value[1] != has_fixed_value[2]) {
+            throw std::invalid_argument(
+                "JFNK residual: mixed component velocity BCs on patch '" +
+                name + "' are not representable by VelocityBoundaryCondition");
+        }
+        if (has_fixed_value[0])
+            vbc.type = VelocityBoundaryCondition::Type::FIXED_VALUE;
+        vbc.value = ::cfdx::core::Vec3{
+            prescribed_values[0], prescribed_values[1], prescribed_values[2]};
+        velocity_bcs[name] = vbc;
+    }
+    return velocity_bcs;
+}
+
+// The 6N residual contains continuity but no explicit pressure-gauge row.
+// A pure-Neumann pressure system therefore retains its constant null mode.
+inline bool jfnk_pressure_has_dirichlet_reference(
+    const ScalarBoundaryConditions& pressure_bcs)
+{
+    for (const auto& [_, bc] : pressure_bcs)
+        if (bc.type == ScalarBoundaryType::FIXED_VALUE)
+            return true;
+    return false;
+}
+
+// A face-valued pressure trace can depend on the trial SST state (for
+// modified pressure p*=p+2 rho k/3). The current JFNK callback does not
+// rebuild that trace for each trial vector, so using one here would freeze a
+// state-dependent boundary term and produce an inconsistent matrix-free Jv.
+inline bool jfnk_has_face_valued_pressure_snapshot(
+    const ScalarBoundaryConditions& pressure_bcs)
+{
+    for (const auto& [_, bc] : pressure_bcs)
+        if (bc.face_values != nullptr)
+            return true;
+    return false;
+}
+
+// Return a finite divisor without inventing a physical scale for a
+// nonzero residual. A zero denominator is admissible only for an exactly
+// zero residual; the unit sentinel then contributes exactly zero to the merit.
+inline double jfnk_residual_scale_or_exact_zero(
+    double raw_residual, double candidate_scale, const char* equation_name)
+{
+    if (!std::isfinite(raw_residual) || !std::isfinite(candidate_scale) ||
+        candidate_scale < 0.0)
+        throw std::runtime_error(std::string("JFNK residual: invalid ") + equation_name + " scale");
+    if (candidate_scale == 0.0) {
+        if (raw_residual != 0.0)
+            throw std::runtime_error(std::string("JFNK residual: nonzero ") +
+                equation_name + " residual has zero backward-error scale");
+        return 1.0;
+    }
+    return candidate_scale;
+}
 
 struct CoupledJfnkResidualV6N {
     static PhysicalResidualV51 evaluate(
@@ -59,6 +160,12 @@ struct CoupledJfnkResidualV6N {
         };
         check_field(Ux, "Ux"); check_field(Uy, "Uy"); check_field(Uz, "Uz");
         check_field(p, "p"); check_field(k, "k"); check_field(omega, "omega");
+        if (jfnk_has_face_valued_pressure_snapshot(pbc))
+            throw std::invalid_argument(
+                "JFNK residual: state-dependent face-valued pressure traces are not implemented");
+        if (!jfnk_pressure_has_dirichlet_reference(pbc))
+            throw std::invalid_argument(
+                "JFNK residual: pure-Neumann pressure requires an explicit gauge, not implemented");
         if (!(density > 0.0) || !std::isfinite(density))
             throw std::invalid_argument("JFNK residual: invalid density");
         if (!(kinematic_viscosity > 0.0) || !std::isfinite(kinematic_viscosity))
@@ -126,26 +233,9 @@ struct CoupledJfnkResidualV6N {
                 throw std::domain_error("JFNK residual: invalid effective viscosity");
         }
 
-        // Merge component scalar BCs into velocity BCs.
-        VelocityBoundaryConditions velocity_bcs;
-        std::set<std::string> patch_names;
-        for (const auto& [name, _] : ubc_x) patch_names.insert(name);
-        for (const auto& [name, _] : ubc_y) patch_names.insert(name);
-        for (const auto& [name, _] : ubc_z) patch_names.insert(name);
-        for (const auto& name : patch_names) {
-            VelocityBoundaryCondition vbc;
-            vbc.type = VelocityBoundaryCondition::Type::ZERO_GRADIENT;
-            vbc.value = {0.0, 0.0, 0.0};
-            auto load = [&](const ScalarBoundaryConditions& bcs, std::size_t comp) {
-                auto it = bcs.find(name);
-                if (it == bcs.end()) return;
-                if (it->second.type == ScalarBoundaryType::FIXED_VALUE)
-                    vbc.type = VelocityBoundaryCondition::Type::FIXED_VALUE;
-                vbc.value[comp] = it->second.value;
-            };
-            load(ubc_x, 0); load(ubc_y, 1); load(ubc_z, 2);
-            velocity_bcs[name] = vbc;
-        }
+        // Convert component scalar BCs without losing their mathematical type.
+        const auto velocity_bcs = make_jfnk_velocity_boundary_conditions(
+            ubc_x, ubc_y, ubc_z);
 
         // Pressure gradient from the trial pressure field.
         const auto grad_p = gauss_gradient_with_boundary(
@@ -186,14 +276,13 @@ struct CoupledJfnkResidualV6N {
         // assemble the momentum scalar equation.
         const auto momentum_equation = [&](
             const Field<double, Location::FACE>& flux, std::size_t d) -> ScalarEquation {
-            const auto dynamic_bcs = mixed_velocity_faces(flux);
             return assemble_momentum_component(
                 mesh, geometry, flux, grad_p, forces[d], mu,
                 *bcs[d], d, /*bounded=*/false,
                 ConvectionScheme::UPWIND, &comps[d], nullptr,
                 density * kinematic_viscosity,
                 /*high_order_fraction=*/1.0,
-                dynamic_bcs ? &(*dynamic_bcs)[d] : nullptr,
+                /*face_conditions=*/nullptr,
                 /*wall_face_mu_override=*/nullptr);
         };
 
@@ -237,40 +326,50 @@ struct CoupledJfnkResidualV6N {
         Field<double, Location::FACE> flux_field(nf, "phi_jfnk", "kg/s", 1);
         for (std::size_t f = 0; f < nf; ++f) flux_field(f) = rc.flux[f];
 
-        // Raw momentum residuals: b - A*U for each component.
+        // Raw momentum residuals and componentwise backward-error scales.
+        // For each row, |b_i| + sum_j |A_ij| |U_j| is invariant to cancellation
+        // in b and remains meaningful when the assembled RHS is nearly zero.
         std::array<std::vector<double>, 3> raw_momentum;
-        std::array<double, 3> rhs_scale{};
+        std::array<std::vector<double>, 3> momentum_row_scales;
         for (std::size_t d = 0; d < 3; ++d) {
             const auto eq = momentum_equation(flux_field, d);
             raw_momentum[d].resize(nc);
+            momentum_row_scales[d].resize(nc);
             const auto* offsets = eq.matrix.row_offsets_data();
             const auto* columns = eq.matrix.columns_data();
             const auto* values = eq.matrix.values_data();
-            rhs_scale[d] = 1e-300;
-            for (std::size_t i = 0; i < nc; ++i)
-                rhs_scale[d] = std::max(rhs_scale[d], std::abs(eq.rhs(i)));
             for (std::size_t i = 0; i < nc; ++i) {
                 long double sum = -static_cast<long double>(eq.rhs(i));
+                long double row_scale = std::abs(static_cast<long double>(eq.rhs(i)));
                 for (auto j = offsets[i]; j < offsets[i + 1]; ++j) {
                     if (columns[j] >= nc)
                         throw std::logic_error("JFNK residual: bad momentum CSR");
-                    sum += static_cast<long double>(values[j]) *
-                        comps[d](columns[j]);
+                    const long double coefficient = values[j];
+                    const long double state_value = comps[d](columns[j]);
+                    sum += coefficient * state_value;
+                    row_scale += std::abs(coefficient) * std::abs(state_value);
                 }
                 raw_momentum[d][i] = static_cast<double>(sum);
+                momentum_row_scales[d][i] = static_cast<double>(row_scale);
             }
         }
 
-        // Continuity: divergence of the converged face flux.
+        // Continuity: divergence and local absolute-flux scale on the same
+        // cell stencil. This is a local mass-imbalance ratio, not a global
+        // flux L1 norm that can hide a poorly balanced low-flow cell.
         std::vector<double> div(nc, 0.0);
-        double flux_l1 = 0.0;
+        std::vector<double> continuity_row_scales(nc, 0.0);
         for (std::size_t f = 0; f < nf; ++f) {
             const double mf = rc.flux[f];
-            flux_l1 += std::abs(mf);
-            div[mesh.ownership().owner(f)] += mf;
+            const auto owner = mesh.ownership().owner(f);
+            div[owner] += mf;
+            continuity_row_scales[owner] += std::abs(mf);
             const auto adjacent = mesh.ownership().neighbour(f);
-            if (adjacent >= 0)
-                div[static_cast<std::size_t>(adjacent)] -= mf;
+            if (adjacent >= 0) {
+                const auto neighbour = static_cast<std::size_t>(adjacent);
+                div[neighbour] -= mf;
+                continuity_row_scales[neighbour] += std::abs(mf);
+            }
         }
 
         // SST k and omega residuals on the trial state.
@@ -292,19 +391,28 @@ struct CoupledJfnkResidualV6N {
         std::copy(sst.values.begin(), sst.values.end(),
                   residual.signed_raw.begin() + static_cast<std::ptrdiff_t>(4 * nc));
 
-        // Normalized diagnostic (not differenced by J*v).
+        // Per-equation physical residual scales. These are frozen by the
+        // JFNK driver at the accepted base state and are never recomputed
+        // inside a directional difference or candidate line search.
         residual.normalized.resize(6 * nc);
-        double global_rhs = 0.0;
-        for (double s : rhs_scale) global_rhs = std::max(global_rhs, s);
+        residual.normalization_scales.resize(6 * nc);
         for (std::size_t cell = 0; cell < nc; ++cell) {
             for (std::size_t d = 0; d < 6; ++d) {
-                double raw = d < 3 ? raw_momentum[d][cell]
+                const double raw = d < 3 ? raw_momentum[d][cell]
                     : d == 3 ? div[cell]
                     : sst.values[(d - 4) * nc + cell];
-                double divisor = d < 3 ? std::max(rhs_scale[d], 1e-8 * global_rhs)
-                    : d == 3 ? std::max(flux_l1, 1e-300)
+                const double candidate_scale = d < 3 ? momentum_row_scales[d][cell]
+                    : d == 3 ? continuity_row_scales[cell]
                     : sst.row_norms[(d - 4) * nc + cell] * sst.local_scales[(d - 4) * nc + cell];
-                residual.normalized[d * nc + cell] = raw / divisor;
+                const char* equation_name = d < 3 ? "momentum" : d == 3 ? "continuity" : "SST";
+                const double divisor = jfnk_residual_scale_or_exact_zero(
+                    raw, candidate_scale, equation_name);
+                const auto index = d * nc + cell;
+                residual.normalization_scales[index] = divisor;
+                residual.normalized[index] = raw / divisor;
+                if (!std::isfinite(residual.normalized[index]))
+                    throw std::runtime_error(
+                        "JFNK residual: normalized equation residual is nonfinite");
             }
         }
         residual.face_flux = rc.flux;

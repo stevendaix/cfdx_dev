@@ -62,6 +62,22 @@ def test_first_failure_before_later_retry():
     assert r["linear_evidence"]["linear_iterations"] == 100
 
 
+def test_production_preflight_rejection_is_not_misclassified_as_unknown():
+    message = (
+        "Case under-relaxation alpha_u=0.7 alpha_p=0.3\n"
+        "CFDX production solver error: SST pressure outlet 'outlet' requires "
+        "fixed-value k: zero-gradient k evolves with the owner cell\n"
+    )
+    diagnostic = classify_log(message, execution="FAILED", exit_code=2)
+    assert diagnostic["first_blocker"] == "PRODUCTION_PREFLIGHT_REJECTED"
+    assert diagnostic["first_failure_message"].startswith(
+        "CFDX production solver error:"
+    )
+    assert "zero-gradient k" in diagnostic["linear_evidence"]["error_message"]
+    assert diagnostic["phase_marker_count"] == 0
+    assert diagnostic["proof_status"] == "NOT_QUALIFIED"
+
+
 def test_no_false_physical_result_when_not_converged(tmp_path):
     source = tmp_path / "bad_case.cfdx.h5"
     source.write_bytes(b"not physical")

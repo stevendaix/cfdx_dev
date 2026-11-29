@@ -68,6 +68,7 @@ def make_mesh(
         and 4 <= n_down <= 1500
         and 4 <= ny <= 500
         and 1 <= step_cells < ny // 2
+        and np.isfinite(height)
         and height > 0
         and np.isfinite(wall_stretch)
         and 0 <= wall_stretch <= 5.0
@@ -106,6 +107,8 @@ def make_mesh(
         for i, x in enumerate(xs):
             points[pid(i, j, 0)] = (x, y, 0.0)
             points[pid(i, j, 1)] = (x, y, height)
+    if not np.all(np.isfinite(points)):
+        raise ValueError("generated BFS mesh coordinates must be finite")
     faces: list[list[int]] = []
     owners: list[int] = []
     neighbours: list[int] = []
@@ -252,20 +255,27 @@ def validate_solver_selection(
 
 
 def make_bl_profile_csv(path: str | Path, height: float, velocity: float) -> str:
-    """Write a two-column CSV (y, u) for a 1/7 power-law inlet BL profile.
+    """Write a symmetric 1/7-power channel profile on the actual BFS inlet.
 
-    u(0)=0 at the wall, u(height)=velocity at the channel centreline. This is a
-    stand-in for a measured Driver–Seegmiller inlet BL; replace with experimental
-    data (rescaled to the inlet channel height) when available.
+    The debug mesh inlet spans y in [h, 8h] and both ends are walls. The
+    synthetic profile therefore satisfies no-slip at y=h and y=8h, with its
+    maximum at the channel centreline. It is a numerical stand-in, not
+    Driver–Seegmiller experimental inlet data.
     """
+    if not np.isfinite(height) or height <= 0:
+        raise ValueError("BFS inlet profile height must be finite and positive")
+    if not np.isfinite(velocity) or velocity <= 0:
+        raise ValueError("BFS inlet profile velocity must be finite and positive")
     n = 65
     p = Path(path)
     p.parent.mkdir(parents=True, exist_ok=True)
     with open(p, "w") as f:
         f.write("y,u\n")
         for i in range(n):
-            y = height * i / (n - 1)
-            u = velocity * (y / height) ** (1.0 / 7.0) if height > 0 else 0.0
+            eta = i / (n - 1)
+            y = height * (1.0 + 7.0 * eta)
+            shape = 1.0 - abs(2.0 * eta - 1.0)
+            u = velocity * shape ** (1.0 / 7.0)
             f.write(f"{y:.10f},{u:.10f}\n")
     return str(p)
 
@@ -283,6 +293,8 @@ def make_setup(
     wall_resolved: bool = False,
 ) -> str:
     validate_solver_selection(algorithm, schur, preconditioner)
+    if not np.isfinite(height) or height <= 0:
+        raise ValueError("BFS step height must be finite and positive")
     if iterations < 1 or iterations > 100000:
         raise ValueError("BFS iteration budget must be in [1,100000]")
     density = 1.2

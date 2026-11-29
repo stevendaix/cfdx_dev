@@ -1,4 +1,4 @@
-name: BFS PCD convergence experiment (SIMPLE vs COUPLED+PCD)
+name: BFS/SST convergence experiment (SIMPLE, V41, PCD legacy and commutator)
 
 on:
   push:
@@ -23,9 +23,9 @@ concurrency:
 
 jobs:
   bfs-pcd-ab:
-    name: Same-mesh BFS/SST A-B — SIMPLE vs COUPLED+PCD
+    name: Same-mesh BFS/SST — SIMPLE baseline, V41, PCD legacy vs commutator
     runs-on: ubuntu-24.04
-    timeout-minutes: 110
+    timeout-minutes: 220
     env:
       BUILD_DIR: build-bfs-pcd
       RESULTS_DIR: build-bfs-pcd/results
@@ -69,7 +69,7 @@ jobs:
             --build "$BUILD_DIR" \
             --out "$RESULTS_DIR" \
             --only bfs \
-            --bfs-variants simple pcd_auto \
+            --bfs-variants simple simple_v41_two_cycle pcd_auto pcd_lumped_mass_commutator \
             --bfs-upstream 4 \
             --bfs-downstream 16 \
             --bfs-ny 10 \

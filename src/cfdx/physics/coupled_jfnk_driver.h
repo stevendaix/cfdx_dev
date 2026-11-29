@@ -1,23 +1,15 @@
 #pragma once
-// CoupledJfnkDriver: production JFNK driver for the 6N U+p+k+omega system
-// (Option D). Packs the six fields into a monolithic vector, runs
-// coupled_newton_krylov_step with a matrix-free residual and a six-field
-// block right preconditioner, and commits to the production fields on
-// acceptance. On failure returns accepted=false so the caller falls back to
-// SIMPLE. Entirely opt-in: never invoked unless the control flag is set.
+// CoupledJfnkDriver: experimental, unpreconditioned JFNK prototype for the
+// 6N U+p+k+omega system (Option D). It is not a production solver and must
+// not be used to qualify a production SIMPLE/COUPLED state. Its residual and
+// boundary/operator contracts are intentionally incomplete; see audit issue
+// #1207. A future production integration requires exact operator equivalence,
+// pressure gauge handling, wall/SST traces, and a physical block preconditioner.
 //
-// V33: the monolithic residual now consumes the SAME OpenFOAM-style wall
-// operator (omega face values + Spalding nut + owner omega constraint) used
-// by the SIMPLE path when one is staged on the trial state. Without this the
-// JFNK operator differed from the SIMPLE operator at the wall: the SIMPLE
-// path replaces owner omega rows with the wall function target, while the
-// JFNK residual passed nullptr for both omega_face_values and
-// wall_production, so its omega rows were the raw PDE. A Newton step that
-// minimizes the wrong operator cannot certify the physical state.
-//
-// V33 also adds pseudo-transient continuation (V30) to the coupled carrier
-// momentum rows. This is a diagonal globalization aid only: the accepted
-// state is still required to satisfy the ORIGINAL steady FV residual.
+// The wall-operator and pseudo-transient arguments are retained for API
+// compatibility but are NOT consumed by this prototype. Passing either
+// feature is rejected below; silently ignoring them would solve a different
+// discrete problem from the production SIMPLE path.
 #include "cfdx/physics/coupled_jfnk_residual_v6n.h"
 #include "cfdx/physics/coupled_newton_krylov.h"
 #include "cfdx/physics/sst_production_coupling.h"
@@ -25,7 +17,8 @@
 #include "cfdx/physics/sst_wall_operator_v17.h"
 #include "cfdx/physics/sst_openfoam_wall_triplet_v15.h"
 #include "cfdx/physics/sst_coupled_pseudo_time_v30.h"
-#include "cfdx/core/linalg/six_field_block_preconditioner_v8.h"
+#include <algorithm>
+#include <array>
 #include <cmath>
 #include <cstddef>
 #include <limits>
@@ -34,6 +27,72 @@
 #include <vector>
 
 namespace cfdx::physics {
+
+// Accumulate a deterministic maximum magnitude for one of the six JFNK
+// variable blocks. The caller initializes each block to its coordinate
+// fallback (currently 1.0); every cell contributes through max, so the result
+// is independent of mesh traversal order.
+inline void accumulate_coupled_jfnk_block_scale(
+    std::array<double, 6>& block_scales, std::size_t block, double value)
+{
+    if (block >= block_scales.size() || !std::isfinite(value))
+        throw std::invalid_argument("JFNK variable scales: invalid block or nonfinite value");
+    block_scales[block] = std::max(block_scales[block], std::abs(value));
+}
+
+inline std::vector<double> coupled_jfnk_fixed_scales(
+    const PhysicalResidualV51& initial_residual, std::size_t cell_count)
+{
+    if (cell_count == 0 ||
+        cell_count > std::numeric_limits<std::size_t>::max() / 6 ||
+        initial_residual.signed_raw.size() != 6 * cell_count ||
+        initial_residual.normalized.size() != 6 * cell_count ||
+        initial_residual.normalization_scales.size() != 6 * cell_count)
+        throw std::invalid_argument(
+            "JFNK residual scales: incomplete initial physical residual");
+    for (double scale : initial_residual.normalization_scales)
+        if (!(scale > 0.0) || !std::isfinite(scale))
+            throw std::invalid_argument(
+                "JFNK residual scales: nonpositive or nonfinite equation scale");
+    return initial_residual.normalization_scales;
+}
+
+inline std::vector<double> coupled_jfnk_variable_scales(
+    const std::vector<double>& state, std::size_t cell_count)
+{
+    if (cell_count == 0 ||
+        cell_count > std::numeric_limits<std::size_t>::max() / 6 ||
+        state.size() != 6 * cell_count)
+        throw std::invalid_argument("JFNK variable scales: invalid six-field state shape");
+    std::array<double, 6> block_scales{};
+    for (std::size_t block = 0; block < 6; ++block) {
+        for (std::size_t cell = 0; cell < cell_count; ++cell) {
+            const double value = state[block * cell_count + cell];
+            if (!std::isfinite(value))
+                throw std::invalid_argument("JFNK variable scales: nonfinite state");
+            block_scales[block] = std::max(block_scales[block], std::abs(value));
+        }
+        // A zero field still needs a finite perturbation scale. The unit
+        // fallback is used only for the finite-difference coordinate system,
+        // never as a residual/acceptance scale.
+        if (block_scales[block] == 0.0)
+            block_scales[block] = 1.0;
+    }
+    std::vector<double> scales(6 * cell_count);
+    for (std::size_t block = 0; block < 6; ++block)
+        std::fill(scales.begin() + static_cast<std::ptrdiff_t>(block * cell_count),
+                  scales.begin() + static_cast<std::ptrdiff_t>((block + 1) * cell_count),
+                  block_scales[block]);
+    return scales;
+}
+
+inline bool coupled_jfnk_nonlinear_converged(
+    const CoupledNewtonKrylovResult& step_result, double tolerance)
+{
+    return step_result.accepted && std::isfinite(tolerance) &&
+        tolerance > 0.0 && std::isfinite(step_result.physical_merit_after) &&
+        step_result.physical_merit_after <= tolerance;
+}
 
 struct CoupledJfnkDriverResult {
     bool accepted = false;
@@ -53,10 +112,23 @@ struct CoupledJfnkDriverResult {
 // the SIMPLE operator agree at the wall. nullptr leaves the legacy
 // wall-free behaviour unchanged.
 struct CoupledJfnkWallOperator {
+    // Reserved API fields. The current residual does not consume these.
     const ScalarBoundaryFaceValues* omega_face_values = nullptr;
     const SSTWallProductionV17* wall_production = nullptr;
     const std::vector<double>* momentum_face_mu = nullptr;
 };
+
+inline bool coupled_jfnk_has_unsupported_extensions(
+    const CoupledJfnkWallOperator& wall_op,
+    const SSTV30ContinuationState* ptc_state,
+    double ptc_max_diagonal_fraction)
+{
+    return wall_op.omega_face_values != nullptr ||
+        wall_op.wall_production != nullptr ||
+        wall_op.momentum_face_mu != nullptr ||
+        ptc_state != nullptr ||
+        ptc_max_diagonal_fraction != std::numeric_limits<double>::infinity();
+}
 
 inline CoupledJfnkDriverResult solve_coupled_jfnk_6n(
     const cfdx::core::Mesh& mesh,
@@ -82,13 +154,24 @@ inline CoupledJfnkDriverResult solve_coupled_jfnk_6n(
     int max_newton_steps = 10,
     const CoupledJfnkWallOperator& wall_op = {},
     SSTV30ContinuationState* ptc_state = nullptr,
-    double ptc_max_diagonal_fraction = std::numeric_limits<double>::infinity())
+    double ptc_max_diagonal_fraction = std::numeric_limits<double>::infinity(),
+    double nonlinear_tolerance = 1e-8)
 {
     CoupledJfnkDriverResult result;
     using namespace cfdx::core;
+    if (!(nonlinear_tolerance > 0.0) || !std::isfinite(nonlinear_tolerance)) {
+        result.reason = "JFNK driver: invalid nonlinear convergence tolerance";
+        return result;
+    }
     const std::size_t nc = mesh.n_cells();
     if (nc == 0) {
         result.reason = "JFNK driver: empty mesh";
+        return result;
+    }
+    if (coupled_jfnk_has_unsupported_extensions(
+            wall_op, ptc_state, ptc_max_diagonal_fraction)) {
+        result.reason =
+            "JFNK prototype does not implement wall operators or pseudo-transient continuation";
         return result;
     }
     const std::size_t n = 6 * nc;
@@ -133,42 +216,20 @@ inline CoupledJfnkDriverResult solve_coupled_jfnk_6n(
         return U;
     };
 
-    // Fixed physical scales: max magnitude per block, floored at 1.0.
-    std::array<double, 6> scales{};
-    {
-        const auto init = [&](std::size_t block, double value) {
-            scales[block] = std::max(std::abs(value), 1.0);
-        };
-        for (std::size_t i = 0; i < nc; ++i) {
-            init(0, Ux(i)); init(1, Uy(i)); init(2, Uz(i));
-            init(3, p(i)); init(4, k(i)); init(5, omega(i));
-        }
-    }
+    // Freeze equation-specific residual scales from the initial accepted
+    // physical state. The same divisors are used by Jv and every line-search
+    // candidate; no state-dependent renormalization enters the Newton merit.
+    const auto initial_physics = CoupledJfnkResidualV6N::evaluate(
+        mesh, geometry, Ux, Uy, Uz, p, k, omega,
+        sst_controls, ubc_x, ubc_y, ubc_z, pbc, k_bc, omega_bc,
+        fixed_velocity_values, wall_patch_names, density, kinematic_viscosity);
+    const auto scales = coupled_jfnk_fixed_scales(initial_physics, nc);
 
-    // Right preconditioner: SixFieldBlockPreconditionerV8 set up on a
-    // diagonal 6N matrix (identity action per block). In matrix-free JFNK
-    // this provides the block structure; the true Jacobian action is matrix-free.
-    SparseMatrix A(n, n);
-    for (std::size_t i = 0; i < n; ++i) A.push_back(i, i, 1.0);
-    A.finalize();
-    IdentityPreconditioner up_prec, k_prec, omega_prec;
-    up_prec.setup(A);
-    k_prec.setup(A);
-    omega_prec.setup(A);
-    SixFieldBlockPreconditionerV8 block_prec(nc, up_prec, k_prec, omega_prec);
-    if (!block_prec.setup(A)) {
-        result.reason = "JFNK driver: block preconditioner setup failed";
-        return result;
-    }
-    const auto right_preconditioner = [&](const std::vector<double>& y) {
-        Vector r(n, 0.0), z(n, 0.0);
-        for (std::size_t i = 0; i < n; ++i) r(i) = y[i];
-        if (!block_prec.apply(r, z))
-            throw std::runtime_error("JFNK driver: block preconditioner apply failed");
-        std::vector<double> out(n);
-        for (std::size_t i = 0; i < n; ++i) out[i] = z(i);
-        return out;
-    };
+    // This experimental driver is deliberately unpreconditioned.
+    // Wrapping identity operators in SixFieldBlockPreconditionerV8 does not
+    // create a physical block preconditioner and would misrepresent the solver.
+    // A real block action must be derived from the coupled momentum/pressure
+    // and SST operators before this driver can be qualified for production.
 
     // Residual callback: unpack the trial state, assemble the full 6N
     // residual from scratch, return signed_raw.
@@ -210,30 +271,34 @@ inline CoupledJfnkDriverResult solve_coupled_jfnk_6n(
 
     // Run JFNK iterations from the current state.
     std::vector<double> state = pack();
+    const auto variable_scales = coupled_jfnk_variable_scales(state, nc);
     result.initial_merit = std::numeric_limits<double>::infinity();
     bool converged = false;
     for (int step = 0; step < max_newton_steps; ++step) {
         ++result.newton_iterations;
         const auto step_result = coupled_newton_krylov_step(
             residual_cb, state, scales, jfnk_controls, admissible,
-            right_preconditioner);
+            CoupledRightPreconditioner{}, variable_scales);
         result.residual_evaluations +=
             static_cast<int>(step_result.residual_evaluations);
         result.linear_relative_residual = step_result.linear_true_relative_residual;
         if (step == 0)
             result.initial_merit = step_result.physical_merit_before;
         result.final_merit = step_result.physical_merit_after;
+        if (!step_result.accepted) {
+            // A rejected Newton step means JFNK failed; caller falls back to SIMPLE.
+            break;
+        }
         state = step_result.state;
-        if (step_result.accepted) {
+        if (coupled_jfnk_nonlinear_converged(step_result, nonlinear_tolerance)) {
             converged = true;
             break;
         }
-        // A rejected Newton step means JFNK failed; caller falls back to SIMPLE.
-        break;
     }
 
     if (!converged) {
-        result.reason = "JFNK did not converge within " +
+        result.reason = "JFNK failed to reach nonlinear tolerance " +
+            std::to_string(nonlinear_tolerance) + " within " +
             std::to_string(max_newton_steps) + " Newton steps";
         return result;
     }
@@ -246,7 +311,7 @@ inline CoupledJfnkDriverResult solve_coupled_jfnk_6n(
         sst_state, mesh, sst_controls, U, fixed_velocity_values, wall_patch_names);
     result.accepted = true;
     result.production_committed = true;
-    result.reason = "JFNK converged and production state committed";
+    result.reason = "JFNK reached the nonlinear residual tolerance and committed production state";
     return result;
 }
 
