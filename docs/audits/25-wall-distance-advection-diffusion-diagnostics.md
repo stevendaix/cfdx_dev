@@ -73,9 +73,13 @@ Chaque ligne du trace enregistre :
 - résidu global ;
 - maximum du résidu pour les classes 0, 1, 2 et 3 axes cartésiens coupés ;
 - nombre de lignes actives dans chaque classe ;
-- identifiant de la ligne portant le maximum global.
+- identifiant, indices `(i,j,k)`, coordonnées et distance à la paroi de la ligne portant le maximum global ;
+- décomposition de la ligne maximale entre contribution advective, contribution diffusive et membre gauche total ;
+- nombres de graines murales fixées, de nœuds de frontière externe fixés et de lignes PDE actives encore adjacentes à un nœud solide.
 
-Le trace doit permettre de déterminer si le résidu O(1) est dominé par l'intérieur ou par les régions coupées, si les maxima sont persistants/spatialisés et si le résidu stagne ou oscille avec le changement maximal. Il s'agit d'une instrumentation de diagnostic, pas d'un certificat de convergence.
+**Limite d'interprétation importante :** les classes 0/1/2/3 axes coupés portent uniquement sur les lignes PDE actives (les lignes fixes sont exclues du résidu). Les graines murales BVH sont fixées avant les itérations et peuvent donc absorber toutes les lignes directement adjacentes à un nœud solide. Un compte nul dans les classes coupées ne signifie pas que la géométrie n'a pas de faces coupées ; il signifie seulement qu'aucune ligne active contrôlée n'est directement voisine d'un nœud marqué solide. Les compteurs de graines et de lignes actives adjacentes rendent cette exclusion explicite.
+
+Le trace doit permettre de déterminer si le résidu O(1) est dominé par les lignes proches de la frontière externe, par un défaut d'équilibre entre advection et diffusion, ou par une région coupée encore active ; il localise également les lignes persistantes et permet de comparer résidu et changement maximal. Il s'agit d'une instrumentation de diagnostic, pas d'un certificat de convergence.
 
 Tests ciblés : `test_wall_distance_advection_residual`. Validation exacte attendue : Pre-commit, Release, DebugSanitizers, test unitaire, audit gate, documentation, puis campagne `validation-total` sur le HEAD exact avec récupération et analyse du CSV annexe.
 
