@@ -102,7 +102,42 @@ int main() {
         EXPECT_FALSE(m.topo_validate().ok);
     });
 
-    run_case("boundary_patch_consistent", []() {
+
+    run_case("internal_face_owner_neighbour_csr_valid", []() {
+        const Mesh m = make_two_cell_internal_face_mesh();
+        const auto result = m.topo_validate();
+        if (!result.ok) {
+            for (const auto& error : result.errors) {
+                std::fprintf(stderr, "  error: %s\\n", error.c_str());
+            }
+        }
+        EXPECT_TRUE(result.ok);
+        EXPECT_TRUE(m.cells().n_face_refs() == 2);
+    });
+
+    run_case("csr_duplicate_owner_face_reference_rejected", []() {
+        Mesh m = make_unit_cube();
+        m.cells().clear();
+        m.cells().push_cell({0, 0, 1, 2, 3, 4, 5});
+        EXPECT_FALSE(m.topo_validate().ok);
+    });
+
+    run_case("csr_third_cell_boundary_face_reference_rejected", []() {
+        Mesh m = make_unit_cube();
+        m.cells().clear();
+        m.cells().push_cell({0, 1, 2, 3, 4, 5});
+        m.cells().push_cell({0});
+        EXPECT_FALSE(m.topo_validate().ok);
+    });
+
+    run_case("csr_duplicate_neighbour_face_reference_rejected", []() {
+        Mesh m = make_two_cell_internal_face_mesh();
+        m.cells().clear();
+        m.cells().push_cell({0});
+        m.cells().push_cell({0, 0});
+        EXPECT_FALSE(m.topo_validate().ok);
+    });
+\n    run_case("boundary_patch_consistent", []() {
         Mesh m = make_unit_cube();
         EXPECT_TRUE(m.boundary().is_consistent(m.n_faces()));
     });
