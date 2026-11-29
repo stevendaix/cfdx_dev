@@ -57,6 +57,10 @@ struct TurbulenceTransportControls {
     double sst_sigma_k1 = 0.85, sst_sigma_k2 = 1.0;
     double sst_sigma_w1 = 0.5, sst_sigma_w2 = 0.856;
     double sst_production_limiter = 10.0;
+    // Wall-local production limiter: caps P_k tighter for cells with
+    // wall_distance < sst_wall_limiter_distance. Default 0 disables.
+    double sst_wall_production_limiter = 0.0;
+    double sst_wall_limiter_distance = 0.01;
     // Opt-in Newton linearization of the omega destruction sink. It preserves
     // -rho*beta*omega^2 at the frozen state, but supplies the exact local
     // derivative -2*rho*beta*omega to the implicit scalar solve. Does NOT

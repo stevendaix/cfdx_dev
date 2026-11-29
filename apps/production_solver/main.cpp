@@ -2073,6 +2073,19 @@ int main(int argc, char** argv)
                     experimental_sst_runtime.transport.sst_production_limiter = val;
                     std::cout << "SST production limiter=" << val << "\n";
                 }
+                const auto wpl = case_setup.numerics.raw_settings.find(
+                    "sst_wall_production_limiter");
+                if (wpl != case_setup.numerics.raw_settings.end()) {
+                    char* end = nullptr;
+                    const double val = std::strtod(wpl->second.c_str(), &end);
+                    if (end != wpl->second.c_str() + wpl->second.size() ||
+                        !std::isfinite(val) || val <= 0.0)
+                        throw std::invalid_argument(
+                            "sst_wall_production_limiter must be a positive finite number");
+                    sst_controls.sst_wall_production_limiter = val;
+                    experimental_sst_runtime.transport.sst_wall_production_limiter = val;
+                    std::cout << "SST wall production limiter=" << val << "\n";
+                }
             }
             const auto molecular_wall_diffusion = case_setup.numerics.raw_settings.find(
                 "sst_molecular_wall_diffusion");

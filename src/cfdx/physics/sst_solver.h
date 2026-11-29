@@ -730,7 +730,7 @@ struct SSTCellSources {
 inline SSTCellSources sst_cell_sources(
     double k, double omega, double strain, double F1, double F2,
     double grad_k_dot_grad_omega, const TurbulenceTransportControls& c,
-    double wall_g_kinematic = -1.0)
+    double wall_g_kinematic = -1.0, double wall_distance = -1.0)
 {
     // std::clamp(NaN, 0, 1) returns NaN, while std::max(finite, NaN)
     // returns the finite argument on common C++ implementations. Thus a
@@ -750,8 +750,15 @@ inline SSTCellSources sst_cell_sources(
         throw std::invalid_argument("SST wall G is nonfinite");
     const double production_per_mass = wall_g_kinematic >= 0.0
         ? wall_g_kinematic : s.nut*S*S;
+    // Wall-local production limiter: cells near the wall (wall_distance <
+    // sst_wall_limiter_distance) use a tighter limiter to prevent the
+    // enormous cell-center strain rate on coarse meshes from producing
+    // unbounded k (observed k=150 at y+~625 with the global limiter=10).
+    const double local_limiter =
+        (wall_distance >= 0.0 && wall_distance < c.sst_wall_limiter_distance)
+        ? c.sst_wall_production_limiter : c.sst_production_limiter;
     const double Pk=std::min(c.density*production_per_mass,
-                             c.sst_production_limiter*c.beta_star*c.density*ki*wi);
+                             local_limiter*c.beta_star*c.density*ki*wi);
     s.sk=Pk;
     s.spk=-c.density*c.beta_star*wi;
 
@@ -825,7 +832,8 @@ inline TurbulenceTransportResult solve_sst_transport(
     std::size_t max_iterations = 100,
     double tolerance = 1e-8,
     const ScalarBoundaryFaceValues* omega_face_values = nullptr,
-    const SSTWallProductionV17* wall_production = nullptr)
+    const SSTWallProductionV17* wall_production = nullptr,
+    const cfdx::core::Field<double,cfdx::core::Location::CELL>* wall_distance_ptr = nullptr)
 {
     validate_turbulence_controls(controls);
     if (wall_production) wall_production->validate(mesh.n_cells());
@@ -864,7 +872,8 @@ inline TurbulenceTransportResult solve_sst_transport(
         std::vector<double> gamma_k(n),gamma_w(n);
         for(std::size_t i=0;i<n;++i) {
             const auto q=sst_cell_sources(k(i),omega(i),strain_rate(i),F1(i),F2(i),cross[i],controls,
-                wall_production ? wall_production->for_cell(i) : -1.0);
+                wall_production ? wall_production->for_cell(i) : -1.0,
+                wall_distance_ptr ? (*wall_distance_ptr)(i) : -1.0);
             sk(i)=q.sk; spk(i)=q.spk; sw(i)=q.sw; spw(i)=q.spw;
             gamma_k[i]=q.gamma_k; gamma_w[i]=q.gamma_w;
         }
@@ -979,19 +988,19 @@ inline TurbulenceTransportResult solve_sst_transport(
                 if (!(ki > 0.) || !(wi > 0.)) continue;
                 const int wp_idx = wall_production ? wall_production->for_cell(i) : -1;
 
-                const auto q00 = sst_cell_sources(ki, wi, strain_rate(i), F1(i), F2(i), cross[i], controls, wp_idx);
+                const auto q00 = sst_cell_sources(ki, wi, strain_rate(i), F1(i), F2(i), cross[i], controls, wp_idx, wall_distance_ptr ? (*wall_distance_ptr)(i) : -1.0);
                 const double Pk00 = q00.sk;   // production de k (source explicite, pas Fk)
                 const double Sw00 = q00.sw;   // production de omega (source explicite, pas Fw)
 
                 // dPk/dlog(omega) : seulement la production, pas la destruction
                 const double wi_p = wi * (1.0 + eps_fd);
-                const auto q01 = sst_cell_sources(ki, wi_p, strain_rate(i), F1(i), F2(i), cross[i], controls, wp_idx);
+                const auto q01 = sst_cell_sources(ki, wi_p, strain_rate(i), F1(i), F2(i), cross[i], controls, wp_idx, wall_distance_ptr ? (*wall_distance_ptr)(i) : -1.0);
                 const double Pk01 = q01.sk;
                 d_kw[i] = (Pk01 - Pk00) / eps_fd;
 
                 // dSw/dlog(k) : seulement la production, pas la destruction
                 const double ki_p = ki * (1.0 + eps_fd);
-                const auto q10 = sst_cell_sources(ki_p, wi, strain_rate(i), F1(i), F2(i), cross[i], controls, wp_idx);
+                const auto q10 = sst_cell_sources(ki_p, wi, strain_rate(i), F1(i), F2(i), cross[i], controls, wp_idx, wall_distance_ptr ? (*wall_distance_ptr)(i) : -1.0);
                 const double Sw10 = q10.sw;
                 d_wk[i] = (Sw10 - Sw00) / eps_fd;
             }
@@ -1981,7 +1990,8 @@ inline TurbulenceTransportResult solve_sst_transport_dynamic_blending(
         }
         const auto inner=solve_sst_transport(
             mesh,geometry,mass_flux,k,omega,strain_rate,F1,F2,controls,
-            k_bcs,omega_bcs,200,tolerance,face_values_now(),sources_now());
+            k_bcs,omega_bcs,200,tolerance,face_values_now(),sources_now(),
+            &wall_distance);
         // Assemble a wall-consistent *raw Picard proposal* for Anderson and
         // line search. The old state remains untouched as the merit baseline.
         // Re-evaluation later uses the same refreshed omega/G operator.
