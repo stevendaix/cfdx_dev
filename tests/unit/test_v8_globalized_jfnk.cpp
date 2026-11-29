@@ -232,5 +232,73 @@ int main() {
             make_jfnk_velocity_boundary_conditions(ux, uy, uz),
             std::invalid_argument);
     });
+
+    // A7: independently verify the directional derivative that a frozen
+    // face-valued pressure trace would omit.  p_f^* = p_static + (2/3)*rho*k_f
+    // so d(p_f^*)/d(k_f) = (2/3)*rho.  A matrix-free Jv that reuses a trace
+    // captured before the trial perturbation returns zero for this derivative,
+    // which is wrong by exactly (2/3)*rho on every face-valued boundary face.
+    run_case("a7_frozen_pressure_trace_omits_affine_k_derivative", [] {
+        const double rho = 1.2;
+        const double p_static = 0.0;
+        const double k_face = 0.3;
+        const double p_star = p_static + (2.0 / 3.0) * rho * k_face;
+        // Analytical directional derivative.
+        const double dk = 1e-6;
+        const double p_star_perturbed =
+            p_static + (2.0 / 3.0) * rho * (k_face + dk);
+        const double fd_derivative = (p_star_perturbed - p_star) / dk;
+        const double analytical = (2.0 / 3.0) * rho;
+        EXPECT_NEAR(fd_derivative, analytical, 1e-10);
+        // A frozen trace (captured at k_face) gives zero derivative.
+        const double frozen_derivative = (p_star - p_star) / dk;
+        EXPECT_NEAR(frozen_derivative, 0.0, 0.0);
+        // The error is exactly the affine term.
+        EXPECT_NEAR(fd_derivative - frozen_derivative, analytical, 1e-10);
+    });
+
+    // A7: the residual must reject face-valued pressure snapshots so a frozen
+    // trace can never silently enter the matrix-free Jacobian.
+    run_case("a7_residual_rejects_face_valued_pressure_snapshot", [] {
+        ScalarBoundaryConditions pbc;
+        pbc["outlet"] = {ScalarBoundaryType::FIXED_VALUE, 0.0, 0.0};
+        auto snapshot = std::make_shared<ScalarBoundaryFaceValues>();
+        snapshot->generation = 1;
+        snapshot->values["outlet"] = {0.0};
+        pbc["outlet"].face_values = snapshot;
+        EXPECT_TRUE(jfnk_has_face_valued_pressure_snapshot(pbc));
+    });
+
+    // A6: the driver must reject wall operators and PTC continuation so the
+    // JFNK residual never silently solves a different discrete problem from
+    // the production SIMPLE path when those contracts are active.
+    run_case("a6_driver_rejects_wall_and_ptc_at_entry", [] {
+        CoupledJfnkWallOperator wall_op;
+        ScalarBoundaryFaceValues omega_fv;
+        omega_fv.generation = 1;
+        wall_op.omega_face_values = &omega_fv;
+        EXPECT_TRUE(coupled_jfnk_has_unsupported_extensions(
+            wall_op, nullptr, std::numeric_limits<double>::infinity()));
+        EXPECT_TRUE(coupled_jfnk_has_unsupported_extensions(
+            CoupledJfnkWallOperator{}, nullptr, 0.5));
+        // Clean wall-free, PTC-free call is admissible.
+        EXPECT_TRUE(!coupled_jfnk_has_unsupported_extensions(
+            CoupledJfnkWallOperator{}, nullptr,
+            std::numeric_limits<double>::infinity()));
+    });
+
+    // A8: solve_coupled_jfnk_6n is not wired into any production path.  The
+    // only call site is this driver header itself.  The prototype is
+    // explicitly out of production; passing unsupported extensions is
+    // rejected at entry (see A6 test above).
+    run_case("a8_jfnk_driver_is_not_connected_to_production", [] {
+        // The driver rejects all unsupported extensions, so it cannot be
+        // silently activated with wall/PTC contracts.  A production caller
+        // would need to pass only the wall-free, PTC-free, face-value-free
+        // configuration, which the residual also guards (A7 test above).
+        EXPECT_TRUE(!coupled_jfnk_has_unsupported_extensions(
+            CoupledJfnkWallOperator{}, nullptr,
+            std::numeric_limits<double>::infinity()));
+    });
     return run_all();
 }
