@@ -3042,6 +3042,58 @@ int main(int argc, char** argv)
                     initialized_json.str());
             };
 
+        // Capture the exact state entering the first momentum predictors. For a
+        // continuous 2-iteration run, predictor iteration 2 must receive the
+        // same accepted U/p/phi and SST closure state as predictor iteration 1
+        // after a 1-iteration DAT restart. This is read-only forensic evidence:
+        // it does not alter assembly, relaxation, or convergence decisions.
+        std::vector<std::string> sst_predictor_state_records;
+        if (experimental_sst_state) {
+            controls.momentum_predictor_callback =
+                [&](std::size_t iteration,
+                    const std::vector<double>& effective_mu,
+                    const Field<double, Location::CELL>& predictor_u,
+                    const Field<double, Location::FACE>& predictor_mdot) {
+                    if (sst_predictor_state_records.size() >= 16) return;
+                    std::ostringstream snapshot;
+                    snapshot << "{\\"iteration\\":" << iteration;
+                    const auto write_scalar = [&](const char* name, const auto& field) {
+                        snapshot << ",\\""<<name<<"\\":[";
+                        for (std::size_t cell = 0; cell < mesh.n_cells(); ++cell) {
+                            if (cell != 0) snapshot << ",";
+                            snapshot << json_number(field(cell));
+                        }
+                        snapshot << "]";
+                    };
+                    snapshot << ",\\"U\\":[";
+                    for (std::size_t cell = 0; cell < mesh.n_cells(); ++cell) {
+                        if (cell != 0) snapshot << ",";
+                        snapshot << "[" << json_number(predictor_u(cell, 0)) << ","
+                                 << json_number(predictor_u(cell, 1)) << ","
+                                 << json_number(predictor_u(cell, 2)) << "]";
+                    }
+                    snapshot << "]";
+                    write_scalar("p", p);
+                    write_scalar("k", experimental_sst_state->k);
+                    write_scalar("omega", experimental_sst_state->omega);
+                    write_scalar("nu_t", experimental_sst_state->nu_t);
+                    write_scalar("strain_rate", experimental_sst_state->strain_rate);
+                    write_scalar("wall_distance", experimental_sst_state->wall_distance);
+                    snapshot << ",\\"mu_eff\\":[";
+                    for (std::size_t cell = 0; cell < effective_mu.size(); ++cell) {
+                        if (cell != 0) snapshot << ",";
+                        snapshot << json_number(effective_mu[cell]);
+                    }
+                    snapshot << "],\\"mdot\\":[";
+                    for (std::size_t face = 0; face < predictor_mdot.size(); ++face) {
+                        if (face != 0) snapshot << ",";
+                        snapshot << json_number(predictor_mdot(face));
+                    }
+                    snapshot << "]}";
+                    sst_predictor_state_records.push_back(snapshot.str());
+                };
+        }
+
         controls.iteration_output_callback =
             [&](std::size_t iteration, double time, const Mesh& state_mesh,
                 const Field<double, Location::CELL>& state_u,
@@ -3379,6 +3431,18 @@ int main(int argc, char** argv)
             result = solve_steady_incompressible(
                 mesh, U, p, ubc, pbc, controls, options.restart.string(),
                 solver_restart_fields);
+        }
+        if (!sst_predictor_state_records.empty()) {
+            std::ostringstream predictor_json;
+            predictor_json << "[\\n";
+            for (std::size_t index = 0; index < sst_predictor_state_records.size(); ++index) {
+                if (index != 0) predictor_json << ",\\n";
+                predictor_json << "  " << sst_predictor_state_records[index];
+            }
+            predictor_json << "\\n]\\n";
+            write_text_file_atomic(
+                options.output_dir / "sst_momentum_predictor_states.json",
+                predictor_json.str());
         }
         execution_result = result;
         const auto execution = options.output_dir / "execution.json";
