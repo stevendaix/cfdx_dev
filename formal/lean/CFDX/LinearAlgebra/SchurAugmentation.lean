@@ -188,7 +188,8 @@ def generalSchurX
 theorem general_c_aware_schur_update
     (Ainv AaugInv : V →ₗ[ℝ] U)
     (D : U →ₗ[ℝ] P) (G : P →ₗ[ℝ] V)
-    (H Tinv : P →ₗ[ℝ] P) (C : P →ₗ[ℝ] P)
+    (H : P →ₗ[ℝ] U) (Tinv : P →ₗ[ℝ] P)
+    (C : P →ₗ[ℝ] P)
     (hWoodbury :
       AaugInv =
         Ainv - Ainv.comp (H.comp (Tinv.comp (D.comp Ainv)))) :
