@@ -50,9 +50,19 @@ safe to inspect; malformed-offset hardening is a separate concern.
 3. a boundary face referenced by a third/non-owner cell;
 4. duplicate occurrence of an internal face in its neighbour cell.
 
-The negative cases require `Mesh::topo_validate()` to reject the topology.
-They complement the existing cube, invalid-owner, out-of-range-reference,
-and boundary-patch tests.
+The negative cases preserve the expected global reference count (12) while
+introducing an extra occurrence and compensating for it by omitting a required
+owner occurrence. They therefore exercise the actual cardinality argument:
+the validator must reject because a mandatory owner reference is missing,
+not merely because the total CSR length is wrong. The neighbour-duplicate
+case similarly verifies that an extra neighbour occurrence cannot be hidden
+by an otherwise exact global count.
+
+These tests do not claim that the validator has an independent per-cell
+`NoDup` scan; the current runtime argument is the combination of exact total
+cardinality and mandatory owner/neighbour membership. They complement the
+existing cube, invalid-owner, out-of-range-reference, and boundary-patch
+tests.
 
 ## 4. Evidence boundary
 
