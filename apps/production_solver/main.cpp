@@ -3056,16 +3056,16 @@ int main(int argc, char** argv)
                     const Field<double, Location::FACE>& predictor_mdot) {
                     if (sst_predictor_state_records.size() >= 16) return;
                     std::ostringstream snapshot;
-                    snapshot << "{\\"iteration\\":" << iteration;
+                    snapshot << "{\"iteration\":" << iteration;
                     const auto write_scalar = [&](const char* name, const auto& field) {
-                        snapshot << ",\\""<<name<<"\\":[";
+                        snapshot << ",\""<<name<<"\":[";
                         for (std::size_t cell = 0; cell < mesh.n_cells(); ++cell) {
                             if (cell != 0) snapshot << ",";
                             snapshot << json_number(field(cell));
                         }
                         snapshot << "]";
                     };
-                    snapshot << ",\\"U\\":[";
+                    snapshot << ",\"U\":[";
                     for (std::size_t cell = 0; cell < mesh.n_cells(); ++cell) {
                         if (cell != 0) snapshot << ",";
                         snapshot << "[" << json_number(predictor_u(cell, 0)) << ","
@@ -3079,12 +3079,12 @@ int main(int argc, char** argv)
                     write_scalar("nu_t", experimental_sst_state->nu_t);
                     write_scalar("strain_rate", experimental_sst_state->strain_rate);
                     write_scalar("wall_distance", experimental_sst_state->wall_distance);
-                    snapshot << ",\\"mu_eff\\":[";
+                    snapshot << ",\"mu_eff\":[";
                     for (std::size_t cell = 0; cell < effective_mu.size(); ++cell) {
                         if (cell != 0) snapshot << ",";
                         snapshot << json_number(effective_mu[cell]);
                     }
-                    snapshot << "],\\"mdot\\":[";
+                    snapshot << "],\"mdot\":[";
                     for (std::size_t face = 0; face < predictor_mdot.size(); ++face) {
                         if (face != 0) snapshot << ",";
                         snapshot << json_number(predictor_mdot(face));
@@ -3434,12 +3434,12 @@ int main(int argc, char** argv)
         }
         if (!sst_predictor_state_records.empty()) {
             std::ostringstream predictor_json;
-            predictor_json << "[\\n";
+            predictor_json << "[\n";
             for (std::size_t index = 0; index < sst_predictor_state_records.size(); ++index) {
-                if (index != 0) predictor_json << ",\\n";
+                if (index != 0) predictor_json << ",\n";
                 predictor_json << "  " << sst_predictor_state_records[index];
             }
-            predictor_json << "\\n]\\n";
+            predictor_json << "\n]\n";
             write_text_file_atomic(
                 options.output_dir / "sst_momentum_predictor_states.json",
                 predictor_json.str());
