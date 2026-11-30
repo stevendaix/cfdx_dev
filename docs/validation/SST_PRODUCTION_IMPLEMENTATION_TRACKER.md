@@ -288,3 +288,30 @@ The production RANS/SST selector remains fail-closed. This work is software-inte
 - [ ] Complete exact-HEAD Release and DebugSanitizers and inspect the BFS/SST campaign artifacts. At the latest status check, both main build/test jobs and the BFS/SST campaign were still running; pre-commit, Lean 4, audit, GUI, TH prerequisites, N10 fixture verification and COUPLED V5 protocol jobs had passed.
 
 **Decision:** restart trajectory equivalence remains unresolved and the general RANS/SST selector remains fail-closed. The diagnostic test change is not a solver fix and does not establish physical SST/BFS qualification.
+
+
+## 2026-11-30 follow-up — first momentum predictor state capture
+
+### Exact result on HEAD `b2bf948486f4fbd8d7f7a28ccec47aec279a9ac2`
+
+Release build passed. CTest completed with **532/533** tests; the only failure was `test_sst_persisted_cli_restart_e2e`. Python regression completed with **2208 passed, 1 failed, 109 skipped**, the same test. The test now exposed all final persisted-field mismatches while preserving `rtol=2e-10`, `atol=2e-12`:
+
+| Field | Mismatched entries | Max absolute difference | Max relative difference |
+|---|---:|---:|---:|
+| U | 36/36 | 3.52385418e-05 | 9.778289e-02 (near-zero transverse components dominate) |
+| p | 12/12 | 1.5296e-04 | 3.5744e-04 |
+| k | 12/12 | 2.76157803e-07 | 2.40410e-05 |
+| omega | 12/12 | 9.52864971e-05 | 1.86335e-05 |
+
+The simultaneous drift of carrier and turbulence fields means this cannot be described as a single-field serialization mismatch. It is consistent with a different state or operator entering the second outer iteration, but the final-state data alone do not prove where the first divergence occurs.
+
+### New read-only predictor instrumentation — HEAD `b8cb6787b15e96e1225b2c5666c56787a7df7f29`
+
+- [x] Add an observational callback at the existing `momentum_predictor_callback` hook, immediately before momentum-component assembly.
+- [x] Export the first predictor snapshots to `sst_momentum_predictor_states.json`: U, p, face mdot, effective dynamic viscosity, k, omega, nu_t, strain-rate and wall distance.
+- [x] Extend the CLI restart regression to compare the continuous run's iteration-2 predictor input against the restarted run's iteration-1 predictor input.
+- [x] Keep the final DAT U/p/k/omega comparison and its strict original tolerances; no convergence gate, solver equation or physical acceptance threshold is changed.
+- [ ] Read the predictor comparison from the exact-HEAD CI artifact and identify whether the first divergence precedes the momentum predictor or occurs during/after that iteration.
+- [ ] Complete Release, DebugSanitizers and BFS/SST campaign on the exact diagnostic HEAD. The previous b2bf948 DebugSanitizers job was cancelled when the branch advanced; no sanitizer result is transferable to b8cb678.
+
+**Decision:** the new callback is diagnostic-only. It does not repair the restart path. The SST trajectory-equivalence gate remains failed until the first divergent state/operator is identified and corrected; the production RANS/SST selector remains fail-closed and BFS physical qualification remains NOT_QUALIFIED.
