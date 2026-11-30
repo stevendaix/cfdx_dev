@@ -499,6 +499,66 @@ ITER= 2
     # boundary, making the first failure insufficient to localize the defect.
     # Each field keeps the original strict serialization-equivalence tolerance.
     field_failures: list[str] = []
+    # Compare the exact inputs to the next momentum predictor, not only the
+    # final checkpoint. The continuous second predictor and restarted first
+    # predictor represent the same accepted iteration boundary.
+    continuous_predictor_path = (
+        tmp_path / "continuous" / "sst_momentum_predictor_states.json"
+    )
+    resumed_predictor_path = (
+        tmp_path / "resumed_segment" / "sst_momentum_predictor_states.json"
+    )
+    if continuous_predictor_path.is_file() and resumed_predictor_path.is_file():
+        continuous_predictors = json.loads(
+            continuous_predictor_path.read_text(encoding="utf-8")
+        )
+        resumed_predictors = json.loads(
+            resumed_predictor_path.read_text(encoding="utf-8")
+        )
+        continuous_second = next(
+            (item for item in continuous_predictors if item["iteration"] == 2),
+            None,
+        )
+        resumed_first = next(
+            (item for item in resumed_predictors if item["iteration"] == 1),
+            None,
+        )
+        if continuous_second is None or resumed_first is None:
+            field_failures.append(
+                "predictor-state diagnostics do not contain continuous iteration 2 "
+                "and restarted iteration 1"
+            )
+        else:
+            for name in (
+                "U", "p", "mdot", "mu_eff", "k", "omega",
+                "nu_t", "strain_rate", "wall_distance",
+            ):
+                a = np.asarray(continuous_second[name], dtype=float)
+                b = np.asarray(resumed_first[name], dtype=float)
+                if a.shape != b.shape:
+                    field_failures.append(
+                        f"first-predictor {name}: shape {a.shape} != {b.shape}"
+                    )
+                    continue
+                try:
+                    np.testing.assert_allclose(
+                        a, b, rtol=2e-10, atol=2e-12,
+                        err_msg=f"first-predictor {name}",
+                    )
+                except AssertionError:
+                    max_abs = float(np.max(np.abs(a - b)))
+                    max_rel = float(
+                        np.max(np.abs(a - b) / np.maximum(np.abs(b), 2e-12))
+                    )
+                    field_failures.append(
+                        f"first-predictor {name}: max_abs={max_abs:.9e}, "
+                        f"max_rel={max_rel:.9e}"
+                    )
+    else:
+        field_failures.append(
+            "first-predictor diagnostic artifact missing from one or both runs"
+        )
+
     for name in ("U", "p", "k", "omega"):
         try:
             _assert_close_field(
