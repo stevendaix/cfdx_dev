@@ -1,0 +1,88 @@
+# CSR / Lean runtime conformance — audit and test evidence
+
+**Status:** implementation-level regression coverage added; cross-language fixture equivalence remains open.  
+**Scope:** mesh topology only. No solver, discretization, tolerance, or qualification policy changes.
+
+## 1. Contract being compared
+
+The Lean module `formal/lean/CFDX/Geometry/CsrTopology.lean` defines
+`CsrCellFaceStorage` over `OwnerNeighbourTopology`. Its relevant fields are:
+
+| Lean assumption | Runtime representation / check |
+|---|---|
+| `cellFaces : Cell → List Face` | `CellConnectivity::faces()` with `offsets()` in `src/cfdx/core/mesh/cell.h` |
+| `nodup` | `Mesh::topo_validate()` reference-count check, together with required owner/neighbour membership |
+| `owner_stores` | owner-cell scan in `Mesh::topo_validate()` |
+| `neighbour_stores` | neighbour-cell scan in `Mesh::topo_validate()` for internal faces |
+| `only_owner_neighbour_stores` | derived at runtime from the expected total reference count plus mandatory owner/neighbour references |
+| boundary has no neighbour | `FaceOwnership::BOUNDARY == -1` and `FaceOwnership::is_consistent()` |
+
+The implementation is in:
+- `src/cfdx/core/mesh/mesh.h` — `Mesh::topo_validate()`;
+- `src/cfdx/core/mesh/cell.h` — CSR offsets and face references;
+- `src/cfdx/core/mesh/ownership.h` — owner/neighbour and the unique boundary sentinel;
+- `formal/lean/CFDX/FiniteVolume/Conservation.lean` and
+  `formal/lean/CFDX/Geometry/CsrTopology.lean` — abstract mathematical contract.
+
+## 2. Why the global reference-count check matters
+
+For a valid topology, the required number of cell-face references is
+
+`2 * n_internal_faces + n_boundary_faces`.
+
+The validator separately requires every face to occur in its owner cell and,
+for every internal face, in its neighbour cell. These mandatory occurrences
+already account for the full expected count. Therefore, if the total count is
+also exact, an additional duplicate or a third-cell occurrence cannot be
+present without violating the count. This is the runtime argument supporting
+the Lean `nodup` and `only_owner_neighbour_stores` conditions.
+
+This reasoning depends on the owner/neighbour validation and the CSR offsets
+being valid. It is not a proof that every possible memory-corrupted object is
+safe to inspect; malformed-offset hardening is a separate concern.
+
+## 3. Regression coverage added
+
+`tests/unit/test_mesh.cpp` now includes deterministic cases for:
+
+1. a valid two-cell, one-internal-face CSR fixture;
+2. duplicate occurrence of a boundary face in its owner cell;
+3. a boundary face referenced by a third/non-owner cell;
+4. duplicate occurrence of an internal face in its neighbour cell.
+
+The negative cases preserve the expected global reference count (12) while
+introducing an extra occurrence and compensating for it by omitting a required
+owner occurrence. They therefore exercise the actual cardinality argument:
+the validator must reject because a mandatory owner reference is missing,
+not merely because the total CSR length is wrong. The neighbour-duplicate
+case similarly verifies that an extra neighbour occurrence cannot be hidden
+by an otherwise exact global count.
+
+These tests do not claim that the validator has an independent per-cell
+`NoDup` scan; the current runtime argument is the combination of exact total
+cardinality and mandatory owner/neighbour membership. They complement the
+existing cube, invalid-owner, out-of-range-reference, and boundary-patch
+tests.
+
+## 4. Evidence boundary
+
+This closes a useful implementation-test gap: the exact runtime validator
+paths that support the Lean storage assumptions now have explicit positive
+and negative regression cases.
+
+It does **not** yet establish a machine-checked correspondence between a
+runtime `Mesh` and a Lean `CsrCellFaceStorage`. The current C++ tests and
+Lean model are separate representations. A later stage should introduce a
+versioned topology fixture/manifest (cell count, face count, owner,
+neighbour, CSR offsets, CSR face ids) consumed by both test paths, or export
+that manifest from C++ and validate it independently in Lean.
+
+No universal conformance claim should be made until that shared-fixture step
+is implemented and CI evidence is attached to the same commit.
+
+## 5. Validation plan
+
+- Run the existing `test_mesh` target in Release and DebugSanitizers.
+- Run Lean/Mathlib verification unchanged; this PR does not modify Lean.
+- Inspect the exact-head CI jobs and preserve all existing gates.
+- Do not infer numerical qualification from topology unit tests.
