@@ -186,26 +186,49 @@ int main() {
     });
 
     run_case("csr_duplicate_owner_face_reference_rejected", []() {
-        Mesh m = make_unit_cube();
+        Mesh m = make_two_cell_internal_face_mesh();
         m.cells().clear();
-        m.cells().push_cell({0, 0, 1, 2, 3, 4, 5});
-        EXPECT_FALSE(m.topo_validate().ok);
+        // Keep the global CSR reference count exact while duplicating face 5;
+        // face 6 is consequently absent from its required owner cell.
+        m.cells().push_cell({0, 1, 3, 4, 5, 5});
+        m.cells().push_cell({1, 2, 7, 8, 9, 10});
+        const auto result = m.topo_validate();
+        EXPECT_TRUE(m.cells().n_face_refs() == 12);
+        EXPECT_FALSE(result.ok);
+        EXPECT_TRUE(result.errors.size() == 1);
+        EXPECT_TRUE(result.errors[0].find("face 6 not found in owner cell 0") !=
+                    std::string::npos);
     });
 
     run_case("csr_third_cell_boundary_face_reference_rejected", []() {
-        Mesh m = make_unit_cube();
+        Mesh m = make_two_cell_internal_face_mesh();
         m.cells().clear();
-        m.cells().push_cell({0, 1, 2, 3, 4, 5});
+        // Face 0 remains in a third cell, while its owner reference is
+        // removed. The total reference count remains the valid value of 12.
+        m.cells().push_cell({1, 3, 4, 5, 6});
+        m.cells().push_cell({1, 2, 7, 8, 9, 10});
         m.cells().push_cell({0});
-        EXPECT_FALSE(m.topo_validate().ok);
+        const auto result = m.topo_validate();
+        EXPECT_TRUE(m.cells().n_face_refs() == 12);
+        EXPECT_FALSE(result.ok);
+        EXPECT_TRUE(result.errors.size() == 1);
+        EXPECT_TRUE(result.errors[0].find("face 0 not found in owner cell 0") !=
+                    std::string::npos);
     });
 
     run_case("csr_duplicate_neighbour_face_reference_rejected", []() {
         Mesh m = make_two_cell_internal_face_mesh();
         m.cells().clear();
-        m.cells().push_cell({1});
-        m.cells().push_cell({1, 1});
-        EXPECT_FALSE(m.topo_validate().ok);
+        m.cells().push_cell({0, 1, 3, 4, 5, 6});
+        // Duplicate the shared face in the neighbour and compensate by
+        // omitting boundary face 2, whose owner is cell 1.
+        m.cells().push_cell({1, 1, 7, 8, 9, 10});
+        const auto result = m.topo_validate();
+        EXPECT_TRUE(m.cells().n_face_refs() == 12);
+        EXPECT_FALSE(result.ok);
+        EXPECT_TRUE(result.errors.size() == 1);
+        EXPECT_TRUE(result.errors[0].find("face 2 not found in owner cell 1") !=
+                    std::string::npos);
     });
 
     run_case("boundary_patch_consistent", []() {
