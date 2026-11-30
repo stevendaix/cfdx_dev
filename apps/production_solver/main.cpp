@@ -3055,10 +3055,11 @@ int main(int argc, char** argv)
                     const std::vector<double>& effective_mu,
                     const Field<double, Location::CELL>& predictor_u,
                     const Field<double, Location::FACE>& predictor_mdot) {
-                    if (std::find(
+                    if (iteration > 2 ||
+                        std::find(
                             sst_predictor_state_iterations.begin(),
                             sst_predictor_state_iterations.end(), iteration) !=
-                        sst_predictor_state_iterations.end())
+                            sst_predictor_state_iterations.end())
                         return;
                     sst_predictor_state_iterations.push_back(iteration);
                     std::ostringstream snapshot;
