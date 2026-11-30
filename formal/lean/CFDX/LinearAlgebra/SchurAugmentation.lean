@@ -172,7 +172,7 @@ def generalSchur
 /-- The Schur factors appearing in the general C-aware Woodbury update. -/
 def generalSchurR
     (Ainv : V →ₗ[ℝ] U) (D : U →ₗ[ℝ] P)
-    (H : P →ₗ[ℝ] U) : P →ₗ[ℝ] P :=
+    (H : P →ₗ[ℝ] V) : P →ₗ[ℝ] P :=
   D.comp (Ainv.comp H)
 
 /-- The right factor D A⁻¹ G in the C-aware Schur update. -/
@@ -188,7 +188,7 @@ def generalSchurX
 theorem general_c_aware_schur_update
     (Ainv AaugInv : V →ₗ[ℝ] U)
     (D : U →ₗ[ℝ] P) (G : P →ₗ[ℝ] V)
-    (H : P →ₗ[ℝ] U) (Tinv : P →ₗ[ℝ] P)
+    (H : P →ₗ[ℝ] V) (Tinv : P →ₗ[ℝ] P)
     (C : P →ₗ[ℝ] P)
     (hWoodbury :
       AaugInv =
