@@ -152,4 +152,56 @@ theorem pressure_block_row_elimination_with_boundary_equiv
         rw [h_elimination, h_transformed_continuity]
       _ = g := by abel
 
+
+/-!
+## General C-aware Schur update (conditional inverse identity)
+
+The following theorem keeps the pressure block C arbitrary. It does not
+assume C = L ∘ G and does not invert the unaugmented Schur operator.
+The Woodbury inverse identity for the augmented momentum block is an
+explicit hypothesis; proving that inverse identity from the definitions
+of the augmentation is a separate lemma.
+-/
+
+/-- The unaugmented Schur operator with an arbitrary pressure block C. -/
+def generalSchur
+    (Ainv : V →ₗ[ℝ] U) (D : U →ₗ[ℝ] P)
+    (G : P →ₗ[ℝ] V) (C : P →ₗ[ℝ] P) : P →ₗ[ℝ] P :=
+  C - D.comp (Ainv.comp G)
+
+/-- The Schur factors appearing in the general C-aware Woodbury update. -/
+def generalSchurR
+    (Ainv : V →ₗ[ℝ] U) (D : U →ₗ[ℝ] P)
+    (H : P →ₗ[ℝ] U) : P →ₗ[ℝ] P :=
+  D.comp (Ainv.comp H)
+
+/-- The right factor D A⁻¹ G in the C-aware Schur update. -/
+def generalSchurX
+    (Ainv : V →ₗ[ℝ] U) (D : U →ₗ[ℝ] P)
+    (G : P →ₗ[ℝ] V) : P →ₗ[ℝ] P :=
+  D.comp (Ainv.comp G)
+
+/-- Exact C-aware Schur identity, conditional on the Woodbury formula for
+    the augmented momentum inverse. H is the augmentation's right factor
+    (Dᵀ in the usual grad-div case). No symmetry or invertibility of the
+    unaugmented Schur operator is assumed. -/
+theorem general_c_aware_schur_update
+    (Ainv AaugInv : V →ₗ[ℝ] U)
+    (D : U →ₗ[ℝ] P) (G : P →ₗ[ℝ] V)
+    (H : P →ₗ[ℝ] U) (Tinv : P →ₗ[ℝ] P)
+    (C : P →ₗ[ℝ] P)
+    (hWoodbury :
+      AaugInv =
+        Ainv - Ainv.comp (H.comp (Tinv.comp (D.comp Ainv)))) :
+    generalSchur AaugInv D G C =
+      generalSchur Ainv D G C +
+        (generalSchurR Ainv D H).comp
+          (Tinv.comp (generalSchurX Ainv D G)) := by
+  rw [generalSchur, generalSchur, hWoodbury,
+    generalSchurR, generalSchurX]
+  ext p
+  simp only [LinearMap.sub_apply, LinearMap.add_apply,
+    LinearMap.comp_apply, LinearMap.map_sub]
+  module
+
 end CFDX.LinearAlgebra
