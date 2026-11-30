@@ -276,3 +276,15 @@ The production RANS/SST selector remains fail-closed. This work is software-inte
 - [ ] Complete transport MMS and frozen DNS/flat-plate/NACA qualification before removing the explicit experimental status or changing the default production selector.
 
 **Current decision:** keep this increment draft until exact-HEAD CI is green and the CLI-level case/restart fixture is added. The opt-in is an integration seam, not evidence that SST is production-qualified.
+
+
+## 2026-11-30 follow-up — CLI restart diagnostic and exact-HEAD status
+
+- [x] Improve `tests/python/test_sst_persisted_cli_restart_e2e.py` so one failure report includes strict comparisons for all four fields exposed by the Python DAT reader: `U`, `p`, `k`, and `omega`.
+- [x] Preserve the original serialization-equivalence tolerances (`rtol=2e-10`, `atol=2e-12`); no solver equation, acceptance threshold, or skip condition was changed.
+- [x] Record the exact-HEAD investigation in issue #1207: the application driver hydrates SST cell fields before entering the solver, while the normal solver initialization transaction reads the DAT again; authoritative face mass flux is restored separately through the solver's `DatRestartFields`.
+- [ ] Inspect the all-field failure report on exact HEAD `db51c4976b3b979a6bc10e90017328f95e2cebc4` once Release CTest/Python regression completes.
+- [ ] Localize the first divergence across the initialization boundary and first momentum predictor. The current CLI regression compares only the four cell fields returned by `read_dat_restart`; it does not claim direct equality of face mass flux or derived `nu_t`, wall distance, and strain rate.
+- [ ] Complete exact-HEAD Release and DebugSanitizers and inspect the BFS/SST campaign artifacts. At the latest status check, both main build/test jobs and the BFS/SST campaign were still running; pre-commit, Lean 4, audit, GUI, TH prerequisites, N10 fixture verification and COUPLED V5 protocol jobs had passed.
+
+**Decision:** restart trajectory equivalence remains unresolved and the general RANS/SST selector remains fail-closed. The diagnostic test change is not a solver fix and does not establish physical SST/BFS qualification.
