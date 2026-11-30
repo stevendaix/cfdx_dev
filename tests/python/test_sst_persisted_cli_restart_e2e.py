@@ -530,8 +530,15 @@ ITER= 2
             )
         else:
             for name in (
-                "U", "p", "mdot", "mu_eff", "k", "omega",
-                "nu_t", "strain_rate", "wall_distance",
+                "U",
+                "p",
+                "mdot",
+                "mu_eff",
+                "k",
+                "omega",
+                "nu_t",
+                "strain_rate",
+                "wall_distance",
             ):
                 a = np.asarray(continuous_second[name], dtype=float)
                 b = np.asarray(resumed_first[name], dtype=float)
@@ -542,7 +549,10 @@ ITER= 2
                     continue
                 try:
                     np.testing.assert_allclose(
-                        a, b, rtol=2e-10, atol=2e-12,
+                        a,
+                        b,
+                        rtol=2e-10,
+                        atol=2e-12,
                         err_msg=f"first-predictor {name}",
                     )
                 except AssertionError:
