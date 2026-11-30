@@ -178,7 +178,11 @@ int main() {
             }
         }
         EXPECT_TRUE(result.ok);
-        EXPECT_TRUE(m.cells().n_face_refs() == 2);
+        EXPECT_TRUE(m.n_cells() == 2);
+        EXPECT_TRUE(m.n_faces() == 11);
+        EXPECT_TRUE(m.stats().n_internal_faces == 1);
+        EXPECT_TRUE(m.stats().n_boundary_faces == 10);
+        EXPECT_TRUE(m.cells().n_face_refs() == 12);
     });
 
     run_case("csr_duplicate_owner_face_reference_rejected", []() {
@@ -199,8 +203,8 @@ int main() {
     run_case("csr_duplicate_neighbour_face_reference_rejected", []() {
         Mesh m = make_two_cell_internal_face_mesh();
         m.cells().clear();
-        m.cells().push_cell({0});
-        m.cells().push_cell({0, 0});
+        m.cells().push_cell({1});
+        m.cells().push_cell({1, 1});
         EXPECT_FALSE(m.topo_validate().ok);
     });
 
