@@ -53,6 +53,72 @@ Mesh make_unit_cube() {
     return m;
 }
 
+// Construit deux cubes adjacents partageant une face interne (x = 1).
+// Les dix autres faces sont des faces de frontière couvertes par un patch.
+Mesh make_two_cell_internal_face_mesh() {
+    Mesh m;
+
+    m.points().resize(12);
+    const auto point = [](std::size_t i, std::size_t j, std::size_t k) {
+        return static_cast<std::uint32_t>(4 * i + 2 * j + k);
+    };
+    for (std::size_t i = 0; i < 3; ++i) {
+        for (std::size_t j = 0; j < 2; ++j) {
+            for (std::size_t k = 0; k < 2; ++k) {
+                m.points().set(point(i, j, k), static_cast<double>(i),
+                               static_cast<double>(j), static_cast<double>(k));
+            }
+        }
+    }
+
+    // Face 0: x=0; face 1: shared x=1; face 2: x=2.
+    m.faces().push_face({point(0, 0, 0), point(0, 0, 1),
+                         point(0, 1, 1), point(0, 1, 0)});
+    m.faces().push_face({point(1, 0, 0), point(1, 1, 0),
+                         point(1, 1, 1), point(1, 0, 1)});
+    m.faces().push_face({point(2, 0, 0), point(2, 1, 0),
+                         point(2, 1, 1), point(2, 0, 1)});
+
+    // Four lateral faces for each cell.
+    m.faces().push_face({point(0, 0, 0), point(1, 0, 0),
+                         point(1, 0, 1), point(0, 0, 1)});
+    m.faces().push_face({point(0, 1, 0), point(0, 1, 1),
+                         point(1, 1, 1), point(1, 1, 0)});
+    m.faces().push_face({point(0, 0, 0), point(0, 1, 0),
+                         point(1, 1, 0), point(1, 0, 0)});
+    m.faces().push_face({point(0, 0, 1), point(1, 0, 1),
+                         point(1, 1, 1), point(0, 1, 1)});
+    m.faces().push_face({point(1, 0, 0), point(2, 0, 0),
+                         point(2, 0, 1), point(1, 0, 1)});
+    m.faces().push_face({point(1, 1, 0), point(1, 1, 1),
+                         point(2, 1, 1), point(2, 1, 0)});
+    m.faces().push_face({point(1, 0, 0), point(1, 1, 0),
+                         point(2, 1, 0), point(2, 0, 0)});
+    m.faces().push_face({point(1, 0, 1), point(2, 0, 1),
+                         point(2, 1, 1), point(1, 1, 1)});
+
+    m.ownership().resize(11);
+    for (std::size_t face = 0; face < 11; ++face) {
+        m.ownership().set_owner(face, face == 2 || face >= 7 ? 1 : 0);
+        m.ownership().set_neighbour(face, FaceOwnership::BOUNDARY);
+    }
+    m.ownership().set_owner(1, 0);
+    m.ownership().set_neighbour(1, 1);
+
+    m.cells().push_cell({0, 1, 3, 4, 5, 6});
+    m.cells().push_cell({1, 2, 7, 8, 9, 10});
+
+    Patch boundary;
+    boundary.name = "boundary";
+    boundary.type = PatchType::WALL;
+    boundary.face_ids = {0, 2, 3, 4, 5, 6, 7, 8, 9, 10};
+    BoundaryPatches patches;
+    patches.add_patch(boundary);
+    m.set_boundary(patches);
+
+    return m;
+}
+
 int main() {
     run_case("default_empty", []() {
         Mesh m;
@@ -137,7 +203,8 @@ int main() {
         m.cells().push_cell({0, 0});
         EXPECT_FALSE(m.topo_validate().ok);
     });
-\n    run_case("boundary_patch_consistent", []() {
+
+    run_case("boundary_patch_consistent", []() {
         Mesh m = make_unit_cube();
         EXPECT_TRUE(m.boundary().is_consistent(m.n_faces()));
     });
