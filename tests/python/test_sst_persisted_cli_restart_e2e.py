@@ -494,7 +494,19 @@ ITER= 2
     assert resumed_dat.is_file()
     resumed_state = read_dat_restart(resumed_dat)
     assert resumed_state.cells == continuous_state.cells
+    # Compare every persisted carrier/SST field before failing. Reporting
+    # only U used to hide whether p, k, or omega also diverged at the restart
+    # boundary, making the first failure insufficient to localize the defect.
+    # Each field keeps the original strict serialization-equivalence tolerance.
+    field_failures: list[str] = []
     for name in ("U", "p", "k", "omega"):
-        _assert_close_field(
-            continuous_state.fields[name], resumed_state.fields[name], name
-        )
+        try:
+            _assert_close_field(
+                continuous_state.fields[name], resumed_state.fields[name], name
+            )
+        except AssertionError as exc:
+            field_failures.append(f"{name}: {exc}")
+    assert not field_failures, (
+        "continuous-versus-DAT-restarted SST fields differ:\\n"
+        + "\\n".join(field_failures)
+    )
