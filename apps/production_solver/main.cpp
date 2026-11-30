@@ -3048,13 +3048,19 @@ int main(int argc, char** argv)
         // after a 1-iteration DAT restart. This is read-only forensic evidence:
         // it does not alter assembly, relaxation, or convergence decisions.
         std::vector<std::string> sst_predictor_state_records;
+        std::vector<std::size_t> sst_predictor_state_iterations;
         if (experimental_sst_state) {
             controls.momentum_predictor_callback =
                 [&](std::size_t iteration,
                     const std::vector<double>& effective_mu,
                     const Field<double, Location::CELL>& predictor_u,
                     const Field<double, Location::FACE>& predictor_mdot) {
-                    if (sst_predictor_state_records.size() >= 16) return;
+                    if (std::find(
+                            sst_predictor_state_iterations.begin(),
+                            sst_predictor_state_iterations.end(), iteration) !=
+                        sst_predictor_state_iterations.end())
+                        return;
+                    sst_predictor_state_iterations.push_back(iteration);
                     std::ostringstream snapshot;
                     snapshot << "{\"iteration\":" << iteration;
                     const auto write_scalar = [&](const char* name, const auto& field) {
