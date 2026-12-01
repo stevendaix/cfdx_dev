@@ -315,3 +315,37 @@ The simultaneous drift of carrier and turbulence fields means this cannot be des
 - [ ] Complete Release, DebugSanitizers and BFS/SST campaign on the exact diagnostic HEAD. The previous b2bf948 DebugSanitizers job was cancelled when the branch advanced; no sanitizer result is transferable to b8cb678.
 
 **Decision:** the new callback is diagnostic-only. It does not repair the restart path. The SST trajectory-equivalence gate remains failed until the first divergent state/operator is identified and corrected; the production RANS/SST selector remains fail-closed and BFS physical qualification remains NOT_QUALIFIED.
+
+
+## 2026-12-01 — Exact-HEAD predictor comparison and CI forensics (`3689c1ba`)
+
+Exact HEAD: `3689c1ba853d04bc533c72d579c280ffcecc8b8a`.
+
+### Exact-HEAD CI
+
+- Pre-commit Fast Guards, Lean 4/Mathlib, documentation, GUI CI, TH production prerequisites, N10 fixture verification, audit gate, qualification-profile activation and COUPLED V5 build/protocol passed.
+- Release: build passed; CTest 532/533 and Python 2208 passed, 1 failed, 109 skipped. The only failure is `test_sst_persisted_cli_restart_e2e`.
+- DebugSanitizers: build passed; CTest 521/522, with the same SST restart regression as the only failure.
+- BFS/SST A/B run 46498485877: SIMPLE and SIMPLE V41 each timed out after 2700 s without convergence evidence; PCD auto and lumped-mass commutator failed within seconds. Full artifact 15423993358 was uploaded. No physical BFS gate passed.
+
+### First-predictor comparison
+
+At the first momentum predictor, the diagnostic reports differences in derived fields:
+
+| Field | max absolute difference | max relative difference |
+|---|---:|---:|
+| `mu_eff` | 1.442498702e-4 | 1.050791687e-2 |
+| `nu_t` | 1.202082252e-4 | 8.349086699e-2 |
+| `strain_rate` | 2.236967428e-1 | 9.109660120e-2 |
+
+The first-predictor comparison does not report differences for U, p, mdot, k, omega or wall-distance. After the subsequent step, the persisted U/p/k/omega fields all differ (max absolute differences respectively 3.52385418e-5, 1.5296e-4, 2.76157803e-7 and 9.52864971e-5). Original strict tolerances remain `rtol=2e-10`, `atol=2e-12`.
+
+### Code-path finding and next diagnostic
+
+`restore_sst_production_state_from_dat` reads U/p/k/omega into candidate fields, recomputes strain-rate from restored U and fixed velocity boundary values, recomputes nu_t from k/omega, wall-distance and strain-rate, validates, then publishes the candidate state. The production driver subsequently calls the solver with the DAT path and k/omega pointers; the solver also executes its normal DAT initialization transaction. Face mass flux is passed separately.
+
+The present evidence localizes the first *observed* discrepancy to the derived SST state at predictor entry. It does not yet prove whether the cause is the pre-restore helper, the solver's normal DAT transaction, the boundary values used by the strain-rate reconstruction, or the ordering of the derived-state refresh.
+
+Next experiment: capture the same fields at four control points in both trajectories: (1) immediately after SST pre-restore, (2) immediately after the solver's normal DAT transaction, (3) after the SST derived-state refresh, and (4) immediately before momentum assembly. Include the effective fixed-velocity boundary values and a refresh generation/sequence marker. Do not remove either restoration until this identifies the first transition that changes the state.
+
+**Decision:** no numerical fix is claimed. No tolerance or physical gate is changed. SST remains experimental; BFS physical qualification remains NOT_QUALIFIED. Issue #1207 contains the corresponding forensic update.
