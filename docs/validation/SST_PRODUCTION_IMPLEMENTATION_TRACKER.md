@@ -349,3 +349,27 @@ The present evidence localizes the first *observed* discrepancy to the derived S
 Next experiment: capture the same fields at four control points in both trajectories: (1) immediately after SST pre-restore, (2) immediately after the solver's normal DAT transaction, (3) after the SST derived-state refresh, and (4) immediately before momentum assembly. Include the effective fixed-velocity boundary values and a refresh generation/sequence marker. Do not remove either restoration until this identifies the first transition that changes the state.
 
 **Decision:** no numerical fix is claimed. No tolerance or physical gate is changed. SST remains experimental; BFS physical qualification remains NOT_QUALIFIED. Issue #1207 contains the corresponding forensic update.
+
+
+## 2026-12-01 — Post-CI restart-path audit (`857ebe4`)
+
+Exact HEAD `857ebe4d51a56ebc2c54bd26fc0d80b26b760a31` CI is complete:
+
+- Release: build passed, N12 quick gate passed, CTest 532/533, Python 2208 passed / 1 failed / 109 skipped. Sole failure: `test_sst_persisted_cli_restart_e2e`.
+- DebugSanitizers: build passed, CTest 521/522; same sole SST restart failure.
+- BFS/SST: SIMPLE and V41 timed out at 2700 s; PCD auto and PCD lumped-mass commutator failed in under 5 s. No physical BFS gate passed.
+- Pre-commit, Lean, audit, docs, GUI, TH prerequisites, N10, COUPLED V5 and qualification-profile activation passed.
+
+### New source-level observation
+
+On the SST restart path, `apps/production_solver/main.cpp` first calls `restore_sst_production_state_from_dat` (around lines 2197–2207), which restores U/p/k/omega and reconstructs wall-distance, strain-rate and nu_t. Later it calls `solve_steady_incompressible` with the same DAT path (around lines 3438–3440), while passing caller-owned k/omega and face-mass-flux fields through `DatRestartFields`. The solver therefore performs its normal DAT transaction a second time.
+
+Derived SST fields are not DAT fields. The helper computes them before the second solver-owned restore. The current callback only captures predictor entry; it does not observe immediately after the internal DAT transaction. Thus the duplicate-restore ordering is now the leading structural hypothesis, but it is not proven to be causal: both reads nominally target the same checkpoint and the helper has SST closure validation responsibilities, while the solver transaction owns normal U/p/face-flux and iteration metadata restoration.
+
+The strain-rate reconstruction uses `compute_sst_strain_rate_with_boundary_values`, which applies boundary-aware WLS gradients from the supplied fixed-value patch map; absent patches use zero-gradient extrapolation. Equal cell-centred U alone is therefore not sufficient evidence of equal reconstructed strain-rate unless the exact effective boundary map is also equal.
+
+### Required next instrumentation
+
+Add a read-only observation seam immediately after the solver's normal DAT initialization transaction and before its first predictor. Capture U/p/k/omega/mdot, current nu_t/strain-rate/wall-distance, and the effective fixed-velocity boundary map there, then capture the same state immediately before predictor assembly. The four-stage comparison must cross the actual internal solver restore boundary; additional main-level pre-call snapshots cannot substitute for it.
+
+No numerical correction is claimed. No tolerance, convergence predicate or physical qualification gate was changed. SST remains experimental and BFS remains NOT_QUALIFIED. Issue #1207 has the corresponding source-level forensic comment.
