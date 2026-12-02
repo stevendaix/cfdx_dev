@@ -417,3 +417,15 @@ Extend the read-only CLI evidence to capture and compare:
 Each snapshot must include U/p/k/omega, wall distance, strain rate and `nu_t`; the predictor snapshot must also retain mdot and effective `mu_eff`. Serialize the exact fixed-velocity patch map used by both the driver and solver so equality is checked rather than assumed. Compare continuous iteration 2 against restarted iteration 1 at matching control points.
 
 Do not remove either DAT read, change the refresh, alter tolerances, or tune SST damping until this experiment identifies the first transition where the trajectories diverge.
+
+## 2026-12-02 — Three-stage SST restart instrumentation added (`046eff7`)
+
+The read-only diagnostic now records the actual state across the three initialization boundaries identified above:
+
+- **A — driver hydration:** immediately after `restore_sst_production_state_from_dat`, write `sst_driver_pre_solver_state.json` with U/p/k/omega, nu_t, strain rate, wall distance and the driver's fixed-velocity patch map.
+- **B — solver DAT transaction:** the existing `initialized_state_callback` writes `sst_pre_refresh_state.json` immediately after `apply_initialization` and before `refresh_sst_production_derived_state_from_mesh`, with the same fields and patch map.
+- **C — predictor entry:** the existing predictor snapshot continues to record U/p/k/omega, nu_t, strain rate, wall distance, mdot and mu_eff; it now also records the fixed-velocity patch map after the derived-state refresh and face-flux restoration.
+
+The Python CLI regression reports A→B and B→C field deltas and checks the patch-map identity, alongside the existing continuous-iteration-2 versus restarted-iteration-1 strict predictor comparison. These intermediate deltas are diagnostic-only; they do not create new acceptance conditions. The original strict equivalence gate remains unchanged at `rtol=2e-10`, `atol=2e-12`.
+
+**Verification status:** instrumentation and regression changes are committed, but no build, Python test, Release, DebugSanitizers or exact-HEAD CI result is available yet for `046eff7`. The current PR head must be checked after workflows run. No root cause or numerical correction is claimed.
