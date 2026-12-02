@@ -2209,9 +2209,9 @@ int main(int argc, char** argv)
                 // Stage A: state immediately after the driver's SST DAT
                 // hydration helper, before the solver performs its own read.
                 std::ostringstream driver_sst_json;
-                driver_sst_json << "{\\\"stage\\\":\\\"after_driver_sst_dat_restore\\\"";
+                driver_sst_json << "{\"stage\":\"after_driver_sst_dat_restore\"";
                 const auto write_driver_scalar = [&](const char* name, const auto& field) {
-                    driver_sst_json << ",\\\"" << name << "\\":[";
+                    driver_sst_json << ",\"" << name << "\":[";
                     for (std::size_t cell = 0; cell < mesh.n_cells(); ++cell) {
                         if (cell != 0) driver_sst_json << ",";
                         driver_sst_json << json_number(field(cell));
@@ -2232,12 +2232,12 @@ int main(int argc, char** argv)
                 write_driver_scalar("nu_t", experimental_sst_state->nu_t);
                 write_driver_scalar("strain_rate", experimental_sst_state->strain_rate);
                 write_driver_scalar("wall_distance", experimental_sst_state->wall_distance);
-                driver_sst_json << ",\\\"fixed_velocity_values\\\":{";
+                driver_sst_json << ",\"fixed_velocity_values\":{";
                 bool first_driver_patch = true;
                 for (const auto& [patch, bc] : fixed_velocity_values) {
                     if (!first_driver_patch) driver_sst_json << ",";
                     first_driver_patch = false;
-                    driver_sst_json << "\\\"" << json_escape(patch) << "\\":["
+                    driver_sst_json << "\"" << json_escape(patch) << "\":[";
                                     << json_number(bc[0]) << ","
                                     << json_number(bc[1]) << ","
                                     << json_number(bc[2]) << "]";
