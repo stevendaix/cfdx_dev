@@ -3040,6 +3040,51 @@ int main(int argc, char** argv)
                 write_text_file_atomic(
                     options.output_dir / "initialized_velocity_field.json",
                     initialized_json.str());
+
+                // Read-only SST snapshot immediately after the solver-owned
+                // DAT transaction and before its derived-state refresh.
+                if (experimental_sst_state) {
+                    std::ostringstream sst_json;
+                    sst_json << "{\"stage\":\"after_dat_before_derived_refresh\"";
+                    const auto write_scalar = [&](const char* name, const auto& field) {
+                        sst_json << ",\"" << name << "\":[";
+                        for (std::size_t cell = 0; cell < initialized_mesh.n_cells(); ++cell) {
+                            if (cell != 0) sst_json << ",";
+                            sst_json << json_number(field(cell));
+                        }
+                        sst_json << "]";
+                    };
+                    sst_json << ",\"U\":[";
+                    for (std::size_t cell = 0; cell < initialized_mesh.n_cells(); ++cell) {
+                        if (cell != 0) sst_json << ",";
+                        sst_json << "[" << json_number(initialized_u(cell, 0)) << ","
+                                 << json_number(initialized_u(cell, 1)) << ","
+                                 << json_number(initialized_u(cell, 2)) << "]";
+                    }
+                    sst_json << "]";
+                    write_scalar("p", initialized_p);
+                    write_scalar("k", experimental_sst_state->k);
+                    write_scalar("omega", experimental_sst_state->omega);
+                    write_scalar("nu_t", experimental_sst_state->nu_t);
+                    write_scalar("strain_rate", experimental_sst_state->strain_rate);
+                    write_scalar("wall_distance", experimental_sst_state->wall_distance);
+                    sst_json << ",\"fixed_velocity_values\":{";
+                    bool first_patch = true;
+                    for (const auto& [patch, bc] : ubc) {
+                        if (bc.type != VelocityBoundaryCondition::Type::FIXED_VALUE)
+                            continue;
+                        if (!first_patch) sst_json << ",";
+                        first_patch = false;
+                        sst_json << "\"" << json_escape(patch) << "\":["
+                                 << json_number(bc.value.x) << ","
+                                 << json_number(bc.value.y) << ","
+                                 << json_number(bc.value.z) << "]";
+                    }
+                    sst_json << "}}";
+                    write_text_file_atomic(
+                        options.output_dir / "sst_pre_refresh_state.json",
+                        sst_json.str());
+                }
             };
 
         // Capture the exact state entering the first momentum predictors. For a
@@ -3096,7 +3141,19 @@ int main(int argc, char** argv)
                         if (face != 0) snapshot << ",";
                         snapshot << json_number(predictor_mdot(face));
                     }
-                    snapshot << "]}";
+                    snapshot << "],\\\"fixed_velocity_values\\\":{";
+                    bool first_patch = true;
+                    for (const auto& [patch, bc] : ubc) {
+                        if (bc.type != VelocityBoundaryCondition::Type::FIXED_VALUE)
+                            continue;
+                        if (!first_patch) snapshot << ",";
+                        first_patch = false;
+                        snapshot << "\\\"" << json_escape(patch) << "\\\":["
+                                 << json_number(bc.value.x) << ","
+                                 << json_number(bc.value.y) << ","
+                                 << json_number(bc.value.z) << "]";
+                    }
+                    snapshot << "}}";
                     sst_predictor_state_records.push_back(snapshot.str());
                 };
         }
