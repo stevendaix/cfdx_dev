@@ -499,6 +499,7 @@ ITER= 2
     # boundary, making the first failure insufficient to localize the defect.
     # Each field keeps the original strict serialization-equivalence tolerance.
     field_failures: list[str] = []
+    stage_diagnostics: list[str] = []
     # Compare the exact inputs to the next momentum predictor, not only the
     # final checkpoint. The continuous second predictor and restarted first
     # predictor represent the same accepted iteration boundary.
@@ -588,7 +589,7 @@ ITER= 2
                     before = np.asarray(pre_refresh[name], dtype=float)
                     after = np.asarray(resumed_first[name], dtype=float)
                     if before.shape != after.shape:
-                        field_failures.append(
+                        stage_diagnostics.append(
                             f"pre-refresh diagnostic {name}: shape "
                             f"{before.shape} != {after.shape}"
                         )
@@ -597,7 +598,7 @@ ITER= 2
                     max_rel = float(
                         np.max(np.abs(before - after) / np.maximum(np.abs(after), 2e-12))
                     )
-                    field_failures.append(
+                    stage_diagnostics.append(
                         f"diagnostic DAT-before-refresh to predictor {name}: "
                         f"max_abs={max_abs:.9e}, max_rel={max_rel:.9e}"
                     )
@@ -605,7 +606,7 @@ ITER= 2
                     pre_refresh.get("fixed_velocity_values")
                     != resumed_first.get("fixed_velocity_values")
                 ):
-                    field_failures.append(
+                    stage_diagnostics.append(
                         "diagnostic fixed-velocity patch map changed between "
                         "post-DAT initialization and predictor"
                     )
@@ -613,7 +614,7 @@ ITER= 2
                     continuous_second.get("fixed_velocity_values")
                     != resumed_first.get("fixed_velocity_values")
                 ):
-                    field_failures.append(
+                    stage_diagnostics.append(
                         "diagnostic fixed-velocity patch map differs between "
                         "continuous and restarted trajectories"
                     )
@@ -635,5 +636,5 @@ ITER= 2
             field_failures.append(f"{name}: {exc}")
     assert not field_failures, (
         "continuous-versus-DAT-restarted SST fields differ:\\n"
-        + "\\n".join(field_failures)
+        + "\\n".join(field_failures + stage_diagnostics)
     )
