@@ -595,8 +595,9 @@ ITER= 2
                         )
                         continue
                     max_abs = float(np.max(np.abs(before - after)))
+                    relative_scale = np.maximum(np.abs(after), 2e-12)
                     max_rel = float(
-                        np.max(np.abs(before - after) / np.maximum(np.abs(after), 2e-12))
+                        np.max(np.abs(before - after) / relative_scale)
                     )
                     stage_diagnostics.append(
                         f"diagnostic DAT-before-refresh to predictor {name}: "
