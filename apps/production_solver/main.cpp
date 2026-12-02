@@ -3141,14 +3141,14 @@ int main(int argc, char** argv)
                         if (face != 0) snapshot << ",";
                         snapshot << json_number(predictor_mdot(face));
                     }
-                    snapshot << "],\\\"fixed_velocity_values\\\":{";
+                    snapshot << "],\"fixed_velocity_values\":{";
                     bool first_patch = true;
                     for (const auto& [patch, bc] : ubc) {
                         if (bc.type != VelocityBoundaryCondition::Type::FIXED_VALUE)
                             continue;
                         if (!first_patch) snapshot << ",";
                         first_patch = false;
-                        snapshot << "\\\"" << json_escape(patch) << "\\\":["
+                        snapshot << "\"" << json_escape(patch) << "\":[";
                                  << json_number(bc.value.x) << ","
                                  << json_number(bc.value.y) << ","
                                  << json_number(bc.value.z) << "]";
