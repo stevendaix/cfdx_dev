@@ -52,13 +52,16 @@ is the actual neighbour, on a boundary face it degenerates to the owner
 internal faces). -/
 noncomputable def someNeighbour
     (topology : OwnerNeighbourTopology Cell Face) (f : Face) : Cell :=
-  if h : ∃ n, topology.neighbour f = some n then h.choose else topology.owner f
+  by
+    classical
+    exact if h : ∃ n, topology.neighbour f = some n then h.choose else topology.owner f
 
 /-- On an internal face, `someNeighbour` is the actual neighbour. -/
 theorem someNeighbour_eq
     (topology : OwnerNeighbourTopology Cell Face)
     {f : Face} (hf : f ∈ topology.internalFaces) :
     topology.neighbour f = some (someNeighbour topology f) := by
+  classical
   have hex : ∃ n, topology.neighbour f = some n :=
     topology.internal_face_has_neighbour f hf
   unfold someNeighbour
@@ -68,7 +71,7 @@ theorem someNeighbour_eq
 /-- The CFDX two-point Laplacian on internal faces: for cell \$$c$$\$, the
 conductance-weighted sum of signed incidences times the owner-to-neighbour
 difference of \$$\\phi$$\$. -/
-def twoPointLaplacian (topology : OwnerNeighbourTopology Cell Face)
+noncomputable def twoPointLaplacian (topology : OwnerNeighbourTopology Cell Face)
     (α : Face → ℝ) (φ : Cell → ℝ) (c : Cell) : ℝ :=
   ∑ f ∈ topology.internalFaces,
     ownerNeighbourIncidence topology c f * α f *
@@ -83,12 +86,26 @@ theorem sum_weighted_incidence
       = φ (topology.owner f) - φ (someNeighbour topology f) := by
   classical
   have hn := someNeighbour_eq topology hf
-  simp only [ownerNeighbourIncidence, mul_ite, mul_one, mul_zero, hn,
-    Option.some.injEq]
-  rw [Finset.sum_add_distrib,
-    Finset.sum_ite_eq Finset.univ (topology.owner f) φ,
-    Finset.sum_ite_eq Finset.univ (someNeighbour topology f) (fun c => -φ c)]
-  simp [Finset.mem_univ]
+  have howner :
+      ∑ c : Cell, φ c * (if topology.owner f = c then (1 : ℝ) else 0) =
+        φ (topology.owner f) := by
+    simp
+  have hneigh :
+      ∑ c : Cell, φ c *
+        (if topology.neighbour f = some c then (-1 : ℝ) else 0) =
+        -φ (someNeighbour topology f) := by
+    rw [hn]
+    simp
+  calc
+    ∑ c : Cell, φ c * ownerNeighbourIncidence topology c f =
+        (∑ c : Cell, φ c *
+          (if topology.owner f = c then (1 : ℝ) else 0)) +
+        (∑ c : Cell, φ c *
+          (if topology.neighbour f = some c then (-1 : ℝ) else 0)) := by
+      simp [ownerNeighbourIncidence, mul_add, Finset.sum_add_distrib]
+    _ = φ (topology.owner f) - φ (someNeighbour topology f) := by
+      rw [howner, hneigh]
+      ring
 
 /-- The pairing \$$\\langle \\varphi, L \\psi \\rangle$$\$ reduces to the
 edge sum \$$\\sum_f \\alpha_f (\\varphi_P - \\varphi_N)(\\psi_P - \\psi_N)$$\$. -/
@@ -103,7 +120,10 @@ theorem laplacian_bilinear
   simp only [twoPointLaplacian, Finset.mul_sum, mul_assoc]
   rw [Finset.sum_comm]
   refine Finset.sum_congr rfl fun f hf => ?_
-  rw [← Finset.sum_mul, sum_weighted_incidence topology φ hf]
+  simp_rw [← mul_assoc]
+  rw [← Finset.sum_mul]
+  rw [← Finset.sum_mul]
+  rw [sum_weighted_incidence topology φ hf]
   ring
 
 /-- The two-point Laplacian pairing is symmetric. -/
@@ -159,7 +179,7 @@ theorem laplacian_kernel_eq_on_component
     (hα : ∀ f ∈ topology.internalFaces, 0 < α f)
     (φ : Cell → ℝ) (hzero : ∀ c, twoPointLaplacian topology α φ c = 0) :
     ∀ c₁ c₂ : Cell,
-      EqvGen (cellAdjacent topology) c₁ c₂ → φ c₁ = φ c₂ := by
+      Relation.EqvGen (cellAdjacent topology) c₁ c₂ → φ c₁ = φ c₂ := by
   classical
   have hq : ∑ c : Cell, φ c * twoPointLaplacian topology α φ c = 0 := by
     refine Finset.sum_eq_zero fun c _ => ?_
@@ -199,14 +219,14 @@ theorem laplacian_kernel_eq_on_component
   | rel u v h => exact hface_eq u v h
   | refl x => rfl
   | symm y x _ ih => exact ih.symm
-  | trans x y z _ ih₁ ih₂ => exact ih₁.trans ih₂
+  | trans x y z hxy hyz ihxy ihyz => exact ihxy.trans ihyz
 
 /-- Under positive conductances and global connectedness, every kernel
 element is constant on the whole mesh. -/
 theorem laplacian_kernel_eq_const
     (topology : OwnerNeighbourTopology Cell Face) (α : Face → ℝ)
     (hα : ∀ f ∈ topology.internalFaces, 0 < α f)
-    (hconn : ∀ c₁ c₂ : Cell, EqvGen (cellAdjacent topology) c₁ c₂)
+    (hconn : ∀ c₁ c₂ : Cell, Relation.EqvGen (cellAdjacent topology) c₁ c₂)
     (φ : Cell → ℝ) (hzero : ∀ c, twoPointLaplacian topology α φ c = 0) :
     ∀ c₁ c₂ : Cell, φ c₁ = φ c₂ := by
   intro c₁ c₂
@@ -221,7 +241,7 @@ theorem laplacian_definite_with_anchor
     (hα : ∀ f ∈ topology.internalFaces, 0 < α f)
     (φ : Cell → ℝ) (hzero : ∀ c, twoPointLaplacian topology α φ c = 0)
     (hanchor : ∀ c : Cell, ∃ c₀ : Cell,
-      φ c₀ = 0 ∧ EqvGen (cellAdjacent topology) c₀ c) :
+      φ c₀ = 0 ∧ Relation.EqvGen (cellAdjacent topology) c₀ c) :
     ∀ c : Cell, φ c = 0 := by
   intro c
   obtain ⟨c₀, hc₀, hreach⟩ := hanchor c
@@ -237,7 +257,7 @@ theorem laplacian_quadratic_form_pos_of_anchor
     (hα : ∀ f ∈ topology.internalFaces, 0 < α f)
     (φ : Cell → ℝ)
     (hanchor : ∀ c : Cell, ∃ c₀ : Cell,
-      φ c₀ = 0 ∧ EqvGen (cellAdjacent topology) c₀ c)
+      φ c₀ = 0 ∧ Relation.EqvGen (cellAdjacent topology) c₀ c)
     (hnonzero : ∃ c : Cell, φ c ≠ 0) :
     0 < ∑ f ∈ topology.internalFaces,
       α f * (φ (topology.owner f) - φ (someNeighbour topology f))^2 := by
@@ -285,13 +305,13 @@ theorem laplacian_quadratic_form_pos_of_anchor
       rw [hu]
       exact hdiff.symm
   have hreach_eq : ∀ c₁ c₂ : Cell,
-      EqvGen (cellAdjacent topology) c₁ c₂ → φ c₁ = φ c₂ := by
+      Relation.EqvGen (cellAdjacent topology) c₁ c₂ → φ c₁ = φ c₂ := by
     intro c₁ c₂ hreach
     induction hreach with
     | rel u v h => exact hadj_eq u v h
     | refl x => rfl
     | symm y x _ ih => exact ih.symm
-    | trans x y z _ ih₁ ih₂ => exact ih₁.trans ih₂
+    | trans x y z hxy hyz ihxy ihyz => exact ihxy.trans ihyz
   obtain ⟨c, hc⟩ := hnonzero
   obtain ⟨c₀, hc₀, hreach⟩ := hanchor c
   have hc_eq_zero : φ c = 0 := (hreach_eq c₀ c hreach).symm.trans hc₀

@@ -86,7 +86,7 @@ theorem conservative_power_can_have_either_sign :
 /-- Finite-volume kinetic-energy work with positive cell-volume weights.
 The density can be included in the weight when it is positive and cellwise
 constant over the velocity degree of freedom. -/
-def volumeWeightedPower
+noncomputable def volumeWeightedPower
     (volume velocity integratedForce : Fin 2 → ℝ) : ℝ :=
   ∑ i : Fin 2,
     volume i * velocity i * (integratedForce i / volume i)
@@ -103,7 +103,11 @@ theorem conservative_force_injects_volume_weighted_energy
   · exact positive_work_force_is_conservative
   · have h0 : volume (0 : Fin 2) ≠ 0 := ne_of_gt (hvolume 0)
     have h1 : volume (1 : Fin 2) ≠ 0 := ne_of_gt (hvolume 1)
-    norm_num [volumeWeightedPower, twoCellVelocity, positiveWorkForce, h0, h1]
+    simp [volumeWeightedPower, twoCellVelocity, positiveWorkForce, h0, h1]
+    have hcancel : volume (1 : Fin 2) * (-1 / volume (1 : Fin 2)) = -1 := by
+      field_simp
+    rw [hcancel]
+    linarith [hvolume (1 : Fin 2)]
 
 /-- Integrated force produced by one oriented internal face in a two-cell
 mesh: owner receives +q and neighbour receives -q. -/

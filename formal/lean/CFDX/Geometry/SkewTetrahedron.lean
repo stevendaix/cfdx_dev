@@ -63,7 +63,7 @@ def skewTetraFaceVertices (f : Fin 4) : Vec3 × Vec3 × Vec3 :=
   else (skewTetraP0, skewTetraP2, skewTetraP1)
 
 /-- Face centroid derived from the three declared face vertices. -/
-def skewTetraFaceCentreDerived (f : Fin 4) : Vec3 :=
+noncomputable def skewTetraFaceCentreDerived (f : Fin 4) : Vec3 :=
   let a := (skewTetraFaceVertices f).1
   let b := (skewTetraFaceVertices f).2.1
   let c := (skewTetraFaceVertices f).2.2
@@ -71,7 +71,7 @@ def skewTetraFaceCentreDerived (f : Fin 4) : Vec3 :=
 
 /-- Outward-oriented area vector derived as one half of the cross product
 of the two wound triangle edges. -/
-def skewTetraOrientedAreaDerived (f : Fin 4) : Vec3 :=
+noncomputable def skewTetraOrientedAreaDerived (f : Fin 4) : Vec3 :=
   let a := (skewTetraFaceVertices f).1
   let b := (skewTetraFaceVertices f).2.1
   let c := (skewTetraFaceVertices f).2.2
@@ -94,7 +94,7 @@ theorem skew_tetra_edges_p2_p3_not_orthogonal :
     skewTetraP3, Fin.sum_univ_succ]
 
 /-- Explicit reference values for the face centroids. -/
-def skewTetraFaceCentre (f : Fin 4) : Vec3 :=
+noncomputable def skewTetraFaceCentre (f : Fin 4) : Vec3 :=
   fun d =>
     if f.val = 0 then
       (if d.val = 0 then 2 / 3 else if d.val = 1 then 1 else 1 / 3)
@@ -106,7 +106,7 @@ def skewTetraFaceCentre (f : Fin 4) : Vec3 :=
       (if d.val = 0 then 1 / 3 else if d.val = 1 then 2 / 3 else 0)
 
 /-- Explicit reference values for the outward-oriented face area vectors. -/
-def skewTetraOrientedArea (f : Fin 4) : Vec3 :=
+noncomputable def skewTetraOrientedArea (f : Fin 4) : Vec3 :=
   fun d =>
     if f.val = 0 then
       (if d.val = 0 then 1 else if d.val = 1 then 1 / 2 else -(1 / 2))
@@ -137,7 +137,7 @@ theorem skew_tetra_area_matches_vertices (f : Fin 4) :
       skewTetraP0, skewTetraP1, skewTetraP2, skewTetraP3]
 
 /-- The skew tetrahedron volume is one sixth of the absolute edge determinant. -/
-def skewTetraVolume : ℝ := 1 / 3
+noncomputable def skewTetraVolume : ℝ := 1 / 3
 
 /-- The edge determinant is computed from the declared vertices, not a
 separately hard-coded scalar. -/
@@ -184,6 +184,7 @@ theorem skew_tetra_affine_gauss_numerator_exact
       (fun _ f => skewTetraOrientedArea f)
       a g () d =
       skewTetraVolume * g d := by
+  have hidx : (2 : Fin 3) = (⟨2, by omega⟩ : Fin 3) := Fin.ext (by rfl)
   have hmoment :
       (∑ f : Fin 4,
         dot3 g (skewTetraFaceCentre f) *
@@ -191,7 +192,9 @@ theorem skew_tetra_affine_gauss_numerator_exact
         skewTetraVolume * g d := by
     fin_cases d <;>
       norm_num [dot3, skewTetraFaceCentre, skewTetraOrientedArea,
-        skewTetraVolume, Fin.sum_univ_succ] <;> ring
+        skewTetraVolume, Fin.sum_univ_succ, hidx] <;>
+      all_goals
+        nlinarith [congrArg g hidx]
   exact affine_gauss_numerator_exact
     (faceCentre := skewTetraFaceCentre)
     (orientedArea := fun _ f => skewTetraOrientedArea f)

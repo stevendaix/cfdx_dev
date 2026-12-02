@@ -16,12 +16,12 @@ or under-relaxation terms with physical time derivatives.
 namespace CFDX.FiniteVolume
 
 /-- Kinetic energy per unit mass for a three-component velocity. -/
-def kineticEnergy3 (velocity : Fin 3 → ℝ) : ℝ :=
+noncomputable def kineticEnergy3 (velocity : Fin 3 → ℝ) : ℝ :=
   (1 / 2 : ℝ) * dot3 velocity velocity
 
 /-- Backward-Euler momentum increment paired with the new velocity,
 per unit volume, for density rho and time step dt. -/
-def backwardEulerKineticPower
+noncomputable def backwardEulerKineticPower
     (rho dt : ℝ) (newVelocity oldVelocity : Fin 3 → ℝ) : ℝ :=
   rho / dt * dot3 newVelocity (fun i => newVelocity i - oldVelocity i)
 
@@ -42,7 +42,7 @@ theorem backward_euler_kinetic_energy_identity
 theorem dot3_self_nonnegative (velocity : Fin 3 → ℝ) :
     0 ≤ dot3 velocity velocity := by
   unfold dot3
-  positivity
+  exact add_nonneg (add_nonneg (mul_self_nonneg _) (mul_self_nonneg _)) (mul_self_nonneg _)
 
 /-- With positive density and time step, the backward-Euler defect is
 non-negative. This is a local algebraic property, not a full solver-stability
@@ -58,12 +58,10 @@ theorem backward_euler_defect_nonnegative
   have hscale : 0 ≤ rho / dt := div_nonneg hrho.le hdt.le
   positivity
 
-end CFDX.FiniteVolume
-
 
 /-- The BDF2 G-energy for two consecutive three-component velocity states.
 It is a sum of squared Euclidean norms and is therefore non-negative. -/
-def bdf2GEnergy3
+noncomputable def bdf2GEnergy3
     (newVelocity currentVelocity : Fin 3 → ℝ) : ℝ :=
   dot3 newVelocity newVelocity +
     dot3 (fun i => 2 * newVelocity i - currentVelocity i)
@@ -77,7 +75,7 @@ def bdf2SecondDifference3
 
 /-- Constant-step BDF2 momentum increment paired with the new velocity,
 per unit volume. -/
-def constantStepBdf2KineticPower
+noncomputable def constantStepBdf2KineticPower
     (rho dt : ℝ)
     (newVelocity currentVelocity previousVelocity : Fin 3 → ℝ) : ℝ :=
   rho / (2 * dt) *
@@ -120,3 +118,5 @@ theorem constant_step_bdf2_defect_nonnegative
     (bdf2SecondDifference3 newVelocity currentVelocity previousVelocity)
   have hscale : 0 ≤ rho / (4 * dt) := by positivity
   positivity
+
+end CFDX.FiniteVolume

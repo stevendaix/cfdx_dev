@@ -66,16 +66,39 @@ theorem energyDiffusion_energy_identity
     ∑ c : Cell, x c * energyDiffusionOperator G M x c
       = reconstructionEnergy G M x := by
   classical
-  unfold energyDiffusionOperator reconstructionEnergy
-    metricApply reconstruct
+  unfold energyDiffusionOperator reconstructionEnergy metricApply reconstruct
   simp only [Finset.mul_sum]
   rw [Finset.sum_comm]
   apply Finset.sum_congr rfl
   intro i hi
-  rw [← Finset.sum_mul]
+  have hfactor (j : Grad) :
+      (∑ c : Cell, ∑ d : Cell,
+        x c * (G.coeff i c *
+          (M.coeff i j * (G.coeff j d * x d)))) =
+      (∑ c : Cell, G.coeff i c * x c) *
+        (M.coeff i j * ∑ d : Cell, G.coeff j d * x d) := by
+    calc
+      (∑ c : Cell, ∑ d : Cell,
+          x c * (G.coeff i c *
+            (M.coeff i j * (G.coeff j d * x d)))) =
+          (∑ c : Cell, G.coeff i c * x c) *
+            (∑ d : Cell, M.coeff i j * (G.coeff j d * x d)) := by
+        symm
+        rw [Finset.sum_mul_sum]
+        apply Finset.sum_congr rfl
+        intro c hc
+        apply Finset.sum_congr rfl
+        intro d hd
+        ring
+      _ = (∑ c : Cell, G.coeff i c * x c) *
+          (M.coeff i j * ∑ d : Cell, G.coeff j d * x d) := by
+        congr 1
+        rw [← Finset.mul_sum]
+  conv_lhs => rw [Finset.sum_comm]
   apply Finset.sum_congr rfl
-  intro c hc
-  ring
+  intro j hj
+  rw [hfactor j]
+  rw [Finset.mul_sum, Finset.mul_sum]
 
 /-- The energy operator is positive semidefinite. -/
 theorem energyDiffusion_psd
@@ -93,7 +116,8 @@ theorem reconstruct_constant
     (G : FixedReconstruction Cell Grad) (μ : ℝ) :
     reconstruct G (fun _ : Cell => μ) = 0 := by
   funext i
-  simp [reconstruct, G.constant_annihilated i]
+  change (∑ c : Cell, G.coeff i c * μ) = 0
+  rw [← Finset.sum_mul, G.constant_annihilated i, zero_mul]
 
 /-- Therefore constants are in the kernel of Gᵀ M G. -/
 theorem energyDiffusion_constant
@@ -135,19 +159,38 @@ theorem energyDiffusion_bilinear_identity
           reconstruct G x i * metricApply M (reconstruct G y) i := by
   classical
   unfold energyDiffusionOperator metricApply reconstruct
-  -- Expand both products of finite sums to the same four-index sum.
-  simp only [Finset.mul_sum, Finset.sum_mul]
-  -- The only difference is the order of the outer cell/gradient sums.
+  simp only [Finset.mul_sum]
   rw [Finset.sum_comm]
   apply Finset.sum_congr rfl
   intro i hi
-  apply Finset.sum_congr rfl
-  intro c hc
+  have hfactor (j : Grad) :
+      (∑ c : Cell, ∑ d : Cell,
+        x c * (G.coeff i c *
+          (M.coeff i j * (G.coeff j d * y d)))) =
+      (∑ c : Cell, G.coeff i c * x c) *
+        (M.coeff i j * ∑ d : Cell, G.coeff j d * y d) := by
+    calc
+      (∑ c : Cell, ∑ d : Cell,
+          x c * (G.coeff i c *
+            (M.coeff i j * (G.coeff j d * y d)))) =
+          (∑ c : Cell, G.coeff i c * x c) *
+            (∑ d : Cell, M.coeff i j * (G.coeff j d * y d)) := by
+        symm
+        rw [Finset.sum_mul_sum]
+        apply Finset.sum_congr rfl
+        intro c hc
+        apply Finset.sum_congr rfl
+        intro d hd
+        ring
+      _ = (∑ c : Cell, G.coeff i c * x c) *
+          (M.coeff i j * ∑ d : Cell, G.coeff j d * y d) := by
+        congr 1
+        rw [← Finset.mul_sum]
+  conv_lhs => rw [Finset.sum_comm]
   apply Finset.sum_congr rfl
   intro j hj
-  apply Finset.sum_congr rfl
-  intro d hd
-  ring
+  rw [hfactor j]
+  rw [Finset.mul_sum, Finset.mul_sum]
 
 /-- Symmetry of the metric pairing follows from symmetry of its coefficient
 matrix. -/
@@ -171,7 +214,6 @@ theorem metric_pairing_symmetric
           ring
     _ = ∑ i : Grad, y i * ∑ j : Grad, M.coeff i j * x j := by
           simp only [Finset.mul_sum]
-          rw [Finset.sum_comm]
 
 /-- The induced cell-space bilinear form is symmetric. This is the
 operator-level symmetry contract for the fixed reconstruction model. -/
@@ -196,14 +238,14 @@ does not imply the non-positive off-diagonal condition of an M-matrix.
 
 /-- Coefficients of the exact two-by-three reconstruction used in the
 three-cell counterexample. -/
-def threeCellReconstructionCoeff (g : Fin 2) (c : Fin 3) : ℝ :=
+noncomputable def threeCellReconstructionCoeff (g : Fin 2) (c : Fin 3) : ℝ :=
   if g.val = 0 then
     if c.val = 0 then 1 else if c.val = 1 then 0 else -1
   else
     if c.val = 0 then 1 / 5 else if c.val = 1 then 1 else -6 / 5
 
 /-- Explicit entries of GᵀG for the three-cell counterexample. -/
-def threeCellGramEntry (i j : Fin 3) : ℝ :=
+noncomputable def threeCellGramEntry (i j : Fin 3) : ℝ :=
   if i.val = 0 then
     if j.val = 0 then 26 / 25 else if j.val = 1 then 1 / 5 else -31 / 25
   else if i.val = 1 then

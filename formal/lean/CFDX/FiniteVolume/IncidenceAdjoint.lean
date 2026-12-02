@@ -41,37 +41,73 @@ theorem sum_weighted_incidence_boundary
       = φ (topology.owner f) := by
   classical
   have hnone := topology.boundary_face_has_no_neighbour f hf
-  simp only [ownerNeighbourIncidence, mul_ite, mul_one, mul_zero]
-  rw [Finset.sum_add_distrib]
-  simp [hnone, Finset.sum_ite_eq, Finset.mem_univ]
+  have howner :
+      ∑ c : Cell, φ c *
+        (if topology.owner f = c then (1 : ℝ) else 0) =
+        φ (topology.owner f) := by simp
+  have hneigh :
+      ∑ c : Cell, φ c *
+        (if topology.neighbour f = some c then (-1 : ℝ) else 0) = 0 := by
+    rw [hnone]
+    simp
+  calc
+    (∑ c : Cell, φ c * ownerNeighbourIncidence topology c f) =
+        (∑ c : Cell, φ c *
+          (if topology.owner f = c then (1 : ℝ) else 0)) +
+        (∑ c : Cell, φ c *
+          (if topology.neighbour f = some c then (-1 : ℝ) else 0)) := by
+      simp [ownerNeighbourIncidence, mul_add, Finset.sum_add_distrib]
+    _ = φ (topology.owner f) := by rw [howner, hneigh]; ring
 
 /-- Discrete integration by parts (universal form): the cell-divergence
 pairing equals the face sum of the flux times the incidence-weighted cell
 field. This is the exact adjointness of the incidence matrix and its
 transpose for the plain Euclidean pairings on faces and cells. -/
 theorem cellFluxBalance_pairing
-    (topology : OwnerNeighbourTopology Cell Face) (q : Face → ℝ)
+    (topology : OwnerNeighbourTopology Cell Face) [DecidableEq Face]
+    (q : Face → ℝ)
     (φ : Cell → ℝ) :
     ∑ c : Cell, cellFluxBalance topology q c * φ c
       = ∑ f : Face, q f * (if f ∈ topology.internalFaces then
           φ (topology.owner f) - φ (someNeighbour topology f)
         else φ (topology.owner f)) := by
   classical
-  simp only [cellFluxBalance, Finset.mul_sum]
-  rw [Finset.sum_comm]
-  refine Finset.sum_congr rfl fun f _ => ?_
-  rw [← Finset.sum_mul]
-  by_cases hf : f ∈ topology.internalFaces
-  · rw [sum_weighted_incidence topology φ hf]
-    ring
-  · rw [sum_weighted_incidence_boundary topology φ hf]
-    ring
+  unfold cellFluxBalance
+  calc
+    (∑ c : Cell, (∑ f : Face,
+        ownerNeighbourIncidence topology c f * q f) * φ c) =
+      ∑ c : Cell, ∑ f : Face,
+        q f * (φ c * ownerNeighbourIncidence topology c f) := by
+      apply Finset.sum_congr rfl
+      intro c hc
+      rw [Finset.sum_mul]
+      apply Finset.sum_congr rfl
+      intro f hf
+      ring
+    _ = ∑ f : Face, ∑ c : Cell,
+        q f * (φ c * ownerNeighbourIncidence topology c f) := by
+      rw [Finset.sum_comm]
+    _ = ∑ f : Face, q f *
+        (∑ c : Cell, φ c * ownerNeighbourIncidence topology c f) := by
+      apply Finset.sum_congr rfl
+      intro f hf
+      rw [← Finset.mul_sum]
+    _ = ∑ f : Face, q f *
+        (if f ∈ topology.internalFaces then
+          φ (topology.owner f) - φ (someNeighbour topology f)
+        else φ (topology.owner f)) := by
+      apply Finset.sum_congr rfl
+      intro f hf
+      by_cases hInternal : f ∈ topology.internalFaces
+      · rw [if_pos hInternal, sum_weighted_incidence topology φ hInternal]
+      · rw [if_neg hInternal, sum_weighted_incidence_boundary topology φ hInternal]
 
 /-- Discrete integration by parts with the boundary term explicit: internal
 faces pair the flux with the owner-to-neighbour difference of the cell
 field; boundary faces pair it with the owner value alone. -/
 theorem cellFluxBalance_pairing_split
-    (topology : OwnerNeighbourTopology Cell Face) (q : Face → ℝ)
+    (topology : OwnerNeighbourTopology Cell Face) [DecidableEq Face]
+    (q : Face → ℝ)
     (φ : Cell → ℝ) :
     ∑ c : Cell, cellFluxBalance topology q c * φ c
       = (∑ f ∈ topology.internalFaces,
@@ -96,7 +132,9 @@ theorem cellFluxBalance_pairing_split
           φ (topology.owner f) - φ (someNeighbour topology f)
         else φ (topology.owner f))
     = ∑ f ∈ topology.internalFacesᶜ, q f * φ (topology.owner f) :=
-    Finset.sum_congr rfl (fun f hf => by rw [if_neg hf])
+    Finset.sum_congr rfl (fun f hf => by
+      have hfnot : f ∉ topology.internalFaces := by simpa using hf
+      rw [if_neg hfnot])
   rw [h1, h2]
 
 /-- For a face field vanishing on the boundary, the divergence pairing is
@@ -110,7 +148,13 @@ theorem cellFluxBalance_pairing_internal
           q f * (φ (topology.owner f) - φ (someNeighbour topology f)) := by
   classical
   rw [cellFluxBalance_pairing_split]
-  rw [Finset.sum_eq_zero (fun f hf => by rw [hq f hf, zero_mul])]
+  have hboundary :
+      ∑ f ∈ topology.internalFacesᶜ, q f * φ (topology.owner f) = 0 := by
+    apply Finset.sum_eq_zero
+    intro f hf
+    have hfnot : f ∉ topology.internalFaces := by simpa using hf
+    rw [hq f hfnot, zero_mul]
+  rw [hboundary]
   ring
 
 end CFDX.FiniteVolume
