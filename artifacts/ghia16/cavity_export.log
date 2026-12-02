@@ -1,0 +1,108 @@
+GHIA START Re=100 grid=16x16 max_outer_iterations=2500
+COUPLED_PRECONDITIONER name=CoupledBlockSchur-AMG[pcd] restart=1024 adaptive_restart=0
+COUPLED_BLOCK_TRUE_RESIDUAL_V16 momentum_l2=6.84322583e-12 momentum_rhs_l2=8.00000000e-02 momentum_relative_block=8.55403229e-11 momentum_worst_row=152 momentum_linf=8.91758160e-13 continuity_l2=2.86959435e-12 continuity_rhs_l2=0.00000000e+00 continuity_relative_block=2.86959435e-12 continuity_worst_row=1007 continuity_linf=4.91464094e-13 momentum_squared_defect_fraction=8.50455376e-01 full_relative=9.27566638e-11 krylov_status=0 iterations=168
+COUPLED_LINEAR_INDEPENDENT_V15 krylov_status=0 krylov_reported=9.27566609e-11 long_double_true_relative=9.27566638e-11 target=1.00000000e-10
+COUPLED_LINEAR_TRUE_RESIDUAL norm=7.42053310e-12 relative=9.27566638e-11 gmres_reported=9.27566609e-11
+COUPLED_PRE_RELAXATION_FLUX_CONTINUITY linf=1.05667414e-02 signed=1.05667414e-02 cell=240 alpha_u=7.00000000e-01 alpha_p=3.00000000e-01
+COUPLED_PRECONDITIONER name=CoupledBlockSchur-AMG[pcd] restart=1024 adaptive_restart=0
+COUPLED_BLOCK_TRUE_RESIDUAL_V16 momentum_l2=6.60409936e-12 momentum_rhs_l2=8.00000000e-02 momentum_relative_block=8.25512420e-11 momentum_worst_row=205 momentum_linf=9.40316721e-13 continuity_l2=1.95524766e-12 continuity_rhs_l2=1.18922836e-02 continuity_relative_block=1.64413137e-10 continuity_worst_row=976 continuity_linf=6.10449395e-13 momentum_squared_defect_fraction=9.19409246e-01 full_relative=8.51575063e-11 krylov_status=0 iterations=325
+COUPLED_LINEAR_INDEPENDENT_V15 krylov_status=0 krylov_reported=8.51575018e-11 long_double_true_relative=8.51575063e-11 target=1.00000000e-10
+COUPLED_LINEAR_TRUE_RESIDUAL norm=6.88746120e-12 relative=8.51575063e-11 gmres_reported=8.51575018e-11
+COUPLED_PRE_RELAXATION_FLUX_CONTINUITY linf=6.11681300e-03 signed=-6.11681300e-03 cell=255 alpha_u=7.00000000e-01 alpha_p=3.00000000e-01
+COUPLED_PRECONDITIONER name=CoupledBlockSchur-AMG[pcd] restart=1024 adaptive_restart=0
+COUPLED_BLOCK_TRUE_RESIDUAL_V16 momentum_l2=5.64214510e-12 momentum_rhs_l2=8.00000000e-02 momentum_relative_block=7.05268138e-11 momentum_worst_row=414 momentum_linf=1.02495775e-12 continuity_l2=2.45195224e-12 continuity_rhs_l2=1.87087157e-02 continuity_relative_block=1.31059356e-10 continuity_worst_row=901 continuity_linf=5.74653772e-13 momentum_squared_defect_fraction=8.41143311e-01 full_relative=7.48784508e-11 krylov_status=0 iterations=302
+COUPLED_LINEAR_INDEPENDENT_V15 krylov_status=0 krylov_reported=7.48784508e-11 long_double_true_relative=7.48784508e-11 target=1.00000000e-10
+COUPLED_LINEAR_TRUE_RESIDUAL norm=6.15189980e-12 relative=7.48784508e-11 gmres_reported=7.48784508e-11
+COUPLED_PRE_RELAXATION_FLUX_CONTINUITY linf=1.84603715e-03 signed=-1.84603715e-03 cell=255 alpha_u=7.00000000e-01 alpha_p=3.00000000e-01
+COUPLED_PRECONDITIONER name=CoupledBlockSchur-AMG[pcd] restart=1024 adaptive_restart=0
+COUPLED_BLOCK_TRUE_RESIDUAL_V16 momentum_l2=6.69513933e-12 momentum_rhs_l2=8.00000000e-02 momentum_relative_block=8.36892417e-11 momentum_worst_row=158 momentum_linf=9.69255686e-13 continuity_l2=1.80284677e-12 continuity_rhs_l2=2.09639879e-02 continuity_relative_block=8.59973198e-11 continuity_worst_row=900 continuity_linf=3.61957786e-13 momentum_squared_defect_fraction=9.32392168e-01 full_relative=8.38394634e-11 krylov_status=0 iterations=298
+COUPLED_LINEAR_INDEPENDENT_V15 krylov_status=0 krylov_reported=8.38394569e-11 long_double_true_relative=8.38394634e-11 target=1.00000000e-10
+COUPLED_LINEAR_TRUE_RESIDUAL norm=6.93362439e-12 relative=8.38394634e-11 gmres_reported=8.38394569e-11
+COUPLED_PRE_RELAXATION_FLUX_CONTINUITY linf=4.09286994e-04 signed=-4.09286994e-04 cell=255 alpha_u=7.00000000e-01 alpha_p=3.00000000e-01
+COUPLED_PRECONDITIONER name=CoupledBlockSchur-AMG[pcd] restart=1024 adaptive_restart=0
+COUPLED_BLOCK_TRUE_RESIDUAL_V16 momentum_l2=7.44388736e-12 momentum_rhs_l2=8.00000000e-02 momentum_relative_block=9.30485920e-11 momentum_worst_row=238 momentum_linf=1.00330683e-12 continuity_l2=2.24945333e-12 continuity_rhs_l2=2.15701640e-02 continuity_relative_block=1.04285407e-10 continuity_worst_row=998 continuity_linf=4.83823376e-13 momentum_squared_defect_fraction=9.16323552e-01 full_relative=9.38526402e-11 krylov_status=0 iterations=296
+COUPLED_LINEAR_INDEPENDENT_V15 krylov_status=0 krylov_reported=9.38526454e-11 long_double_true_relative=9.38526402e-11 target=1.00000000e-10
+COUPLED_LINEAR_TRUE_RESIDUAL norm=7.77634228e-12 relative=9.38526402e-11 gmres_reported=9.38526454e-11
+COUPLED_PRE_RELAXATION_FLUX_CONTINUITY linf=1.50847464e-04 signed=-1.50847464e-04 cell=239 alpha_u=7.00000000e-01 alpha_p=3.00000000e-01
+COUPLED_PRECONDITIONER name=CoupledBlockSchur-AMG[pcd] restart=1024 adaptive_restart=0
+COUPLED_BLOCK_TRUE_RESIDUAL_V16 momentum_l2=7.07994146e-12 momentum_rhs_l2=8.00000000e-02 momentum_relative_block=8.84992682e-11 momentum_worst_row=236 momentum_linf=9.80318500e-13 continuity_l2=3.67098527e-12 continuity_rhs_l2=2.17679598e-02 continuity_relative_block=1.68641679e-10 continuity_worst_row=972 continuity_linf=6.82048487e-13 momentum_squared_defect_fraction=7.88116795e-01 full_relative=9.61910216e-11 krylov_status=0 iterations=283
+COUPLED_LINEAR_INDEPENDENT_V15 krylov_status=0 krylov_reported=9.61910211e-11 long_double_true_relative=9.61910216e-11 target=1.00000000e-10
+COUPLED_LINEAR_TRUE_RESIDUAL norm=7.97506764e-12 relative=9.61910216e-11 gmres_reported=9.61910211e-11
+COUPLED_PRE_RELAXATION_FLUX_CONTINUITY linf=3.78504843e-05 signed=-3.78504843e-05 cell=239 alpha_u=7.00000000e-01 alpha_p=3.00000000e-01
+COUPLED_PRECONDITIONER name=CoupledBlockSchur-AMG[pcd] restart=1024 adaptive_restart=0
+COUPLED_BLOCK_TRUE_RESIDUAL_V16 momentum_l2=6.77597470e-12 momentum_rhs_l2=8.00000000e-02 momentum_relative_block=8.46996838e-11 momentum_worst_row=236 momentum_linf=1.35342964e-12 continuity_l2=3.79590419e-12 continuity_rhs_l2=2.18001949e-02 continuity_relative_block=1.74122488e-10 continuity_worst_row=998 continuity_linf=1.40921753e-12 momentum_squared_defect_fraction=7.61136630e-01 full_relative=9.36690821e-11 krylov_status=0 iterations=275
+COUPLED_LINEAR_INDEPENDENT_V15 krylov_status=0 krylov_reported=9.36690897e-11 long_double_true_relative=9.36690821e-11 target=1.00000000e-10
+COUPLED_LINEAR_TRUE_RESIDUAL norm=7.76677036e-12 relative=9.36690821e-11 gmres_reported=9.36690897e-11
+COUPLED_PRE_RELAXATION_FLUX_CONTINUITY linf=1.43487172e-05 signed=-1.43487172e-05 cell=239 alpha_u=7.00000000e-01 alpha_p=3.00000000e-01
+COUPLED_PRECONDITIONER name=CoupledBlockSchur-AMG[pcd] restart=1024 adaptive_restart=0
+COUPLED_BLOCK_TRUE_RESIDUAL_V16 momentum_l2=6.38039097e-12 momentum_rhs_l2=8.00000000e-02 momentum_relative_block=7.97548871e-11 momentum_worst_row=103 momentum_linf=7.89301315e-13 continuity_l2=3.66317220e-12 continuity_rhs_l2=2.18075456e-02 continuity_relative_block=1.67977281e-10 continuity_worst_row=949 continuity_linf=7.19191115e-13 momentum_squared_defect_fraction=7.52091780e-01 full_relative=8.87273574e-11 krylov_status=0 iterations=275
+COUPLED_LINEAR_INDEPENDENT_V15 krylov_status=0 krylov_reported=8.87273667e-11 long_double_true_relative=8.87273574e-11 target=1.00000000e-10
+COUPLED_LINEAR_TRUE_RESIDUAL norm=7.35718828e-12 relative=8.87273574e-11 gmres_reported=8.87273667e-11
+COUPLED_PRE_RELAXATION_FLUX_CONTINUITY linf=6.22525812e-06 signed=-6.22525812e-06 cell=239 alpha_u=7.00000000e-01 alpha_p=3.00000000e-01
+COUPLED_PRECONDITIONER name=CoupledBlockSchur-AMG[pcd] restart=1024 adaptive_restart=0
+COUPLED_BLOCK_TRUE_RESIDUAL_V16 momentum_l2=6.41394846e-12 momentum_rhs_l2=8.00000000e-02 momentum_relative_block=8.01743558e-11 momentum_worst_row=247 momentum_linf=1.02757471e-12 continuity_l2=2.24571035e-12 continuity_rhs_l2=2.18107298e-02 continuity_relative_block=1.02963558e-10 continuity_worst_row=918 continuity_linf=5.20941113e-13 momentum_squared_defect_fraction=8.90796837e-01 full_relative=8.19553713e-11 krylov_status=0 iterations=263
+COUPLED_LINEAR_INDEPENDENT_V15 krylov_status=0 krylov_reported=8.19553892e-11 long_double_true_relative=8.19553713e-11 target=1.00000000e-10
+COUPLED_LINEAR_TRUE_RESIDUAL norm=6.79573026e-12 relative=8.19553713e-11 gmres_reported=8.19553892e-11
+COUPLED_PRE_RELAXATION_FLUX_CONTINUITY linf=1.63163938e-06 signed=1.63163938e-06 cell=187 alpha_u=7.00000000e-01 alpha_p=3.00000000e-01
+COUPLED_PRECONDITIONER name=CoupledBlockSchur-AMG[pcd] restart=1024 adaptive_restart=0
+COUPLED_BLOCK_TRUE_RESIDUAL_V16 momentum_l2=6.41179873e-12 momentum_rhs_l2=8.00000000e-02 momentum_relative_block=8.01474841e-11 momentum_worst_row=248 momentum_linf=1.25170067e-12 continuity_l2=3.73723091e-12 continuity_rhs_l2=2.18105808e-02 continuity_relative_block=1.71349445e-10 continuity_worst_row=1000 continuity_linf=1.39940220e-12 momentum_squared_defect_fraction=7.46416351e-01 full_relative=8.95016009e-11 krylov_status=0 iterations=255
+COUPLED_LINEAR_INDEPENDENT_V15 krylov_status=0 krylov_reported=8.95015928e-11 long_double_true_relative=8.95016009e-11 target=1.00000000e-10
+COUPLED_LINEAR_TRUE_RESIDUAL norm=7.42145928e-12 relative=8.95016009e-11 gmres_reported=8.95015928e-11
+COUPLED_PRE_RELAXATION_FLUX_CONTINUITY linf=9.80091301e-07 signed=9.80091301e-07 cell=203 alpha_u=7.00000000e-01 alpha_p=3.00000000e-01
+COUPLED_PRECONDITIONER name=CoupledBlockSchur-AMG[pcd] restart=1024 adaptive_restart=0
+COUPLED_BLOCK_TRUE_RESIDUAL_V16 momentum_l2=7.66763530e-12 momentum_rhs_l2=8.00000000e-02 momentum_relative_block=9.58454413e-11 momentum_worst_row=272 momentum_linf=1.52681320e-12 continuity_l2=2.44148094e-12 continuity_rhs_l2=2.18104201e-02 continuity_relative_block=1.11941032e-10 continuity_worst_row=992 continuity_linf=5.71637036e-13 momentum_squared_defect_fraction=9.07945781e-01 full_relative=9.70450095e-11 krylov_status=0 iterations=251
+COUPLED_LINEAR_INDEPENDENT_V15 krylov_status=0 krylov_reported=9.70450034e-11 long_double_true_relative=9.70450095e-11 target=1.00000000e-10
+COUPLED_LINEAR_TRUE_RESIDUAL norm=8.04695348e-12 relative=9.70450095e-11 gmres_reported=9.70450034e-11
+COUPLED_PRE_RELAXATION_FLUX_CONTINUITY linf=3.77520489e-07 signed=-3.77520489e-07 cell=238 alpha_u=7.00000000e-01 alpha_p=3.00000000e-01
+COUPLED_PRECONDITIONER name=CoupledBlockSchur-AMG[pcd] restart=1024 adaptive_restart=0
+COUPLED_BLOCK_TRUE_RESIDUAL_V16 momentum_l2=7.33784229e-12 momentum_rhs_l2=8.00000000e-02 momentum_relative_block=9.17230286e-11 momentum_worst_row=246 momentum_linf=1.20630493e-12 continuity_l2=3.75759902e-12 continuity_rhs_l2=2.18104677e-02 continuity_relative_block=1.72284202e-10 continuity_worst_row=1001 continuity_linf=1.29798172e-12 momentum_squared_defect_fraction=7.92247978e-01 full_relative=9.94213039e-11 krylov_status=0 iterations=245
+COUPLED_LINEAR_INDEPENDENT_V15 krylov_status=0 krylov_reported=9.94213225e-11 long_double_true_relative=9.94213039e-11 target=1.00000000e-10
+COUPLED_LINEAR_TRUE_RESIDUAL norm=8.24399659e-12 relative=9.94213039e-11 gmres_reported=9.94213225e-11
+COUPLED_PRE_RELAXATION_FLUX_CONTINUITY linf=1.02584100e-07 signed=1.02584100e-07 cell=187 alpha_u=7.00000000e-01 alpha_p=3.00000000e-01
+COUPLED_PRECONDITIONER name=CoupledBlockSchur-AMG[pcd] restart=1024 adaptive_restart=0
+COUPLED_BLOCK_TRUE_RESIDUAL_V16 momentum_l2=7.33353897e-12 momentum_rhs_l2=8.00000000e-02 momentum_relative_block=9.16692371e-11 momentum_worst_row=444 momentum_linf=1.15287155e-12 continuity_l2=3.32441093e-12 continuity_rhs_l2=2.18104343e-02 continuity_relative_block=1.52422958e-10 continuity_worst_row=1002 continuity_linf=1.04793781e-12 momentum_squared_defect_fraction=8.29534451e-01 full_relative=9.71042162e-11 krylov_status=0 iterations=237
+COUPLED_LINEAR_INDEPENDENT_V15 krylov_status=0 krylov_reported=9.71042122e-11 long_double_true_relative=9.71042162e-11 target=1.00000000e-10
+COUPLED_LINEAR_TRUE_RESIDUAL norm=8.05186325e-12 relative=9.71042162e-11 gmres_reported=9.71042122e-11
+COUPLED_PRE_RELAXATION_FLUX_CONTINUITY linf=6.96128491e-08 signed=6.96128491e-08 cell=204 alpha_u=7.00000000e-01 alpha_p=3.00000000e-01
+COUPLED_PRECONDITIONER name=CoupledBlockSchur-AMG[pcd] restart=1024 adaptive_restart=0
+COUPLED_BLOCK_TRUE_RESIDUAL_V16 momentum_l2=7.58461485e-12 momentum_rhs_l2=8.00000000e-02 momentum_relative_block=9.48076856e-11 momentum_worst_row=250 momentum_linf=1.34952416e-12 continuity_l2=2.11524103e-12 continuity_rhs_l2=2.18104095e-02 continuity_relative_block=9.69830957e-11 continuity_worst_row=940 continuity_linf=5.27714965e-13 momentum_squared_defect_fraction=9.27835494e-01 full_relative=9.49597958e-11 krylov_status=0 iterations=227
+COUPLED_LINEAR_INDEPENDENT_V15 krylov_status=0 krylov_reported=9.49597786e-11 long_double_true_relative=9.49597958e-11 target=1.00000000e-10
+COUPLED_LINEAR_TRUE_RESIDUAL norm=7.87404769e-12 relative=9.49597958e-11 gmres_reported=9.49597786e-11
+COUPLED_PRE_RELAXATION_FLUX_CONTINUITY linf=2.40399657e-08 signed=2.40399657e-08 cell=219 alpha_u=7.00000000e-01 alpha_p=3.00000000e-01
+COUPLED_PRECONDITIONER name=CoupledBlockSchur-AMG[pcd] restart=1024 adaptive_restart=0
+COUPLED_BLOCK_TRUE_RESIDUAL_V16 momentum_l2=7.77565954e-12 momentum_rhs_l2=8.00000000e-02 momentum_relative_block=9.71957442e-11 momentum_worst_row=100 momentum_linf=1.31440185e-12 continuity_l2=2.10117880e-12 continuity_rhs_l2=2.18104094e-02 continuity_relative_block=9.63383478e-11 continuity_worst_row=1010 continuity_linf=5.55229106e-13 momentum_squared_defect_fraction=9.31947659e-01 full_relative=9.71366690e-11 krylov_status=0 iterations=219
+COUPLED_LINEAR_INDEPENDENT_V15 krylov_status=0 krylov_reported=9.71366640e-11 long_double_true_relative=9.71366690e-11 target=1.00000000e-10
+COUPLED_LINEAR_TRUE_RESIDUAL norm=8.05455359e-12 relative=9.71366690e-11 gmres_reported=9.71366640e-11
+COUPLED_PRE_RELAXATION_FLUX_CONTINUITY linf=8.94813768e-09 signed=-8.94813768e-09 cell=237 alpha_u=7.00000000e-01 alpha_p=3.00000000e-01
+COUPLED_PRECONDITIONER name=CoupledBlockSchur-AMG[pcd] restart=1024 adaptive_restart=0
+COUPLED_BLOCK_TRUE_RESIDUAL_V16 momentum_l2=7.43513323e-12 momentum_rhs_l2=8.00000000e-02 momentum_relative_block=9.29391653e-11 momentum_worst_row=84 momentum_linf=1.11065634e-12 continuity_l2=2.13601678e-12 continuity_rhs_l2=2.18104077e-02 continuity_relative_block=9.79356649e-11 continuity_worst_row=904 continuity_linf=5.45528521e-13 momentum_squared_defect_fraction=9.23758690e-01 full_relative=9.32934642e-11 krylov_status=0 iterations=208
+COUPLED_LINEAR_INDEPENDENT_V15 krylov_status=0 krylov_reported=9.32934608e-11 long_double_true_relative=9.32934642e-11 target=1.00000000e-10
+COUPLED_LINEAR_TRUE_RESIDUAL norm=7.73587576e-12 relative=9.32934642e-11 gmres_reported=9.32934608e-11
+COUPLED_PRE_RELAXATION_FLUX_CONTINUITY linf=4.48569809e-09 signed=4.48569809e-09 cell=204 alpha_u=7.00000000e-01 alpha_p=3.00000000e-01
+COUPLED_PRECONDITIONER name=CoupledBlockSchur-AMG[pcd] restart=1024 adaptive_restart=0
+COUPLED_BLOCK_TRUE_RESIDUAL_V16 momentum_l2=7.04347271e-12 momentum_rhs_l2=8.00000000e-02 momentum_relative_block=8.80434089e-11 momentum_worst_row=53 momentum_linf=9.94296545e-13 continuity_l2=3.32701719e-12 continuity_rhs_l2=2.18104058e-02 continuity_relative_block=1.52542654e-10 continuity_worst_row=887 continuity_linf=6.81621094e-13 momentum_squared_defect_fraction=8.17581983e-01 full_relative=9.39426736e-11 krylov_status=0 iterations=187
+COUPLED_LINEAR_INDEPENDENT_V15 krylov_status=0 krylov_reported=9.39426738e-11 long_double_true_relative=9.39426736e-11 target=1.00000000e-10
+COUPLED_LINEAR_TRUE_RESIDUAL norm=7.78970803e-12 relative=9.39426736e-11 gmres_reported=9.39426738e-11
+COUPLED_PRE_RELAXATION_FLUX_CONTINUITY linf=1.70913690e-09 signed=1.70913690e-09 cell=219 alpha_u=7.00000000e-01 alpha_p=3.00000000e-01
+COUPLED_PRECONDITIONER name=CoupledBlockSchur-AMG[pcd] restart=1024 adaptive_restart=0
+COUPLED_BLOCK_TRUE_RESIDUAL_V16 momentum_l2=7.26652860e-12 momentum_rhs_l2=8.00000000e-02 momentum_relative_block=9.08316075e-11 momentum_worst_row=397 momentum_linf=1.27507590e-12 continuity_l2=2.89668991e-12 continuity_rhs_l2=2.18104057e-02 continuity_relative_block=1.32812289e-10 continuity_worst_row=1011 continuity_linf=9.67047666e-13 momentum_squared_defect_fraction=8.62880099e-01 full_relative=9.43394842e-11 krylov_status=0 iterations=174
+COUPLED_LINEAR_INDEPENDENT_V15 krylov_status=0 krylov_reported=9.43394958e-11 long_double_true_relative=9.43394842e-11 target=1.00000000e-10
+COUPLED_LINEAR_TRUE_RESIDUAL norm=7.82261148e-12 relative=9.43394842e-11 gmres_reported=9.43394958e-11
+COUPLED_PRE_RELAXATION_FLUX_CONTINUITY linf=6.48524234e-10 signed=-6.48524234e-10 cell=237 alpha_u=7.00000000e-01 alpha_p=3.00000000e-01
+COUPLED_PRECONDITIONER name=CoupledBlockSchur-AMG[pcd] restart=1024 adaptive_restart=0
+COUPLED_BLOCK_TRUE_RESIDUAL_V16 momentum_l2=7.76307780e-12 momentum_rhs_l2=8.00000000e-02 momentum_relative_block=9.70384725e-11 momentum_worst_row=292 momentum_linf=1.04753955e-12 continuity_l2=2.38332841e-12 continuity_rhs_l2=2.18104057e-02 continuity_relative_block=1.09274832e-10 continuity_worst_row=1011 continuity_linf=5.41834793e-13 momentum_squared_defect_fraction=9.13864585e-01 full_relative=9.79342837e-11 krylov_status=0 iterations=168
+COUPLED_LINEAR_INDEPENDENT_V15 krylov_status=0 krylov_reported=9.79342946e-11 long_double_true_relative=9.79342837e-11 target=1.00000000e-10
+COUPLED_LINEAR_TRUE_RESIDUAL norm=8.12069155e-12 relative=9.79342837e-11 gmres_reported=9.79342946e-11
+COUPLED_PRE_RELAXATION_FLUX_CONTINUITY linf=2.97809075e-10 signed=-2.97809075e-10 cell=201 alpha_u=7.00000000e-01 alpha_p=3.00000000e-01
+COUPLED_PRECONDITIONER name=CoupledBlockSchur-AMG[pcd] restart=1024 adaptive_restart=0
+COUPLED_BLOCK_TRUE_RESIDUAL_V16 momentum_l2=7.81083329e-12 momentum_rhs_l2=8.00000000e-02 momentum_relative_block=9.76354161e-11 momentum_worst_row=342 momentum_linf=1.04210530e-12 continuity_l2=1.87711379e-12 continuity_rhs_l2=2.18104056e-02 continuity_relative_block=8.60650567e-11 continuity_worst_row=906 continuity_linf=4.12113377e-13 momentum_squared_defect_fraction=9.45398880e-01 full_relative=9.68794273e-11 krylov_status=0 iterations=144
+COUPLED_LINEAR_INDEPENDENT_V15 krylov_status=0 krylov_reported=9.68794226e-11 long_double_true_relative=9.68794273e-11 target=1.00000000e-10
+COUPLED_LINEAR_TRUE_RESIDUAL norm=8.03322307e-12 relative=9.68794273e-11 gmres_reported=9.68794226e-11
+COUPLED_PRE_RELAXATION_FLUX_CONTINUITY linf=1.12018752e-10 signed=1.12018752e-10 cell=203 alpha_u=7.00000000e-01 alpha_p=3.00000000e-01
+COUPLED_PRECONDITIONER name=CoupledBlockSchur-AMG[pcd] restart=1024 adaptive_restart=0
+COUPLED_BLOCK_TRUE_RESIDUAL_V16 momentum_l2=7.64410708e-12 momentum_rhs_l2=8.00000000e-02 momentum_relative_block=9.55513384e-11 momentum_worst_row=371 momentum_linf=9.58562666e-13 continuity_l2=2.71274777e-12 continuity_rhs_l2=2.18104055e-02 continuity_relative_block=1.24378603e-10 continuity_worst_row=1015 continuity_linf=8.13155838e-13 momentum_squared_defect_fraction=8.88146423e-01 full_relative=9.78196744e-11 krylov_status=0 iterations=132
+COUPLED_LINEAR_INDEPENDENT_V15 krylov_status=0 krylov_reported=9.78196749e-11 long_double_true_relative=9.78196744e-11 target=1.00000000e-10
+COUPLED_LINEAR_TRUE_RESIDUAL norm=8.11118816e-12 relative=9.78196744e-11 gmres_reported=9.78196749e-11
+COUPLED_PRE_RELAXATION_FLUX_CONTINUITY linf=4.48962623e-11 signed=-4.48962623e-11 cell=221 alpha_u=7.00000000e-01 alpha_p=3.00000000e-01
+N8_GHIA_MODEL algorithm=COUPLED preconditioner=auto iterations=21 true_momentum_residual=2.83918e-11 continuity=4.48963e-11
+GHIA_AL_EXPORT mesh=16x16 Re=100 iterations=21 momentum_residual=2.83918e-11 continuity_linf=4.48963e-11 criteria=unchanged

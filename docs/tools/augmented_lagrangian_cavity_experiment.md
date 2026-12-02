@@ -33,3 +33,7 @@ Le convertisseur découpe la matrice sans réassemblage en `A=Auu`, `G`, `D`, `C
 ## Lecture des résultats
 
 Le prototype compare le système de base au système transformé par l’opération de ligne C-aware, recalcule le résidu sur le système original et compare à une référence dense. Consigner les itérations, les résidus d’origine et les conditionnements; ne pas annoncer de gain si les mesures ne montrent pas d’amélioration. La matrice est issue d’un cas CFDX réel, mais le maillage grossier, le solveur dense, le préconditionneur de recherche et la courte campagne ne qualifient ni la précision physique ni les performances d’un solveur CFD général. Aucun code augmented-Lagrangian n’est appelé par le solveur de production.
+
+## Répéter en 16×16
+
+Le mode `--al-export-16` applique le même cas Re=100 à la grille 16×16, sans modifier les tolérances. Sa capture contient 1 024 inconnues (768 vitesses, 256 pressions), sous la limite de 6 000 de la capture; le prototype dense s’exécute alors avec `--max-unknowns 768`. Commandes et résultats mesurés sont documentés dans [`artifacts/ghia16/README.md`](../../artifacts/ghia16/README.md). Cet essai converge, mais n’a pas donné de réduction d’itérations par rapport à sa baseline dense.
