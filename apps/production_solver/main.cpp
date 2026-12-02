@@ -2218,7 +2218,7 @@ int main(int argc, char** argv)
                     }
                     driver_sst_json << "]";
                 };
-                driver_sst_json << ",\\\"U\\\":[";
+                driver_sst_json << ",\"U\":[";
                 for (std::size_t cell = 0; cell < mesh.n_cells(); ++cell) {
                     if (cell != 0) driver_sst_json << ",";
                     driver_sst_json << "[" << json_number(U(cell, 0)) << ","
@@ -2237,7 +2237,7 @@ int main(int argc, char** argv)
                 for (const auto& [patch, bc] : fixed_velocity_values) {
                     if (!first_driver_patch) driver_sst_json << ",";
                     first_driver_patch = false;
-                    driver_sst_json << "\"" << json_escape(patch) << "\":[";
+                    driver_sst_json << "\"" << json_escape(patch) << "\":["
                                     << json_number(bc[0]) << ","
                                     << json_number(bc[1]) << ","
                                     << json_number(bc[2]) << "]";
