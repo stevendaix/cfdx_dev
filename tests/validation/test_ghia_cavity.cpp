@@ -430,8 +430,26 @@ int main(int argc, char** argv)
         const bool pcd_preflight = argc == 2 && std::string(argv[1]) == "--pcd-preflight";
         const bool pcd = argc == 2 && std::string(argv[1]) == "--pcd";
         const bool profile_study = argc == 2 && std::string(argv[1]) == "--profile-study";
-        if (argc > 1 && !quick && !quick_ls && !gate && !pcd_preflight && !pcd && !profile_study)
-            throw std::invalid_argument("usage: test_ghia_cavity [--quick|--gate|--pcd-preflight|--pcd|--profile-study]");
+        const bool al_export = argc == 2 && std::string(argv[1]) == "--al-export";
+        if (argc > 1 && !quick && !quick_ls && !gate && !pcd_preflight && !pcd && !profile_study && !al_export)
+            throw std::invalid_argument("usage: test_ghia_cavity [--quick|--gate|--pcd-preflight|--pcd|--profile-study|--al-export]");
+
+        if (al_export) {
+            const char* capture_prefix = std::getenv("CFDX_CAPTURE_COUPLED_PREFIX");
+            if (capture_prefix == nullptr || *capture_prefix == '\0')
+                throw std::invalid_argument(
+                    "--al-export requires CFDX_CAPTURE_COUPLED_PREFIX to name the output prefix");
+            const auto result = solve_cavity(
+                CavityCase{100.0,4,4,1500},
+                PressureVelocityAlgorithm::COUPLED);
+            const auto& final = result.solve.history.back();
+            std::cout << "GHIA_AL_EXPORT mesh=4x4 Re=100 iterations="
+                      << result.solve.iterations
+                      << " momentum_residual=" << final.momentum_equation_residual
+                      << " continuity_linf=" << final.continuity_linf
+                      << " criteria=unchanged\n";
+            return 0;
+        }
 
         if (profile_study) {
             const std::vector<CavityCase> cases{
