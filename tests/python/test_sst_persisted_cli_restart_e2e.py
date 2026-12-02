@@ -577,6 +577,53 @@ ITER= 2
                 pre_refresh = json.loads(
                     pre_refresh_path.read_text(encoding="utf-8")
                 )
+                driver_state_path = (
+                    tmp_path
+                    / "resumed_segment"
+                    / "sst_driver_pre_solver_state.json"
+                )
+                if driver_state_path.is_file():
+                    driver_state = json.loads(
+                        driver_state_path.read_text(encoding="utf-8")
+                    )
+                    for name in (
+                        "U",
+                        "p",
+                        "k",
+                        "omega",
+                        "nu_t",
+                        "strain_rate",
+                        "wall_distance",
+                    ):
+                        before = np.asarray(driver_state[name], dtype=float)
+                        after = np.asarray(pre_refresh[name], dtype=float)
+                        if before.shape != after.shape:
+                            stage_diagnostics.append(
+                                f"driver-to-solver DAT diagnostic {name}: shape "
+                                f"{before.shape} != {after.shape}"
+                            )
+                            continue
+                        max_abs = float(np.max(np.abs(before - after)))
+                        relative_scale = np.maximum(np.abs(after), 2e-12)
+                        max_rel = float(
+                            np.max(np.abs(before - after) / relative_scale)
+                        )
+                        stage_diagnostics.append(
+                            f"diagnostic driver-helper to solver-DAT {name}: "
+                            f"max_abs={max_abs:.9e}, max_rel={max_rel:.9e}"
+                        )
+                    if (
+                        driver_state.get("fixed_velocity_values")
+                        != pre_refresh.get("fixed_velocity_values")
+                    ):
+                        stage_diagnostics.append(
+                            "diagnostic fixed-velocity patch map differs between "
+                            "driver helper and solver DAT initialization"
+                        )
+                else:
+                    field_failures.append(
+                        "driver SST pre-solver diagnostic artifact missing"
+                    )
                 for name in (
                     "U",
                     "p",
