@@ -29,9 +29,11 @@ SCOPE = {
     "classification": "matrix_algebra_diagnostic_only",
     "physical_qualification": False,
     "production_solver_integration": False,
+    "full_block_system_equivalence": False,
     "dense_reference_limit": True,
     "notes": [
         "A small-matrix consistency check, not evidence of CFD model validity.",
+        "This checks a Schur identity with G and C held fixed; it is not a row-equivalence transformation of the full block system.",
         "No symmetry, positive-definiteness, or invertibility of the base Schur S is assumed.",
         "A, W, T and each A_gamma must be nonsingular for the identity comparison.",
         "C=L G is reported as a least-squares factorization residual, not assumed.",

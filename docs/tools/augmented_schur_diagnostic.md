@@ -27,6 +27,13 @@ L’entrée d’exemple est synthétique; elle ne provient pas d’une simulatio
 
 Le rapport inclut les rangs numériques et nombres de condition 2 estimés par SVD, les matrices de Schur directes et prédites, leur écart relatif de Frobenius, et le résidu de la meilleure factorisation aux moindres carrés `C ≈ L G`. Un résidu élevé signale seulement que le `C` fourni n’est pas représenté par `L G` dans cette représentation; cela peut notamment arriver lorsqu’un terme de frontière ou un ancrage demeure hors de ce facteur.
 
+**Important :** ce script vérifie la formule de Schur en modifiant le bloc
+momentum `A` tout en gardant `G` et `C` fixés. Pour `C ≠ 0`, cela ne constitue
+pas à lui seul une transformation équivalente du système bloc complet. Le
+prototype de résolution [augmented-Lagrangian pression-vitesse](augmented_lagrangian_coupling_prototype.md)
+applique plutôt l’opération de ligne à `A`, `G` et au second membre, puis
+vérifie le résidu par rapport au système original.
+
 ## Portée et limites
 
 - C’est un oracle matriciel dense, borné à 64 inconnues par bloc par défaut (`--max-unknowns` peut changer la limite explicitement). Il n’est pas conçu pour des matrices creuses de production.

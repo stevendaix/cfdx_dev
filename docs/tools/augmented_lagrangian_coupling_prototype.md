@@ -1,0 +1,72 @@
+# Prototype numérique augmented-Lagrangian pression-vitesse
+
+Ce prototype de recherche résout des systèmes blocs denses de petite taille
+
+\[
+\begin{bmatrix} A&G\\D&C\end{bmatrix}
+\begin{bmatrix}u\\p\end{bmatrix}
+=
+\begin{bmatrix}f\\g\end{bmatrix}.
+\]
+
+Il expérimente une transformation augmented-Lagrangian de la ligne quantité
+de mouvement :
+
+\[
+r_m \leftarrow r_m + \gamma H W^{-1} r_c.
+\]
+
+L’opération est appliquée **au résidu complet et au second membre**, pas
+seulement au bloc `A`. Le système transformé est donc
+
+\[
+A_\gamma=A+\gamma H W^{-1}D,\qquad
+G_\gamma=G+\gamma H W^{-1}C,\qquad
+f_\gamma=f+\gamma H W^{-1}g,
+\]
+avec `D` et `C` inchangés dans la ligne de continuité. Cette mise à jour de
+`G` et `f` est essentielle lorsque `C` n’est pas nul; l’opération de ligne
+triangulaire est inversible et préserve la solution exacte du système bloc
+initial. `H` est fourni explicitement, sans supposer `H=Dᵀ` ni `G=-Dᵀ`.
+
+## Itération et comparaison
+
+Le script `scripts/prototype_augmented_lagrangian_coupling.py` compare une
+résolution de référence non augmentée à des résolutions augmentées pour
+chaque `gamma`. Les deux systèmes sont traités par un FGMRES à droite et un
+préconditionneur block-Jacobi. Sa diagonale pression utilise l’approximation
+
+\[
+\widetilde S_J=C-D\,\mathrm{diag}(A_\gamma)^{-1}G_\gamma
+\]
+(et la même construction avec `A,G` pour le baseline). Le prototype expose
+les itérations, la condition 2 estimée du système transformé, le résidu du
+système original et l’écart à une solution dense de référence.
+
+Exécution reproductible :
+
+```bash
+python3 scripts/prototype_augmented_lagrangian_coupling.py \
+  docs/examples/augmented_lagrangian_prototype.json \
+  --output /tmp/al-prototype-report.json
+```
+
+## Portée et limites
+
+- Il s’agit d’un solveur **dense expérimental** borné à 64 inconnues par bloc
+  par défaut; il n’est ni creux, ni parallèle, ni destiné au solveur de
+  production.
+- La matrice complète initiale doit être inversible. Un cas de pression
+  singulière doit d’abord être correctement jauge-fixé ou traité avec une
+  méthode spécifique; le prototype échoue explicitement plutôt que d’imposer
+  implicitement une pseudo-inverse.
+- Le FGMRES et le préconditionneur Jacobi/Schur ne revendiquent aucune
+  amélioration d’itérations. Le résultat doit être mesuré sur des cas
+  représentatifs; l’augmentation peut aussi détériorer le conditionnement.
+- Les contrôles de résidu et d’écart à la référence valident uniquement
+  l’algèbre du petit système fourni. Ils ne vérifient pas l’extraction des
+  matrices du solveur, la discrétisation, la fermeture de turbulence, les
+  conditions aux limites physiques, la stabilité ni la précision du modèle.
+- Le passage à un opérateur creux réel, l’export exact-head et les campagnes
+  de qualification restent des étapes distinctes. Aucune modification au
+  solveur CFD de production n’est faite.

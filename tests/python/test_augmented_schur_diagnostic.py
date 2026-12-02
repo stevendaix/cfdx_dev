@@ -10,6 +10,7 @@ ROOT = Path(__file__).resolve().parents[2]
 sys.path.insert(0, str(ROOT / "scripts"))
 
 from diagnose_augmented_schur import analyze  # noqa: E402
+from prototype_augmented_lagrangian_coupling import run_prototype  # noqa: E402
 
 
 def nonsymmetric_payload() -> dict:
@@ -141,6 +142,37 @@ class AugmentedSchurDiagnosticTests(unittest.TestCase):
             self.assertEqual(completed.returncode, 3)
             report = json.loads(output_path.read_text(encoding="utf-8"))
             self.assertEqual(report["cases"][0]["status"], "not_evaluable")
+
+    def test_fgmres_prototype_preserves_original_coupled_solution(self) -> None:
+        payload = nonsymmetric_payload()
+        payload["f"] = [1.0, 0.2, -0.1]
+        payload["g"] = [0.1, -0.2]
+        report = run_prototype(payload)
+        self.assertFalse(report["scope"]["physical_qualification"])
+        self.assertFalse(report["scope"]["production_solver_integration"])
+        self.assertEqual(len(report["runs"]), 4)
+        self.assertTrue(all(run["status"] == "converged" for run in report["runs"]))
+        for run in report["runs"]:
+            self.assertLess(run["original_system_relative_residual"], 1e-10)
+            self.assertLess(run["relative_difference_from_direct_reference"], 1e-10)
+        for run in report["runs"][1:]:
+            self.assertLess(run["row_operator_relative_error"], 1e-12)
+            self.assertLess(run["row_rhs_relative_error"], 1e-12)
+
+    def test_prototype_requires_gauge_fixed_invertible_block_system(self) -> None:
+        payload = {
+            "A": [[1.0]],
+            "D": [[1.0]],
+            "G": [[-1.0]],
+            "H": [[1.0]],
+            "W": [[1.0]],
+            "C": [[-1.0]],
+            "f": [0.0],
+            "g": [0.0],
+            "gamma": [0.5],
+        }
+        with self.assertRaisesRegex(ValueError, "original block system is singular"):
+            run_prototype(payload)
 
 
 if __name__ == "__main__":

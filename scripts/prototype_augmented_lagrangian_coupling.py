@@ -1,0 +1,295 @@
+#!/usr/bin/env python3
+"""Experimental dense GMRES prototype for augmented-Lagrangian coupling.
+
+For K=[A G; D C] and residual rhs=(f,g), apply the invertible row operation
+r_m <- r_m + gamma H W^{-1} r_c to BOTH the block operator and rhs. Thus
+A_gamma=A+gamma H W^{-1}D, G_gamma=G+gamma H W^{-1}C, and
+f_gamma=f+gamma H W^{-1}g. The pressure equation is unchanged.
+
+A right-flexible GMRES solve uses a block-Jacobi preconditioner with a
+Jacobi-based Schur approximation. This is a small dense research prototype,
+not a production solver or physical CFD qualification.
+"""
+
+from __future__ import annotations
+
+import argparse
+import json
+import math
+import sys
+from pathlib import Path
+from typing import Any, Callable
+
+import numpy as np
+
+SCHEMA = "cfdx.al_prototype_run.v1"
+
+
+def _matrix(payload: dict[str, Any], name: str) -> np.ndarray:
+    if name not in payload:
+        raise ValueError(f"missing required matrix '{name}'")
+    try:
+        result = np.asarray(payload[name], dtype=float)
+    except (TypeError, ValueError) as exc:
+        raise ValueError(f"'{name}' must be a numeric 2D array") from exc
+    if result.ndim != 2 or not result.size or not np.isfinite(result).all():
+        raise ValueError(f"'{name}' must be a non-empty finite 2D array")
+    return result
+
+
+def _vector(payload: dict[str, Any], name: str, length: int) -> np.ndarray:
+    if name not in payload:
+        raise ValueError(f"missing required vector '{name}'")
+    try:
+        result = np.asarray(payload[name], dtype=float)
+    except (TypeError, ValueError) as exc:
+        raise ValueError(f"'{name}' must be a numeric 1D array") from exc
+    if result.shape != (length,) or not np.isfinite(result).all():
+        raise ValueError(f"'{name}' must be a finite vector of length {length}")
+    return result
+
+
+def _condition(matrix: np.ndarray) -> float | None:
+    value = float(np.linalg.cond(matrix))
+    return value if math.isfinite(value) else None
+
+
+def _block_jacobi(A: np.ndarray, G: np.ndarray, D: np.ndarray, C: np.ndarray) -> Callable[[np.ndarray], np.ndarray]:
+    diagonal = np.diag(A)
+    if np.any(~np.isfinite(diagonal)) or np.any(diagonal == 0.0):
+        raise np.linalg.LinAlgError("zero/non-finite momentum Jacobi diagonal")
+    A_jacobi_inverse = np.diag(1.0 / diagonal)
+    schur_jacobi = C - D @ A_jacobi_inverse @ G
+    # Fail closed instead of silently regularizing a singular pressure block.
+    np.linalg.solve(schur_jacobi, np.zeros(C.shape[0]))
+
+    nu, npres = A.shape[0], C.shape[0]
+
+    def apply(vector: np.ndarray) -> np.ndarray:
+        velocity_rhs = vector[:nu]
+        pressure_rhs = vector[nu:]
+        velocity = velocity_rhs / diagonal
+        pressure = np.linalg.solve(schur_jacobi, pressure_rhs)
+        return np.concatenate((velocity, pressure))
+
+    return apply
+
+
+def fgmres(
+    matrix: np.ndarray,
+    rhs: np.ndarray,
+    precondition: Callable[[np.ndarray], np.ndarray],
+    *,
+    tolerance: float = 1e-10,
+    max_iterations: int = 200,
+    restart: int = 30,
+) -> tuple[np.ndarray, dict[str, Any]]:
+    """Right-preconditioned FGMRES with modified Gram-Schmidt and least squares."""
+    n = rhs.size
+    x = np.zeros(n, dtype=float)
+    rhs_scale = max(float(np.linalg.norm(rhs)), np.finfo(float).tiny)
+    iterations = 0
+    residual = float(np.linalg.norm(rhs - matrix @ x)) / rhs_scale
+    if residual <= tolerance:
+        return x, {"converged": True, "iterations": 0, "relative_residual": residual}
+
+    while iterations < max_iterations:
+        residual_vector = rhs - matrix @ x
+        beta = float(np.linalg.norm(residual_vector))
+        if not math.isfinite(beta) or beta == 0.0:
+            break
+        width = min(restart, max_iterations - iterations, n)
+        V = np.zeros((n, width + 1), dtype=float)
+        Z = np.zeros((n, width), dtype=float)
+        H = np.zeros((width + 1, width), dtype=float)
+        V[:, 0] = residual_vector / beta
+        best_x = x.copy()
+        best_residual = residual
+
+        for j in range(width):
+            z = precondition(V[:, j])
+            if z.shape != (n,) or not np.isfinite(z).all():
+                raise np.linalg.LinAlgError("block preconditioner returned invalid vector")
+            Z[:, j] = z
+            w = matrix @ z
+            for i in range(j + 1):
+                H[i, j] = np.dot(V[:, i], w)
+                w -= H[i, j] * V[:, i]
+            H[j + 1, j] = np.linalg.norm(w)
+            if H[j + 1, j] > np.finfo(float).eps:
+                V[:, j + 1] = w / H[j + 1, j]
+
+            target = np.zeros(j + 2)
+            target[0] = beta
+            y, *_ = np.linalg.lstsq(H[: j + 2, : j + 1], target, rcond=None)
+            candidate = x + Z[:, : j + 1] @ y
+            actual_residual = float(np.linalg.norm(rhs - matrix @ candidate)) / rhs_scale
+            iterations += 1
+            if not math.isfinite(actual_residual):
+                raise FloatingPointError("non-finite GMRES residual")
+            best_x, best_residual = candidate, actual_residual
+            if actual_residual <= tolerance:
+                return candidate, {
+                    "converged": True,
+                    "iterations": iterations,
+                    "relative_residual": actual_residual,
+                }
+            if H[j + 1, j] <= np.finfo(float).eps:
+                break
+
+        x = best_x
+        residual = best_residual
+        if residual <= tolerance:
+            return x, {"converged": True, "iterations": iterations, "relative_residual": residual}
+    return x, {"converged": False, "iterations": iterations, "relative_residual": residual}
+
+
+def _relative_norm(value: np.ndarray, reference: np.ndarray) -> float:
+    return float(np.linalg.norm(value)) / max(float(np.linalg.norm(reference)), np.finfo(float).tiny)
+
+
+def run_prototype(
+    payload: dict[str, Any], *, max_unknowns: int = 64, tolerance: float = 1e-10,
+    max_iterations: int = 200, restart: int = 30,
+) -> dict[str, Any]:
+    if not isinstance(payload, dict):
+        raise ValueError("input document must be a JSON object")
+    if max_unknowns < 1 or max_iterations < 1 or restart < 1:
+        raise ValueError("size and iteration limits must be positive")
+    if not math.isfinite(tolerance) or tolerance <= 0:
+        raise ValueError("tolerance must be finite and positive")
+
+    A, D, G, H, W, C = (_matrix(payload, name) for name in ("A", "D", "G", "H", "W", "C"))
+    if A.shape[0] != A.shape[1]:
+        raise ValueError("A must be square")
+    nu = A.shape[0]
+    if D.ndim != 2 or D.shape[1] != nu:
+        raise ValueError("D must have n_velocity columns")
+    npres = D.shape[0]
+    expected = {"G": (nu, npres), "H": (nu, npres), "W": (npres, npres), "C": (npres, npres)}
+    for name, matrix in (("G", G), ("H", H), ("W", W), ("C", C)):
+        if matrix.shape != expected[name]:
+            raise ValueError(f"{name} has shape {matrix.shape}, expected {expected[name]}")
+    if max(nu, npres) > max_unknowns:
+        raise ValueError(f"dense diagnostic limit exceeded (limit={max_unknowns})")
+
+    f = _vector(payload, "f", nu)
+    g = _vector(payload, "g", npres)
+    raw_gammas = payload.get("gamma")
+    if not isinstance(raw_gammas, list) or not raw_gammas:
+        raise ValueError("gamma must be a non-empty array of positive numbers")
+    if any(not isinstance(value, (int, float)) or isinstance(value, bool) for value in raw_gammas):
+        raise ValueError("gamma must contain only numeric values")
+    gammas = [float(value) for value in raw_gammas]
+    if any(not math.isfinite(value) or value <= 0.0 for value in gammas):
+        raise ValueError("every gamma must be finite and positive")
+
+    K = np.block([[A, G], [D, C]])
+    rhs = np.concatenate((f, g))
+    try:
+        reference = np.linalg.solve(K, rhs)
+    except np.linalg.LinAlgError as exc:
+        raise ValueError("original block system is singular; gauge fixing/compatibility is required") from exc
+    if not np.isfinite(reference).all():
+        raise ValueError("direct reference solution is non-finite")
+
+    runs: list[dict[str, Any]] = []
+    configurations: list[tuple[str, float | None, np.ndarray, np.ndarray, np.ndarray, np.ndarray]] = [
+        ("baseline", None, A, G, K, rhs)
+    ]
+    for gamma in gammas:
+        try:
+            W_inv_D = np.linalg.solve(W, D)
+            W_inv_C = np.linalg.solve(W, C)
+            W_inv_g = np.linalg.solve(W, g)
+        except np.linalg.LinAlgError as exc:
+            raise ValueError("W must be nonsingular for augmentation") from exc
+        A_gamma = A + gamma * (H @ W_inv_D)
+        G_gamma = G + gamma * (H @ W_inv_C)
+        f_gamma = f + gamma * (H @ W_inv_g)
+        K_gamma = np.block([[A_gamma, G_gamma], [D, C]])
+        rhs_gamma = np.concatenate((f_gamma, g))
+        E_top_right = gamma * np.linalg.solve(W.T, H.T).T
+        E = np.block([[np.eye(nu), E_top_right], [np.zeros((npres, nu)), np.eye(npres)]])
+        row_operator_error = _relative_norm(K_gamma - E @ K, E @ K)
+        row_rhs_error = _relative_norm(rhs_gamma - E @ rhs, E @ rhs)
+        if row_operator_error > 1e-12 or row_rhs_error > 1e-12:
+            raise ArithmeticError("row augmentation failed its C-aware equivalence check")
+        configurations.append(("augmented", gamma, A_gamma, G_gamma, K_gamma, rhs_gamma))
+
+    for method, gamma, A_block, G_block, matrix, solve_rhs in configurations:
+        run: dict[str, Any] = {"method": method, "gamma": gamma}
+        run["operator_condition_2"] = _condition(matrix)
+        try:
+            precondition = _block_jacobi(A_block, G_block, D, C)
+            solution, krylov = fgmres(
+                matrix, solve_rhs, precondition, tolerance=tolerance,
+                max_iterations=max_iterations, restart=restart,
+            )
+            original_residual = _relative_norm(K @ solution - rhs, rhs)
+            solution_difference = _relative_norm(solution - reference, reference)
+            run.update(krylov)
+            run["original_system_relative_residual"] = original_residual
+            run["relative_difference_from_direct_reference"] = solution_difference
+            run["status"] = "converged" if krylov["converged"] else "max_iterations"
+        except (np.linalg.LinAlgError, FloatingPointError) as exc:
+            run.update({
+                "status": "not_evaluable",
+                "reason": str(exc),
+                "converged": False,
+                "iterations": 0,
+                "relative_residual": None,
+                "original_system_relative_residual": None,
+                "relative_difference_from_direct_reference": None,
+            })
+        if method == "augmented":
+            run["row_operator_relative_error"] = row_operator_error
+            run["row_rhs_relative_error"] = row_rhs_error
+        runs.append(run)
+
+    return {
+        "schema": SCHEMA,
+        "scope": {
+            "classification": "experimental_small_dense_numerical_prototype",
+            "physical_qualification": False,
+            "production_solver_integration": False,
+            "discretization_accuracy_or_convergence_claim": False,
+            "method": "C-aware row-equivalent augmented-Lagrangian transform + right FGMRES + block-Jacobi pressure Schur approximation",
+        },
+        "metadata": payload.get("metadata", {}),
+        "dimensions": {"velocity_unknowns": nu, "pressure_unknowns": npres},
+        "tolerance": tolerance,
+        "direct_reference_condition_2": _condition(K),
+        "direct_reference_solution": reference.tolist(),
+        "runs": runs,
+    }
+
+
+def main(argv: list[str] | None = None) -> int:
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("input", type=Path, help="JSON containing A,D,G,H,W,C,f,g,gamma")
+    parser.add_argument("-o", "--output", type=Path, help="report path (default stdout)")
+    parser.add_argument("--max-unknowns", type=int, default=64)
+    parser.add_argument("--tolerance", type=float, default=1e-10)
+    parser.add_argument("--max-iterations", type=int, default=200)
+    parser.add_argument("--restart", type=int, default=30)
+    args = parser.parse_args(argv)
+    try:
+        payload = json.loads(args.input.read_text(encoding="utf-8"))
+        report = run_prototype(
+            payload, max_unknowns=args.max_unknowns, tolerance=args.tolerance,
+            max_iterations=args.max_iterations, restart=args.restart,
+        )
+        text = json.dumps(report, indent=2, sort_keys=True, allow_nan=False) + "\n"
+        if args.output is None:
+            sys.stdout.write(text)
+        else:
+            args.output.write_text(text, encoding="utf-8")
+        return 0 if all(run["status"] == "converged" for run in report["runs"]) else 2
+    except (OSError, json.JSONDecodeError, ValueError, np.linalg.LinAlgError, ArithmeticError) as exc:
+        print(f"augmented-Lagrangian prototype: {exc}", file=sys.stderr)
+        return 1
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())
