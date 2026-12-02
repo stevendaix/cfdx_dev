@@ -564,6 +564,63 @@ ITER= 2
                         f"first-predictor {name}: max_abs={max_abs:.9e}, "
                         f"max_rel={max_rel:.9e}"
                     )
+
+            # Diagnostic only: the solver's initialization callback observes
+            # the DAT-restored SST state before wall-distance/strain-rate/nu_t
+            # are recomputed. Report its transition to the first predictor
+            # without changing the strict predictor-equivalence gate.
+            pre_refresh_path = (
+                tmp_path / "resumed_segment" / "sst_pre_refresh_state.json"
+            )
+            if pre_refresh_path.is_file():
+                pre_refresh = json.loads(
+                    pre_refresh_path.read_text(encoding="utf-8")
+                )
+                for name in (
+                    "U",
+                    "p",
+                    "k",
+                    "omega",
+                    "nu_t",
+                    "strain_rate",
+                    "wall_distance",
+                ):
+                    before = np.asarray(pre_refresh[name], dtype=float)
+                    after = np.asarray(resumed_first[name], dtype=float)
+                    if before.shape != after.shape:
+                        field_failures.append(
+                            f"pre-refresh diagnostic {name}: shape "
+                            f"{before.shape} != {after.shape}"
+                        )
+                        continue
+                    max_abs = float(np.max(np.abs(before - after)))
+                    max_rel = float(
+                        np.max(np.abs(before - after) / np.maximum(np.abs(after), 2e-12))
+                    )
+                    field_failures.append(
+                        f"diagnostic DAT-before-refresh to predictor {name}: "
+                        f"max_abs={max_abs:.9e}, max_rel={max_rel:.9e}"
+                    )
+                if (
+                    pre_refresh.get("fixed_velocity_values")
+                    != resumed_first.get("fixed_velocity_values")
+                ):
+                    field_failures.append(
+                        "diagnostic fixed-velocity patch map changed between "
+                        "post-DAT initialization and predictor"
+                    )
+                if (
+                    continuous_second.get("fixed_velocity_values")
+                    != resumed_first.get("fixed_velocity_values")
+                ):
+                    field_failures.append(
+                        "diagnostic fixed-velocity patch map differs between "
+                        "continuous and restarted trajectories"
+                    )
+            else:
+                field_failures.append(
+                    "pre-refresh SST diagnostic artifact missing from restarted run"
+                )
     else:
         field_failures.append(
             "first-predictor diagnostic artifact missing from one or both runs"
