@@ -3148,7 +3148,7 @@ int main(int argc, char** argv)
                             continue;
                         if (!first_patch) snapshot << ",";
                         first_patch = false;
-                        snapshot << "\"" << json_escape(patch) << "\":[";
+                        snapshot << "\"" << json_escape(patch) << "\":["
                                  << json_number(bc.value.x) << ","
                                  << json_number(bc.value.y) << ","
                                  << json_number(bc.value.z) << "]";
