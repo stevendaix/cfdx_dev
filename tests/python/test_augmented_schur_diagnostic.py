@@ -1,0 +1,147 @@
+from __future__ import annotations
+
+import json
+import subprocess
+import sys
+import unittest
+from pathlib import Path
+
+ROOT = Path(__file__).resolve().parents[2]
+sys.path.insert(0, str(ROOT / "scripts"))
+
+from diagnose_augmented_schur import analyze  # noqa: E402
+
+
+def nonsymmetric_payload() -> dict:
+    return {
+        "metadata": {"case": "synthetic-nonsymmetric-small-matrix"},
+        "A": [[4.0, 1.2, 0.0], [0.8, 3.0, 0.2], [0.0, 0.2, 2.0]],
+        "D": [[1.0, -1.0, 0.0], [0.0, 1.0, -1.0]],
+        "G": [[-0.98, -0.01], [1.03, -0.985], [-0.02, 1.025]],
+        "H": [[1.0, 0.0], [-1.0, 1.0], [0.0, -1.0]],
+        "W": [[2.0, 0.2], [0.2, 1.5]],
+        "C": [[0.10, 0.025], [-0.015, 0.08]],
+        "gamma": [0.05, 0.7, 5.0],
+    }
+
+
+class AugmentedSchurDiagnosticTests(unittest.TestCase):
+    def test_nonsymmetric_c_aware_identity_without_spd_assumptions(self) -> None:
+        report = analyze(nonsymmetric_payload())
+        self.assertFalse(report["scope"]["physical_qualification"])
+        self.assertFalse(report["scope"]["production_solver_integration"])
+        self.assertTrue(report["input_operators"]["A"]["full_rank"])
+        self.assertEqual(
+            [case["status"] for case in report["cases"]],
+            ["algebraic_identity_consistent"] * 3,
+        )
+        self.assertLess(
+            max(case["identity_error_relative_frobenius"] for case in report["cases"]),
+            1e-12,
+        )
+
+    def test_singular_base_schur_is_reported_but_not_inverted(self) -> None:
+        payload = {
+            "A": [[1.0, 0.0], [0.0, 1.0]],
+            "D": [[1.0, 0.0]],
+            "G": [[1.0], [0.0]],
+            "H": [[1.0], [0.0]],
+            "W": [[1.0]],
+            "C": [[1.0]],  # C - D A^{-1} G = 0 exactly.
+            "gamma": 1.0,
+        }
+        report = analyze(payload)
+        case = report["cases"][0]
+        self.assertTrue(report["input_operators"]["A"]["full_rank"])
+        self.assertEqual(case["operators"]["S_base"]["rank"], 0)
+        self.assertEqual(case["status"], "algebraic_identity_consistent")
+        self.assertLess(case["identity_error_relative_frobenius"], 1e-14)
+
+    def test_c_through_g_factorization_reports_nonzero_remainder(self) -> None:
+        payload = {
+            "A": [[2.0, 0.0], [0.0, 3.0]],
+            "D": [[1.0, 0.0], [0.0, 1.0]],
+            "G": [[1.0, 0.0], [0.0, 0.0]],
+            "H": [[1.0, 0.0], [0.0, 1.0]],
+            "W": [[1.0, 0.0], [0.0, 1.0]],
+            "C": [[0.2, 0.0], [0.0, 1.0]],
+            "gamma": 0.5,
+        }
+        report = analyze(payload)
+        factor = report["C_through_G_factorization"]
+        self.assertEqual(factor["rank_of_G_transpose"], 1)
+        self.assertGreater(factor["relative_residual_frobenius"], 0.1)
+        self.assertEqual(report["cases"][0]["status"], "algebraic_identity_consistent")
+
+    def test_dense_size_limit_and_shape_validation_fail_closed(self) -> None:
+        payload = nonsymmetric_payload()
+        with self.assertRaisesRegex(ValueError, "dense diagnostic limit"):
+            analyze(payload, max_unknowns=2)
+        payload["H"] = [[1.0], [2.0], [3.0]]
+        with self.assertRaisesRegex(ValueError, "H has shape"):
+            analyze(payload)
+        payload = nonsymmetric_payload()
+        payload["gamma"] = [0.5, True]
+        with self.assertRaisesRegex(ValueError, "gamma must be"):
+            analyze(payload)
+
+    def test_cli_writes_strict_json_report(self) -> None:
+        import tempfile
+
+        with tempfile.TemporaryDirectory() as directory:
+            tmp_path = Path(directory)
+            payload_path = tmp_path / "operators.json"
+            output_path = tmp_path / "report.json"
+            payload_path.write_text(json.dumps(nonsymmetric_payload()), encoding="utf-8")
+            completed = subprocess.run(
+                [
+                    sys.executable,
+                    str(ROOT / "scripts" / "diagnose_augmented_schur.py"),
+                    str(payload_path),
+                    "--output",
+                    str(output_path),
+                ],
+                capture_output=True,
+                text=True,
+                check=False,
+            )
+            self.assertEqual(completed.returncode, 0, completed.stderr)
+            report = json.loads(output_path.read_text(encoding="utf-8"))
+            self.assertEqual(report["schema"], "cfdx.augmented_schur_diagnostic.v1")
+            self.assertEqual(len(report["cases"]), 3)
+
+    def test_cli_returns_nonzero_when_a_required_operator_is_singular(self) -> None:
+        import tempfile
+
+        payload = {
+            "A": [[1.0, 0.0], [0.0, 0.0]],
+            "D": [[1.0, 0.0]],
+            "G": [[1.0], [0.0]],
+            "H": [[1.0], [0.0]],
+            "W": [[1.0]],
+            "C": [[0.0]],
+            "gamma": 1.0,
+        }
+        with tempfile.TemporaryDirectory() as directory:
+            input_path = Path(directory) / "singular.json"
+            output_path = Path(directory) / "report.json"
+            input_path.write_text(json.dumps(payload), encoding="utf-8")
+            completed = subprocess.run(
+                [
+                    sys.executable,
+                    str(ROOT / "scripts" / "diagnose_augmented_schur.py"),
+                    str(input_path),
+                    "--output",
+                    str(output_path),
+                ],
+                capture_output=True,
+                text=True,
+                check=False,
+            )
+            self.assertEqual(completed.returncode, 3)
+            report = json.loads(output_path.read_text(encoding="utf-8"))
+            self.assertEqual(report["cases"][0]["status"], "not_evaluable")
+
+
+if __name__ == "__main__":
+    unittest.main()
