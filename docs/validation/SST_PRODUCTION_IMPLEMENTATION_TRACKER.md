@@ -373,3 +373,47 @@ The strain-rate reconstruction uses `compute_sst_strain_rate_with_boundary_value
 Add a read-only observation seam immediately after the solver's normal DAT initialization transaction and before its first predictor. Capture U/p/k/omega/mdot, current nu_t/strain-rate/wall-distance, and the effective fixed-velocity boundary map there, then capture the same state immediately before predictor assembly. The four-stage comparison must cross the actual internal solver restore boundary; additional main-level pre-call snapshots cannot substitute for it.
 
 No numerical correction is claimed. No tolerance, convergence predicate or physical qualification gate was changed. SST remains experimental and BFS remains NOT_QUALIFIED. Issue #1207 has the corresponding source-level forensic comment.
+
+## 2026-12-02 — Exact-HEAD restart audit and corrected initialization ordering (`db6d1c6`)
+
+Exact PR HEAD: `db6d1c67ad18a9ec9da016f2cfdeef1d8b688f9d`.
+
+### Exact-HEAD CI
+
+- Pre-commit Fast Guards, Lean 4/Mathlib, audit gate, documentation, GUI CI, TH production prerequisites, N10 fixture verification, qualification-profile activation and COUPLED V5 build/protocol passed.
+- Release: build, fast CTest and N12 quick gate passed; CTest **532/533**. The sole failing test is `test_sst_persisted_cli_restart_e2e`; Python regression: **2208 passed, 1 failed, 109 skipped**, same test.
+- DebugSanitizers: build and fast CTest completed; **521/522**, same sole SST restart regression.
+- BFS/SST campaign run `46718835006`: SIMPLE and SIMPLE+V41 both `TIMEOUT_INCOMPLETE` at 2700 s; PCD auto failed after 2.72 s; PCD lumped-mass commutator failed after 0.715 s. The quick BFS fixture exited zero but is not physical qualification. Full artifact: `15536656117`.
+- No BFS physical gate passed. Keep BFS `NOT_QUALIFIED` and SST experimental.
+
+### Restart regression measurements
+
+The exact-HEAD failure reports the first-predictor derived-state differences:
+- `mu_eff`: max_abs `1.442498702e-4`, max_rel `1.050791687e-2`;
+- `nu_t`: max_abs `1.202082252e-4`, max_rel `8.349086699e-2`;
+- `strain_rate`: max_abs `2.236967428e-1`, max_rel `9.109660120e-2`.
+
+The test also reports final U/p/k/omega differences. Strict comparison tolerances remain `rtol=2e-10`, `atol=2e-12`.
+
+### Source audit — correction to the duplicate-DAT hypothesis
+
+The solver source at this exact HEAD establishes this order in `solve_steady_incompressible`:
+
+1. `apply_initialization(...)` executes the normal DAT transaction and restores the active SST k/omega targets.
+2. `initialized_state_callback` runs immediately after that transaction.
+3. `refresh_sst_production_derived_state_from_mesh(...)` recomputes wall distance, strain rate and `nu_t` from the post-initialization U and the solver's effective fixed-velocity boundary map.
+4. `mu_eff` is then rebuilt from the refreshed `nu_t`.
+5. The restored face mass flux is installed later, before the first momentum predictor.
+
+Therefore the duplicate DAT read is confirmed, but the earlier claim that the solver enters the first predictor with a stale derived SST state merely because the second DAT read follows the driver's helper is **not supported**: an explicit derived-state refresh occurs after the internal restore. The exact source also shows that `initialized_state_callback` is a useful observation point before refresh, while the existing momentum-predictor callback observes the state after refresh.
+
+### Next diagnostic — no speculative numerical change
+
+Extend the read-only CLI evidence to capture and compare:
+- A: immediately after `restore_sst_production_state_from_dat` in the driver;
+- B: inside `initialized_state_callback`, immediately after the solver-owned DAT transaction and before derived refresh;
+- C: at the first predictor callback, after derived refresh and after restored face flux installation.
+
+Each snapshot must include U/p/k/omega, wall distance, strain rate and `nu_t`; the predictor snapshot must also retain mdot and effective `mu_eff`. Serialize the exact fixed-velocity patch map used by both the driver and solver so equality is checked rather than assumed. Compare continuous iteration 2 against restarted iteration 1 at matching control points.
+
+Do not remove either DAT read, change the refresh, alter tolerances, or tune SST damping until this experiment identifies the first transition where the trajectories diverge.
