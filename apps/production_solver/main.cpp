@@ -2205,6 +2205,47 @@ int main(int argc, char** argv)
                     options.restart.string(), mesh, U, p,
                     *experimental_sst_state, wall_distance.distance,
                     sst_controls, fixed_velocity_values);
+
+                // Stage A: state immediately after the driver's SST DAT
+                // hydration helper, before the solver performs its own read.
+                std::ostringstream driver_sst_json;
+                driver_sst_json << "{\\\"stage\\\":\\\"after_driver_sst_dat_restore\\\"";
+                const auto write_driver_scalar = [&](const char* name, const auto& field) {
+                    driver_sst_json << ",\\\"" << name << "\\":[";
+                    for (std::size_t cell = 0; cell < mesh.n_cells(); ++cell) {
+                        if (cell != 0) driver_sst_json << ",";
+                        driver_sst_json << json_number(field(cell));
+                    }
+                    driver_sst_json << "]";
+                };
+                driver_sst_json << ",\\\"U\\\":[";
+                for (std::size_t cell = 0; cell < mesh.n_cells(); ++cell) {
+                    if (cell != 0) driver_sst_json << ",";
+                    driver_sst_json << "[" << json_number(U(cell, 0)) << ","
+                                    << json_number(U(cell, 1)) << ","
+                                    << json_number(U(cell, 2)) << "]";
+                }
+                driver_sst_json << "]";
+                write_driver_scalar("p", p);
+                write_driver_scalar("k", experimental_sst_state->k);
+                write_driver_scalar("omega", experimental_sst_state->omega);
+                write_driver_scalar("nu_t", experimental_sst_state->nu_t);
+                write_driver_scalar("strain_rate", experimental_sst_state->strain_rate);
+                write_driver_scalar("wall_distance", experimental_sst_state->wall_distance);
+                driver_sst_json << ",\\\"fixed_velocity_values\\\":{";
+                bool first_driver_patch = true;
+                for (const auto& [patch, bc] : fixed_velocity_values) {
+                    if (!first_driver_patch) driver_sst_json << ",";
+                    first_driver_patch = false;
+                    driver_sst_json << "\\\"" << json_escape(patch) << "\\":["
+                                    << json_number(bc[0]) << ","
+                                    << json_number(bc[1]) << ","
+                                    << json_number(bc[2]) << "]";
+                }
+                driver_sst_json << "}}";
+                write_text_file_atomic(
+                    options.output_dir / "sst_driver_pre_solver_state.json",
+                    driver_sst_json.str());
             } else {
                 if (!case_setup.has_initial_condition ||
                     case_setup.initial_condition.scalar_fields.find("k") ==
