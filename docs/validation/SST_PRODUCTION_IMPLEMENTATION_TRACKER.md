@@ -429,3 +429,49 @@ The read-only diagnostic now records the actual state across the three initializ
 The Python CLI regression reports A→B and B→C field deltas and checks the patch-map identity, alongside the existing continuous-iteration-2 versus restarted-iteration-1 strict predictor comparison. These intermediate deltas are diagnostic-only; they do not create new acceptance conditions. The original strict equivalence gate remains unchanged at `rtol=2e-10`, `atol=2e-12`.
 
 **Verification status:** instrumentation and regression changes are committed, but no build, Python test, Release, DebugSanitizers or exact-HEAD CI result is available yet for `046eff7`. The current PR head must be checked after workflows run. No root cause or numerical correction is claimed.
+
+## 2026-12-03 — Forensic analysis of exact-HEAD BFS/SST campaign (`5afd8dc`)
+
+Workflow run `46977232019` completed on exact branch HEAD `5afd8dc5697c1502cec327e8ce670b296fece161`. Build and artifact upload succeeded; the controlled campaign failed. Complete artifact `15672580245` (44,198,399 bytes; SHA-256 `83d527129a11c5bf4f5e651e4a592b9592b88c262097fef8e0fe1ce5085ee1f9`).
+
+### PCD blocker is the first coupled linear solve
+
+Both PCD variants fail at nonlinear iteration 1, before any SST transport or outer convergence evidence:
+
+- `bfs_pcd_auto`: FGMRES, actual preconditioner `coupled_block_schur`, resolved Schur `pcd`; status `1`, 2000 iterations, true relative residual `5.981975e-3` (absolute residual `5.790201e-3`).
+- `bfs_pcd_lumped_mass_commutator`: same dispatch, status `1`, 2000 iterations, true relative residual `6.441945e-3` (absolute residual `6.235424e-3`). Runtime trace confirms the expected `LumpedMassCommutator` action is enabled.
+
+Both stop with `COUPLED_LINEAR_UNCHANGED_RETRY_V37 ... committed=0 qualified=0`; no convergence JSON is produced. The commutator option does not resolve the FGMRES stagnation. This is a coupled linear-preconditioner blocker, independent of the SST restart and SST transport defects.
+
+### SIMPLE and SIMPLE-V41 reach the SST transport blocker
+
+- `bfs_simple`: 859 outer iterations observed; timeout at 2700 s during `SST_TRANSPORT_BEGIN` at iteration 859.
+- `bfs_simple_v41_two_cycle`: 860 outer iterations observed; same timeout at iteration 860. V41 does not remove the stall.
+
+At iterations 857–858, the k returned-state residual is approximately `2.6e-12` to `9.0e-12`, while the omega residual remains approximately `12.08`. Global nonlinear merit remains approximately `3.21`; the state is explicitly `qualified=0`. Thus the current inner bottleneck is omega, not k or the pressure correction.
+
+### V42 row evidence: not a floating-point cancellation signature
+
+At the last available SST stall, the worst omega row is cell 1 (local criterion) or cell 16 (row-scaled criterion). For the SIMPLE case, cell 1 has:
+
+- native signed FV residual `-9.168989707`;
+- RHS `9.219558900`, diagonal contribution `1.292496401`, off-diagonal contribution `-1.241927208`;
+- row L1 `4.28056e-3`, local field scale `6.65162e2`;
+- physical source contribution `-9.168989707`, convection `-2.10440e-1`, diffusion `1.43966e-1`, destruction `6.64741e-2`, cross diffusion `0`;
+- source-identity error `0`, FV closure error about `1.8e-15`;
+- cancellation ratio `1.0055` (near unity, i.e. no severe cancellation);
+- `owner_constraint=0`, `wall_dirichlet_faces=1`.
+
+V41 shows the same pattern: omega row-scaled defect remains about `2.27e3`, with local relative defect about `2.93`. Therefore the event name `SST_FP64_PRECISION_STALL_V14` must not be interpreted as proof of catastrophic FP64 cancellation. The V42 evidence shows a large physical omega row defect dominated by the assembled source contribution, with internally consistent source and FV budget identities. It does **not** yet identify which omega source/closure term is physically or algebraically wrong.
+
+### Next targeted audit
+
+1. Capture the inner omega linear solve status and before/after linear residual at the precision-stall event; current log omits these fields.
+2. Emit the omega source decomposition and current `k`, `omega`, `S`, `F1/F2`, wall distance and wall-production state at the worst cells, then independently recompute the omega source terms.
+3. Trace whether the wall-adjacent Dirichlet face contribution and the interior production/destruction terms use consistent sign, volume scaling, and the same returned-state `F1/F2`/cross-diffusion values.
+4. Keep PCD separate: investigate FGMRES/preconditioner action and the exact first-iteration coupled operator without changing SST controls.
+5. Do not change convergence tolerances, relax the nonlinear gate, or promote either campaign.
+
+### Verification status
+
+This campaign artifact is from the exact code HEAD `5afd8dc`, but it is a BFS/SST workflow, not a Release/DebugSanitizers run of the SST restart E2E. The A/B/C restart instrumentation therefore remains unverified by an exact-head restart CI result. No physical BFS certificate was produced.
