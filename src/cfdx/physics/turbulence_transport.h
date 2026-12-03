@@ -508,7 +508,8 @@ inline void validate_turbulence_controls(const TurbulenceTransportControls& c)
         c.sa_kappa,c.sa_cw2,c.sa_cw3,c.sa_cv1,c.sa_ct3,c.sa_ct4,
         c.komega_alpha,c.komega_beta0,c.komega_sigma_k,c.komega_sigma_w,
         c.komega_sigma_d0,c.komega_clim,c.sst_sigma_k1,c.sst_sigma_k2,c.sst_sigma_w1,c.sst_sigma_w2,
-        c.sst_production_limiter,c.smagorinsky_Cs,c.wale_Cw,c.des_Cdes};
+        c.sst_production_limiter,c.sst_wall_production_limiter,
+        c.sst_wall_limiter_distance,c.smagorinsky_Cs,c.wale_Cw,c.des_Cdes};
     for (double v : values)
         if (!std::isfinite(v)) throw std::invalid_argument("non-finite turbulence coefficient");
     if(c.C_mu<=0.0 || c.C1<0.0 || c.C2<0.0 || c.beta_star<=0.0 ||
@@ -523,7 +524,8 @@ inline void validate_turbulence_controls(const TurbulenceTransportControls& c)
        c.komega_beta0<=0.0 || c.komega_sigma_k<=0.0 || c.komega_sigma_w<=0.0 ||
        c.komega_sigma_d0<0.0 || c.komega_clim<0.0 || c.sst_sigma_k1<=0.0 ||
        c.sst_sigma_k2<=0.0 || c.sst_sigma_w1<=0.0 || c.sst_sigma_w2<=0.0 ||
-       c.sst_production_limiter<=0.0 || c.smagorinsky_Cs<0.0 || c.des_Cdes<=0.0)
+       c.sst_production_limiter<=0.0 || c.sst_wall_production_limiter<0.0 ||
+       c.sst_wall_limiter_distance<=0.0 || c.smagorinsky_Cs<0.0 || c.des_Cdes<=0.0)
         throw std::invalid_argument("invalid turbulence coefficients");
     validate_turbulence_correction_controls(c.corrections);
 }
