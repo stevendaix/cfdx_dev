@@ -475,3 +475,11 @@ V41 shows the same pattern: omega row-scaled defect remains about `2.27e3`, with
 ### Verification status
 
 This campaign artifact is from the exact code HEAD `5afd8dc`, but it is a BFS/SST workflow, not a Release/DebugSanitizers run of the SST restart E2E. The A/B/C restart instrumentation therefore remains unverified by an exact-head restart CI result. No physical BFS certificate was produced.
+
+## 2026-12-03 — Omega stall diagnostics expanded (`17008ca`)
+
+Following the artifact review, the V42 stall record now emits the actual inner linear solver status and before/after residuals for both k and omega. The worst omega rows also report the returned local state and source inputs: k, omega, strain rate, wall distance, F1/F2, cross-gradient, nu_t, omega Su/Sp, gamma_w, wall production G and owner-constraint target when present. This is read-only evidence; the convergence gate and state are untouched.
+
+The first pre-commit run on the code increment caught only Ruff formatting in the previously added Python E2E diagnostics. Those formatting changes were applied in `17008ca`; Ruff check itself had passed. Exact-head pre-commit and C++ build/test verification for the formatted HEAD are pending. The subsequent BFS/SST workflow is also pending.
+
+The source-level interpretation remains provisional: artifact V42 shows a large omega FV row defect dominated by the assembled source contribution, with near-unity cancellation ratio and internally consistent source/FV budget identities. It does not yet prove which source, boundary term or coefficient is incorrect. The added output is intended to make that next distinction possible.
