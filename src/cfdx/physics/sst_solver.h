@@ -3662,6 +3662,14 @@ inline TurbulenceTransportResult solve_sst_transport_dynamic_blending(
                       << " omega_worst_cell=" << returned.omega_worst_cell
                       << " k_compensated=" << returned.k_local_compensated
                       << " omega_compensated=" << returned.omega_local_compensated
+                      << " k_linear_status="
+                      << cfdx::core::to_string(inner.last_k_linear_status)
+                      << " omega_linear_status="
+                      << cfdx::core::to_string(inner.last_second_linear_status)
+                      << " k_linear_before=" << inner.last_k_linear_before
+                      << " k_linear_after=" << inner.last_k_linear_after
+                      << " omega_linear_before=" << inner.last_second_linear_before
+                      << " omega_linear_after=" << inner.last_second_linear_after
                       << " target=" << tolerance
                       << " accepted=0 qualified=0\n";
             // V42: resolve the exact failure row automatically, but only
@@ -3677,15 +3685,47 @@ inline TurbulenceTransportResult solve_sst_transport_dynamic_blending(
                     for (std::size_t i=0; i<n; ++i) omega_x(i)=omega(i);
                     const auto overview=sst_stall_overview_v42(
                         equations.second,omega_x,controls.omega_min);
+                    const auto cross_v42=sst_boundary_gradient_dot(
+                        k,omega,mesh,geometry,k_bcs,omega_bcs,face_values_now(),
+                        controls.sst_use_wls_boundary_gradients,
+                        controls.sst_gradient_dimension);
                     const auto emit=[&](const char* criterion, const SSTStallRowV42& r) {
                         const auto budget=sst_reassembled_discrete_cell_budgets(
                             mesh,geometry,mass_flux,k,omega,strain_rate,wall_distance,
                             controls,k_bcs,omega_bcs,face_values_now(),r.cell,sources_now());
                         const auto& w=budget.second;
+                        const auto blending=compute_sst_blending(
+                            k(r.cell),omega(r.cell),wall_distance(r.cell),
+                            controls.molecular_viscosity,controls.beta_star,
+                            cross_v42[r.cell],controls.density,controls.sst_sigma_w2);
+                        const double wall_g=sources_now()
+                            ? sources_now()->for_cell(r.cell) : -1.0;
+                        const auto source=sst_cell_sources(
+                            k(r.cell),omega(r.cell),strain_rate(r.cell),
+                            blending.first,blending.second,cross_v42[r.cell],
+                            controls,wall_g,wall_distance(r.cell));
+                        const bool omega_owner=sources_now() &&
+                            !sources_now()->has_omega_owner_cell.empty() &&
+                            sources_now()->has_omega_owner_cell[r.cell];
                         std::cerr << std::scientific << std::setprecision(17)
                                   << "SST_STALL_ROW_V42 iteration=" << iter
                                   << " criterion=" << criterion
                                   << " cell=" << r.cell
+                                  << " k_value=" << k(r.cell)
+                                  << " omega_value=" << omega(r.cell)
+                                  << " strain_rate=" << strain_rate(r.cell)
+                                  << " wall_distance=" << wall_distance(r.cell)
+                                  << " F1=" << blending.first
+                                  << " F2=" << blending.second
+                                  << " cross_gradient=" << cross_v42[r.cell]
+                                  << " nut=" << source.nut
+                                  << " omega_source_su=" << source.sw
+                                  << " omega_source_sp=" << source.spw
+                                  << " omega_gamma=" << source.gamma_w
+                                  << " wall_g=" << wall_g
+                                  << " omega_owner=" << (omega_owner ? 1 : 0)
+                                  << " omega_owner_target="
+                                  << (omega_owner ? sources_now()->omega_owner_by_cell[r.cell] : -1.0)
                                   << " rhs=" << r.rhs
                                   << " diag_term=" << r.diagonal_term
                                   << " offdiag_terms=" << r.off_diagonal_terms
