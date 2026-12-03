@@ -17,6 +17,41 @@ variable {U V P : Type*}
   [AddCommGroup V] [Module ℝ V]
   [AddCommGroup P] [Module ℝ P]
 
+/-! ## General momentum-row addition
+
+The following equivalence is independent of any factorization of `C` and
+does not require the pressure block, the momentum block, or the Schur
+complement to be invertible. Taking `M = γ H W⁻¹` gives the exact
+augmented-Lagrangian row operation used by the numerical prototype. -/
+
+/-- Adding an arbitrary linear image of the continuity equation to the
+momentum equation preserves the exact solution set, provided the same image
+of the pressure RHS is added to the momentum RHS. The retained continuity
+equation makes the row operation invertible, with inverse obtained by
+subtracting the same image. -/
+theorem momentum_row_add_equiv
+    (A : U →ₗ[ℝ] V) (G : P →ₗ[ℝ] V)
+    (D : U →ₗ[ℝ] P) (C : P →ₗ[ℝ] P)
+    (M : P →ₗ[ℝ] V) (u : U) (p : P)
+    (f : V) (g : P) :
+    (A u + G p = f ∧ D u + C p = g) ↔
+      (A u + G p + M (D u + C p) = f + M g ∧
+        D u + C p = g) := by
+  constructor
+  · rintro ⟨h_momentum, h_continuity⟩
+    constructor
+    · rw [h_momentum, h_continuity]
+    · exact h_continuity
+  · rintro ⟨h_augmented_momentum, h_continuity⟩
+    constructor
+    · calc
+        A u + G p = (A u + G p + M (D u + C p)) - M g := by
+          rw [h_continuity]
+          abel
+        _ = (f + M g) - M g := by rw [h_augmented_momentum]
+        _ = f := by abel
+    · exact h_continuity
+
 /-- The continuity operator after eliminating the pressure block by
     subtracting L times the momentum row. -/
 def schurEliminatedD

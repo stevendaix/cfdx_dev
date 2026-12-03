@@ -29,6 +29,10 @@ avec `D` et `C` inchangés dans la ligne de continuité. Cette mise à jour de
 triangulaire est inversible et préserve la solution exacte du système bloc
 initial. `H` est fourni explicitement, sans supposer `H=Dᵀ` ni `G=-Dᵀ`.
 
+Pour la dérivation de l’opération de ligne générale, le cas saddle-point
+classique, l’identité de Schur C-aware et les hypothèses exactes des résultats
+de Woodbury, voir le [développement théorique détaillé](../theory/augmented_lagrangian_pressure_velocity.md).
+
 ## Itération et comparaison
 
 Le script `scripts/prototype_augmented_lagrangian_coupling.py` compare une
