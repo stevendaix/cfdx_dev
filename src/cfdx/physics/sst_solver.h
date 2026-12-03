@@ -727,6 +727,20 @@ struct SSTCellSources {
     double gamma_k=0.0, gamma_w=0.0, nut=0.0;
 };
 
+inline double sst_production_limiter_for_cell(
+    const TurbulenceTransportControls& controls, double wall_distance)
+{
+    if (!std::isfinite(wall_distance))
+        throw std::invalid_argument("SST wall distance is nonfinite");
+    const bool use_wall_limiter =
+        controls.sst_wall_production_limiter > 0.0 &&
+        wall_distance >= 0.0 &&
+        wall_distance < controls.sst_wall_limiter_distance;
+    return use_wall_limiter
+        ? controls.sst_wall_production_limiter
+        : controls.sst_production_limiter;
+}
+
 inline SSTCellSources sst_cell_sources(
     double k, double omega, double strain, double F1, double F2,
     double grad_k_dot_grad_omega, const TurbulenceTransportControls& c,
@@ -754,9 +768,7 @@ inline SSTCellSources sst_cell_sources(
     // sst_wall_limiter_distance) use a tighter limiter to prevent the
     // enormous cell-center strain rate on coarse meshes from producing
     // unbounded k (observed k=150 at y+~625 with the global limiter=10).
-    const double local_limiter =
-        (wall_distance >= 0.0 && wall_distance < c.sst_wall_limiter_distance)
-        ? c.sst_wall_production_limiter : c.sst_production_limiter;
+    const double local_limiter = sst_production_limiter_for_cell(c,wall_distance);
     const double Pk=std::min(c.density*production_per_mass,
                              local_limiter*c.beta_star*c.density*ki*wi);
     s.sk=Pk;
@@ -985,10 +997,10 @@ inline TurbulenceTransportResult solve_sst_transport(
             for (std::size_t i = 0; i < n; ++i) {
                 const double ki = k(i), wi = omega(i);
                 if (!(ki > 0.) || !(wi > 0.)) continue;
-                const int wp_idx = wall_production ? wall_production->for_cell(i) : -1;
+                const double wall_g = wall_production ? wall_production->for_cell(i) : -1.0;
 
                 const auto q00 = sst_cell_sources(
-                    ki, wi, strain_rate(i), F1(i), F2(i), cross[i], controls, wp_idx,
+                    ki, wi, strain_rate(i), F1(i), F2(i), cross[i], controls, wall_g,
                     wall_distance_ptr ? (*wall_distance_ptr)(i) : -1.0);
                 const double Sk00 = q00.sk;
                 const double Sw00 = q00.sw;
@@ -997,14 +1009,14 @@ inline TurbulenceTransportResult solve_sst_transport(
                 // derivatives per unit omega and per unit k respectively.
                 const double wi_p = wi * (1.0 + eps_fd);
                 const auto q01 = sst_cell_sources(
-                    ki, wi_p, strain_rate(i), F1(i), F2(i), cross[i], controls, wp_idx,
+                    ki, wi_p, strain_rate(i), F1(i), F2(i), cross[i], controls, wall_g,
                     wall_distance_ptr ? (*wall_distance_ptr)(i) : -1.0);
                 d_kw[i] = sst_negative_source_derivative_coefficient(
                     Sk00,q01.sk,eps_fd,wi,geometry.cell_volumes.at(i));
 
                 const double ki_p = ki * (1.0 + eps_fd);
                 const auto q10 = sst_cell_sources(
-                    ki_p, wi, strain_rate(i), F1(i), F2(i), cross[i], controls, wp_idx,
+                    ki_p, wi, strain_rate(i), F1(i), F2(i), cross[i], controls, wall_g,
                     wall_distance_ptr ? (*wall_distance_ptr)(i) : -1.0);
                 d_wk[i] = sst_negative_source_derivative_coefficient(
                     Sw00,q10.sw,eps_fd,ki,geometry.cell_volumes.at(i));
@@ -1057,7 +1069,8 @@ inline TurbulenceTransportResult solve_sst_transport(
             for (std::size_t i=0;i<n;++i) {
                 const auto q=sst_cell_sources(k(i),omega(i),strain_rate(i),
                     F1(i),F2(i),updated_cross[i],controls,
-                    wall_production ? wall_production->for_cell(i) : -1.0);
+                    wall_production ? wall_production->for_cell(i) : -1.0,
+                    wall_distance_ptr ? (*wall_distance_ptr)(i) : -1.0);
                 sk(i)=q.sk;
                 spk(i)=q.spk;
                 gamma_k[i]=q.gamma_k;
@@ -1152,10 +1165,11 @@ inline TurbulenceTransportResult solve_sst_transport(
                 for (std::size_t i = 0; i < n; ++i) {
                     const double ki = k(i), wi = omega(i);
                     if (!(ki > 0.) || !(wi > 0.)) continue;
-                    const int wp_idx = wall_production ? wall_production->for_cell(i) : -1;
+                    const double wall_g = wall_production ? wall_production->for_cell(i) : -1.0;
 
                     // Residuals at current state (source terms only)
-                    const auto q00 = sst_cell_sources(ki, wi, strain_rate(i), F1(i), F2(i), cross[i], controls, wp_idx);
+                    const auto q00 = sst_cell_sources(ki, wi, strain_rate(i), F1(i), F2(i), cross[i], controls, wall_g,
+                        wall_distance_ptr ? (*wall_distance_ptr)(i) : -1.0);
                     const double Fk00 = q00.sk + q00.spk * ki;
                     const double Fw00 = q00.sw + q00.spw * wi;
 
@@ -1168,13 +1182,15 @@ inline TurbulenceTransportResult solve_sst_transport(
 
                     // Perturb log k
                     const double ki_p = ki * (1.0 + eps);
-                    const auto q10 = sst_cell_sources(ki_p, wi, strain_rate(i), F1(i), F2(i), cross[i], controls, wp_idx);
+                    const auto q10 = sst_cell_sources(ki_p, wi, strain_rate(i), F1(i), F2(i), cross[i], controls, wall_g,
+                        wall_distance_ptr ? (*wall_distance_ptr)(i) : -1.0);
                     const double Fk10 = q10.sk + q10.spk * ki_p;
                     const double Fw10 = q10.sw + q10.spw * wi;
 
                     // Perturb log omega
                     const double wi_p = wi * (1.0 + eps);
-                    const auto q01 = sst_cell_sources(ki, wi_p, strain_rate(i), F1(i), F2(i), cross[i], controls, wp_idx);
+                    const auto q01 = sst_cell_sources(ki, wi_p, strain_rate(i), F1(i), F2(i), cross[i], controls, wall_g,
+                        wall_distance_ptr ? (*wall_distance_ptr)(i) : -1.0);
                     const double Fk01 = q01.sk + q01.spk * ki;
                     const double Fw01 = q01.sw + q01.spw * wi_p;
 
@@ -1217,11 +1233,12 @@ inline TurbulenceTransportResult solve_sst_transport(
                     for (std::size_t i = 0; i < n; ++i) {
                         if (delta_k_local[i] == 0.0 && delta_w_local[i] == 0.0) continue;
                         const double ki = k(i), wi = omega(i);
-                        const int wp_idx = wall_production ? wall_production->for_cell(i) : -1;
+                        const double wall_g = wall_production ? wall_production->for_cell(i) : -1.0;
                         const double kt = ki * std::exp(alpha * delta_k_local[i]);
                         const double wt = wi * std::exp(alpha * delta_w_local[i]);
                         if (!(kt > 0.) || !(wt > 0.)) { trial_valid = false; break; }
-                        const auto qt = sst_cell_sources(kt, wt, strain_rate(i), F1(i), F2(i), cross[i], controls, wp_idx);
+                        const auto qt = sst_cell_sources(kt, wt, strain_rate(i), F1(i), F2(i), cross[i], controls, wall_g,
+                            wall_distance_ptr ? (*wall_distance_ptr)(i) : -1.0);
                         const double Fk = qt.sk + qt.spk * kt;
                         const double Fw = qt.sw + qt.spw * wt;
                         trial_max_res = std::max(trial_max_res, std::max(std::abs(Fk), std::abs(Fw)));
@@ -1261,8 +1278,9 @@ inline TurbulenceTransportResult solve_sst_transport(
                 for (std::size_t i = 0; i < n; ++i) {
                     const double ki = k(i), wi = omega(i);
                     if (!(ki > 0.) || !(wi > 0.)) continue;
-                    const int wp_idx = wall_production ? wall_production->for_cell(i) : -1;
-                    const auto q = sst_cell_sources(ki, wi, strain_rate(i), F1(i), F2(i), cross[i], controls, wp_idx);
+                    const double wall_g = wall_production ? wall_production->for_cell(i) : -1.0;
+                    const auto q = sst_cell_sources(ki, wi, strain_rate(i), F1(i), F2(i), cross[i], controls, wall_g,
+                        wall_distance_ptr ? (*wall_distance_ptr)(i) : -1.0);
                     const double Fk = q.sk - q.spk * ki;
                     const double Fw = q.sw - q.spw * wi;
                     post_res = std::max(post_res, std::max(std::abs(Fk), std::abs(Fw)));
@@ -1323,7 +1341,8 @@ inline TurbulenceTransportResult solve_sst_transport(
         for(std::size_t i=0;i<n;++i) {
             const auto q=sst_cell_sources(
                 k(i),omega(i),strain_rate(i),F1(i),F2(i),returned_cross[i],controls,
-                wall_production ? wall_production->for_cell(i) : -1.0);
+                wall_production ? wall_production->for_cell(i) : -1.0,
+                wall_distance_ptr ? (*wall_distance_ptr)(i) : -1.0);
             returned_sk(i)=q.sk; returned_spk(i)=q.spk;
             returned_sw(i)=q.sw; returned_spw(i)=q.spw;
             returned_gamma_k[i]=q.gamma_k; returned_gamma_w[i]=q.gamma_w;
@@ -1439,7 +1458,8 @@ inline std::pair<ScalarEquation,ScalarEquation> sst_reassembled_equations_v22(
             controls.beta_star,cross[i],controls.density,controls.sst_sigma_w2);
         const auto q=sst_cell_sources(
             k(i),omega(i),strain_rate(i),f1,f2,cross[i],controls,
-            wall_production ? wall_production->for_cell(i) : -1.0);
+            wall_production ? wall_production->for_cell(i) : -1.0,
+            wall_distance(i));
         sk(i)=q.sk; sw(i)=q.sw; spk(i)=q.spk; spw(i)=q.spw;
         gamma_k[i]=q.gamma_k; gamma_w[i]=q.gamma_w;
     }
@@ -1582,7 +1602,7 @@ inline SSTBlockPreconditionerV23 sst_local_source_blocks_v23(
                 controls.beta_star,cross[i],controls.density,controls.sst_sigma_w2);
             return sst_cell_sources(
                 kval,wval,strain_rate(i),blend.first,blend.second,cross[i],
-                controls,wall_production ? wall_production->for_cell(i) : -1.);
+                controls,wall_production ? wall_production->for_cell(i) : -1.,wall_distance(i));
         };
         // The caller has already established that Newton is away from floors.
         // A scale-relative perturbation avoids differentiating dimensional
@@ -1855,7 +1875,8 @@ sst_reassembled_discrete_cell_budgets(
             controls.beta_star,cross[i],controls.density,controls.sst_sigma_w2);
         const auto s=sst_cell_sources(
             k(i),omega(i),strain_rate(i),f1,f2,cross[i],controls,
-            wall_production ? wall_production->for_cell(i) : -1.0);
+            wall_production ? wall_production->for_cell(i) : -1.0,
+            wall_distance(i));
         sk(i)=s.sk;spk(i)=s.spk;sw(i)=s.sw;spw(i)=s.spw;
         gamma_k[i]=s.gamma_k;gamma_w[i]=s.gamma_w;
     }
@@ -1890,7 +1911,8 @@ sst_reassembled_discrete_cell_budgets(
         controls.sst_sigma_w2);
     const auto source=sst_cell_sources(
         k(row),omega(row),strain_rate(row),f1,f2,cross[row],controls,
-        wall_production ? wall_production->for_cell(row) : -1.0);
+        wall_production ? wall_production->for_cell(row) : -1.0,
+        wall_distance(row));
     const double volume=geometry.cell_volumes[row];
     const double blended_gamma=f1*controls.gamma1+(1.0-f1)*controls.gamma2;
     const double blended_beta=f1*controls.beta1+(1.0-f1)*controls.beta2;
@@ -2426,7 +2448,7 @@ inline TurbulenceTransportResult solve_sst_transport_dynamic_blending(
                                 k(cell),omega(cell),strain_rate(cell),blending.second,
                                 sources_now() ? sources_now()->for_cell(cell) : -1.,
                                 controls.density,controls.a1,controls.beta_star,
-                                controls.sst_production_limiter,controls.k_min,
+                                sst_production_limiter_for_cell(controls,wall_distance(cell)),controls.k_min,
                                 controls.omega_min));
                         }
                         const auto correction=sst_v34_correct_hotspot_blocks(
@@ -3220,11 +3242,12 @@ inline TurbulenceTransportResult solve_sst_transport_dynamic_blending(
                     const double wall_g=sources_now()?sources_now()->for_cell(row):-1.;
                     const auto branch=sst_v33_source_branches(
                         k(row),omega(row),strain_rate(row),f2,wall_g,controls.density,
-                        controls.a1,controls.beta_star,controls.sst_production_limiter,
+                        controls.a1,controls.beta_star,
+                        sst_production_limiter_for_cell(controls,wall_distance(row)),
                         controls.k_min,controls.omega_min);
                     const auto actual=sst_cell_sources(
                         k(row),omega(row),strain_rate(row),f1,f2,cross[row],
-                        controls,wall_g);
+                        controls,wall_g,wall_distance(row));
                     if(std::abs(actual.sk-branch.limited_production)>
                             1e-11*std::max(1.,std::abs(actual.sk)))
                         throw std::runtime_error("V81 source audit mismatch");
@@ -3341,11 +3364,11 @@ inline TurbulenceTransportResult solve_sst_transport_dynamic_blending(
                 const auto branches=sst_v33_source_branches(
                     k(row),omega(row),strain_rate(row),f2,wall_g,
                     controls.density,controls.a1,controls.beta_star,
-                    controls.sst_production_limiter,controls.k_min,
-                    controls.omega_min);
+                    sst_production_limiter_for_cell(controls,wall_distance(row)),
+                    controls.k_min,controls.omega_min);
                 const auto production=sst_cell_sources(
                     k(row),omega(row),strain_rate(row),f1,f2,
-                    trace_cross[row],controls,wall_g);
+                    trace_cross[row],controls,wall_g,wall_distance(row));
                 const double source_gap=std::abs(
                     production.sk-branches.limited_production);
                 const double nut_gap=std::abs(
