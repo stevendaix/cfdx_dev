@@ -173,6 +173,79 @@ int main()
         EXPECT_NEAR(r.second_residual,expected.omega_raw_inf,1e-12);
         EXPECT_TRUE(std::isfinite(r.k_residual) && std::isfinite(r.second_residual));
     });
+    run_case("v84_zero_wall_production_limiter_disables_local_override", [] {
+        TurbulenceTransportControls controls;
+        controls.model = TurbulenceModel::SST;
+        controls.density = 1.2;
+        controls.sst_production_limiter = 10.0;
+        controls.sst_wall_production_limiter = 0.0;
+        controls.sst_wall_limiter_distance = 0.01;
+        EXPECT_NEAR(sst_production_limiter_for_cell(controls, 0.003), 10.0, 0.0);
+        const auto global = sst_cell_sources(
+            0.1, 2.0, 100.0, 0.5, 0.5, 0.0, controls, -1.0, -1.0);
+        const auto near_wall_default = sst_cell_sources(
+            0.1, 2.0, 100.0, 0.5, 0.5, 0.0, controls, -1.0, 0.003);
+        EXPECT_NEAR(near_wall_default.sk, global.sk, 1e-14);
+
+        controls.sst_wall_production_limiter = 2.0;
+        EXPECT_NEAR(sst_production_limiter_for_cell(controls, 0.003), 2.0, 0.0);
+        EXPECT_NEAR(sst_production_limiter_for_cell(controls, 0.03), 10.0, 0.0);
+        const auto near_wall_limited = sst_cell_sources(
+            0.1, 2.0, 100.0, 0.5, 0.5, 0.0, controls, -1.0, 0.003);
+        EXPECT_TRUE(near_wall_limited.sk < global.sk);
+    });
+    run_case("v84_wall_limiter_is_shared_by_reassembled_residual_and_budget", [] {
+        using namespace cfdx::core;
+        const auto mesh = make_sst_transaction_unit_cube();
+        const auto geometry = build_fv_geometry(mesh);
+        Field<double, Location::FACE> flux(mesh.n_faces(), "mdot", "kg/s", 1);
+        flux.fill(0.0);
+        Field<double, Location::CELL> k(mesh.n_cells(), "k", "m2/s2", 1),
+            omega(mesh.n_cells(), "omega", "1/s", 1),
+            strain(mesh.n_cells(), "strain", "1/s", 1),
+            wall(mesh.n_cells(), "wall_distance", "m", 1);
+        k.fill(0.1);
+        omega.fill(2.0);
+        strain.fill(100.0);
+        wall.fill(0.003);
+
+        TurbulenceTransportControls controls;
+        controls.model = TurbulenceModel::SST;
+        controls.density = 1.2;
+        controls.sst_production_limiter = 10.0;
+        controls.sst_wall_production_limiter = 2.0;
+        controls.sst_wall_limiter_distance = 0.01;
+        ScalarBoundaryConditions k_bcs, omega_bcs;
+        for (const char* patch : {"x0", "x1", "walls"}) {
+            k_bcs[patch] = {ScalarBoundaryType::FIXED_VALUE, 0.1, 0.0};
+            omega_bcs[patch] = {ScalarBoundaryType::FIXED_VALUE, 2.0, 0.0};
+        }
+
+        const auto cross = sst_boundary_gradient_dot(
+            k, omega, mesh, geometry, k_bcs, omega_bcs, nullptr,
+            controls.sst_use_wls_boundary_gradients, controls.sst_gradient_dimension);
+        const auto [f1, f2] = compute_sst_blending(
+            k(0), omega(0), wall(0), controls.molecular_viscosity,
+            controls.beta_star, cross[0], controls.density, controls.sst_sigma_w2);
+        const auto source = sst_cell_sources(
+            k(0), omega(0), strain(0), f1, f2, cross[0], controls, -1.0, wall(0));
+        const auto budgets = sst_reassembled_discrete_cell_budgets(
+            mesh, geometry, flux, k, omega, strain, wall, controls,
+            k_bcs, omega_bcs, nullptr, 0);
+        const double volume = geometry.cell_volumes[0];
+        const double blended_gamma = f1 * controls.gamma1 + (1.0 - f1) * controls.gamma2;
+        EXPECT_NEAR(budgets.first.physical_production, -source.sk * volume, 1e-12);
+        EXPECT_NEAR(
+            budgets.second.physical_production,
+            -blended_gamma * (source.sk / source.nut) * volume,
+            1e-12);
+
+        const auto returned = sst_reassembled_returned_state_residual(
+            mesh, geometry, flux, k, omega, strain, wall, controls,
+            k_bcs, omega_bcs, nullptr);
+        EXPECT_NEAR(returned.k_raw_inf, std::abs(budgets.first.full_residual), 1e-12);
+        EXPECT_NEAR(returned.omega_raw_inf, std::abs(budgets.second.full_residual), 1e-12);
+    });
     run_case("v15_extended_residual_detects_fp64_cancellation_on_same_matrix", [] {
         using namespace cfdx::core;
         ScalarEquation equation;
