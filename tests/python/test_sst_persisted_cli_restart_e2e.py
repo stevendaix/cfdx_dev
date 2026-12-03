@@ -574,13 +574,9 @@ ITER= 2
                 tmp_path / "resumed_segment" / "sst_pre_refresh_state.json"
             )
             if pre_refresh_path.is_file():
-                pre_refresh = json.loads(
-                    pre_refresh_path.read_text(encoding="utf-8")
-                )
+                pre_refresh = json.loads(pre_refresh_path.read_text(encoding="utf-8"))
                 driver_state_path = (
-                    tmp_path
-                    / "resumed_segment"
-                    / "sst_driver_pre_solver_state.json"
+                    tmp_path / "resumed_segment" / "sst_driver_pre_solver_state.json"
                 )
                 if driver_state_path.is_file():
                     driver_state = json.loads(
@@ -605,16 +601,13 @@ ITER= 2
                             continue
                         max_abs = float(np.max(np.abs(before - after)))
                         relative_scale = np.maximum(np.abs(after), 2e-12)
-                        max_rel = float(
-                            np.max(np.abs(before - after) / relative_scale)
-                        )
+                        max_rel = float(np.max(np.abs(before - after) / relative_scale))
                         stage_diagnostics.append(
                             f"diagnostic driver-helper to solver-DAT {name}: "
                             f"max_abs={max_abs:.9e}, max_rel={max_rel:.9e}"
                         )
-                    if (
-                        driver_state.get("fixed_velocity_values")
-                        != pre_refresh.get("fixed_velocity_values")
+                    if driver_state.get("fixed_velocity_values") != pre_refresh.get(
+                        "fixed_velocity_values"
                     ):
                         stage_diagnostics.append(
                             "diagnostic fixed-velocity patch map differs between "
@@ -643,24 +636,20 @@ ITER= 2
                         continue
                     max_abs = float(np.max(np.abs(before - after)))
                     relative_scale = np.maximum(np.abs(after), 2e-12)
-                    max_rel = float(
-                        np.max(np.abs(before - after) / relative_scale)
-                    )
+                    max_rel = float(np.max(np.abs(before - after) / relative_scale))
                     stage_diagnostics.append(
                         f"diagnostic DAT-before-refresh to predictor {name}: "
                         f"max_abs={max_abs:.9e}, max_rel={max_rel:.9e}"
                     )
-                if (
-                    pre_refresh.get("fixed_velocity_values")
-                    != resumed_first.get("fixed_velocity_values")
+                if pre_refresh.get("fixed_velocity_values") != resumed_first.get(
+                    "fixed_velocity_values"
                 ):
                     stage_diagnostics.append(
                         "diagnostic fixed-velocity patch map changed between "
                         "post-DAT initialization and predictor"
                     )
-                if (
-                    continuous_second.get("fixed_velocity_values")
-                    != resumed_first.get("fixed_velocity_values")
+                if continuous_second.get("fixed_velocity_values") != resumed_first.get(
+                    "fixed_velocity_values"
                 ):
                     stage_diagnostics.append(
                         "diagnostic fixed-velocity patch map differs between "
