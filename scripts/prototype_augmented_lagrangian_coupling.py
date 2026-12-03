@@ -14,9 +14,13 @@ not a production solver or physical CFD qualification.
 from __future__ import annotations
 
 import argparse
+import hashlib
 import json
 import math
+import os
+import platform
 import sys
+import time
 from pathlib import Path
 from typing import Any, Callable
 
@@ -83,15 +87,32 @@ def fgmres(
     tolerance: float = 1e-10,
     max_iterations: int = 200,
     restart: int = 30,
+    original_matrix: np.ndarray | None = None,
+    original_rhs: np.ndarray | None = None,
 ) -> tuple[np.ndarray, dict[str, Any]]:
     """Right-preconditioned FGMRES with modified Gram-Schmidt and least squares."""
     n = rhs.size
+    if (original_matrix is None) != (original_rhs is None):
+        raise ValueError("original_matrix and original_rhs must be supplied together")
+    if original_matrix is not None and (
+        original_matrix.shape != matrix.shape or original_rhs is None or original_rhs.shape != rhs.shape
+    ):
+        raise ValueError("original system dimensions must match the transformed system")
     x = np.zeros(n, dtype=float)
     rhs_scale = max(float(np.linalg.norm(rhs)), np.finfo(float).tiny)
     iterations = 0
     residual = float(np.linalg.norm(rhs - matrix @ x)) / rhs_scale
+    residual_history = [residual]
+    original_residual_history = (
+        [_relative_norm(original_matrix @ x - original_rhs, original_rhs)]
+        if original_matrix is not None and original_rhs is not None else []
+    )
     if residual <= tolerance:
-        return x, {"converged": True, "iterations": 0, "relative_residual": residual}
+        return x, {
+            "converged": True, "iterations": 0, "relative_residual": residual,
+            "transformed_relative_residual_history": residual_history,
+            "original_relative_residual_history": original_residual_history,
+        }
 
     while iterations < max_iterations:
         residual_vector = rhs - matrix @ x
@@ -128,11 +149,16 @@ def fgmres(
             if not math.isfinite(actual_residual):
                 raise FloatingPointError("non-finite GMRES residual")
             best_x, best_residual = candidate, actual_residual
+            residual_history.append(actual_residual)
+            if original_matrix is not None and original_rhs is not None:
+                original_residual_history.append(_relative_norm(original_matrix @ candidate - original_rhs, original_rhs))
             if actual_residual <= tolerance:
                 return candidate, {
                     "converged": True,
                     "iterations": iterations,
                     "relative_residual": actual_residual,
+                    "transformed_relative_residual_history": residual_history,
+                    "original_relative_residual_history": original_residual_history,
                 }
             if H[j + 1, j] <= np.finfo(float).eps:
                 break
@@ -140,8 +166,16 @@ def fgmres(
         x = best_x
         residual = best_residual
         if residual <= tolerance:
-            return x, {"converged": True, "iterations": iterations, "relative_residual": residual}
-    return x, {"converged": False, "iterations": iterations, "relative_residual": residual}
+            return x, {
+                "converged": True, "iterations": iterations, "relative_residual": residual,
+                "transformed_relative_residual_history": residual_history,
+                "original_relative_residual_history": original_residual_history,
+            }
+    return x, {
+        "converged": False, "iterations": iterations, "relative_residual": residual,
+        "transformed_relative_residual_history": residual_history,
+        "original_relative_residual_history": original_residual_history,
+    }
 
 
 def _relative_norm(value: np.ndarray, reference: np.ndarray) -> float:
@@ -220,11 +254,13 @@ def run_prototype(
     for method, gamma, A_block, G_block, matrix, solve_rhs in configurations:
         run: dict[str, Any] = {"method": method, "gamma": gamma}
         run["operator_condition_2"] = _condition(matrix)
+        started = time.perf_counter()
         try:
             precondition = _block_jacobi(A_block, G_block, D, C)
             solution, krylov = fgmres(
                 matrix, solve_rhs, precondition, tolerance=tolerance,
                 max_iterations=max_iterations, restart=restart,
+                original_matrix=K, original_rhs=rhs,
             )
             original_residual = _relative_norm(K @ solution - rhs, rhs)
             solution_difference = _relative_norm(solution - reference, reference)
@@ -242,6 +278,7 @@ def run_prototype(
                 "original_system_relative_residual": None,
                 "relative_difference_from_direct_reference": None,
             })
+        run["solve_elapsed_seconds"] = time.perf_counter() - started
         if method == "augmented":
             run["row_operator_relative_error"] = row_operator_error
             run["row_rhs_relative_error"] = row_rhs_error
@@ -257,6 +294,20 @@ def run_prototype(
             "method": "C-aware row-equivalent augmented-Lagrangian transform + right FGMRES + block-Jacobi pressure Schur approximation",
         },
         "metadata": payload.get("metadata", {}),
+        "reproducibility": {
+            "python_version": platform.python_version(),
+            "numpy_version": np.__version__,
+            "platform": platform.platform(),
+            "thread_environment": {
+                name: os.environ.get(name)
+                for name in ("OPENBLAS_NUM_THREADS", "OMP_NUM_THREADS", "MKL_NUM_THREADS")
+            },
+            "tolerance": tolerance,
+            "max_iterations": max_iterations,
+            "restart": restart,
+            "dense_block_limit": max_unknowns,
+            "preconditioner": "right block-Jacobi with diagonal momentum and exact dense Schur-Jacobi solve",
+        },
         "dimensions": {"velocity_unknowns": nu, "pressure_unknowns": npres},
         "tolerance": tolerance,
         "direct_reference_condition_2": _condition(K),
@@ -275,11 +326,17 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--restart", type=int, default=30)
     args = parser.parse_args(argv)
     try:
-        payload = json.loads(args.input.read_text(encoding="utf-8"))
+        input_bytes = args.input.read_bytes()
+        payload = json.loads(input_bytes.decode("utf-8"))
         report = run_prototype(
             payload, max_unknowns=args.max_unknowns, tolerance=args.tolerance,
             max_iterations=args.max_iterations, restart=args.restart,
         )
+        report["reproducibility"].update({
+            "input_file": args.input.name,
+            "input_bytes": len(input_bytes),
+            "input_sha256": hashlib.sha256(input_bytes).hexdigest(),
+        })
         text = json.dumps(report, indent=2, sort_keys=True, allow_nan=False) + "\n"
         if args.output is None:
             sys.stdout.write(text)

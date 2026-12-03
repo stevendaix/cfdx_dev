@@ -33,10 +33,12 @@ python3 scripts/export_coupled_capture_to_al_json.py artifacts/ghia4/coupled \
   --nx 4 --ny 4 --reynolds 100 \
   --gamma 0.01 0.025 0.05 0.1 0.5 1 5 \
   -o artifacts/ghia4/al_input_all_gamma.json
-python3 scripts/prototype_augmented_lagrangian_coupling.py \
+OPENBLAS_NUM_THREADS=1 OMP_NUM_THREADS=1 python3 scripts/prototype_augmented_lagrangian_coupling.py \
   artifacts/ghia4/al_input_all_gamma.json --max-unknowns 64 \
   --tolerance 1e-10 --max-iterations 200 --restart 30 \
   -o artifacts/ghia4/al_report_all_gamma.json
 ```
 
 Le prototype retourne le code 2 parce qu’au moins un γ atteint le plafond; le rapport JSON est toutefois écrit et conserve chaque résultat.
+
+Le rapport inclut maintenant les historiques de résidus du système transformé et du système original, l’environnement numérique et le SHA-256 de l’entrée. Le chronométrage se limite au préconditionneur + FGMRES; l’essai 4×4 est trop petit pour tirer une conclusion de performance.

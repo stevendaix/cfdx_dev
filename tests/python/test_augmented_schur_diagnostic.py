@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import hashlib
 import json
 import subprocess
 import sys
@@ -155,6 +156,19 @@ class AugmentedSchurDiagnosticTests(unittest.TestCase):
         for run in report["runs"]:
             self.assertLess(run["original_system_relative_residual"], 1e-10)
             self.assertLess(run["relative_difference_from_direct_reference"], 1e-10)
+            self.assertEqual(
+                len(run["transformed_relative_residual_history"]),
+                run["iterations"] + 1,
+            )
+            self.assertEqual(
+                len(run["original_relative_residual_history"]),
+                run["iterations"] + 1,
+            )
+            self.assertAlmostEqual(
+                run["original_relative_residual_history"][-1],
+                run["original_system_relative_residual"],
+            )
+            self.assertGreaterEqual(run["solve_elapsed_seconds"], 0.0)
         for run in report["runs"][1:]:
             self.assertLess(run["row_operator_relative_error"], 1e-12)
             self.assertLess(run["row_rhs_relative_error"], 1e-12)
@@ -173,6 +187,39 @@ class AugmentedSchurDiagnosticTests(unittest.TestCase):
         }
         with self.assertRaisesRegex(ValueError, "original block system is singular"):
             run_prototype(payload)
+
+    def test_prototype_cli_records_input_hash_and_reproducibility_parameters(self) -> None:
+        import tempfile
+
+        payload = nonsymmetric_payload()
+        payload["f"] = [1.0, 0.2, -0.1]
+        payload["g"] = [0.1, -0.2]
+        with tempfile.TemporaryDirectory() as directory:
+            folder = Path(directory)
+            input_path = folder / "operators.json"
+            output_path = folder / "report.json"
+            input_bytes = (json.dumps(payload) + "\n").encode("utf-8")
+            input_path.write_bytes(input_bytes)
+            completed = subprocess.run(
+                [
+                    sys.executable,
+                    str(ROOT / "scripts" / "prototype_augmented_lagrangian_coupling.py"),
+                    str(input_path), "--tolerance", "1e-10", "--restart", "12",
+                    "--max-iterations", "80", "--output", str(output_path),
+                ],
+                capture_output=True,
+                text=True,
+                check=False,
+            )
+            self.assertEqual(completed.returncode, 0, completed.stderr)
+            report = json.loads(output_path.read_text(encoding="utf-8"))
+            repro = report["reproducibility"]
+            self.assertEqual(repro["input_sha256"], hashlib.sha256(input_bytes).hexdigest())
+            self.assertEqual(repro["input_bytes"], len(input_bytes))
+            self.assertEqual(repro["restart"], 12)
+            self.assertEqual(repro["max_iterations"], 80)
+            self.assertEqual(len(report["runs"][0]["original_relative_residual_history"]),
+                             report["runs"][0]["iterations"] + 1)
 
 
 if __name__ == "__main__":

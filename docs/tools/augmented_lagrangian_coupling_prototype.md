@@ -47,6 +47,12 @@ préconditionneur block-Jacobi. Sa diagonale pression utilise l’approximation
 les itérations, la condition 2 estimée du système transformé, le résidu du
 système original et l’écart à une solution dense de référence.
 
+Le rapport JSON conserve aussi les résidus transformé et original à chaque
+itération, le temps passé à construire le préconditionneur et à exécuter FGMRES,
+les versions Python/NumPy, les variables de threads BLAS/OpenMP et le SHA-256
+de l’entrée. Le chronométrage exclut l’assemblage matriciel et la SVD utilisée
+pour la condition 2; il ne constitue pas un benchmark de production.
+
 Exécution reproductible :
 
 ```bash
@@ -60,6 +66,14 @@ python3 scripts/prototype_augmented_lagrangian_coupling.py \
 - Il s’agit d’un solveur **dense expérimental** borné à 64 inconnues par bloc
   par défaut; il n’est ni creux, ni parallèle, ni destiné au solveur de
   production.
+- La campagne 16×16 dépasse explicitement cette limite pour diagnostiquer 768
+  inconnues vitesse et 256 pressions. Ne pas extrapoler à 32×32 : le système
+  compterait 4096 inconnues et exige une implémentation creuse, un préconditionneur
+  Schur scalable et un protocole de comparaison adaptés.
+- Les résultats actuels (4×4 et 16×16) ne montrent pas de réduction des
+  itérations; les grands γ peuvent atteindre le plafond. Les répétitions
+  16×16 confirment les nombres d’itérations observés, mais ne qualifient ni les
+  performances physiques ni les performances du solveur en production.
 - La matrice complète initiale doit être inversible. Un cas de pression
   singulière doit d’abord être correctement jauge-fixé ou traité avec une
   méthode spécifique; le prototype échoue explicitement plutôt que d’imposer
