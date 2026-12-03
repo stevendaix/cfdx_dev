@@ -193,7 +193,7 @@ jobs:
         if: always()
         run: |
           mkdir -p "$BUILD_DIR/qualification/physical-evidence"
-          python3 scripts/ci/collect_workbench_evidence.py \
+          "$VENV_DIR/bin/python" scripts/ci/collect_workbench_evidence.py \
             --registry docs/validation/CFDX_QUALIFICATION_REGISTRY.json \
             --evidence-root "$BUILD_DIR/qualification/physical-evidence" \
             --commit "$(git rev-parse HEAD)" \

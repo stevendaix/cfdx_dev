@@ -21,7 +21,7 @@ proof for CFDX's runtime geometry cache on arbitrary polyhedra.
 namespace CFDX.FiniteVolume
 
 /-- Centroid of each face of the unit hexahedron. -/
-def unitHexaFaceCentre (f : Fin 6) : Vec3 :=
+noncomputable def unitHexaFaceCentre (f : Fin 6) : Vec3 :=
   fun d =>
     if f.val = 0 then
       (if d.val = 2 then 0 else 1 / 2)
@@ -82,6 +82,7 @@ theorem unit_hexa_affine_gauss_numerator_exact
       (fun _ f => unitHexaOrientedArea f)
       a g () d =
       unitHexaVolume * g d := by
+  have hidx : (2 : Fin 3) = (⟨2, by omega⟩ : Fin 3) := Fin.ext (by rfl)
   have hmoment :
       (∑ f : Fin 6,
         dot3 g (unitHexaFaceCentre f) *
@@ -89,7 +90,9 @@ theorem unit_hexa_affine_gauss_numerator_exact
         unitHexaVolume * g d := by
     fin_cases d <;>
       norm_num [dot3, unitHexaFaceCentre, unitHexaOrientedArea,
-        unitHexaVolume, Fin.sum_univ_succ] <;> ring
+        unitHexaVolume, Fin.sum_univ_succ, hidx] <;>
+      all_goals
+        nlinarith [congrArg g hidx]
   exact affine_gauss_numerator_exact
     (faceCentre := unitHexaFaceCentre)
     (orientedArea := fun _ f => unitHexaOrientedArea f)

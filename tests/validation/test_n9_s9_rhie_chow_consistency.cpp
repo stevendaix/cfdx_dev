@@ -422,7 +422,7 @@ int main()
             EXPECT_NEAR(divergence, 0.0, 1e-12);
     });
 
-    run_case("n9_s9_coupled_block_continuity_matches_flux_divergence", [] {
+    run_case("n9_s9_coupled_block_continuity_flux_and_schur_obstruction", [] {
         const Mesh mesh = make_four_cell_channel(
             {0.0, 0.5, 2.0, 4.0, 7.0}, true);
         const auto geometry = build_fv_geometry(mesh);
@@ -589,6 +589,501 @@ int main()
             n_capture,n_capture);
         const BlockOperator production_blocks(M,G,D,C);
         EXPECT_TRUE(production_blocks.is_valid());
+        // C2.3 diagnostic: rank-aware row-space factorization C=L*G.
+        // G is rank deficient on this four-cell fixed-pressure fixture because
+        // the pressure-gradient operator has a nontrivial nullspace. Do not
+        // invert G^T G. Select an independent basis of rows of G by
+        // modified Gram-Schmidt, then solve only the small SPD Gram matrix
+        // of that basis. This is diagnostic least squares, not a production L.
+        const std::size_t nu_factor = G.n_rows();
+        const std::size_t np_factor = G.n_cols();
+        std::vector<std::vector<double>> original_rows(
+            nu_factor, std::vector<double>(np_factor, 0.0));
+        double max_row_norm = 0.0;
+        for (std::size_t velocity_row = 0; velocity_row < nu_factor; ++velocity_row) {
+            for (std::size_t k = G.row_offsets_data()[velocity_row];
+                 k < G.row_offsets_data()[velocity_row + 1]; ++k)
+                original_rows[velocity_row][G.columns_data()[k]] +=
+                    G.values_data()[k];
+            double norm_sq = 0.0;
+            for (double value : original_rows[velocity_row]) norm_sq += value * value;
+            max_row_norm = std::max(max_row_norm, std::sqrt(norm_sq));
+        }
+        std::vector<std::vector<double>> basis_rows;
+        std::vector<std::vector<double>> orthonormal_rows;
+        std::vector<std::size_t> basis_velocity_rows;
+        for (std::size_t velocity_row = 0; velocity_row < nu_factor; ++velocity_row) {
+            auto candidate = original_rows[velocity_row];
+            // Two-pass modified Gram-Schmidt (reorthogonalization) limits
+            // loss of orthogonality when selected rows are nearly dependent.
+            for (int pass = 0; pass < 2; ++pass) {
+                for (const auto& basis : orthonormal_rows) {
+                    double projection = 0.0;
+                    for (std::size_t j = 0; j < np_factor; ++j)
+                        projection += candidate[j] * basis[j];
+                    for (std::size_t j = 0; j < np_factor; ++j)
+                        candidate[j] -= projection * basis[j];
+                }
+            }
+            double residual_norm_sq = 0.0;
+            for (double value : candidate) residual_norm_sq += value * value;
+            const double residual_norm = std::sqrt(residual_norm_sq);
+            if (residual_norm > 1e-12 * max_row_norm) {
+                for (double& value : candidate) value /= residual_norm;
+                orthonormal_rows.push_back(std::move(candidate));
+                basis_rows.push_back(original_rows[velocity_row]);
+                basis_velocity_rows.push_back(velocity_row);
+            }
+        }
+        const std::size_t rank_G = basis_rows.size();
+        EXPECT_TRUE(rank_G > 0);
+
+        // Independent necessary-condition check for C=L*G: every right-null
+        // vector n of G must also satisfy C*n=0. Build one unit vector in the
+        // orthogonal complement of the selected row space. This obstruction
+        // does not construct L and does not rely on the least-squares residual.
+        std::vector<double> pressure_null_direction(np_factor, 0.0);
+        double best_null_norm = 0.0;
+        for (std::size_t coordinate = 0; coordinate < np_factor; ++coordinate) {
+            std::vector<double> candidate(np_factor, 0.0);
+            candidate[coordinate] = 1.0;
+            for (int pass = 0; pass < 2; ++pass) {
+                for (const auto& basis : orthonormal_rows) {
+                    double projection = 0.0;
+                    for (std::size_t j = 0; j < np_factor; ++j)
+                        projection += candidate[j] * basis[j];
+                    for (std::size_t j = 0; j < np_factor; ++j)
+                        candidate[j] -= projection * basis[j];
+                }
+            }
+            double norm_sq = 0.0;
+            for (double value : candidate) norm_sq += value * value;
+            const double norm = std::sqrt(norm_sq);
+            if (norm > best_null_norm) {
+                best_null_norm = norm;
+                pressure_null_direction = std::move(candidate);
+            }
+        }
+        EXPECT_TRUE(best_null_norm > 1e-12);
+        for (double& value : pressure_null_direction) value /= best_null_norm;
+        double G_null_linf = 0.0;
+        double G_constant_action_linf = 0.0;
+        for (const auto& row : original_rows) {
+            double action = 0.0;
+            double constant_action = 0.0;
+            for (std::size_t j = 0; j < np_factor; ++j) {
+                action += row[j] * pressure_null_direction[j];
+                constant_action += row[j];
+            }
+            G_null_linf = std::max(G_null_linf, std::abs(action));
+            G_constant_action_linf = std::max(
+                G_constant_action_linf, std::abs(constant_action));
+        }
+        double C_null_linf = 0.0;
+        for (std::size_t row = 0; row < np_factor; ++row) {
+            double action = 0.0;
+            for (std::size_t k = C.row_offsets_data()[row];
+                 k < C.row_offsets_data()[row + 1]; ++k)
+                action += C.values_data()[k] *
+                          pressure_null_direction[C.columns_data()[k]];
+            C_null_linf = std::max(C_null_linf, std::abs(action));
+        }
+
+        // Do not infer a shared constant-pressure null mode for G and C.
+        // On fixed-value pressure patches, prescribed boundary pressure is
+        // moved to the momentum RHS, so the unknown-pressure columns of G
+        // need not annihilate the cellwise constant vector. C is assembled
+        // independently from Rhie-Chow face fluxes. The measured nullspaces
+        // below, rather than a boundary-only explanation, decide whether
+        // either operator factors through the other.
+        double null_mean = 0.0;
+        for (double value : pressure_null_direction) null_mean += value;
+        null_mean /= static_cast<double>(np_factor);
+        double null_constant_deviation_linf = 0.0;
+        for (double value : pressure_null_direction)
+            null_constant_deviation_linf = std::max(
+                null_constant_deviation_linf, std::abs(value - null_mean));
+        double C_constant_row_sum_linf = 0.0;
+        for (std::size_t row = 0; row < np_factor; ++row) {
+            double row_sum = 0.0;
+            for (std::size_t k = C.row_offsets_data()[row];
+                 k < C.row_offsets_data()[row + 1]; ++k)
+                row_sum += C.values_data()[k];
+            C_constant_row_sum_linf = std::max(
+                C_constant_row_sum_linf, std::abs(row_sum));
+        }
+
+        // Report rank sensitivity without changing the production diagnostic
+        // threshold. Each count uses the same two-pass orthogonalization.
+        const auto rank_at_relative_threshold = [&](double relative_threshold) {
+            std::vector<std::vector<double>> q_rows;
+            for (const auto& source_row : original_rows) {
+                auto candidate = source_row;
+                for (int pass = 0; pass < 2; ++pass) {
+                    for (const auto& basis : q_rows) {
+                        double projection = 0.0;
+                        for (std::size_t j = 0; j < np_factor; ++j)
+                            projection += candidate[j] * basis[j];
+                        for (std::size_t j = 0; j < np_factor; ++j)
+                            candidate[j] -= projection * basis[j];
+                    }
+                }
+                double norm_sq = 0.0;
+                for (double value : candidate) norm_sq += value * value;
+                const double residual_norm = std::sqrt(norm_sq);
+                if (residual_norm > relative_threshold * max_row_norm) {
+                    for (double& value : candidate) value /= residual_norm;
+                    q_rows.push_back(std::move(candidate));
+                }
+            }
+            return q_rows.size();
+        };
+        const std::size_t rank_rel_1e_10 = rank_at_relative_threshold(1e-10);
+        const std::size_t rank_rel_1e_12 = rank_at_relative_threshold(1e-12);
+        const std::size_t rank_rel_1e_14 = rank_at_relative_threshold(1e-14);
+        double orthogonality_defect = 0.0;
+        for (std::size_t i = 0; i < orthonormal_rows.size(); ++i)
+            for (std::size_t j = 0; j < orthonormal_rows.size(); ++j) {
+                double product = 0.0;
+                for (std::size_t k = 0; k < np_factor; ++k)
+                    product += orthonormal_rows[i][k] * orthonormal_rows[j][k];
+                orthogonality_defect = std::max(
+                    orthogonality_defect,
+                    std::abs(product - (i == j ? 1.0 : 0.0)));
+            }
+        SparseMatrix basis_gram(rank_G, rank_G);
+        for (std::size_t i = 0; i < rank_G; ++i)
+            for (std::size_t j = 0; j < rank_G; ++j) {
+                double value = 0.0;
+                for (std::size_t k = 0; k < np_factor; ++k)
+                    value += basis_rows[i][k] * basis_rows[j][k];
+                if (value != 0.0) basis_gram.push_back(i, j, value);
+            }
+        basis_gram.finalize();
+        SmallDenseCertifiedLU basis_lu(rank_G);
+        EXPECT_TRUE(basis_lu.setup(basis_gram));
+        // Frobenius-norm condition bound: ||Gram||_F * ||Gram^{-1}||_F.
+        // This is a scale-invariant upper bound on the 2-norm condition number.
+        // Solve against every unit vector through the same certified factorization;
+        // do not infer stability from the C-LG residual alone.
+        double gram_frobenius_sq = 0.0;
+        for (std::size_t i = 0; i < rank_G; ++i)
+            for (std::size_t j = 0; j < rank_G; ++j) {
+                double value = 0.0;
+                for (std::size_t k = 0; k < np_factor; ++k)
+                    value += basis_rows[i][k] * basis_rows[j][k];
+                gram_frobenius_sq += value * value;
+            }
+        double inverse_gram_frobenius_sq = 0.0;
+        for (std::size_t column = 0; column < rank_G; ++column) {
+            Vector unit(rank_G, 0.0), inverse_column(rank_G, 0.0);
+            unit(column) = 1.0;
+            EXPECT_TRUE(basis_lu.solve(unit, inverse_column));
+            for (std::size_t row = 0; row < rank_G; ++row)
+                inverse_gram_frobenius_sq +=
+                    inverse_column(row) * inverse_column(row);
+        }
+        const double gram_condition_frobenius_bound =
+            std::sqrt(gram_frobenius_sq * inverse_gram_frobenius_sq);
+        EXPECT_TRUE(std::isfinite(gram_condition_frobenius_bound));
+        // Reconstruct the fixed-pressure boundary diagonal B from the
+        // same face coefficient used by coupled assembly. This separates
+        // C = C_internal + B without changing the production operator.
+        std::vector<double> boundary_pressure_anchor(np_factor, 0.0);
+        for (std::size_t face = 0; face < mesh.n_faces(); ++face) {
+            if (mesh.ownership().neighbour(face) >= 0) continue;
+            const auto owner = static_cast<std::size_t>(mesh.ownership().owner(face));
+            const auto patch = geometry.face_patch[face];
+            if (owner >= np_factor || patch >= mesh.boundary().n_patches()) continue;
+            const auto& patch_name = mesh.boundary().patch(patch).name;
+            const auto pressure_bc = pbc.find(patch_name);
+            if (pressure_bc == pbc.end() || pressure_bc->second.type != ScalarBoundaryType::FIXED_VALUE)
+                continue;
+            const Vec3 rawSf = geometry.face_area_vectors[face];
+            const Vec3 dvec = geometry.face_centres[face] - geometry.cell_centres[owner];
+            const auto momentum_diagonal = [&](std::size_t row) {
+                double diagonal = 0.0;
+                for (std::size_t k = M.row_offsets_data()[row];
+                     k < M.row_offsets_data()[row + 1]; ++k)
+                    if (M.columns_data()[k] == row) diagonal += M.values_data()[k];
+                return diagonal;
+            };
+            const double ax = momentum_diagonal(owner);
+            const double ay = momentum_diagonal(np_factor + owner);
+            const double az = momentum_diagonal(2 * np_factor + owner);
+            if (!(ax > 0.0) || !(ay > 0.0) || !(az > 0.0))
+                throw std::runtime_error("N9 boundary-anchor audit: invalid momentum diagonal");
+            const double rAUx = geometry.cell_volumes[owner] / ax;
+            const double rAUy = geometry.cell_volumes[owner] / ay;
+            const double rAUz = geometry.cell_volumes[owner] / az;
+            const double D_boundary = controls.density *
+                pressure_face_orthogonal_coefficient(rawSf, dvec, {rAUx, rAUy, rAUz});
+            if (!(D_boundary > 0.0) || !std::isfinite(D_boundary))
+                throw std::runtime_error("N9 boundary-anchor audit: invalid pressure coefficient");
+            boundary_pressure_anchor[owner] += D_boundary;
+        }
+        // Separate the two nullspace tests after removing only the
+        // independently reconstructed fixed-pressure diagonal. C_internal
+        // should retain the internal-face graph-Laplacian constant mode.
+        // Do not assume that G has the same nullspace: fixed-value pressure
+        // faces are known data moved to the momentum RHS, so their boundary
+        // closure is absent from the pressure-unknown columns of G.
+        double C_internal_null_action_linf = 0.0;
+        double C_internal_constant_row_sum_linf = 0.0;
+        for (std::size_t row = 0; row < np_factor; ++row) {
+            double null_action = 0.0;
+            double constant_row_sum = 0.0;
+            for (std::size_t k = C.row_offsets_data()[row];
+                 k < C.row_offsets_data()[row + 1]; ++k) {
+                const std::size_t column = C.columns_data()[k];
+                const double value = C.values_data()[k];
+                null_action += value * pressure_null_direction[column];
+                constant_row_sum += value;
+            }
+            null_action -= boundary_pressure_anchor[row] *
+                           pressure_null_direction[row];
+            constant_row_sum -= boundary_pressure_anchor[row];
+            C_internal_null_action_linf = std::max(
+                C_internal_null_action_linf, std::abs(null_action));
+            C_internal_constant_row_sum_linf = std::max(
+                C_internal_constant_row_sum_linf, std::abs(constant_row_sum));
+        }
+        // Independent row-space audit: normalize every nonzero row of G,
+        // then use residual-norm-pivoted two-pass MGS. This removes the
+        // original row-order / row-scale dependence from the diagnostic
+        // nullspace construction. It is an independent stability cross-check,
+        // not a replacement for the original production factorization test.
+        std::vector<std::vector<double>> normalized_G_rows;
+        normalized_G_rows.reserve(original_rows.size());
+        for (const auto& source_row : original_rows) {
+            double row_norm_sq = 0.0;
+            for (double value : source_row) row_norm_sq += value * value;
+            const double row_norm = std::sqrt(row_norm_sq);
+            if (row_norm > 0.0 && std::isfinite(row_norm)) {
+                auto normalized = source_row;
+                for (double& value : normalized) value /= row_norm;
+                normalized_G_rows.push_back(std::move(normalized));
+            }
+        }
+        std::vector<bool> pivoted_row_used(normalized_G_rows.size(), false);
+        std::vector<std::vector<double>> pivoted_orthonormal_rows;
+        while (pivoted_orthonormal_rows.size() < np_factor) {
+            std::size_t best_row = normalized_G_rows.size();
+            double best_residual_norm = 0.0;
+            std::vector<double> best_residual;
+            for (std::size_t source = 0; source < normalized_G_rows.size(); ++source) {
+                if (pivoted_row_used[source]) continue;
+                auto candidate = normalized_G_rows[source];
+                for (int pass = 0; pass < 2; ++pass) {
+                    for (const auto& basis : pivoted_orthonormal_rows) {
+                        double projection = 0.0;
+                        for (std::size_t j = 0; j < np_factor; ++j)
+                            projection += candidate[j] * basis[j];
+                        for (std::size_t j = 0; j < np_factor; ++j)
+                            candidate[j] -= projection * basis[j];
+                    }
+                }
+                double norm_sq = 0.0;
+                for (double value : candidate) norm_sq += value * value;
+                const double residual_norm = std::sqrt(norm_sq);
+                if (residual_norm > best_residual_norm) {
+                    best_residual_norm = residual_norm;
+                    best_row = source;
+                    best_residual = std::move(candidate);
+                }
+            }
+            if (best_row == normalized_G_rows.size() ||
+                best_residual_norm <= 1e-12) break;
+            pivoted_row_used[best_row] = true;
+            for (double& value : best_residual) value /= best_residual_norm;
+            pivoted_orthonormal_rows.push_back(std::move(best_residual));
+        }
+        std::vector<double> pivoted_null_direction(np_factor, 0.0);
+        double pivoted_best_null_norm = 0.0;
+        for (std::size_t coordinate = 0; coordinate < np_factor; ++coordinate) {
+            std::vector<double> candidate(np_factor, 0.0);
+            candidate[coordinate] = 1.0;
+            for (int pass = 0; pass < 2; ++pass) {
+                for (const auto& basis : pivoted_orthonormal_rows) {
+                    double projection = 0.0;
+                    for (std::size_t j = 0; j < np_factor; ++j)
+                        projection += candidate[j] * basis[j];
+                    for (std::size_t j = 0; j < np_factor; ++j)
+                        candidate[j] -= projection * basis[j];
+                }
+            }
+            double norm_sq = 0.0;
+            for (double value : candidate) norm_sq += value * value;
+            const double norm = std::sqrt(norm_sq);
+            if (norm > pivoted_best_null_norm) {
+                pivoted_best_null_norm = norm;
+                pivoted_null_direction = std::move(candidate);
+            }
+        }
+        EXPECT_TRUE(pivoted_best_null_norm > 1e-12);
+        for (double& value : pivoted_null_direction)
+            value /= pivoted_best_null_norm;
+        double pivoted_G_null_linf = 0.0;
+        double pivoted_C_null_linf = 0.0;
+        double pivoted_C_internal_null_linf = 0.0;
+        double nullspace_alignment_abs = 0.0;
+        double nullspace_dot = 0.0;
+        for (std::size_t j = 0; j < np_factor; ++j)
+            nullspace_dot += pressure_null_direction[j] * pivoted_null_direction[j];
+        nullspace_alignment_abs = std::abs(nullspace_dot);
+        for (const auto& row : original_rows) {
+            double action = 0.0;
+            for (std::size_t j = 0; j < np_factor; ++j)
+                action += row[j] * pivoted_null_direction[j];
+            pivoted_G_null_linf = std::max(pivoted_G_null_linf, std::abs(action));
+        }
+        for (std::size_t row = 0; row < np_factor; ++row) {
+            double c_action = 0.0;
+            for (std::size_t k = C.row_offsets_data()[row];
+                 k < C.row_offsets_data()[row + 1]; ++k)
+                c_action += C.values_data()[k] *
+                            pivoted_null_direction[C.columns_data()[k]];
+            pivoted_C_null_linf = std::max(pivoted_C_null_linf, std::abs(c_action));
+            c_action -= boundary_pressure_anchor[row] * pivoted_null_direction[row];
+            pivoted_C_internal_null_linf = std::max(
+                pivoted_C_internal_null_linf, std::abs(c_action));
+        }
+        std::vector<double> left_factor(np_factor * nu_factor, 0.0);
+        for (std::size_t pressure_row = 0; pressure_row < np_factor; ++pressure_row) {
+            Vector c_row(np_factor, 0.0), rhs(rank_G, 0.0), coefficient(rank_G, 0.0);
+            for (std::size_t k = C.row_offsets_data()[pressure_row];
+                 k < C.row_offsets_data()[pressure_row + 1]; ++k)
+                c_row(C.columns_data()[k]) += C.values_data()[k];
+            for (std::size_t i = 0; i < rank_G; ++i)
+                for (std::size_t j = 0; j < np_factor; ++j)
+                    rhs(i) += basis_rows[i][j] * c_row(j);
+            EXPECT_TRUE(basis_lu.solve(rhs, coefficient));
+            for (std::size_t i = 0; i < rank_G; ++i)
+                left_factor[pressure_row * nu_factor + basis_velocity_rows[i]] =
+                    coefficient(i);
+        }
+        // Repeat the least-squares fit after removing only the independently
+        // reconstructed Dirichlet boundary diagonal. Keep the original full-C
+        // fit above as the primary diagnostic and acceptance criterion.
+        std::vector<double> left_factor_internal(np_factor * nu_factor, 0.0);
+        for (std::size_t pressure_row = 0; pressure_row < np_factor; ++pressure_row) {
+            Vector c_row(np_factor, 0.0), rhs(rank_G, 0.0), coefficient(rank_G, 0.0);
+            for (std::size_t k = C.row_offsets_data()[pressure_row];
+                 k < C.row_offsets_data()[pressure_row + 1]; ++k)
+                c_row(C.columns_data()[k]) += C.values_data()[k];
+            c_row(pressure_row) -= boundary_pressure_anchor[pressure_row];
+            for (std::size_t i = 0; i < rank_G; ++i)
+                for (std::size_t j = 0; j < np_factor; ++j)
+                    rhs(i) += basis_rows[i][j] * c_row(j);
+            EXPECT_TRUE(basis_lu.solve(rhs, coefficient));
+            for (std::size_t i = 0; i < rank_G; ++i)
+                left_factor_internal[pressure_row * nu_factor + basis_velocity_rows[i]] =
+                    coefficient(i);
+        }
+        double internal_factor_residual = 0.0;
+        double internal_c_scale = 0.0;
+        double boundary_anchor_linf = 0.0;
+        for (double value : boundary_pressure_anchor)
+            boundary_anchor_linf = std::max(boundary_anchor_linf, std::abs(value));
+        double factor_residual=0.0, c_scale=0.0, l_scale=0.0;
+        std::size_t left_nnz=0;
+        for (std::size_t row=0; row<np_factor; ++row) {
+            for (std::size_t col=0; col<np_factor; ++col) {
+                double reconstructed=0.0;
+                for (std::size_t velocity_row=0; velocity_row<nu_factor; ++velocity_row)
+                    for (std::size_t k=G.row_offsets_data()[velocity_row];
+                         k<G.row_offsets_data()[velocity_row+1]; ++k)
+                        if (G.columns_data()[k]==col)
+                            reconstructed += left_factor[row*nu_factor+velocity_row]*
+                                             G.values_data()[k];
+                double actual=0.0;
+                for (std::size_t k=C.row_offsets_data()[row];
+                     k<C.row_offsets_data()[row+1]; ++k)
+                    if (C.columns_data()[k]==col) actual += C.values_data()[k];
+                factor_residual=std::max(factor_residual,
+                                         std::abs(reconstructed-actual));
+                c_scale=std::max(c_scale,std::abs(actual));
+                double reconstructed_internal = 0.0;
+                for (std::size_t velocity_row = 0; velocity_row < nu_factor; ++velocity_row)
+                    for (std::size_t k = G.row_offsets_data()[velocity_row];
+                         k < G.row_offsets_data()[velocity_row + 1]; ++k)
+                        if (G.columns_data()[k] == col)
+                            reconstructed_internal +=
+                                left_factor_internal[row * nu_factor + velocity_row] *
+                                G.values_data()[k];
+                const double actual_internal =
+                    actual - (row == col ? boundary_pressure_anchor[row] : 0.0);
+                internal_factor_residual = std::max(
+                    internal_factor_residual,
+                    std::abs(reconstructed_internal - actual_internal));
+                internal_c_scale = std::max(internal_c_scale, std::abs(actual_internal));
+            }
+            for (std::size_t velocity_row=0; velocity_row<nu_factor; ++velocity_row) {
+                const double value=left_factor[row*nu_factor+velocity_row];
+                l_scale=std::max(l_scale,std::abs(value));
+            }
+        }
+        const double left_threshold=1e-12*std::max(1.0,l_scale);
+        for (double value:left_factor)
+            if (std::abs(value)>left_threshold) ++left_nnz;
+        std::cerr << "N9_SCHUR_C_FACTOR_OBSTRUCTION"
+                  << " pressure_dofs=" << np_factor
+                  << " velocity_dofs=" << nu_factor
+                  << " G_nnz=" << G.nnz()
+                  << " C_nnz=" << C.nnz()
+                  << " rank_G=" << rank_G
+                  << " rank_G_rel_1e-10=" << rank_rel_1e_10
+                  << " rank_G_rel_1e-12=" << rank_rel_1e_12
+                  << " rank_G_rel_1e-14=" << rank_rel_1e_14
+                  << " MGS_orthogonality_defect=" << orthogonality_defect
+                  << " G_right_null_linf=" << G_null_linf
+                  << " G_constant_action_linf=" << G_constant_action_linf
+                  << " pivoted_row_normalized_rank=" << pivoted_orthonormal_rows.size()
+                  << " pivoted_G_right_null_linf=" << pivoted_G_null_linf
+                  << " pivoted_C_right_null_linf=" << pivoted_C_null_linf
+                  << " pivoted_C_internal_right_null_linf=" << pivoted_C_internal_null_linf
+                  << " nullspace_alignment_abs=" << nullspace_alignment_abs
+                  << " C_right_null_action_linf=" << C_null_linf
+                  << " C_internal_right_null_action_linf="
+                  << C_internal_null_action_linf
+                  << " C_internal_constant_row_sum_linf="
+                  << C_internal_constant_row_sum_linf
+                  << " right_null_constant_deviation_linf="
+                  << null_constant_deviation_linf
+                  << " C_constant_row_sum_linf=" << C_constant_row_sum_linf
+                  << " gram_condition_frobenius_bound="
+                  << gram_condition_frobenius_bound
+                  << " L_nnz_thresholded=" << left_nnz
+                  << " L_dense_entries=" << left_factor.size()
+                  << " max_abs_L=" << l_scale
+                  << " max_abs_C=" << c_scale
+                  << " max_abs_C_minus_LG=" << factor_residual
+                  << " fixed_pressure_anchor_linf=" << boundary_anchor_linf
+                  << " max_abs_Cinternal_minus_LG=" << internal_factor_residual
+                  << " Cinternal_scale=" << internal_c_scale
+                  << '\n';
+        // C = L*G is not a production or physical conservation contract.
+        // For this fixed-pressure collocated fixture, test the necessary
+        // right-kernel condition directly: if C (or C_internal) factored
+        // through G, every right-null vector of G would also be annihilated.
+        // The pivoted, row-normalized construction independently confirms
+        // that this is a genuine obstruction, not a row-order artifact.
+        const double factor_tolerance = 1e-10 + 1e-10 * c_scale;
+        const double internal_factor_tolerance =
+            1e-10 + 1e-10 * internal_c_scale;
+        EXPECT_TRUE(rank_G == np_factor - 1);
+        EXPECT_TRUE(rank_rel_1e_10 == rank_G);
+        EXPECT_TRUE(rank_rel_1e_12 == rank_G);
+        EXPECT_TRUE(rank_rel_1e_14 == rank_G);
+        EXPECT_TRUE(pivoted_orthonormal_rows.size() == rank_G);
+        EXPECT_TRUE(pivoted_G_null_linf <= 1e-10 * std::max(1.0, max_row_norm));
+        EXPECT_TRUE(nullspace_alignment_abs >= 1.0 - 1e-10);
+        EXPECT_TRUE(pivoted_C_null_linf > 1e-6 * std::max(1.0, c_scale));
+        EXPECT_TRUE(pivoted_C_internal_null_linf >
+                    1e-6 * std::max(1.0, internal_c_scale));
+        EXPECT_TRUE(factor_residual > factor_tolerance);
+        EXPECT_TRUE(internal_factor_residual > internal_factor_tolerance);
+
         SmallDenseExactSchurInverse schur_oracle(64);
         EXPECT_TRUE(schur_oracle.setup(production_blocks));
         const auto probes = schur_inverse_quality_basis(n_capture);

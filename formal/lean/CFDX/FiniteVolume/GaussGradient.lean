@@ -87,7 +87,7 @@ theorem gauss_gradient_numerator_const
     _ = 0 := by simp [geometry.cell_area_closure c]
 
 /-- Volume-normalized cell Gauss gradient, matching the production scaling. -/
-def gaussGradient
+noncomputable def gaussGradient
     {Cell Face : Type*} [Fintype Cell] [Fintype Face]
     (geometry : GaussGradientGeometry Cell Face)
     (cellValue : Cell → ℝ) (c : Cell) : Vec3 :=
@@ -146,7 +146,7 @@ current two-point interpolation supplies those values on skew meshes.
 
 /-- Euclidean dot product on the three stored spatial components. -/
 def dot3 (u v : Vec3) : ℝ :=
-  ∑ i : Fin 3, u i * v i
+  u 0 * v 0 + u 1 * v 1 + u 2 * v 2
 
 /-- Affine scalar field with intercept a and gradient g. -/
 def affineValue3 (a : ℝ) (g x : Vec3) : ℝ :=
@@ -192,6 +192,7 @@ theorem affine_gauss_numerator_exact
             ring
     _ = 0 + volume c * g d := by
           rw [← Finset.mul_sum, area_closure, first_moment]
+          ring
     _ = volume c * g d := by ring
 
 
@@ -207,7 +208,7 @@ geometry cache on arbitrary polyhedra.
 -/
 
 /-- Centroid of each face of the unit reference tetrahedron. -/
-def referenceTetraFaceCentre (f : Fin 4) : Vec3 :=
+noncomputable def referenceTetraFaceCentre (f : Fin 4) : Vec3 :=
   fun d =>
     if f.val = 0 then 1 / 3
     else if f.val = 1 then (if d.val = 0 then 0 else 1 / 3)
@@ -215,7 +216,7 @@ def referenceTetraFaceCentre (f : Fin 4) : Vec3 :=
     else (if d.val = 2 then 0 else 1 / 3)
 
 /-- Outward-oriented area vector of each reference tetrahedron face. -/
-def referenceTetraOrientedArea (f : Fin 4) : Vec3 :=
+noncomputable def referenceTetraOrientedArea (f : Fin 4) : Vec3 :=
   fun d =>
     if f.val = 0 then 1 / 2
     else if f.val = 1 then (if d.val = 0 then -(1 / 2) else 0)
@@ -223,7 +224,7 @@ def referenceTetraOrientedArea (f : Fin 4) : Vec3 :=
     else (if d.val = 2 then -(1 / 2) else 0)
 
 /-- The reference tetrahedron has volume 1/6. -/
-def referenceTetraVolume : ℝ := 1 / 6
+noncomputable def referenceTetraVolume : ℝ := 1 / 6
 
 /-- Exact closure of the four outward face-area vectors. -/
 theorem reference_tetra_area_closure (d : Fin 3) :
@@ -260,7 +261,7 @@ theorem reference_tetra_affine_gauss_numerator_exact
     fin_cases d <;>
       norm_num [dot3, referenceTetraFaceCentre,
         referenceTetraOrientedArea, referenceTetraVolume,
-        Fin.sum_univ_succ] <;> ring
+        Fin.sum_univ_succ] <;> ring <;> simp
   exact affine_gauss_numerator_exact
     (faceCentre := referenceTetraFaceCentre)
     (orientedArea := fun _ f => referenceTetraOrientedArea f)
@@ -279,7 +280,7 @@ outward-oriented area vector changes sign between the two cells.
 -/
 
 /-- Face centres in the local outward-face ordering of the two unit cubes. -/
-def twoCellFaceCentre (c : Fin 2) (f : Fin 6) : Vec3 :=
+noncomputable def twoCellFaceCentre (c : Fin 2) (f : Fin 6) : Vec3 :=
   if f.val = 0 then fun d =>
     if d.val = 0 then (if c.val = 0 then 0 else 1) else 1 / 2
   else if f.val = 1 then fun d =>
