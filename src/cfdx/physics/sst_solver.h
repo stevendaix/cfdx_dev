@@ -1168,8 +1168,9 @@ inline TurbulenceTransportResult solve_sst_transport(
                     const double wall_g = wall_production ? wall_production->for_cell(i) : -1.0;
 
                     // Residuals at current state (source terms only)
-                    const auto q00 = sst_cell_sources(ki, wi, strain_rate(i), F1(i), F2(i), cross[i], controls, wall_g,
-                        wall_distance_ptr ? (*wall_distance_ptr)(i) : -1.0);
+                    const auto q00 = sst_cell_sources(
+                        ki, wi, strain_rate(i), F1(i), F2(i), cross[i], controls,
+                        wall_g, wall_distance_ptr ? (*wall_distance_ptr)(i) : -1.0);
                     const double Fk00 = q00.sk + q00.spk * ki;
                     const double Fw00 = q00.sw + q00.spw * wi;
 
@@ -1182,15 +1183,17 @@ inline TurbulenceTransportResult solve_sst_transport(
 
                     // Perturb log k
                     const double ki_p = ki * (1.0 + eps);
-                    const auto q10 = sst_cell_sources(ki_p, wi, strain_rate(i), F1(i), F2(i), cross[i], controls, wall_g,
-                        wall_distance_ptr ? (*wall_distance_ptr)(i) : -1.0);
+                    const auto q10 = sst_cell_sources(
+                        ki_p, wi, strain_rate(i), F1(i), F2(i), cross[i], controls,
+                        wall_g, wall_distance_ptr ? (*wall_distance_ptr)(i) : -1.0);
                     const double Fk10 = q10.sk + q10.spk * ki_p;
                     const double Fw10 = q10.sw + q10.spw * wi;
 
                     // Perturb log omega
                     const double wi_p = wi * (1.0 + eps);
-                    const auto q01 = sst_cell_sources(ki, wi_p, strain_rate(i), F1(i), F2(i), cross[i], controls, wall_g,
-                        wall_distance_ptr ? (*wall_distance_ptr)(i) : -1.0);
+                    const auto q01 = sst_cell_sources(
+                        ki, wi_p, strain_rate(i), F1(i), F2(i), cross[i], controls,
+                        wall_g, wall_distance_ptr ? (*wall_distance_ptr)(i) : -1.0);
                     const double Fk01 = q01.sk + q01.spk * ki;
                     const double Fw01 = q01.sw + q01.spw * wi_p;
 
@@ -1237,8 +1240,9 @@ inline TurbulenceTransportResult solve_sst_transport(
                         const double kt = ki * std::exp(alpha * delta_k_local[i]);
                         const double wt = wi * std::exp(alpha * delta_w_local[i]);
                         if (!(kt > 0.) || !(wt > 0.)) { trial_valid = false; break; }
-                        const auto qt = sst_cell_sources(kt, wt, strain_rate(i), F1(i), F2(i), cross[i], controls, wall_g,
-                            wall_distance_ptr ? (*wall_distance_ptr)(i) : -1.0);
+                        const auto qt = sst_cell_sources(
+                            kt, wt, strain_rate(i), F1(i), F2(i), cross[i], controls,
+                            wall_g, wall_distance_ptr ? (*wall_distance_ptr)(i) : -1.0);
                         const double Fk = qt.sk + qt.spk * kt;
                         const double Fw = qt.sw + qt.spw * wt;
                         trial_max_res = std::max(trial_max_res, std::max(std::abs(Fk), std::abs(Fw)));
@@ -1279,8 +1283,9 @@ inline TurbulenceTransportResult solve_sst_transport(
                     const double ki = k(i), wi = omega(i);
                     if (!(ki > 0.) || !(wi > 0.)) continue;
                     const double wall_g = wall_production ? wall_production->for_cell(i) : -1.0;
-                    const auto q = sst_cell_sources(ki, wi, strain_rate(i), F1(i), F2(i), cross[i], controls, wall_g,
-                        wall_distance_ptr ? (*wall_distance_ptr)(i) : -1.0);
+                    const auto q = sst_cell_sources(
+                        ki, wi, strain_rate(i), F1(i), F2(i), cross[i], controls,
+                        wall_g, wall_distance_ptr ? (*wall_distance_ptr)(i) : -1.0);
                     const double Fk = q.sk - q.spk * ki;
                     const double Fw = q.sw - q.spw * wi;
                     post_res = std::max(post_res, std::max(std::abs(Fk), std::abs(Fw)));
