@@ -582,6 +582,17 @@ ITER= 2
                     driver_state = json.loads(
                         driver_state_path.read_text(encoding="utf-8")
                     )
+                    if driver_state.get("stage") != "after_driver_sst_dat_restore":
+                        field_failures.append(
+                            "driver SST diagnostic has an unexpected stage marker"
+                        )
+                    if (
+                        pre_refresh.get("stage")
+                        != "after_dat_before_derived_refresh"
+                    ):
+                        field_failures.append(
+                            "solver SST diagnostic has an unexpected stage marker"
+                        )
                     for name in (
                         "U",
                         "p",
