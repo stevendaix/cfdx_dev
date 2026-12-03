@@ -586,10 +586,7 @@ ITER= 2
                         field_failures.append(
                             "driver SST diagnostic has an unexpected stage marker"
                         )
-                    if (
-                        pre_refresh.get("stage")
-                        != "after_dat_before_derived_refresh"
-                    ):
+                    if pre_refresh.get("stage") != "after_dat_before_derived_refresh":
                         field_failures.append(
                             "solver SST diagnostic has an unexpected stage marker"
                         )
