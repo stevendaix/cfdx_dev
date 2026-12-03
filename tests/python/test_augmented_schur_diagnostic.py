@@ -205,7 +205,8 @@ class AugmentedSchurDiagnosticTests(unittest.TestCase):
                     sys.executable,
                     str(ROOT / "scripts" / "prototype_augmented_lagrangian_coupling.py"),
                     str(input_path), "--tolerance", "1e-10", "--restart", "12",
-                    "--max-iterations", "80", "--output", str(output_path),
+                    "--max-iterations", "80", "--preconditioner", "identity", "block-lower",
+                    "--output", str(output_path),
                 ],
                 capture_output=True,
                 text=True,
@@ -218,8 +219,22 @@ class AugmentedSchurDiagnosticTests(unittest.TestCase):
             self.assertEqual(repro["input_bytes"], len(input_bytes))
             self.assertEqual(repro["restart"], 12)
             self.assertEqual(repro["max_iterations"], 80)
+            self.assertEqual(repro["preconditioners"], ["identity", "block-lower"])
             self.assertEqual(len(report["runs"][0]["original_relative_residual_history"]),
                              report["runs"][0]["iterations"] + 1)
+
+    def test_prototype_preconditioner_ablation_preserves_original_solution(self) -> None:
+        payload = nonsymmetric_payload()
+        payload["f"] = [1.0, 0.2, -0.1]
+        payload["g"] = [0.1, -0.2]
+        models = ["identity", "velocity-jacobi", "block-jacobi", "block-lower"]
+        report = run_prototype(payload, preconditioners=models)
+        self.assertEqual(report["reproducibility"]["preconditioners"], models)
+        self.assertEqual(len(report["runs"]), 4 * len(models))
+        for run in report["runs"]:
+            self.assertTrue(run["converged"], run)
+            self.assertLess(run["original_system_relative_residual"], 1e-10)
+            self.assertLess(run["relative_difference_from_direct_reference"], 1e-10)
 
 
 if __name__ == "__main__":

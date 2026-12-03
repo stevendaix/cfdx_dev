@@ -37,15 +37,27 @@ de Woodbury, voir le [développement théorique détaillé](../theory/augmented_
 
 Le script `scripts/prototype_augmented_lagrangian_coupling.py` compare une
 résolution de référence non augmentée à des résolutions augmentées pour
-chaque `gamma`. Les deux systèmes sont traités par un FGMRES à droite et un
-préconditionneur block-Jacobi. Sa diagonale pression utilise l’approximation
+chaque `gamma`. Les deux systèmes sont traités par un FGMRES à droite. Le
+préconditionneur par défaut est block-Jacobi; `--preconditioner` permet une
+ablation parmi quatre variantes expérimentales :
 
 \[
 \widetilde S_J=C-D\,\mathrm{diag}(A_\gamma)^{-1}G_\gamma
 \]
-(et la même construction avec `A,G` pour le baseline). Le prototype expose
-les itérations, la condition 2 estimée du système transformé, le résidu du
-système original et l’écart à une solution dense de référence.
+(et la même construction avec `A,G` pour le baseline).
+
+| Nom CLI | Action droite appliquée |
+|---|---|
+| `identity` | aucune précondition |
+| `velocity-jacobi` | inverse diagonale momentum; identité sur pression |
+| `block-jacobi` | inverse diagonale momentum et résolution Schur indépendante |
+| `block-lower` | même diagonale/Schur, avec correction triangulaire pression `r_p-Dz_u` |
+
+Ces variantes servent à mesurer l’effet de la composante de couplage dans le
+prototype dense. Elles ne correspondent pas à une qualification ni à une
+comparaison des préconditionneurs du solveur CFDX de production. Les rapports
+exposent les itérations, les résidus du système d’origine et transformé, les
+conditions 2 et l’écart à une solution dense de référence.
 
 Le rapport JSON conserve aussi les résidus transformé et original à chaque
 itération, le temps passé à construire le préconditionneur et à exécuter FGMRES,
@@ -58,6 +70,7 @@ Exécution reproductible :
 ```bash
 python3 scripts/prototype_augmented_lagrangian_coupling.py \
   docs/examples/augmented_lagrangian_prototype.json \
+  --preconditioner identity velocity-jacobi block-jacobi block-lower \
   --output /tmp/al-prototype-report.json
 ```
 
@@ -70,10 +83,14 @@ python3 scripts/prototype_augmented_lagrangian_coupling.py \
   inconnues vitesse et 256 pressions. Ne pas extrapoler à 32×32 : le système
   compterait 4096 inconnues et exige une implémentation creuse, un préconditionneur
   Schur scalable et un protocole de comparaison adaptés.
-- Les résultats actuels (4×4 et 16×16) ne montrent pas de réduction des
-  itérations; les grands γ peuvent atteindre le plafond. Les répétitions
-  16×16 confirment les nombres d’itérations observés, mais ne qualifient ni les
-  performances physiques ni les performances du solveur en production.
+- Dans la campagne 16×16 Re=100/400/1000, `block-lower` réduit les itérations
+  FGMRES par rapport à `block-jacobi` à Re=100 et est le seul à satisfaire la
+  tolérance à Re=400; aucune variante ne l’atteint à Re=1000 sous le plafond de
+  200 itérations. L’augmentation γ=0,1 n’apporte pas de gain cohérent. Les
+  détails, résidus et limites figurent dans le
+  [rapport multi-Reynolds](../../artifacts/ghia_reynolds/README.md). Ces
+  répétitions ne qualifient ni la précision physique ni les performances du
+  solveur de production.
 - La matrice complète initiale doit être inversible. Un cas de pression
   singulière doit d’abord être correctement jauge-fixé ou traité avec une
   méthode spécifique; le prototype échoue explicitement plutôt que d’imposer

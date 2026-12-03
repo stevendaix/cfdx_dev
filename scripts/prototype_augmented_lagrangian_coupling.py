@@ -6,9 +6,10 @@ r_m <- r_m + gamma H W^{-1} r_c to BOTH the block operator and rhs. Thus
 A_gamma=A+gamma H W^{-1}D, G_gamma=G+gamma H W^{-1}C, and
 f_gamma=f+gamma H W^{-1}g. The pressure equation is unchanged.
 
-A right-flexible GMRES solve uses a block-Jacobi preconditioner with a
-Jacobi-based Schur approximation. This is a small dense research prototype,
-not a production solver or physical CFD qualification.
+A right-flexible GMRES solve can compare identity, velocity-Jacobi,
+block-Jacobi, and block-lower actions using the same Jacobi-based Schur
+approximation. This is a small dense research prototype, not a production
+solver or physical CFD qualification.
 """
 
 from __future__ import annotations
@@ -27,6 +28,7 @@ from typing import Any, Callable
 import numpy as np
 
 SCHEMA = "cfdx.al_prototype_run.v1"
+PRECONDITIONERS = ("identity", "velocity-jacobi", "block-jacobi", "block-lower")
 
 
 def _matrix(payload: dict[str, Any], name: str) -> np.ndarray:
@@ -58,12 +60,25 @@ def _condition(matrix: np.ndarray) -> float | None:
     return value if math.isfinite(value) else None
 
 
-def _block_jacobi(A: np.ndarray, G: np.ndarray, D: np.ndarray, C: np.ndarray) -> Callable[[np.ndarray], np.ndarray]:
+def _make_preconditioner(
+    model: str, A: np.ndarray, G: np.ndarray, D: np.ndarray, C: np.ndarray,
+) -> Callable[[np.ndarray], np.ndarray]:
+    if model not in PRECONDITIONERS:
+        raise ValueError(f"unknown preconditioner '{model}'")
+    if model == "identity":
+        return lambda vector: vector.copy()
     diagonal = np.diag(A)
     if np.any(~np.isfinite(diagonal)) or np.any(diagonal == 0.0):
         raise np.linalg.LinAlgError("zero/non-finite momentum Jacobi diagonal")
-    A_jacobi_inverse = np.diag(1.0 / diagonal)
-    schur_jacobi = C - D @ A_jacobi_inverse @ G
+    if model == "velocity-jacobi":
+        nu = A.shape[0]
+
+        def apply_velocity_jacobi(vector: np.ndarray) -> np.ndarray:
+            return np.concatenate((vector[:nu] / diagonal, vector[nu:]))
+
+        return apply_velocity_jacobi
+
+    schur_jacobi = C - (D / diagonal[np.newaxis, :]) @ G
     # Fail closed instead of silently regularizing a singular pressure block.
     np.linalg.solve(schur_jacobi, np.zeros(C.shape[0]))
 
@@ -73,6 +88,8 @@ def _block_jacobi(A: np.ndarray, G: np.ndarray, D: np.ndarray, C: np.ndarray) ->
         velocity_rhs = vector[:nu]
         pressure_rhs = vector[nu:]
         velocity = velocity_rhs / diagonal
+        if model == "block-lower":
+            pressure_rhs = pressure_rhs - D @ velocity
         pressure = np.linalg.solve(schur_jacobi, pressure_rhs)
         return np.concatenate((velocity, pressure))
 
@@ -185,6 +202,7 @@ def _relative_norm(value: np.ndarray, reference: np.ndarray) -> float:
 def run_prototype(
     payload: dict[str, Any], *, max_unknowns: int = 64, tolerance: float = 1e-10,
     max_iterations: int = 200, restart: int = 30,
+    preconditioners: list[str] | None = None,
 ) -> dict[str, Any]:
     if not isinstance(payload, dict):
         raise ValueError("input document must be a JSON object")
@@ -192,6 +210,11 @@ def run_prototype(
         raise ValueError("size and iteration limits must be positive")
     if not math.isfinite(tolerance) or tolerance <= 0:
         raise ValueError("tolerance must be finite and positive")
+    preconditioner_names = ["block-jacobi"] if preconditioners is None else list(preconditioners)
+    if not preconditioner_names or any(name not in PRECONDITIONERS for name in preconditioner_names):
+        raise ValueError(f"preconditioners must be a non-empty list selected from {PRECONDITIONERS}")
+    if len(set(preconditioner_names)) != len(preconditioner_names):
+        raise ValueError("preconditioner names must be unique")
 
     A, D, G, H, W, C = (_matrix(payload, name) for name in ("A", "D", "G", "H", "W", "C"))
     if A.shape[0] != A.shape[1]:
@@ -251,38 +274,44 @@ def run_prototype(
             raise ArithmeticError("row augmentation failed its C-aware equivalence check")
         configurations.append(("augmented", gamma, A_gamma, G_gamma, K_gamma, rhs_gamma))
 
-    for method, gamma, A_block, G_block, matrix, solve_rhs in configurations:
-        run: dict[str, Any] = {"method": method, "gamma": gamma}
-        run["operator_condition_2"] = _condition(matrix)
-        started = time.perf_counter()
-        try:
-            precondition = _block_jacobi(A_block, G_block, D, C)
-            solution, krylov = fgmres(
-                matrix, solve_rhs, precondition, tolerance=tolerance,
-                max_iterations=max_iterations, restart=restart,
-                original_matrix=K, original_rhs=rhs,
-            )
-            original_residual = _relative_norm(K @ solution - rhs, rhs)
-            solution_difference = _relative_norm(solution - reference, reference)
-            run.update(krylov)
-            run["original_system_relative_residual"] = original_residual
-            run["relative_difference_from_direct_reference"] = solution_difference
-            run["status"] = "converged" if krylov["converged"] else "max_iterations"
-        except (np.linalg.LinAlgError, FloatingPointError) as exc:
-            run.update({
-                "status": "not_evaluable",
-                "reason": str(exc),
-                "converged": False,
-                "iterations": 0,
-                "relative_residual": None,
-                "original_system_relative_residual": None,
-                "relative_difference_from_direct_reference": None,
-            })
-        run["solve_elapsed_seconds"] = time.perf_counter() - started
-        if method == "augmented":
-            run["row_operator_relative_error"] = row_operator_error
-            run["row_rhs_relative_error"] = row_rhs_error
-        runs.append(run)
+    condition_by_matrix = {id(matrix): _condition(matrix) for _, _, _, _, matrix, _ in configurations}
+    for preconditioner_name in preconditioner_names:
+        for method, gamma, A_block, G_block, matrix, solve_rhs in configurations:
+            run: dict[str, Any] = {
+                "method": method,
+                "gamma": gamma,
+                "preconditioner": preconditioner_name,
+                "operator_condition_2": condition_by_matrix[id(matrix)],
+            }
+            started = time.perf_counter()
+            try:
+                precondition = _make_preconditioner(preconditioner_name, A_block, G_block, D, C)
+                solution, krylov = fgmres(
+                    matrix, solve_rhs, precondition, tolerance=tolerance,
+                    max_iterations=max_iterations, restart=restart,
+                    original_matrix=K, original_rhs=rhs,
+                )
+                original_residual = _relative_norm(K @ solution - rhs, rhs)
+                solution_difference = _relative_norm(solution - reference, reference)
+                run.update(krylov)
+                run["original_system_relative_residual"] = original_residual
+                run["relative_difference_from_direct_reference"] = solution_difference
+                run["status"] = "converged" if krylov["converged"] else "max_iterations"
+            except (np.linalg.LinAlgError, FloatingPointError) as exc:
+                run.update({
+                    "status": "not_evaluable",
+                    "reason": str(exc),
+                    "converged": False,
+                    "iterations": 0,
+                    "relative_residual": None,
+                    "original_system_relative_residual": None,
+                    "relative_difference_from_direct_reference": None,
+                })
+            run["solve_elapsed_seconds"] = time.perf_counter() - started
+            if method == "augmented":
+                run["row_operator_relative_error"] = row_operator_error
+                run["row_rhs_relative_error"] = row_rhs_error
+            runs.append(run)
 
     return {
         "schema": SCHEMA,
@@ -306,11 +335,12 @@ def run_prototype(
             "max_iterations": max_iterations,
             "restart": restart,
             "dense_block_limit": max_unknowns,
-            "preconditioner": "right block-Jacobi with diagonal momentum and exact dense Schur-Jacobi solve",
+            "preconditioners": preconditioner_names,
+            "preconditioner": preconditioner_names[0] if len(preconditioner_names) == 1 else "multiple",
         },
         "dimensions": {"velocity_unknowns": nu, "pressure_unknowns": npres},
         "tolerance": tolerance,
-        "direct_reference_condition_2": _condition(K),
+        "direct_reference_condition_2": condition_by_matrix[id(K)],
         "direct_reference_solution": reference.tolist(),
         "runs": runs,
     }
@@ -324,6 +354,7 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--tolerance", type=float, default=1e-10)
     parser.add_argument("--max-iterations", type=int, default=200)
     parser.add_argument("--restart", type=int, default=30)
+    parser.add_argument("--preconditioner", nargs="+", choices=PRECONDITIONERS, default=["block-jacobi"])
     args = parser.parse_args(argv)
     try:
         input_bytes = args.input.read_bytes()
@@ -331,6 +362,7 @@ def main(argv: list[str] | None = None) -> int:
         report = run_prototype(
             payload, max_unknowns=args.max_unknowns, tolerance=args.tolerance,
             max_iterations=args.max_iterations, restart=args.restart,
+            preconditioners=args.preconditioner,
         )
         report["reproducibility"].update({
             "input_file": args.input.name,
