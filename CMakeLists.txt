@@ -264,6 +264,7 @@ set(CFDX_CORE_HEADERS
     src/cfdx/physics/finite_volume_transport.h
     src/cfdx/physics/boundary_constraint_fvm.h
     src/cfdx/physics/steady_incompressible_solver.h
+    src/cfdx/physics/bfs_convergence_accelerator.h
     src/cfdx/physics/dual_time_driver.h
     src/cfdx/physics/dual_time_adaptive.h
     src/cfdx/physics/dual_time_field_driver.h
@@ -591,6 +592,30 @@ if(CFDX_BUILD_TESTS)
     add_cfdx_test(test_boundary_validator tests/unit/test_boundary_validator.cpp)
     add_cfdx_test(test_interpolation tests/unit/test_interpolation.cpp)
     add_cfdx_test(test_gradient tests/unit/test_gradient.cpp)
+    add_executable(test_energy_lsq_gram tests/unit/test_energy_lsq_gram.cpp)
+    target_compile_features(test_energy_lsq_gram PRIVATE cxx_std_17)
+    add_test(NAME test_energy_lsq_gram COMMAND test_energy_lsq_gram)
+    set_tests_properties(test_energy_lsq_gram PROPERTIES
+        LABELS "lean;energy;gram;research;fail_closed" TIMEOUT 20)
+
+    add_executable(test_energy_lsq_production_bridge
+        tests/unit/test_energy_lsq_production_bridge.cpp)
+    target_include_directories(test_energy_lsq_production_bridge PRIVATE
+        ${CMAKE_SOURCE_DIR}/src)
+    target_compile_features(test_energy_lsq_production_bridge PRIVATE cxx_std_17)
+    add_test(NAME test_energy_lsq_production_bridge
+        COMMAND test_energy_lsq_production_bridge)
+    set_tests_properties(test_energy_lsq_production_bridge PROPERTIES
+        LABELS "lean;energy;lsq;production-bridge;fail_closed" TIMEOUT 20)
+    add_executable(test_energy_lsq_stencil_sensitivity
+        tests/unit/test_energy_lsq_stencil_sensitivity.cpp)
+    target_include_directories(test_energy_lsq_stencil_sensitivity PRIVATE
+        ${CMAKE_SOURCE_DIR}/src)
+    target_compile_features(test_energy_lsq_stencil_sensitivity PRIVATE cxx_std_17)
+    add_test(NAME test_energy_lsq_stencil_sensitivity
+        COMMAND test_energy_lsq_stencil_sensitivity)
+    set_tests_properties(test_energy_lsq_stencil_sensitivity PROPERTIES
+        LABELS "lean;energy;lsq;stencil;research;fail_closed" TIMEOUT 20)
     add_cfdx_test(test_scalar_transport_gradient_skew tests/unit/test_scalar_transport_gradient_skew.cpp)
     add_cfdx_test(test_pressure_velocity_system tests/unit/test_pressure_velocity_system.cpp)
     add_cfdx_test(test_oriented_numerics tests/unit/test_oriented_numerics.cpp)
@@ -2592,6 +2617,7 @@ if(CFDX_BUILD_TESTS)
     add_executable(test_bfs_v70_full_rollback
         tests/unit/test_bfs_v70_full_rollback.cpp)
     target_include_directories(test_bfs_v70_full_rollback PRIVATE ${CMAKE_SOURCE_DIR}/src)
+    target_link_libraries(test_bfs_v70_full_rollback PRIVATE cfdx_core)
     add_test(NAME test_bfs_v70_full_rollback COMMAND test_bfs_v70_full_rollback)
     set_tests_properties(test_bfs_v70_full_rollback PROPERTIES
         LABELS "bfs;sst;v70;rollback;atomic;fail_closed" TIMEOUT 30)

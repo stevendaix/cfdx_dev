@@ -132,7 +132,7 @@ int main()
         EXPECT_TRUE(result.k_floor_events==3 && result.second_floor_events==3);
         std::cout << "    bounded-state residuals: k=" << result.k_residual
                   << " omega=" << result.second_residual << " converged=" << result.converged << '\n';
-        ScalarEquation finite_equation{SparseMatrix(1,1),Vector(1,2.0),{1.0},0.0};
+        ScalarEquation finite_equation{SparseMatrix(1,1),Vector(1,2.0),{1.0},false,0.0};
         finite_equation.matrix.push_back(0,0,1.0);
         finite_equation.matrix.finalize();
         EXPECT_NEAR(sst_linear_tolerance_for_solution_defect(finite_equation,1e-8),5e-9,1e-24);
@@ -141,7 +141,7 @@ int main()
                           std::domain_error,"cannot be represented");
         finite_equation.rhs(0)=std::numeric_limits<double>::infinity();
         EXPECT_THROW(sst_linear_tolerance_for_solution_defect(finite_equation,1e-8),std::invalid_argument);
-        ScalarEquation zero_row{SparseMatrix(1,1),Vector(1,1.0),{0.0},0.0};
+        ScalarEquation zero_row{SparseMatrix(1,1),Vector(1,1.0),{0.0},false,0.0};
         zero_row.matrix.push_back(0,0,0.0);
         zero_row.matrix.finalize();
         EXPECT_THROW_WITH(sst_linear_tolerance_for_solution_defect(zero_row,1e-8),
@@ -319,6 +319,56 @@ int main()
                 for (std::size_t component=0; component<3; ++component)
                     EXPECT_NEAR(constant_force(cell,component),0.0,2e-12);
         }
+    });
+
+    run_case("vector_face_work_matches_production_transpose_stress_scatter", [] {
+        const auto mesh=make_shear_chain(4);
+        const auto geometry=build_fv_geometry(mesh);
+        Field<double,Location::CELL> U(mesh.n_cells(),"U","m/s",3);
+        U.fill(0.0);
+        for (std::size_t cell=0; cell<mesh.n_cells(); ++cell) {
+            const auto& x=geometry.cell_centres[cell];
+            U(cell,0)=0.3+0.7*x.y;
+            U(cell,1)=-0.2+0.4*x.x;
+            U(cell,2)=0.1*x.z;
+        }
+        const std::vector<double> mu(mesh.n_cells(),1.0);
+        const auto traction=transpose_viscous_stress_flux(
+            mesh,geometry,U,mu,shear_scalar_bcs(mesh));
+        const auto force=viscous_face_flux_divergence(mesh,geometry,traction);
+
+        // Pair the production cell force density with cell volume to recover
+        // the integrated owner/neighbour face scatter. Independently contract
+        // the same stored face traction with the cell velocities.
+        double cell_work=0.0,face_work=0.0,work_scale=0.0;
+        std::size_t internal_faces=0,boundary_faces=0;
+        for (std::size_t cell=0; cell<mesh.n_cells(); ++cell) {
+            const double integrated_work=geometry.cell_volumes[cell]*(
+                U(cell,0)*force(cell,0)+U(cell,1)*force(cell,1)+U(cell,2)*force(cell,2));
+            cell_work+=integrated_work;
+            work_scale+=std::abs(integrated_work);
+        }
+        for (std::size_t face=0; face<mesh.n_faces(); ++face) {
+            const auto owner=mesh.ownership().owner(face);
+            double contribution=0.0;
+            for (std::size_t component=0; component<3; ++component) {
+                EXPECT_TRUE(std::isfinite(traction(face,component)));
+                contribution+=U(owner,component)*traction(face,component);
+            }
+            const auto neighbour=mesh.ownership().neighbour(face);
+            if (neighbour>=0) {
+                ++internal_faces;
+                for (std::size_t component=0; component<3; ++component)
+                    contribution-=U(static_cast<std::size_t>(neighbour),component)*
+                                  traction(face,component);
+            } else {
+                ++boundary_faces;
+            }
+            face_work+=contribution;
+            work_scale+=std::abs(contribution);
+        }
+        EXPECT_TRUE(internal_faces>0 && boundary_faces>0);
+        EXPECT_NEAR(cell_work,face_work,2e-12*std::max(1.0,work_scale));
     });
 
     run_case("variable_viscosity_production_predictor_consumes_transpose_stress", [] {

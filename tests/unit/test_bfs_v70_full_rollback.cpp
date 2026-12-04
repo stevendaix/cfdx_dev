@@ -3,8 +3,11 @@
 // A projected state must either publish all five components or none.
 #include "cfdx/physics/sst_production_coupling.h"
 #include "cfdx/physics/timestep_control.h"
+#include <array>
 #include <iostream>
+#include <map>
 #include <stdexcept>
+#include <vector>
 using namespace cfdx::physics;
 using namespace cfdx::core;
 static void require(bool ok,const char* why){if(!ok)throw std::runtime_error(why);}
@@ -81,5 +84,86 @@ int main(){
     }
     for(std::size_t f=0;f<3;++f)
         require(phi(f)==accepted_flux(f),"production rollback phi leak");
-    std::cout<<"V70_ATOMIC_CARRIER_SST_ROLLBACK_PASS rejected=2 committed=1\n";
+    // A1: the REAL orchestration (advance_sst_production_iterate_transactionally)
+    // refreshes the derived SST fields (wall_distance, strain_rate, nu_t) from
+    // the carrier BEFORE transport. A rejected transport must roll those
+    // refreshed derived fields back too, so the next outer iteration
+    // reconstructs the face-value trace from the restored state, never from a
+    // rejected trial. The previous cases exercise the transaction class by
+    // hand; this one traverses the production orchestration seam.
+    {
+        using namespace cfdx::core;
+        Mesh mesh;
+        mesh.points().resize(8);
+        const double coords[8][3]={{0,0,0},{1,0,0},{1,1,0},{0,1,0},
+                                   {0,0,1},{1,0,1},{1,1,1},{0,1,1}};
+        for(std::size_t i=0;i<8;++i)
+            mesh.points().set(i,coords[i][0],coords[i][1],coords[i][2]);
+        const std::vector<std::vector<FaceIndex>> faces={{0,3,2,1},{4,5,6,7},
+            {0,1,5,4},{3,7,6,2},{0,4,7,3},{1,2,6,5}};
+        for(const auto& face:faces)mesh.faces().push_face(face);
+        mesh.ownership().resize(faces.size());
+        for(std::size_t f=0;f<faces.size();++f){
+            mesh.ownership().set_owner(f,0);
+            mesh.ownership().set_neighbour(f,FaceOwnership::BOUNDARY);
+        }
+        mesh.cells().push_cell({0,1,2,3,4,5});
+        Patch wall;wall.name="wall";wall.type=PatchType::WALL;
+        wall.face_ids={0,1,2,3,4,5};mesh.boundary().add_patch(wall);
+
+        Field<double,Location::CELL> u(1,"u","m/s",3),p(1,"p","Pa",1);
+        Field<double,Location::FACE> phi(6,"phi","kg/s",1);
+        SSTProductionState sst(1);
+        u.component_data(0)[0]=10.;u.component_data(1)[0]=2.;u.component_data(2)[0]=0.;
+        p(0)=3.;
+        sst.k(0)=.1;sst.omega(0)=20.;sst.nu_t(0)=.005;
+        sst.wall_distance(0)=.01;sst.strain_rate(0)=3.;
+        for(std::size_t f=0;f<6;++f)phi(f)=0.;
+        const auto old_u=u;const auto old_p=p;const auto old_phi=phi;
+        const auto old_sst=snapshot_sst_production_state(sst);
+
+        TurbulenceTransportControls c;c.model=TurbulenceModel::SST;
+        ScalarBoundaryConditions k_bcs,omega_bcs;
+        k_bcs.emplace("wall",ScalarBoundaryCondition{ScalarBoundaryType::FIXED_VALUE,0.1,0.0});
+        omega_bcs.emplace("wall",ScalarBoundaryCondition{ScalarBoundaryType::FIXED_VALUE,20.0,0.0});
+        const std::map<std::string,std::array<double,3>> fixed_velocity;
+        const std::vector<std::string> wall_patches{"wall"};
+
+        // Control: the derived-state refresh really mutates the derived fields,
+        // so the rollback assertions below are non-vacuous.
+        {
+            SSTProductionState probe=sst;
+            refresh_sst_production_derived_state_from_mesh(
+                probe,mesh,c,u,fixed_velocity,wall_patches);
+            require(probe.wall_distance(0)!=old_sst.wall_distance(0) ||
+                    probe.strain_rate(0)!=old_sst.strain_rate(0) ||
+                    probe.nu_t(0)!=old_sst.nu_t(0),
+                    "A1 control: derived-state refresh did not mutate SST fields");
+        }
+
+        // Forced rejection: a single inner iteration cannot reach 1e-8 and
+        // provisional progress is disabled, so the transport must reject.
+        auto result=advance_sst_production_iterate_transactionally(
+            mesh,u,p,phi,sst,c,fixed_velocity,wall_patches,k_bcs,omega_bcs,
+            1,1e-8,nullptr,false,nullptr);
+        require(!result.committed,"A1: forced rejection unexpectedly committed");
+        require(!result.provisional,"A1: forced rejection unexpectedly provisional");
+
+        // Carrier AND every SST field (including the refreshed derived fields)
+        // must be bit-for-bit restored to the pre-call snapshot.
+        for(std::size_t d=0;d<3;++d)
+            require(u.component_data(d)[0]==old_u.component_data(d)[0],
+                    "A1: U leaked after rejected transaction");
+        require(p(0)==old_p(0),"A1: pressure leaked after rejected transaction");
+        for(std::size_t f=0;f<6;++f)
+            require(phi(f)==old_phi(f),"A1: mass flux leaked after rejected transaction");
+        require(sst.k(0)==old_sst.k(0),"A1: k leaked after rejected transaction");
+        require(sst.omega(0)==old_sst.omega(0),"A1: omega leaked after rejected transaction");
+        require(sst.nu_t(0)==old_sst.nu_t(0),"A1: nu_t leaked after rejected transaction");
+        require(sst.wall_distance(0)==old_sst.wall_distance(0),
+                "A1: refreshed wall_distance leaked after rejected transaction");
+        require(sst.strain_rate(0)==old_sst.strain_rate(0),
+                "A1: refreshed strain_rate leaked after rejected transaction");
+    }
+    std::cout<<"V70_ATOMIC_CARRIER_SST_ROLLBACK_PASS rejected=2 committed=1 a1_orchestration_rollback=1\n";
 }
