@@ -152,13 +152,21 @@ def run(command: list[str], log: Path, env: dict[str, str]) -> dict:
     with log.open("w", encoding="utf-8") as stream:
         try:
             result = subprocess.run(
-                command, stdout=stream, stderr=subprocess.STDOUT,
-                env=env, check=False, timeout=1200,
+                command,
+                stdout=stream,
+                stderr=subprocess.STDOUT,
+                env=env,
+                check=False,
+                timeout=1200,
             )
             status = result.returncode
         except subprocess.TimeoutExpired:
             status = 124
-    return {"command": command, "exit_code": status, "wall_s": time.perf_counter() - start}
+    return {
+        "command": command,
+        "exit_code": status,
+        "wall_s": time.perf_counter() - start,
+    }
 
 
 def import_case(case: Path, target: Path, n: int, budget: int) -> dict:
@@ -178,14 +186,27 @@ def import_case(case: Path, target: Path, n: int, budget: int) -> dict:
     setup.transient = False
     setup.solver_mode = "steady"
     setup.materials = [MaterialSpec(name="fluid", density=1.0, dynamic_viscosity=0.01)]
-    setup.initial_condition = InitialCondition(velocity_vector=[0.0, 0.0, 0.0], pressure=0.0)
+    setup.initial_condition = InitialCondition(
+        velocity_vector=[0.0, 0.0, 0.0], pressure=0.0
+    )
     setup.boundary_conditions = [
-        BoundarySpec(patch_name="lid", type=BCType.WALL,
-                     value_type=BCValueType.WALL_NO_SLIP, velocity_vector=[1.0, 0.0, 0.0]),
-        BoundarySpec(patch_name="walls", type=BCType.WALL,
-                     value_type=BCValueType.WALL_NO_SLIP, velocity_vector=[0.0, 0.0, 0.0]),
-        BoundarySpec(patch_name="emptyPlanes", type=BCType.EMPTY,
-                     value_type=BCValueType.ZERO_GRADIENT),
+        BoundarySpec(
+            patch_name="lid",
+            type=BCType.WALL,
+            value_type=BCValueType.WALL_NO_SLIP,
+            velocity_vector=[1.0, 0.0, 0.0],
+        ),
+        BoundarySpec(
+            patch_name="walls",
+            type=BCType.WALL,
+            value_type=BCValueType.WALL_NO_SLIP,
+            velocity_vector=[0.0, 0.0, 0.0],
+        ),
+        BoundarySpec(
+            patch_name="emptyPlanes",
+            type=BCType.EMPTY,
+            value_type=BCValueType.ZERO_GRADIENT,
+        ),
     ]
     setup.numerics.max_iterations = budget
     setup.numerics.momentum_scheme = "first_order"
@@ -194,9 +215,15 @@ def import_case(case: Path, target: Path, n: int, budget: int) -> dict:
     setup.numerics.under_relaxation_pressure = 0.3
     setup.numerics.selection = NumericalSelectionConfig(
         entries=[
-            NumericalSelection(family="gradient", configuration_key="numerics.gradient.gauss"),
-            NumericalSelection(family="convection", configuration_key="numerics.convection.upwind"),
-            NumericalSelection(family="pressure_velocity", configuration_key="pressure_velocity.simple"),
+            NumericalSelection(
+                family="gradient", configuration_key="numerics.gradient.gauss"
+            ),
+            NumericalSelection(
+                family="convection", configuration_key="numerics.convection.upwind"
+            ),
+            NumericalSelection(
+                family="pressure_velocity", configuration_key="pressure_velocity.simple"
+            ),
         ],
         required_families=["gradient", "convection", "pressure_velocity"],
     )
@@ -212,7 +239,7 @@ def foam_field(path: Path, count: int, dimension: int) -> np.ndarray:
     raw = match.group(1).strip()
     if raw.startswith("uniform "):
         values = np.fromstring(raw[8:].replace("(", "").replace(")", ""), sep=" ")
-        if values.size != dimension:
+        if values.size != dimension or not np.isfinite(values).all():
             raise ValueError(f"invalid uniform field {path}")
         return np.tile(values, (count, 1))
     parsed = re.fullmatch(r"nonuniform\s+List<\w+>\s+(\d+)\s*\((.*)\)", raw, re.DOTALL)
@@ -227,10 +254,13 @@ def foam_field(path: Path, count: int, dimension: int) -> np.ndarray:
 def reference_centres(mesh: dict) -> np.ndarray:
     centres = []
     for cell in range(mesh["n_cells"]):
-        faces = mesh["cell_faces"][mesh["cell_offsets"][cell]:mesh["cell_offsets"][cell + 1]]
+        faces = mesh["cell_faces"][
+            mesh["cell_offsets"][cell] : mesh["cell_offsets"][cell + 1]
+        ]
         vertices = set()
-        for face in faces:
-            begin, end = mesh["face_offsets"][face:face + 2]
+        for face_index in faces:
+            face = int(face_index)
+            begin, end = mesh["face_offsets"][face : face + 2]
             vertices.update(mesh["face_vertices"][begin:end])
         if len(vertices) != 8:
             raise ValueError("matched fixture requires orthogonal hexahedra")
@@ -240,7 +270,11 @@ def reference_centres(mesh: dict) -> np.ndarray:
 
 def compare(case: Path, mesh: dict, directory: Path) -> dict:
     times = sorted(
-        (p for p in case.iterdir() if p.is_dir() and re.fullmatch(r"\d+(?:\.\d+)?", p.name)),
+        (
+            p
+            for p in case.iterdir()
+            if p.is_dir() and re.fullmatch(r"\d+(?:\.\d+)?", p.name)
+        ),
         key=lambda p: float(p.name),
     )
     latest = times[-1]
@@ -249,7 +283,9 @@ def compare(case: Path, mesh: dict, directory: Path) -> dict:
     count = mesh["n_cells"]
     of_u = foam_field(latest / "U", count, 3)
     of_p = foam_field(latest / "p", count, 1).ravel()
-    data = np.genfromtxt(directory / "benchmark_observables/cell_fields.csv", delimiter=",", names=True)
+    data = np.genfromtxt(
+        directory / "benchmark_observables/cell_fields.csv", delimiter=",", names=True
+    )
     data = np.sort(data, order="cell_id")
     if len(data) != count or not np.array_equal(data["cell_id"], np.arange(count)):
         raise ValueError("invalid CFDX cell mapping")
@@ -280,7 +316,9 @@ def compare(case: Path, mesh: dict, directory: Path) -> dict:
             if raw.startswith("uniform "):
                 boundary = np.asarray([float(raw[8:])])
             else:
-                parsed = re.fullmatch(r"nonuniform\s+List<scalar>\s+(\d+)\s*\((.*)\)", raw, re.DOTALL)
+                parsed = re.fullmatch(
+                    r"nonuniform\s+List<scalar>\s+(\d+)\s*\((.*)\)", raw, re.DOTALL
+                )
                 if parsed is None:
                     raise ValueError(f"unsupported boundary flux {patch}")
                 boundary = np.fromstring(parsed.group(2), sep=" ")
@@ -307,7 +345,9 @@ def compare(case: Path, mesh: dict, directory: Path) -> dict:
         "cells": count,
         "velocity_relative_l2": float(np.linalg.norm(u - of_u) / np.linalg.norm(of_u)),
         "velocity_linf_m_s": float(np.max(np.abs(u - of_u))),
-        "pressure_meanfree_relative_l2": float(np.linalg.norm(p - of_p) / np.linalg.norm(of_p)),
+        "pressure_meanfree_relative_l2": float(
+            np.linalg.norm(p - of_p) / np.linalg.norm(of_p)
+        ),
         "openfoam_cell_net_linf_kg_s": float(np.max(np.abs(net))),
         "cfdx_cell_net_linf_kg_s": float(np.max(np.abs(cfdx_net))),
     }
@@ -324,7 +364,10 @@ def main() -> int:
     root.mkdir(parents=True, exist_ok=False)
     case = root / "foam"
     env = {**os.environ, "OMP_NUM_THREADS": "1", "OPENBLAS_NUM_THREADS": "1"}
-    report = {"classification": "MATCHED_PHYSICAL_INPUT_NOT_IDENTICAL_DISCRETE_OPERATOR", "runs": {}}
+    report = {
+        "classification": "MATCHED_PHYSICAL_INPUT_NOT_IDENTICAL_DISCRETE_OPERATOR",
+        "runs": {},
+    }
     try:
         make_case(case, args.side, args.iterations)
         setup_run = run(["blockMesh", "-case", str(case)], root / "blockMesh.log", env)
@@ -335,37 +378,58 @@ def main() -> int:
         mesh = import_case(case, target, args.side, args.iterations)
         report["polyMesh_sha256"] = {
             p.name: hashlib.sha256(p.read_bytes()).hexdigest()
-            for p in sorted((case / "constant/polyMesh").iterdir()) if p.is_file()
+            for p in sorted((case / "constant/polyMesh").iterdir())
+            if p.is_file()
         }
         report["cfdx_sha256"] = hashlib.sha256(target.read_bytes()).hexdigest()
         of = run(["simpleFoam", "-case", str(case)], root / "simpleFoam.log", env)
         of["converged"] = of["exit_code"] == 0 and bool(
-            re.search(r"SIMPLE solution converged", (root / "simpleFoam.log").read_text(), re.IGNORECASE)
+            re.search(
+                r"SIMPLE solution converged",
+                (root / "simpleFoam.log").read_text(),
+                re.IGNORECASE,
+            )
         )
         report["runs"]["openfoam"] = of
         for label, flag in (("legacy", "0"), ("csr", "1")):
             directory = root / label
             result = run(
-                [str(args.solver.resolve()), "--mesh", str(target), "--output-dir", str(directory),
-                 "--iterations", str(args.iterations), "--benchmark-export"],
-                root / f"{label}.log", {**env, "CFDX_SCALAR_CSR_ASSEMBLY": flag},
+                [
+                    str(args.solver.resolve()),
+                    "--mesh",
+                    str(target),
+                    "--output-dir",
+                    str(directory),
+                    "--iterations",
+                    str(args.iterations),
+                    "--benchmark-export",
+                ],
+                root / f"{label}.log",
+                {**env, "CFDX_SCALAR_CSR_ASSEMBLY": flag, "CFDX_SCALAR_PC_REUSE": "0"},
             )
             report["runs"][label] = result
             execution = directory / "execution.json"
-            result["converged"] = result["exit_code"] == 0 and execution.is_file() and bool(
-                json.loads(execution.read_text())["converged"]
+            result["converged"] = (
+                result["exit_code"] == 0
+                and execution.is_file()
+                and bool(json.loads(execution.read_text())["converged"])
             )
             try:
                 result["comparison"] = compare(case, mesh, directory)
             except (OSError, ValueError, AssertionError) as exc:
                 result["comparison_error"] = str(exc)
     finally:
-        (root / "matched_report.json").write_text(json.dumps(report, indent=2, allow_nan=False) + "\n")
+        (root / "matched_report.json").write_text(
+            json.dumps(report, indent=2, allow_nan=False) + "\n"
+        )
     runs = report["runs"]
-    return int(not (
-        len(runs) == 3 and all(r["converged"] for r in runs.values())
-        and all("comparison" in runs[k] for k in ("legacy", "csr"))
-    ))
+    return int(
+        not (
+            len(runs) == 3
+            and all(r["converged"] for r in runs.values())
+            and all("comparison" in runs[k] for k in ("legacy", "csr"))
+        )
+    )
 
 
 if __name__ == "__main__":
