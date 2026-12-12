@@ -246,3 +246,7 @@ indispensables avant toute promotion physique.
 
 - 2026-11-04 — PR #1172 : cohérence du contrat des normales signées et du
   chemin WLS frontière opt-in explicitée ; aucune qualification RANS ajoutée.
+
+## 2026-12-12 — Fixed-mesh SST geometry reuse (experimental)
+
+The steady production solve may reuse its existing `FvGeometry` and a single exact BVH wall-distance vector for the lifetime of that invocation. `SSTFixedMeshGeometry` is bound to the mesh and selected wall patches; it is not a persistent or global cache. Transient and standalone callers retain reconstruction. Gradients, blending and transport are still evaluated on every trial; transactional rollback is unchanged. `CFDX_SST_REBUILD_GEOMETRY=1` selects the independent reconstruction path for A/B comparison. The persisted SST CLI test requires identical cell and face checkpoint values and validates the cache trace. No physical qualification or measured speedup is claimed before exact-head CI and matched benchmarks.

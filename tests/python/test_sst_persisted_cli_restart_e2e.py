@@ -321,6 +321,8 @@ def _run(
     output: Path,
     iterations: int,
     restart: Path | None = None,
+    *,
+    rebuild_geometry: bool = False,
 ) -> subprocess.CompletedProcess[str]:
     command = [
         str(solver),
@@ -340,7 +342,11 @@ def _run(
         text=True,
         timeout=120,
         check=False,
-        env={**os.environ, "CFDX_TIMING": "1"},
+        env={
+            **os.environ,
+            "CFDX_TIMING": "1",
+            "CFDX_SST_REBUILD_GEOMETRY": "1" if rebuild_geometry else "0",
+        },
     )
 
 
@@ -506,6 +512,40 @@ ITER= 2
     assert {"U", "p", "k", "omega", "sst_strain_rate", "sst_nu_t"}.issubset(
         continuous_state.fields
     )
+
+    # The cache must not alter any accepted field, including the face flux.
+    uncached_dir = tmp_path / "uncached"
+    uncached = _run(
+        solver, production_case, uncached_dir, 2, rebuild_geometry=True
+    )
+    _assert_completed_run(uncached, uncached_dir, 2)
+    uncached_state = read_dat_restart(uncached_dir / "restart.dat")
+    assert continuous_state.fields.keys() == uncached_state.fields.keys()
+    for name in continuous_state.fields:
+        np.testing.assert_array_equal(
+            continuous_state.fields[name].values,
+            uncached_state.fields[name].values,
+            err_msg=f"geometry cache changed {name}",
+        )
+    assert continuous_state.face_fields is not None
+    assert uncached_state.face_fields is not None
+    assert continuous_state.face_fields.keys() == uncached_state.face_fields.keys()
+    for name in continuous_state.face_fields:
+        np.testing.assert_array_equal(
+            continuous_state.face_fields[name].values,
+            uncached_state.face_fields[name].values,
+            err_msg=f"geometry cache changed face field {name}",
+        )
+    assert continuous.stderr.count("SST_CACHE_BUILD ") == 1
+    assert "SST_CACHE_BUILD " not in uncached.stderr
+    for run, expected in ((continuous, 1), (uncached, 0)):
+        records = [
+            dict(token.split("=", 1) for token in line.split()[1:])
+            for line in run.stderr.splitlines()
+            if line.startswith("SST_TIMING ")
+        ]
+        assert records
+        assert all(int(record["cached_geometry"]) == expected for record in records)
 
     first = _run(solver, production_case, tmp_path / "first_segment", 1)
     _assert_completed_run(first, tmp_path / "first_segment", 1)

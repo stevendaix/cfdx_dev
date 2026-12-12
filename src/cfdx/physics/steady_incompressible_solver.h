@@ -6329,6 +6329,20 @@ inline IncompressibleSolveResult solve_steady_incompressible(
     // the carrier fields. Derived SST quantities must be refreshed only after
     // initialization/restart has established the actual velocity field.
     const FvGeometry geometry = build_fv_geometry(mesh);
+    // A/B switch retains the uncached path for exact-state comparisons.
+    // Scope is a single fixed-mesh solve, never a global mesh-address cache.
+    std::optional<SSTFixedMeshGeometry> sst_fixed_geometry;
+    const char* rebuild_sst_geometry = std::getenv("CFDX_SST_REBUILD_GEOMETRY");
+    if (controls.sst_runtime && !controls.transient.enabled &&
+        !(rebuild_sst_geometry && std::string(rebuild_sst_geometry) == "1")) {
+        const auto start = std::chrono::steady_clock::now();
+        sst_fixed_geometry.emplace(mesh, geometry, controls.sst_runtime->wall_patch_names);
+        if (std::getenv("CFDX_TIMING"))
+            std::cerr << "SST_CACHE_BUILD wall_distance_us="
+                      << std::chrono::duration_cast<std::chrono::microseconds>(
+                             std::chrono::steady_clock::now()-start).count() << '\n';
+    }
+    const auto* sst_geometry_cache = sst_fixed_geometry ? &*sst_fixed_geometry : nullptr;
     if (!controls.inlet_outlet_velocity_patches.empty()) {
         if (controls.tvd_deferred_memory.enabled ||
             controls.tvd_secant_implicit.enabled ||
@@ -6442,15 +6456,18 @@ inline IncompressibleSolveResult solve_steady_incompressible(
             // Unlike geometric wall distance, relaxed strain and nu_t carry
             // accepted iteration history and cannot be reconstructed from U.
             auto& state = *controls.sst_runtime->state;
-            const auto distance = compute_mesh_cell_wall_distance(
-                mesh, geometry, controls.sst_runtime->wall_patch_names);
+            const auto uncached_distance = sst_geometry_cache ? std::vector<double>{} :
+                compute_mesh_cell_wall_distance(
+                    mesh, geometry, controls.sst_runtime->wall_patch_names).distance;
+            const auto& distance = sst_geometry_cache ? sst_geometry_cache->distance() : uncached_distance;
             for (std::size_t cell = 0; cell < mesh.n_cells(); ++cell)
-                state.wall_distance(cell) = distance.distance[cell];
+                state.wall_distance(cell) = distance[cell];
             validate_sst_production_state(state, mesh.n_cells());
         } else {
             refresh_sst_production_derived_state_from_mesh(
                 *controls.sst_runtime->state, mesh, controls.sst_runtime->transport,
-                U, fixed_velocity_values, controls.sst_runtime->wall_patch_names);
+                U, fixed_velocity_values, controls.sst_runtime->wall_patch_names,
+                geometry, sst_geometry_cache);
         }
     }
     for (std::size_t cell = 0; cell < mesh.n_cells(); ++cell) {
@@ -7039,7 +7056,8 @@ inline IncompressibleSolveResult solve_steady_incompressible(
                                 pair.second.value.y,pair.second.value.z});
                 refresh_sst_production_derived_state_from_mesh(
                     state,mesh,controls.sst_runtime->transport,
-                    U,fixed_velocity_values,controls.sst_runtime->wall_patch_names);
+                    U,fixed_velocity_values,controls.sst_runtime->wall_patch_names,
+                    geometry,sst_geometry_cache);
                 for (std::size_t cell=0;cell<mesh.n_cells();++cell) {
                     mu_eff[cell]=controls.density*(
                         controls.kinematic_viscosity+state.nu_t(cell));
@@ -11416,7 +11434,7 @@ inline IncompressibleSolveResult solve_steady_incompressible(
                     cert_inner, cert_tol,
                     &controls.sst_runtime->omega_face_values,
                     controls.sst_runtime->allow_bounded_provisional_transport,
-                    need_wall_operator ? &wall_refresh_v17 : nullptr);
+                    need_wall_operator ? &wall_refresh_v17 : nullptr, sst_geometry_cache);
                 advanced_bootstrap = true;
             } else if (controls.sst_runtime->allow_bounded_provisional_transport &&
                        !result.history.empty()) {
@@ -11450,7 +11468,7 @@ inline IncompressibleSolveResult solve_steady_incompressible(
                         cert_inner, cert_tol,
                         &controls.sst_runtime->omega_face_values,
                         false, // no provisional for certification
-                        need_wall_operator ? &wall_refresh_v17 : nullptr);
+                        need_wall_operator ? &wall_refresh_v17 : nullptr, sst_geometry_cache);
                 } else {
                     // Save state for rollback if certification fails.
                     auto cert_state_backup = *controls.sst_runtime->state;
@@ -11463,7 +11481,7 @@ inline IncompressibleSolveResult solve_steady_incompressible(
                         cert_inner, cert_tol,
                         &controls.sst_runtime->omega_face_values,
                         false, // no provisional for certification
-                        need_wall_operator ? &wall_refresh_v17 : nullptr);
+                        need_wall_operator ? &wall_refresh_v17 : nullptr, sst_geometry_cache);
                     if (!sst_step.committed) {
                         // Certification failed, restore and do normal provisional step
                         *controls.sst_runtime->state = cert_state_backup;
@@ -11481,7 +11499,7 @@ inline IncompressibleSolveResult solve_steady_incompressible(
                             controls.sst_runtime->transport_tolerance,
                             &controls.sst_runtime->omega_face_values,
                             controls.sst_runtime->allow_bounded_provisional_transport,
-                            need_wall_operator ? &wall_refresh_v17 : nullptr);
+                            need_wall_operator ? &wall_refresh_v17 : nullptr, sst_geometry_cache);
                     } else if (sst_step.committed && sst_step.transport.converged && !sst_step.provisional) {
                         if (controls.diagnostics.iteration_trace || std::getenv("CFDX_BFS_STAGE_TRACE"))
                             std::cerr << "SST_CERTIFICATION iteration=" << iter
@@ -11519,7 +11537,7 @@ inline IncompressibleSolveResult solve_steady_incompressible(
                         loose_inner, controls.sst_runtime->transport_tolerance,
                         &controls.sst_runtime->omega_face_values,
                         true, // allow provisional (non-converged) transport
-                        need_wall_operator ? &wall_refresh_v17 : nullptr);
+                        need_wall_operator ? &wall_refresh_v17 : nullptr, sst_geometry_cache);
                 } else {
                     // Full-budget step. Fail-closed callers always run here: the
                     // SST transport must converge within max_transport_iterations
@@ -11534,7 +11552,7 @@ inline IncompressibleSolveResult solve_steady_incompressible(
                         controls.sst_runtime->transport_tolerance,
                         &controls.sst_runtime->omega_face_values,
                         controls.sst_runtime->allow_bounded_provisional_transport,
-                        need_wall_operator ? &wall_refresh_v17 : nullptr);
+                        need_wall_operator ? &wall_refresh_v17 : nullptr, sst_geometry_cache);
                 }
             }
             sst_timer.stop();
