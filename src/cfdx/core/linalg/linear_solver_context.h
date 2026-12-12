@@ -53,14 +53,22 @@ public:
                 if (ready) ++stats_.full_setups;
             }
         } else {
-            ready = true;
             ++stats_.unchanged_reuses;
+            return true; // exact comparison already certified all snapshots
         }
         if (!ready) {
             invalidate();
             return false;
         }
-        snapshot(matrix);
+        // Only copy symbolic metadata when the graph changes. Same-graph
+        // numeric updates retain the allocated buffers and the known graph.
+        if (!same_structure) {
+            rows_.assign(matrix.row_offsets_data(),
+                         matrix.row_offsets_data() + matrix.n_rows() + 1);
+            columns_.assign(matrix.columns_data(),
+                            matrix.columns_data() + matrix.nnz());
+        }
+        values_.assign(matrix.values_data(),matrix.values_data()+matrix.nnz());
         return true;
     }
 
@@ -85,14 +93,6 @@ private:
     bool values_match(const SparseMatrix& matrix) const {
         return values_.size() == matrix.nnz() &&
                std::equal(values_.begin(), values_.end(), matrix.values_data());
-    }
-
-    void snapshot(const SparseMatrix& matrix) {
-        rows_.assign(matrix.row_offsets_data(),
-                     matrix.row_offsets_data() + matrix.n_rows() + 1);
-        columns_.assign(matrix.columns_data(),
-                        matrix.columns_data() + matrix.nnz());
-        values_.assign(matrix.values_data(), matrix.values_data() + matrix.nnz());
     }
 
     Preconditioner& preconditioner_;

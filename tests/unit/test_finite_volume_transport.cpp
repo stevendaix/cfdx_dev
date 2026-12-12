@@ -913,6 +913,45 @@ int main()
         EXPECT_NEAR(net_reconstructed_flux,matrix_residual,1e-12);
     });
 
+    run_case("scalar_numeric_workspace_preserves_buffers_and_last_valid_equation", [] {
+        const Mesh mesh=make_1d_chain(3);
+        const auto geometry=build_fv_geometry_with_scalar_csr(mesh);
+        Field<double,Location::FACE> flux(mesh.n_faces(),"phi","kg/s",1);
+        Field<double,Location::CELL> su(mesh.n_cells(),"Su","1/s",1);
+        Field<double,Location::CELL> sp(mesh.n_cells(),"Sp","1/s",1);
+        flux.fill(0.0); su.fill(1.0); sp.fill(-1.0);
+        ScalarAssemblyWorkspace work;
+        ScalarEquation eq;
+        assemble_scalar_equation_into(eq,mesh,geometry,flux,1.0,su,sp,
+            {},true,nullptr,nullptr,nullptr,nullptr,ConvectionScheme::UPWIND,
+            nullptr,nullptr,true,nullptr,1.0,&work);
+        const auto* values=eq.matrix.values_data();
+        const auto* columns=eq.matrix.columns_data();
+        const auto* offsets=eq.matrix.row_offsets_data();
+        const auto* rhs=eq.rhs.data();
+        const auto* diag=eq.diagonal.data();
+        const auto* scratch=work.csr_values.data();
+        su.fill(2.0);
+        assemble_scalar_equation_into(eq,mesh,geometry,flux,2.0,su,sp,
+            {},true,nullptr,nullptr,nullptr,nullptr,ConvectionScheme::UPWIND,
+            nullptr,nullptr,true,nullptr,1.0,&work);
+        EXPECT_TRUE(eq.matrix.values_data()==values && eq.matrix.columns_data()==columns &&
+            eq.matrix.row_offsets_data()==offsets && eq.rhs.data()==rhs &&
+            eq.diagonal.data()==diag && work.csr_values.data()==scratch);
+        const auto expected=assemble_scalar_equation(
+            mesh,build_fv_geometry(mesh),flux,2.0,su,sp);
+        EXPECT_TRUE(eq.matrix.nnz()==expected.matrix.nnz());
+        for (std::size_t i=0;i<eq.matrix.nnz();++i)
+            EXPECT_TRUE(eq.matrix.values_data()[i]==expected.matrix.values_data()[i]);
+        for (std::size_t i=0;i<mesh.n_cells();++i)
+            EXPECT_TRUE(eq.rhs(i)==expected.rhs(i));
+        const double before=eq.matrix(0,0);
+        su(0)=std::numeric_limits<double>::quiet_NaN();
+        EXPECT_THROW(assemble_scalar_equation_into(eq,mesh,geometry,flux,2.0,su,sp),
+                     std::invalid_argument);
+        EXPECT_TRUE(eq.matrix(0,0)==before && eq.rhs(0)==expected.rhs(0));
+    });
+
     run_case("symbolic_scalar_csr_exactly_matches_legacy_assembly", [] {
         const Mesh m=make_1d_chain(3);
         const auto legacy=build_fv_geometry(m);

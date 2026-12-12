@@ -300,6 +300,12 @@ struct ScalarEquation {
     double max_face_area = 0.0;
 };
 
+// Caller-owned assembly scratch. No mutable storage shared between meshes,
+// equations or threads. A rejected assembly may change scratch, not target.
+struct ScalarAssemblyWorkspace {
+    std::vector<double> csr_values, rhs, diag, div_phi, deferred_rhs;
+};
+
 struct ScalarSolveControls {
     std::size_t max_iterations = 1000;
     double tolerance = 1e-10;
@@ -965,7 +971,8 @@ inline std::vector<double> compute_nonorthogonal_diffusion_face_fluxes(
 // conductance plus conservative non-orthogonal tangential correction.
 // For steady problems, bounded convection subtracts div(phi)*psi, matching
 // the standard bounded finite-volume treatment.
-inline ScalarEquation assemble_scalar_equation(
+inline void assemble_scalar_equation_into(
+    ScalarEquation& target,
     const cfdx::core::Mesh& mesh,
     const FvGeometry& geometry,
     const cfdx::core::Field<double, cfdx::core::Location::FACE>& face_flux,
@@ -983,7 +990,8 @@ inline ScalarEquation assemble_scalar_equation(
     const ScalarBoundaryFaceConditions* face_conditions = nullptr,
     bool apply_nonorthogonal_correction = true,
     const std::vector<double>* boundary_face_diffusion = nullptr,
-    double high_order_fraction = 1.0)
+    double high_order_fraction = 1.0,
+    ScalarAssemblyWorkspace* workspace = nullptr)
 {
     using namespace cfdx::core;
     const std::size_t nc = mesh.n_cells();
@@ -1011,11 +1019,18 @@ inline ScalarEquation assemble_scalar_equation(
     const auto* pattern=geometry.scalar_csr_pattern.get();
     if (pattern) pattern->require_match(mesh);
     std::vector<std::map<std::size_t, double>> rows(pattern ? 0 : nc);
-    std::vector<double> csr_values(pattern ? pattern->columns().size() : 0, 0.0);
-    std::vector<double> rhs(nc, 0.0);
-    std::vector<double> diag(nc, 0.0);
-    std::vector<double> div_phi(nc, 0.0);
-    std::vector<double> deferred_rhs(nc, 0.0);
+    ScalarAssemblyWorkspace local_workspace;
+    auto& work=workspace ? *workspace : local_workspace;
+    auto& csr_values=work.csr_values;
+    auto& rhs=work.rhs;
+    auto& diag=work.diag;
+    auto& div_phi=work.div_phi;
+    auto& deferred_rhs=work.deferred_rhs;
+    csr_values.assign(pattern ? pattern->columns().size() : 0, 0.0);
+    rhs.assign(nc,0.0);
+    diag.assign(nc,0.0);
+    div_phi.assign(nc,0.0);
+    deferred_rhs.assign(nc,0.0);
     cfdx::core::Field<double, cfdx::core::Location::CELL> reconstructed_gradient;
     cfdx::core::Field<double, cfdx::core::Location::FACE> reconstructed_face;
     const bool needs_field_reconstruction =
@@ -1353,7 +1368,12 @@ inline ScalarEquation assemble_scalar_equation(
         }
     }
 
-    ScalarEquation eq{SparseMatrix(nc, nc), Vector(nc, 0.0), diag, 0.0};
+    ScalarEquation eq;
+    if (!pattern) {
+        eq.matrix=SparseMatrix(nc,nc);
+        eq.rhs=Vector(nc,0.0);
+        eq.diagonal.resize(nc);
+    }
     for (std::size_t c = 0; c < nc; ++c) {
         // Bounded steady convection: subtract div(phi)*psi from the
         // discretized convection operator. The term vanishes when continuity
@@ -1395,14 +1415,12 @@ inline ScalarEquation assemble_scalar_equation(
             }
             for (const auto& [col, value] : merged) eq.matrix.push_back(c, col, value);
         }
-        eq.rhs(c) = rhs[c];
-        eq.diagonal[c] = diag[c];
+        if (!pattern) {
+            eq.rhs(c)=rhs[c];
+            eq.diagonal[c]=diag[c];
+        }
     }
-    if (pattern)
-        eq.matrix=SparseMatrix::from_sorted_csr(
-            nc,nc,pattern->offsets(),pattern->columns(),std::move(csr_values));
-    else
-        eq.matrix.finalize();
+    if (!pattern) eq.matrix.finalize();
     eq.max_abs_face_flux = max_abs_face_flux;
     eq.min_internal_distance = min_internal_distance;
     eq.max_internal_distance = max_internal_distance;
@@ -1423,7 +1441,60 @@ inline ScalarEquation assemble_scalar_equation(
     eq.global_l1_imbalance = global_l1;
     eq.max_local_imbalance = local_linf;
     eq.max_imbalance = local_linf;
-    return eq;
+    if (pattern) {
+        // All potentially invalid assembled data are checked before changing
+        // the previously published matrix or right-hand side.
+        const auto finite=[](double x) { return std::isfinite(x); };
+        if (!std::all_of(rhs.begin(),rhs.end(),finite) ||
+            !std::all_of(csr_values.begin(),csr_values.end(),finite))
+            throw std::invalid_argument("assemble_scalar_equation: non-finite CSR system");
+        if (target.matrix.n_rows()==nc && target.matrix.n_cols()==nc &&
+            target.rhs.size()==nc && target.diagonal.size()==nc &&
+            target.matrix.has_sorted_csr_pattern(pattern->offsets(),pattern->columns())) {
+            target.matrix.replace_sorted_csr_values(
+                pattern->offsets(),pattern->columns(),csr_values);
+            eq.matrix=std::move(target.matrix);
+            eq.rhs=std::move(target.rhs);
+            eq.diagonal=std::move(target.diagonal);
+        } else {
+            eq.matrix=SparseMatrix::from_sorted_csr(
+                nc,nc,pattern->offsets(),pattern->columns(),csr_values);
+            eq.rhs=Vector(nc,0.0);
+            eq.diagonal.resize(nc);
+        }
+        std::copy(rhs.begin(),rhs.end(),eq.rhs.data());
+        std::copy(diag.begin(),diag.end(),eq.diagonal.begin());
+    }
+    target=std::move(eq);
+}
+
+inline ScalarEquation assemble_scalar_equation(
+    const cfdx::core::Mesh& mesh,
+    const FvGeometry& geometry,
+    const cfdx::core::Field<double, cfdx::core::Location::FACE>& face_flux,
+    double diffusion_coefficient,
+    const cfdx::core::Field<double, cfdx::core::Location::CELL>& source_explicit,
+    const cfdx::core::Field<double, cfdx::core::Location::CELL>& source_implicit,
+    const ScalarBoundaryConditions& boundary_conditions = {},
+    bool bounded_convection = true,
+    const ScalarBoundaryFaceValues* face_values = nullptr,
+    const std::vector<double>* extra_diagonal = nullptr,
+    const std::vector<double>* extra_rhs = nullptr,
+    const std::vector<double>* cell_diffusion = nullptr,
+    ConvectionScheme convection_scheme = ConvectionScheme::UPWIND,
+    const cfdx::core::Field<double, cfdx::core::Location::CELL>* convected_field = nullptr,
+    const ScalarBoundaryFaceConditions* face_conditions = nullptr,
+    bool apply_nonorthogonal_correction = true,
+    const std::vector<double>* boundary_face_diffusion = nullptr,
+    double high_order_fraction = 1.0)
+{
+    ScalarEquation result;
+    assemble_scalar_equation_into(result,mesh,geometry,face_flux,diffusion_coefficient,
+        source_explicit,source_implicit,boundary_conditions,bounded_convection,
+        face_values,extra_diagonal,extra_rhs,cell_diffusion,convection_scheme,
+        convected_field,face_conditions,apply_nonorthogonal_correction,
+        boundary_face_diffusion,high_order_fraction);
+    return result;
 }
 
 

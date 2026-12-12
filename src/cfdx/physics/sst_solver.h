@@ -813,6 +813,8 @@ inline TurbulenceTransportResult solve_sst_transport(
         validate_transport_boundary_face_values(mesh, geometry, *omega_face_values, true);
 
     TurbulenceTransportResult result;
+    ScalarAssemblyWorkspace assembly_workspace;
+    ScalarEquation eqk,eqw;
     for(std::size_t iter=1;iter<=max_iterations;++iter) {
         // Keep the cross-diffusion source and outer blending on the same
         // gradient scheme. Previously opt-in WLS only affected F1/F2 in the
@@ -839,14 +841,16 @@ inline TurbulenceTransportResult solve_sst_transport(
             ? sst_face_diffusion_coefficients(mesh,geometry,gamma_w,omega_bcs,
                                               omega_face_values,controls)
             : std::vector<double>{};
-        auto eqk=assemble_scalar_equation(
+        assemble_scalar_equation_into(eqk,
             mesh,geometry,mass_flux,0.0,sk,spk,k_bcs,true,
             nullptr,nullptr,nullptr,&gamma_k, ConvectionScheme::UPWIND, &k,
-            nullptr,true,controls.sst_molecular_wall_diffusion ? &k_wall_gamma : nullptr);
-        auto eqw=assemble_scalar_equation(
+            nullptr,true,controls.sst_molecular_wall_diffusion ? &k_wall_gamma : nullptr,
+            1.0,&assembly_workspace);
+        assemble_scalar_equation_into(eqw,
             mesh,geometry,mass_flux,0.0,sw,spw,omega_bcs,true,
             omega_face_values,nullptr,nullptr,&gamma_w, ConvectionScheme::UPWIND, &omega,
-            nullptr,true,controls.sst_molecular_wall_diffusion ? &omega_wall_gamma : nullptr);
+            nullptr,true,controls.sst_molecular_wall_diffusion ? &omega_wall_gamma : nullptr,
+            1.0,&assembly_workspace);
         if (controls.sst_weighted_wall_matrix_v29_experimental)
             sst_apply_omega_owner_constraints_v29(eqw,wall_production);
         else
@@ -897,10 +901,11 @@ inline TurbulenceTransportResult solve_sst_transport(
             const auto updated_k_wall_gamma = controls.sst_molecular_wall_diffusion
                 ? sst_face_diffusion_coefficients(mesh,geometry,gamma_k,k_bcs,nullptr,controls)
                 : std::vector<double>{};
-            eqk=assemble_scalar_equation(
+            assemble_scalar_equation_into(eqk,
                 mesh,geometry,mass_flux,0.0,sk,spk,k_bcs,true,
                 nullptr,nullptr,nullptr,&gamma_k,ConvectionScheme::UPWIND,&k,
-                nullptr,true,controls.sst_molecular_wall_diffusion ? &updated_k_wall_gamma : nullptr);
+                nullptr,true,controls.sst_molecular_wall_diffusion ? &updated_k_wall_gamma : nullptr,
+                1.0,&assembly_workspace);
             const ScalarSolveControls updated_k_sc{
                 2000,sst_linear_tolerance_for_solution_defect(eqk,k_linear_target),controls.sst_linear_relaxation};
             rk=solve_scalar_equation(eqk,k_solution,updated_k_sc);
