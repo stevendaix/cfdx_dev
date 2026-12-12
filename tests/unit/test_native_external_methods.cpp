@@ -172,6 +172,36 @@ int main() {
         EXPECT_TRUE(amg.hierarchy_builds() == 1);
     });
 
+    run_case("scalar_dispatch_reuses_native_hierarchy_and_certifies_residual", [] {
+        const auto matrix = make_poisson(96);
+        const auto updated = make_scaled_poisson(96, 1.25);
+        Vector exact(96);
+        for (std::size_t i = 0; i < exact.size(); ++i)
+            exact(i) = std::cos(0.03 * static_cast<double>(i + 1));
+        ScalarPreconditionerSession session;
+        LinearSolverRequest request;
+        request.krylov = KrylovModel::FGMRES;
+        request.preconditioner = PreconditionerModel::NativeAMG;
+        request.gmres_restart = 24;
+        for (const auto* a : {&matrix, &matrix, &updated}) {
+            const Vector rhs = multiply(*a, exact);
+            Vector x(96, 0.0);
+            const auto report = solve_linear_system(
+                *a, rhs, x, LinearProblemKind::General, request, 300, 1e-10, &session);
+            EXPECT_TRUE(report.result.status == SolverStatus::CONVERGED);
+            EXPECT_TRUE(relative_true_residual(*a, x, rhs) <= 1e-10);
+        }
+        EXPECT_TRUE(session.stats().full_setups == 1);
+        EXPECT_TRUE(session.stats().unchanged_reuses == 1);
+        EXPECT_TRUE(session.stats().numeric_updates == 1);
+        const auto* amg = dynamic_cast<const NativeAMGPreconditioner*>(session.implementation());
+        EXPECT_TRUE(amg != nullptr);
+        if (amg) {
+            EXPECT_TRUE(amg->hierarchy_builds() == 1);
+            EXPECT_TRUE(amg->numeric_updates() == 1);
+        }
+    });
+
     run_case("reusable_gmres_updates_amg_without_rebuilding_hierarchy", [] {
         const auto matrix = make_poisson(96);
         const auto updated = make_scaled_poisson(96, 1.25);

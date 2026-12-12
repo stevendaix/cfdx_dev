@@ -815,6 +815,9 @@ inline TurbulenceTransportResult solve_sst_transport(
     TurbulenceTransportResult result;
     ScalarAssemblyWorkspace assembly_workspace;
     ScalarEquation eqk,eqw;
+    cfdx::core::ScalarPreconditionerSession k_session, omega_session;
+    const char* reuse_flag = std::getenv("CFDX_SCALAR_PC_REUSE");
+    const bool reuse_pc = reuse_flag && std::string(reuse_flag) == "1";
     for(std::size_t iter=1;iter<=max_iterations;++iter) {
         // Keep the cross-diffusion source and outer blending on the same
         // gradient scheme. Previously opt-in WLS only affected F1/F2 in the
@@ -866,10 +869,12 @@ inline TurbulenceTransportResult solve_sst_transport(
             ? tolerance * k_scale : tolerance;
         const double omega_linear_target = controls.sst_scale_aware_convergence
             ? tolerance * omega_scale : tolerance;
-        const ScalarSolveControls k_sc{
+        ScalarSolveControls k_sc{
             2000,sst_linear_tolerance_for_solution_defect(eqk,k_linear_target),controls.sst_linear_relaxation};
-        const ScalarSolveControls omega_sc{
+        k_sc.reusable_preconditioner = reuse_pc ? &k_session : nullptr;
+        ScalarSolveControls omega_sc{
             2000,sst_linear_tolerance_for_solution_defect(eqw,omega_linear_target),controls.sst_linear_relaxation};
+        omega_sc.reusable_preconditioner = reuse_pc ? &omega_session : nullptr;
         cfdx::core::Vector k_solution(n, 0.0);
         cfdx::core::Vector omega_solution(n, 0.0);
         for (std::size_t i = 0; i < n; ++i) {
@@ -906,8 +911,9 @@ inline TurbulenceTransportResult solve_sst_transport(
                 nullptr,nullptr,nullptr,&gamma_k,ConvectionScheme::UPWIND,&k,
                 nullptr,true,controls.sst_molecular_wall_diffusion ? &updated_k_wall_gamma : nullptr,
                 1.0,&assembly_workspace);
-            const ScalarSolveControls updated_k_sc{
+            ScalarSolveControls updated_k_sc{
                 2000,sst_linear_tolerance_for_solution_defect(eqk,k_linear_target),controls.sst_linear_relaxation};
+            updated_k_sc.reusable_preconditioner = reuse_pc ? &k_session : nullptr;
             rk=solve_scalar_equation(eqk,k_solution,updated_k_sc);
         } else {
             rk=solve_scalar_equation(eqk,k_solution,k_sc);
