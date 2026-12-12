@@ -15,9 +15,20 @@ int main() {
     for(std::size_t id=0;id<d.size();++id)
         if(!g.solid[id]) d[id]=g.points[id].x==.5 ? .875 : .25;
     const auto centre=g.index(2,1,1);fixed[centre]=0;
+    WallDistanceAdvectionDiffusionResidualBreakdown interior_breakdown;
     const double stationary=wall_distance_pde_residual_inf(
-        WallDistanceMethod::ADVECTION_DIFFUSION,d,g,&fixed,.05);
+        WallDistanceMethod::ADVECTION_DIFFUSION,d,g,&fixed,.05,nullptr,.25,
+        &interior_breakdown);
     expect(stationary<1e-13,"stationary transport row was measured with another operator");
+    expect(interior_breakdown.interior_samples==1 &&
+           interior_breakdown.one_cut_axis_samples==0 &&
+           interior_breakdown.max_residual_cell==centre,
+           "interior residual classification or maximum-cell provenance is wrong");
+    expect(std::abs(interior_breakdown.max_residual_lhs-
+                    interior_breakdown.max_residual_advection-
+                    interior_breakdown.max_residual_diffusion)<1e-14 &&
+           std::abs(interior_breakdown.max_residual_lhs-1.0)<1e-13,
+           "interior worst-row advection/diffusion balance is inconsistent");
     // Zero field must retain the unit source even when U is undefined/zero.
     std::fill(d.begin(),d.end(),0.0);
     expect(std::abs(wall_distance_pde_residual_inf(
@@ -37,9 +48,21 @@ int main() {
     for(std::size_t id=0;id<quadratic.size();++id)
         if(!cut.solid[id])quadratic[id]=std::pow(cut.points[id].x-.1,2);
     mask[cut.index(1,1,1)]=0;
+    WallDistanceAdvectionDiffusionResidualBreakdown cut_breakdown;
     const double fractional=wall_distance_pde_residual_inf(
-        WallDistanceMethod::ADVECTION_DIFFUSION,quadratic,cut,&mask,.05,&bvh);
+        WallDistanceMethod::ADVECTION_DIFFUSION,quadratic,cut,&mask,.05,&bvh,.25,
+        &cut_breakdown);
     expect(std::abs(fractional-.93)<1e-13,"fractional-wall residual changed the assembled diffusion stencil");
+    expect(cut_breakdown.one_cut_axis_samples==1 &&
+           cut_breakdown.interior_samples==0 &&
+           cut_breakdown.max_residual_cell==cut.index(1,1,1),
+           "fractional cut residual classification or maximum-cell provenance is wrong");
+    expect(std::abs(cut_breakdown.max_residual_lhs-
+                    cut_breakdown.max_residual_advection-
+                    cut_breakdown.max_residual_diffusion)<1e-14 &&
+           std::abs(cut_breakdown.max_residual_inf-
+                    std::abs(cut_breakdown.max_residual_lhs-1.0))<1e-13,
+           "cut-cell worst-row advection/diffusion balance is inconsistent");
     // A stationary fractional-cut row with nonzero U also distinguishes the
     // operators without relying on the old zero-gradient skip: d_P=.2,
     // d_E=.95 gives transport=4/3 and the assembled Laplacian=20/3.
@@ -49,6 +72,73 @@ int main() {
     const double stationary_cut=wall_distance_pde_residual_inf(
         WallDistanceMethod::ADVECTION_DIFFUSION,quadratic,cut,&mask,.05,&bvh);
     expect(stationary_cut<1e-13,"stationary cut row was certified with a different diffusion operator");
+
+    // Exercise the remaining cut-axis classes independently. Only the centre
+    // node is active, so the sample count and maximum-cell provenance are exact.
+    for(unsigned int expected_cut_axes:{2u,3u}) {
+        const auto classified=make_wall_distance_grid(3,3,3,{0,0,0},{1,1,1},
+            [expected_cut_axes](const WallDistanceVec3& p) {
+                return p.x<1.0 || p.y<1.0 ||
+                       (expected_cut_axes==3u && p.z<1.0);
+            });
+        std::vector<double> field(classified.points.size(),0.25);
+        std::vector<unsigned char> fixed_rows(classified.points.size(),1);
+        const auto active=classified.index(1,1,1);
+        fixed_rows[active]=0;
+        WallDistanceAdvectionDiffusionResidualBreakdown classified_breakdown;
+        (void)wall_distance_pde_residual_inf(
+            WallDistanceMethod::ADVECTION_DIFFUSION,field,classified,&fixed_rows,
+            .05,nullptr,.25,&classified_breakdown);
+        const std::size_t two_axis_samples=
+            expected_cut_axes==2u ? classified_breakdown.two_cut_axes_samples : 0u;
+        const std::size_t three_axis_samples=
+            expected_cut_axes==3u ? classified_breakdown.three_cut_axes_samples : 0u;
+        expect(two_axis_samples+three_axis_samples==1 &&
+               classified_breakdown.max_residual_cell==active,
+               "two/three cut-axis residual classification or provenance is wrong");
+    }
+
+    // The old signed direction cancels at a symmetric ridge.
+    WallDistanceGodunovRow row;
+    row.neighbour={.25,.25,0.,0.,0.,0.};
+    row.inverse_delta={4.,4.,0.,0.,0.,0.};
+    row.diffusion_weight={.8,.8,0.,0.,0.,0.};
+    const double root=row.solve();
+    expect(std::abs(root-(.25+1./5.6))<1e-12,"Godunov ridge root incorrect");
+    expect(std::abs(row.residual_and_derivative(root).first)<1e-12,
+        "Godunov local root residual too high");
+    for(double initial:{0.0,root,100.0})
+        expect(std::abs(row.solve(initial)-root)<1e-12,
+            "Godunov warm start changed the local equation root");
+    // Certify the manufactured ridge through the public generic residual,
+    // with the transverse planes constant at the central value.
+    for(std::size_t id=0;id<d.size();++id)
+        if(!g.solid[id]) d[id]=g.points[id].x==.5?root:.25;
+    expect(wall_distance_pde_residual_inf(
+        WallDistanceMethod::ADVECTION_DIFFUSION_GODUNOV,d,g,&fixed,.05)<1e-12,
+        "generic Godunov residual does not certify the manufactured ridge");
+    expect(wall_distance_pde_residual_inf(
+        WallDistanceMethod::ADVECTION_DIFFUSION_GODUNOV,quadratic,cut,&mask,.05,&bvh)<1e-12,
+        "generic Godunov cut residual differs from the solved stencil");
+    d[g.index(1,1,1)]=std::numeric_limits<double>::quiet_NaN();
+    expect(!std::isfinite(wall_distance_pde_residual_inf(
+        WallDistanceMethod::ADVECTION_DIFFUSION_GODUNOV,d,g,&fixed,.05)),
+        "generic Godunov residual accepted a corrupt fixed value");
+    row.neighbour[1]+=.000001;
+    expect(std::abs(row.solve()-root)<.000001,
+        "Godunov ridge update discontinuous under asymmetric perturbation");
+    row.neighbour[0]+=.05;
+    expect(row.solve()>=root,"Godunov row violates monotone neighbour dependence");
+    auto plane_grid=make_wall_distance_grid(17,9,9,{0.,-1.,-1.},{.125,.25,.25},
+        [](const WallDistanceVec3& p){return p.x<.1;});
+    const auto experimental=compute_wall_distance(
+        WallDistanceMethod::ADVECTION_DIFFUSION_GODUNOV,wall,plane_grid,500);
+    expect(experimental.active_pde_samples>0,"Godunov test has no active PDE samples");
+    expect(experimental.converged && experimental.residual_inf<1e-8,
+        "Godunov plane solve did not satisfy strict residual gate");
+    expect(!experimental.geometrically_exact_on_input_mesh,
+        "Godunov PDE incorrectly reported exact geometric distance");
+
     std::cout<<"stationary_residual="<<stationary<<" fractional_residual="<<fractional
              <<" stationary_cut_residual="<<stationary_cut<<" failed="<<failed<<'\n';
     return failed==0?0:1;

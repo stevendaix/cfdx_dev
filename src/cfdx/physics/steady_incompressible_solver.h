@@ -41,6 +41,7 @@
 #include "cfdx/physics/pcd_fp_capture.h"
 #include "cfdx/physics/pcd_pressure_operator_capture_v38.h"
 #include "cfdx/physics/pcd_schur_row_audit_v40.h"
+#include "cfdx/physics/coupled_matrix_capture_v16.h"
 #include "cfdx/physics/pcd_fp_bisided_basis_v13.h"
 #include "cfdx/physics/pcd_fp_deflated_quality_v14.h"
 #include "cfdx/physics/pcd_fp_basis_registry_v15.h"
@@ -106,6 +107,7 @@
 #include "cfdx/physics/coupled_full_period_v44.h"
 #include "cfdx/physics/coupled_linear_retry_policy_v37.h"
 #include "cfdx/physics/momentum_face_budget.h"
+#include "cfdx/physics/momentum_vector_power_budget.h"
 #include "cfdx/physics/momentum_same_state_audit.h"
 #include "cfdx/physics/timestep_control.h"
 #include "cfdx/core/numerics/conservation.h"
@@ -785,6 +787,11 @@ struct IncompressibleSolverControls {
     // The callback never changes the solver state, equations, or tolerances.
     std::function<void(std::size_t, std::size_t, const MomentumFaceBudget&,
                        const FvGeometry&)> momentum_face_budget_callback;
+    // Independent vector-power oracle over raw accepted-state face forces.
+    // Called only after all three component budgets and CSR closures exist.
+    std::function<void(std::size_t, const MomentumRawFacePower&,
+                       const MomentumVectorPowerBudget&, const FvGeometry&)>
+        momentum_raw_face_power_callback;
     std::size_t momentum_face_budget_every = 1;
     // Opt-in true residual of the RELAXED linear system and the ORIGINAL
     // frozen momentum equation at the same predictor. A small relaxed Krylov
@@ -4551,6 +4558,14 @@ inline cfdx::core::SolverResult solve_coupled_momentum_continuity(
     if (!has_fixed_pressure)
         x(nv + reference_cell) = reference_value;
 
+    // Opt-in forensic export of the exact gauged monolithic system at the
+    // Krylov boundary. Layout is [u_x(0:nc), u_y(0:nc), u_z(0:nc), p(0:nc)].
+    // This diagnostic does not modify A, b, x, solver controls, or acceptance.
+    if (const char* capture_prefix = std::getenv("CFDX_CAPTURE_COUPLED_PREFIX")) {
+        if (*capture_prefix != '\0')
+            capture_coupled_matrix_v16(A, b, x, capture_prefix);
+    }
+
     // Reject non-finite coefficients before entering GMRES. A bad local
     // coefficient must be diagnosed at assembly time rather than surfacing as
     // an opaque Krylov failure.
@@ -6864,6 +6879,8 @@ inline IncompressibleSolveResult solve_steady_incompressible(
         // this iteration's nonlinear transaction commits.
         std::vector<std::pair<std::size_t, MomentumFaceBudget>>
             pending_momentum_face_budgets;
+        std::optional<std::pair<MomentumRawFacePower, MomentumVectorPowerBudget>>
+            pending_momentum_raw_power;
         if (controls.sst_runtime && controls.sst_runtime->state &&
             controls.sst_runtime->pressure_face_values) {
             const auto next_generation =
@@ -16016,6 +16033,8 @@ inline IncompressibleSolveResult solve_steady_incompressible(
                 controls.sst_runtime
                     ? controls.density * controls.kinematic_viscosity : -1.0,
                     post_wall_face_mu_v17);
+            std::array<std::optional<MomentumFaceBudget>, 3>
+                raw_power_component_budgets;
             for (std::size_t d = 0; d < 3; ++d) {
                 cfdx::core::Field<double, cfdx::core::Location::CELL> component(
                     mesh.n_cells(), "U_reconstructed", "m/s", 1);
@@ -16110,7 +16129,8 @@ inline IncompressibleSolveResult solve_steady_incompressible(
                 h.momentum_conservation_residual[d] = balance.residual;
                 h.momentum_conservation_normalized[d] = balance.normalized_residual;
                 h.momentum_conservation_worst_cell[d] = balance.worst_cell;
-                if (controls.momentum_face_budget_callback &&
+                if ((controls.momentum_face_budget_callback ||
+                     controls.momentum_raw_face_power_callback) &&
                     controls.momentum_face_budget_every > 0 &&
                     (iter == 1 || iter % controls.momentum_face_budget_every == 0)) {
                     // A/B diagnostic: exact accepted U, pressure gradient,
@@ -16152,7 +16172,8 @@ inline IncompressibleSolveResult solve_steady_incompressible(
                         transpose_ptr,
                         wall_face_mu.empty() ? nullptr : &wall_face_mu,
                         time_accumulation,
-                        final_face_velocity_conditions ? &(*final_face_velocity_conditions)[d] : nullptr);
+                        final_face_velocity_conditions ? &(*final_face_velocity_conditions)[d] : nullptr,
+                        static_cast<bool>(controls.momentum_raw_face_power_callback));
                     // The independent face residual must match the freshly
                     // reassembled nonlinear Picard operator for EACH cell.
                     // Comparing maxima alone cannot detect displaced errors.
@@ -16163,11 +16184,81 @@ inline IncompressibleSolveResult solve_steady_incompressible(
                     budget.independent_face_residual_linf = physical.local_linf;
                     budget.independent_face_residual_difference = std::abs(
                         budget.worst_absolute_residual - physical.local_linf);
-                    // The comparison is evidence, not an acceptance gate.
-                    // Publish it only after transaction.commit() below.
-                    pending_momentum_face_budgets.emplace_back(d, std::move(budget));
+                    // Retain master's independent consistency checks before publication.
+                    if (!momentum_matrix_face_closure_consistent(budget))
+                        throw std::runtime_error(
+                            "momentum face/CSR operator disagrees cellwise at cell " +
+                            std::to_string(budget.matrix_closure_worst_cell));
+                    if (budget.independent_face_residual_difference > 1e-10 * std::max({1.0,
+                            budget.worst_absolute_residual, physical.local_linf}))
+                        throw std::runtime_error(
+                            "momentum face budget disagrees with independent residual");
+                    if (controls.momentum_raw_face_power_callback)
+                        raw_power_component_budgets[d] = budget;
+                    if (controls.momentum_face_budget_callback)
+                        pending_momentum_face_budgets.emplace_back(d, std::move(budget));
                 }
-
+            }
+            if (controls.momentum_raw_face_power_callback &&
+                controls.momentum_face_budget_every > 0 &&
+                (iter == 1 || iter % controls.momentum_face_budget_every == 0)) {
+                const std::array<const MomentumFaceBudget*, 3> component_ptrs{
+                    &*raw_power_component_budgets[0],
+                    &*raw_power_component_budgets[1],
+                    &*raw_power_component_budgets[2]};
+                const auto raw_input = make_momentum_raw_face_power_input(
+                    component_ptrs, mesh.n_faces(), mesh.n_cells());
+                const auto raw_power =
+                    evaluate_momentum_raw_face_power(mesh, U, raw_input);
+                const auto cell_power =
+                    aggregate_momentum_vector_power(component_ptrs, U);
+                const auto check_channel = [](double raw, double scattered,
+                                              double scale, const char* channel) {
+                    const double tolerance =
+                        512.0 * std::numeric_limits<double>::epsilon() * scale;
+                    if (!std::isfinite(raw) || !std::isfinite(scattered) ||
+                        !std::isfinite(scale) || scale < 0.0 ||
+                        std::abs(raw - scattered) > tolerance)
+                        throw std::runtime_error(
+                            std::string("raw momentum power disagrees with cell scatter: ") +
+                            channel);
+                };
+                const auto face_scale = [&](const auto& forces) {
+                    double scale = 0.0;
+                    for (std::size_t face = 0; face < mesh.n_faces(); ++face) {
+                        const auto owner = mesh.ownership().owner(face);
+                        const auto neighbour = mesh.ownership().neighbour(face);
+                        for (std::size_t d = 0; d < 3; ++d) {
+                            const double jump = U(owner, d) -
+                                (neighbour >= 0
+                                    ? U(static_cast<std::size_t>(neighbour), d) : 0.0);
+                            scale += std::abs(jump * forces[face][d]);
+                        }
+                    }
+                    return scale;
+                };
+                const auto source_scale = [&](const auto& forces) {
+                    double scale = 0.0;
+                    for (std::size_t cell = 0; cell < mesh.n_cells(); ++cell)
+                        for (std::size_t d = 0; d < 3; ++d)
+                            scale += std::abs(U(cell, d) * forces[cell][d]);
+                    return scale;
+                };
+                check_channel(raw_power.convection, cell_power.total.convection,
+                    face_scale(raw_input.convection_face_forces), "convection");
+                check_channel(raw_power.viscous, cell_power.total.viscous,
+                    face_scale(raw_input.viscous_face_forces), "viscous");
+                check_channel(raw_power.transpose_viscous,
+                    cell_power.total.transpose_viscous,
+                    face_scale(raw_input.transpose_viscous_face_forces),
+                    "transpose-viscous");
+                check_channel(raw_power.pressure, cell_power.total.pressure,
+                    source_scale(raw_input.pressure_cell_forces), "pressure");
+                check_channel(raw_power.body_force, cell_power.total.body_force,
+                    source_scale(raw_input.body_force_cell_forces), "body-force");
+                check_channel(raw_power.temporal, cell_power.total.temporal,
+                    source_scale(raw_input.temporal_cell_forces), "temporal");
+                pending_momentum_raw_power.emplace(raw_power, cell_power);
             }
         }
         if (controls.pseudo_momentum.enabled)
@@ -16382,6 +16473,9 @@ inline IncompressibleSolveResult solve_steady_incompressible(
             for (const auto& [component_index, budget] : pending_momentum_face_budgets)
                 controls.momentum_face_budget_callback(
                     iter, component_index, budget, geometry);
+            if (pending_momentum_raw_power)
+                controls.momentum_raw_face_power_callback(iter,
+                    pending_momentum_raw_power->first, pending_momentum_raw_power->second, geometry);
             if (controls.bfs_pressure_transverse_trust_v89_experimental && !comparable_v65) {
                 // Never advance the V89 ledger on rejected proposals.
                 if (!committed_pressure_baseline_v89) {

@@ -18,7 +18,7 @@ namespace CFDX.FiniteVolume
 
 /-- Integrated vector force assembled in a cell from the shared face
 traction and owner/neighbour incidence. -/
-def cellVectorFaceForce
+noncomputable def cellVectorFaceForce
     {Cell Face : Type*} [Fintype Cell] [Fintype Face]
     (topology : OwnerNeighbourTopology Cell Face)
     (traction : Face → Fin 3 → ℝ) (cell : Cell) : Fin 3 → ℝ :=
@@ -26,7 +26,7 @@ def cellVectorFaceForce
     ownerNeighbourIncidence topology cell face * traction face i
 
 /-- Global cell-wise work of the assembled face-force field. -/
-def meshCellVectorWork
+noncomputable def meshCellVectorWork
     {Cell Face : Type*} [Fintype Cell] [Fintype Face]
     (topology : OwnerNeighbourTopology Cell Face)
     (velocity : Cell → Fin 3 → ℝ)
@@ -37,7 +37,7 @@ def meshCellVectorWork
 /-- Per-volume vector force density reconstructed from integrated face
 tractions. Cell volumes are kept explicit to prevent confusing an integrated
 force (N) with a force density (N/m^3). -/
-def cellVectorFaceForceDensity
+noncomputable def cellVectorFaceForceDensity
     {Cell Face : Type*} [Fintype Cell] [Fintype Face]
     (topology : OwnerNeighbourTopology Cell Face)
     (traction : Face → Fin 3 → ℝ)
@@ -45,7 +45,7 @@ def cellVectorFaceForceDensity
   fun i => cellVectorFaceForce topology traction cell i / volume cell
 
 /-- Volume-weighted work of the per-volume face-force divergence. -/
-def meshVolumeWeightedVectorWork
+noncomputable def meshVolumeWeightedVectorWork
     {Cell Face : Type*} [Fintype Cell] [Fintype Face]
     (topology : OwnerNeighbourTopology Cell Face)
     (velocity : Cell → Fin 3 → ℝ)
@@ -74,11 +74,10 @@ theorem mesh_volume_weighted_work_eq_integrated_face_work
   intro cell hcell
   simp [dot3]
   field_simp [ne_of_gt (hvolume cell)]
-  ring
 
 /-- Face work obtained by summing the cell work contributions associated
 with that face's signed incidence. -/
-def incidenceVectorFaceWork
+noncomputable def incidenceVectorFaceWork
     {Cell Face : Type*} [Fintype Cell] [Fintype Face]
     (topology : OwnerNeighbourTopology Cell Face)
     (velocity : Cell → Fin 3 → ℝ)
@@ -99,10 +98,25 @@ theorem mesh_vector_work_eq_sum_incidence_face_work
       ∑ face : Face, incidenceVectorFaceWork topology velocity traction face := by
   classical
   unfold meshCellVectorWork cellVectorFaceForce incidenceVectorFaceWork
-  simp_rw [dot3]
-  simp_rw [Finset.sum_add_distrib]
-  simp_rw [Finset.mul_sum]
-  simp_rw [Finset.sum_comm]
+  have hdot (a b : Fin 3 → ℝ) :
+      dot3 a b = ∑ i : Fin 3, a i * b i := by
+    simp [dot3, Fin.sum_univ_succ]
+    ring
+  simp_rw [hdot, Finset.mul_sum]
+  calc
+    (∑ cell : Cell, ∑ i : Fin 3, ∑ face : Face,
+        velocity cell i *
+          (ownerNeighbourIncidence topology cell face * traction face i)) =
+      ∑ cell : Cell, ∑ face : Face, ∑ i : Fin 3,
+        velocity cell i *
+          (ownerNeighbourIncidence topology cell face * traction face i) := by
+        apply Finset.sum_congr rfl
+        intro cell hc
+        exact Finset.sum_comm
+    _ = ∑ face : Face, ∑ cell : Cell, ∑ i : Fin 3,
+        velocity cell i *
+          (ownerNeighbourIncidence topology cell face * traction face i) := by
+        exact Finset.sum_comm
 
 /-- For an internal face, incidence work is exactly the owner-minus-neighbour
 velocity jump dotted with the shared traction. -/
@@ -115,8 +129,57 @@ theorem internal_face_incidence_work_eq_velocity_jump
     incidenceVectorFaceWork topology velocity traction face =
       dot3 (velocity (topology.owner face) - velocity neighbour) (traction face) := by
   classical
-  unfold incidenceVectorFaceWork ownerNeighbourIncidence
-  simp [dot3, hneighbour, Finset.sum_add_distrib, Finset.sum_ite_eq'] <;> ring
+  have hdot (a b : Fin 3 → ℝ) :
+      dot3 a b = ∑ i : Fin 3, a i * b i := by
+    simp [dot3, Fin.sum_univ_succ]
+    ring
+  have hinc (i : Fin 3) :
+      (∑ cell : Cell,
+        velocity cell i * ownerNeighbourIncidence topology cell face) =
+        velocity (topology.owner face) i - velocity neighbour i := by
+    have howner :
+        ∑ cell : Cell, velocity cell i *
+          (if topology.owner face = cell then (1 : ℝ) else 0) =
+          velocity (topology.owner face) i := by simp
+    have hneigh :
+        ∑ cell : Cell, velocity cell i *
+          (if topology.neighbour face = some cell then (-1 : ℝ) else 0) =
+          -velocity neighbour i := by
+      rw [hneighbour]
+      simp
+    calc
+      (∑ cell : Cell,
+          velocity cell i * ownerNeighbourIncidence topology cell face) =
+          (∑ cell : Cell, velocity cell i *
+            (if topology.owner face = cell then (1 : ℝ) else 0)) +
+          (∑ cell : Cell, velocity cell i *
+            (if topology.neighbour face = some cell then (-1 : ℝ) else 0)) := by
+        simp [ownerNeighbourIncidence, mul_add, Finset.sum_add_distrib]
+      _ = velocity (topology.owner face) i - velocity neighbour i := by
+        rw [howner, hneigh]
+        ring
+  calc
+    incidenceVectorFaceWork topology velocity traction face =
+        ∑ i : Fin 3,
+          (∑ cell : Cell,
+            velocity cell i * ownerNeighbourIncidence topology cell face) *
+            traction face i := by
+      unfold incidenceVectorFaceWork
+      simp_rw [hdot, ← mul_assoc]
+      rw [Finset.sum_comm]
+      apply Finset.sum_congr rfl
+      intro i hi
+      rw [← Finset.sum_mul]
+    _ = ∑ i : Fin 3,
+          (velocity (topology.owner face) i - velocity neighbour i) *
+            traction face i := by
+      apply Finset.sum_congr rfl
+      intro i hi
+      rw [hinc i]
+    _ = dot3 (velocity (topology.owner face) - velocity neighbour)
+          (traction face) := by
+      symm
+      exact hdot _ _
 
 /-- For a boundary face, incidence work is owner work only. -/
 theorem boundary_face_incidence_work_eq_owner_work
@@ -134,12 +197,13 @@ theorem boundary_face_incidence_work_eq_owner_work
 /-- The canonical work contribution of a face, using the topology's
 internal/boundary partition. The neighbour is selected only for internal
 faces, whose existence is part of OwnerNeighbourTopology. -/
-def ownerNeighbourFaceWork
+noncomputable def ownerNeighbourFaceWork
     {Cell Face : Type*} [Fintype Cell] [Fintype Face]
     (topology : OwnerNeighbourTopology Cell Face)
     (velocity : Cell → Fin 3 → ℝ)
-    (traction : Face → Fin 3 → ℝ) (face : Face) : ℝ :=
-  if h : face ∈ topology.internalFaces then
+    (traction : Face → Fin 3 → ℝ) (face : Face) : ℝ := by
+  classical
+  exact if h : face ∈ topology.internalFaces then
     let neighbour := Classical.choose (topology.internal_face_has_neighbour face h)
     dot3 (velocity (topology.owner face) - velocity neighbour) (traction face)
   else
@@ -155,6 +219,7 @@ theorem incidence_face_work_eq_owner_neighbour_work
     incidenceVectorFaceWork topology velocity traction face =
       ownerNeighbourFaceWork topology velocity traction face := by
   classical
+  classical
   unfold ownerNeighbourFaceWork
   split_ifs with h
   · let neighbour := Classical.choose (topology.internal_face_has_neighbour face h)
@@ -162,7 +227,6 @@ theorem incidence_face_work_eq_owner_neighbour_work
       Classical.choose_spec (topology.internal_face_has_neighbour face h)
     rw [internal_face_incidence_work_eq_velocity_jump
       topology velocity traction face neighbour hneighbour]
-    rfl
   · have hneighbour : topology.neighbour face = none :=
       topology.boundary_face_has_no_neighbour face h
     exact boundary_face_incidence_work_eq_owner_work
