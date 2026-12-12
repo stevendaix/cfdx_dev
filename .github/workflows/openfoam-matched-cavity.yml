@@ -28,7 +28,7 @@ jobs:
       - uses: actions/setup-python@v6
         with:
           python-version: '3.12'
-      - name: Install pinned distribution OpenFOAM and CFDX dependencies
+      - name: Install distribution OpenFOAM and CFDX dependencies
         run: |
           sudo apt-get update
           sudo apt-get install -y cmake ninja-build g++ libhdf5-dev openfoam
@@ -47,7 +47,7 @@ jobs:
         run: |
           export WM_PROJECT_DIR=/usr/share/openfoam
           export FOAM_ETC=/usr/share/openfoam/etc
-          python scripts/benchmark_openfoam_cavity_matched.py \
+          PYTHONPATH="$PWD/src/cfdx/python${PYTHONPATH:+:$PYTHONPATH}" python -m scripts.benchmark_openfoam_cavity_matched \
             --solver build-matched/cfdx_production_solver \
             --out evidence/cavity --side ${{ matrix.side }}
       - name: Archive raw cases, logs and comparison

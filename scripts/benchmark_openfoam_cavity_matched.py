@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Matched physical input cavity, OpenFOAM v1912 and CFDX on one polyMesh."""
+"""Matched physical input cavity, OpenFOAM and CFDX on one polyMesh."""
 
 from __future__ import annotations
 
@@ -170,7 +170,7 @@ def run(command: list[str], log: Path, env: dict[str, str]) -> dict:
 
 
 def import_case(case: Path, target: Path, n: int, budget: int) -> dict:
-    source = SourceInfo(solver="OpenFOAM", version="1912", format="openfoam")
+    source = SourceInfo(solver="OpenFOAM", format="openfoam")
     result = ConversionResult(source=source)
     if not OpenFOAMAdapter().convert(case, result) or result.mesh is None:
         raise ValueError("OpenFOAM polyMesh import rejected")

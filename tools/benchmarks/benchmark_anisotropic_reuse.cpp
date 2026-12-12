@@ -48,7 +48,8 @@ const Model models[]={
 bool evaluate(const char* scenario,const char* stage,const char* mode,
               const char* name,const SparseMatrix& A,const Vector& exact,
               Preconditioner& pc,ReusablePreconditionerContext& context) {
-    const Vector b=A.matvec(exact);
+    Vector b(A.n_rows(),0.0);
+    A.matvec_into(exact,b);
     Vector x(A.n_rows(),0.0);
     const auto t0=Clock::now();
     const bool ready=context.prepare(A);
