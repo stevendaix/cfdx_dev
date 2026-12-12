@@ -216,7 +216,8 @@ bool NativeAMGPreconditioner::setup(const SparseMatrix& matrix) {
             : impl_->algebraic_line_smoother ? AMGSmootherPolicy::AlgebraicLines
                                             : AMGSmootherPolicy::DampedJacobi,
         impl_->prolongator_filter, impl_->cf_interpolation_limit,
-        impl_->max_coarsening_fraction);
+        impl_->max_coarsening_fraction,
+        impl_->method == NativeAMGMethod::BoomerStyle);
     if (!next_amg->setup(next_op->matrix())) {
         impl_->error = "native AMG hierarchy construction failed";
         const auto& detail = next_amg->last_setup_error();
@@ -271,6 +272,8 @@ bool NativeAMGPreconditioner::update_values(const SparseMatrix& matrix) {
     }
     if (!impl_->amg->update_values(matrix)) {
         impl_->error = "native AMG numeric update failed";
+        const auto& detail = impl_->amg->last_setup_error();
+        if (!detail.empty()) impl_->error += ": " + detail;
         return false;
     }
     impl_->op->update(matrix);

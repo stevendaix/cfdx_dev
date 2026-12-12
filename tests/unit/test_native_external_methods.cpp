@@ -172,6 +172,47 @@ int main() {
         EXPECT_TRUE(amg.hierarchy_builds() == 1);
     });
 
+    run_case("native_boomer_rejects_rotated_strength_graph_and_rebuilds", [] {
+        const auto diffusion=[](double ax,double ay,double scale) {
+            constexpr std::size_t n=12;
+            SparseMatrix A(n*n,n*n);
+            for (std::size_t y=0;y<n;++y)
+                for (std::size_t x=0;x<n;++x) {
+                    const auto i=y*n+x;
+                    if (x) A.push_back(i,i-1,-scale*ax);
+                    if (x+1<n) A.push_back(i,i+1,-scale*ax);
+                    if (y) A.push_back(i,i-n,-scale*ay);
+                    if (y+1<n) A.push_back(i,i+n,-scale*ay);
+                    A.push_back(i,i,scale*(1.+2.*ax+2.*ay));
+                }
+            A.finalize();
+            return A;
+        };
+        const auto a=diffusion(1000.,1.,1.);
+        const auto scaled=diffusion(1000.,1.,1.25);
+        const auto rotated=diffusion(1.,1000.,1.25);
+        NativeBoomerAMGPreconditioner pc(false,false);
+        ReusablePreconditionerContext context(pc);
+        EXPECT_TRUE(context.prepare(a));
+        EXPECT_TRUE(pc.hierarchy_level_sizes().size()>1);
+        EXPECT_TRUE(context.prepare(scaled));
+        EXPECT_TRUE(pc.hierarchy_builds()==1 && pc.numeric_updates()==1);
+        Vector rhs(a.n_rows(),1.0), before(a.n_rows(),0.0), after(a.n_rows(),0.0);
+        EXPECT_TRUE(pc.apply(rhs,before));
+        EXPECT_TRUE(!pc.update_values(rotated));
+        EXPECT_TRUE(pc.last_error().find("fine strength graph changed")!=std::string::npos);
+        EXPECT_TRUE(pc.hierarchy_builds()==1 && pc.numeric_updates()==1);
+        EXPECT_TRUE(pc.apply(rhs,after));
+        EXPECT_TRUE((before-after).norm_inf()==0.0);
+        EXPECT_TRUE(context.prepare(rotated));
+        EXPECT_TRUE(pc.hierarchy_builds()==2 && pc.numeric_updates()==1);
+        Vector exact(a.n_rows(),1.0), b(a.n_rows(),0.0), x(a.n_rows(),0.0);
+        rotated.matvec_into(exact,b);
+        const auto result=solve_fgmres(rotated,b,x,30,300,1e-10,&pc,PrecisionPolicy{},false);
+        EXPECT_TRUE(result.status==SolverStatus::CONVERGED);
+        EXPECT_TRUE(relative_true_residual(rotated,x,b)<=1e-10);
+    });
+
     run_case("scalar_dispatch_reuses_native_hierarchy_and_certifies_residual", [] {
         const auto matrix = make_poisson(96);
         const auto updated = make_scaled_poisson(96, 1.25);

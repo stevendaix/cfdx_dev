@@ -51,7 +51,8 @@ public:
                                    AMGSmootherPolicy smoother = AMGSmootherPolicy::DampedJacobi,
                                    double prolongator_filter = 0.0,
                                    std::size_t max_cf_interpolation_entries = 0,
-                                   double max_coarsening_fraction = 1.0)
+                                   double max_coarsening_fraction = 1.0,
+                                   bool guard_fine_strength_reuse = false)
         : op_(op), configured_omega_(omega), omega_(omega), pre_(pre), post_(post),
           strength_threshold_(strength_threshold), max_levels_(max_levels),
           interpolation_(interpolation),
@@ -59,7 +60,8 @@ public:
           require_smoother_certificate_(require_smoother_certificate),
           smoother_policy_(smoother), prolongator_filter_(prolongator_filter),
           max_cf_interpolation_entries_(max_cf_interpolation_entries),
-          max_coarsening_fraction_(max_coarsening_fraction)
+          max_coarsening_fraction_(max_coarsening_fraction),
+          guard_fine_strength_reuse_(guard_fine_strength_reuse)
     {
         if (op.rows() != op.cols() || !(omega_ > 0.0 && omega_ < 2.0) ||
             !std::isfinite(strength_threshold_) || strength_threshold_ < 0.0 ||
@@ -76,6 +78,8 @@ public:
     bool setup(const SparseMatrix& A) override
     {
         last_setup_error_.clear();
+        setup_strong_mask_.clear();
+        setup_strong_count_ = 0;
         last_footprint_ = AMGSetupFootprint{};
         line_factor_fallback_levels_ = 0;
         numeric_line_fallbacks_ = 0;
@@ -239,11 +243,24 @@ public:
             omega_ = configured_omega_;
             last_setup_error_.clear();
         }
+        // Retain a bit per CSR entry, not another graph allocation per row.
+        // Compare future numeric updates against the original setup, not the
+        // previous update: successive small coefficient changes cannot drift
+        // arbitrarily far from the strength graph that chose interpolation.
+        if (guard_fine_strength_reuse_ && levels_.size() > 1) {
+            setup_strong_mask_.assign(levels_.front().A.nnz(), false);
+            visit_strong_edges(levels_.front(), strength_threshold_,
+                [&](std::size_t, std::size_t k, std::size_t) {
+                    setup_strong_mask_[k] = true;
+                    ++setup_strong_count_;
+                });
+        }
         return true;
     }
 
     bool update_values(const SparseMatrix& A) override
     {
+        last_setup_error_.clear();
         if (levels_.empty() || A.n_rows() != op_.rows() ||
             A.n_cols() != op_.cols() || !same_pattern(levels_.front().A, A) ||
             !matrix_is_valid(A) ||
@@ -269,8 +286,22 @@ public:
                 refreshed[level].line_pc = levels_[level].line_pc;
         }
         refreshed.front().A = A;
-        if (!build_diagonal(refreshed.front()) ||
-            !refresh_level_lines(refreshed.front(), true, refreshed_line_fallbacks))
+        if (!build_diagonal(refreshed.front())) return false;
+        if (guard_fine_strength_reuse_ && levels_.size() > 1) {
+            std::size_t count = 0;
+            bool same = setup_strong_mask_.size() == A.nnz();
+            visit_strong_edges(refreshed.front(), strength_threshold_,
+                [&](std::size_t, std::size_t k, std::size_t) {
+                    ++count;
+                    if (k >= setup_strong_mask_.size() || !setup_strong_mask_[k])
+                        same = false;
+                });
+            if (!same || count != setup_strong_count_) {
+                last_setup_error_ = "fine strength graph changed since hierarchy setup";
+                return false; // caller can explicitly rebuild; old state intact
+            }
+        }
+        if (!refresh_level_lines(refreshed.front(), true, refreshed_line_fallbacks))
             return false;
 
         std::size_t dropped_entries = 0;
@@ -1463,15 +1494,14 @@ private:
         return true;
     }
 
-    static std::vector<std::vector<std::size_t>> build_strength_graph(
-        const Level& level, double strength_threshold)
+    template<class Visitor>
+    static void visit_strong_edges(const Level& level, double strength_threshold,
+                                   Visitor&& visit)
     {
         const std::size_t n = level.A.n_rows();
         const auto* row = level.A.row_offsets_data();
         const auto* col = level.A.columns_data();
         const auto* val = level.A.values_data();
-        std::vector<std::vector<std::size_t>> strong(n);
-
         // HYPRE's standard strength graph compares entries having the sign
         // opposite to the diagonal against the largest such entry in the row.
         // Its default max-row-sum guard (0.9) suppresses coarsening for rows
@@ -1500,10 +1530,22 @@ private:
                 if (use_opposite_sign && di * val[k] >= 0.0) continue;
                 if (std::abs(val[k]) + std::numeric_limits<double>::epsilon() <
                     strength_threshold * scale) continue;
-                strong[i].push_back(j);
+                visit(i,k,j);
             }
-            std::sort(strong[i].begin(), strong[i].end());
-            strong[i].erase(std::unique(strong[i].begin(), strong[i].end()),                            strong[i].end());
+        }
+    }
+
+    static std::vector<std::vector<std::size_t>> build_strength_graph(
+        const Level& level, double strength_threshold)
+    {
+        std::vector<std::vector<std::size_t>> strong(level.A.n_rows());
+        visit_strong_edges(level,strength_threshold,
+            [&](std::size_t i,std::size_t,std::size_t j) {
+                strong[i].push_back(j);
+            });
+        for (auto& row : strong) {
+            std::sort(row.begin(),row.end());
+            row.erase(std::unique(row.begin(),row.end()),row.end());
         }
         return strong;
     }
@@ -2678,6 +2720,9 @@ private:
     const double prolongator_filter_;
     const std::size_t max_cf_interpolation_entries_;
     const double max_coarsening_fraction_;
+    const bool guard_fine_strength_reuse_;
+    std::vector<bool> setup_strong_mask_;
+    std::size_t setup_strong_count_ = 0;
     std::size_t line_factor_fallback_levels_ = 0;
     std::size_t numeric_line_fallbacks_ = 0;
     std::vector<Level> levels_;

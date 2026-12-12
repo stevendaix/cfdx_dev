@@ -193,7 +193,7 @@ def import_case(case: Path, target: Path, n: int, budget: int) -> dict:
         BoundarySpec(
             patch_name="lid",
             type=BCType.WALL,
-            value_type=BCValueType.WALL_NO_SLIP,
+            value_type=BCValueType.FIXED,
             velocity_vector=[1.0, 0.0, 0.0],
         ),
         BoundarySpec(
