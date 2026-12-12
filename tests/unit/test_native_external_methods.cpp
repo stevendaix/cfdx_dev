@@ -213,6 +213,63 @@ int main() {
         EXPECT_TRUE(relative_true_residual(rotated,x,b)<=1e-10);
     });
 
+    run_case("native_boomer_rebuilds_after_oblique_strength_rotation", [] {
+        const auto diffusion = [](bool rotated) {
+            constexpr std::size_t n = 12;
+            SparseMatrix matrix(n * n, n * n);
+            const double diagonal = rotated ? 0.01 : 1000.0;
+            const double antidiagonal = rotated ? 1000.0 : 0.01;
+            for (std::size_t y = 0; y < n; ++y) {
+                for (std::size_t x = 0; x < n; ++x) {
+                    const auto i = y * n + x;
+                    if (x) matrix.push_back(i, i - 1, -0.5);
+                    if (x + 1 < n) matrix.push_back(i, i + 1, -0.5);
+                    if (y) matrix.push_back(i, i - n, -0.5);
+                    if (y + 1 < n) matrix.push_back(i, i + n, -0.5);
+                    if (x && y) matrix.push_back(i, i - n - 1, -diagonal);
+                    if (x + 1 < n && y + 1 < n)
+                        matrix.push_back(i, i + n + 1, -diagonal);
+                    if (x + 1 < n && y)
+                        matrix.push_back(i, i - n + 1, -antidiagonal);
+                    if (x && y + 1 < n)
+                        matrix.push_back(i, i + n - 1, -antidiagonal);
+                    matrix.push_back(i, i, 3.0 + 2.0 * (diagonal + antidiagonal));
+                }
+            }
+            matrix.finalize();
+            return matrix;
+        };
+        const auto initial = diffusion(false);
+        const auto rotated = diffusion(true);
+        EXPECT_TRUE(initial.nnz() == rotated.nnz());
+        EXPECT_TRUE(std::equal(initial.row_offsets_data(),
+            initial.row_offsets_data() + initial.n_rows() + 1,
+            rotated.row_offsets_data()));
+        EXPECT_TRUE(std::equal(initial.columns_data(),
+            initial.columns_data() + initial.nnz(), rotated.columns_data()));
+        EXPECT_TRUE(!std::equal(initial.values_data(),
+            initial.values_data() + initial.nnz(), rotated.values_data()));
+
+        NativeBoomerAMGPreconditioner pc(false, false);
+        ReusablePreconditionerContext context(pc);
+        EXPECT_TRUE(context.prepare(initial));
+        EXPECT_TRUE(context.prepare(initial));
+        EXPECT_TRUE(context.stats().unchanged_reuses == 1);
+        EXPECT_TRUE(!pc.update_values(rotated));
+        EXPECT_TRUE(context.prepare(rotated));
+        EXPECT_TRUE(context.stats().full_setups == 2);
+        EXPECT_TRUE(pc.hierarchy_builds() == 2);
+        Vector exact(rotated.n_rows());
+        for (std::size_t i = 0; i < exact.size(); ++i)
+            exact(i) = 1.0 + std::sin(0.13 * static_cast<double>(i));
+        const auto rhs = multiply(rotated, exact);
+        Vector solution(rotated.n_rows(), 0.0);
+        const auto result = solve_fgmres(rotated, rhs, solution, 30, 300,
+            1e-10, &pc, PrecisionPolicy{}, false);
+        EXPECT_TRUE(result.status == SolverStatus::CONVERGED);
+        EXPECT_TRUE(relative_true_residual(rotated, solution, rhs) <= 1e-10);
+    });
+
     run_case("scalar_dispatch_reuses_native_hierarchy_and_certifies_residual", [] {
         const auto matrix = make_poisson(96);
         const auto updated = make_scaled_poisson(96, 1.25);
