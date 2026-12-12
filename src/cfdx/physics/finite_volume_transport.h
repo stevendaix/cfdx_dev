@@ -933,6 +933,7 @@ inline ScalarEquation assemble_scalar_equation(
     double relaxation = 1.0)
 {
     using namespace cfdx::core;
+    ScopedSolverTiming assembly_timing("scalar_assembly");
     const std::size_t nc = mesh.n_cells();
     const std::size_t nf = mesh.n_faces();
 
@@ -1630,6 +1631,7 @@ inline cfdx::core::SolverResult solve_scalar_equation(
     cfdx::core::Vector& solution,
     const ScalarSolveControls& controls = {})
 {
+    cfdx::core::ScopedSolverTiming linear_timing("scalar_linear");
     validate_scalar_controls(controls);
     if (solution.size() != equation.rhs.size())
         throw std::invalid_argument("solve_scalar_equation: solution size mismatch");

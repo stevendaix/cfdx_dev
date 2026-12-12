@@ -8345,6 +8345,7 @@ inline IncompressibleSolveResult solve_steady_incompressible(
 
         for (std::size_t corr = 0; corr < pressure_correctors; ++corr) {
             ScopedPhaseTimer pressure_timer(timing_enabled, t_pres_total);
+            cfdx::core::ScopedSolverTiming pressure_assembly_timing("pressure_assembly");
             const std::size_t nc = mesh.n_cells();
             SparseMatrix A(nc, nc);
             Vector b(nc, 0.0);
@@ -8804,6 +8805,8 @@ inline IncompressibleSolveResult solve_steady_incompressible(
                 [&](const SparseMatrix& matrix,
                     const Vector& rhs,
                     Vector& correction) {
+                    pressure_assembly_timing.stop();
+                    cfdx::core::ScopedSolverTiming pressure_linear_timing("pressure_linear");
                     // Capture selected difficult *actual* post-gauge pressure
                     // systems, including their original RHS and initial guess.
                     // This hook also covers reusable CG, which bypasses dispatch.

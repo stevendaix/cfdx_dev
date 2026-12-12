@@ -10,6 +10,8 @@
 #include <limits>
 #include <iostream>
 #include <cstdlib>
+#include <chrono>
+#include <cstdio>
 #include <utility>
 #include <vector>
 
@@ -26,6 +28,42 @@ public:
     virtual bool apply(const Vector& r, Vector& z) const = 0;
     virtual const char* name() const = 0;
 };
+
+// Opt-in elapsed wall time, for diagnostic campaigns only. A scope is
+// reported even on rejection/unwinding; no numerical control is modified.
+// Individual setup/refresh scopes are nested inside linear solve scopes.
+class ScopedSolverTiming {
+public:
+    explicit ScopedSolverTiming(const char* phase) noexcept
+        : phase_(phase), active_(std::getenv("CFDX_TIMING") != nullptr),
+          start_(active_ ? Clock::now() : Clock::time_point{}) {}
+    ScopedSolverTiming(const ScopedSolverTiming&) = delete;
+    ScopedSolverTiming& operator=(const ScopedSolverTiming&) = delete;
+    ~ScopedSolverTiming() noexcept { stop(); }
+    void stop() noexcept {
+        if (!active_) return;
+        const auto us = std::chrono::duration_cast<std::chrono::microseconds>(
+            Clock::now() - start_).count();
+        std::fprintf(stderr, "TIMING_DETAIL kind=%s elapsed_us=%lld\n",
+                     phase_, static_cast<long long>(us));
+        active_ = false;
+    }
+private:
+    using Clock = std::chrono::steady_clock;
+    const char* phase_;
+    bool active_;
+    Clock::time_point start_;
+};
+
+inline bool timed_preconditioner_setup(Preconditioner& pc, const SparseMatrix& A) {
+    ScopedSolverTiming timer("preconditioner_setup");
+    return pc.setup(A);
+}
+
+inline bool timed_preconditioner_refresh(Preconditioner& pc, const SparseMatrix& A) {
+    ScopedSolverTiming timer("preconditioner_refresh");
+    return pc.update_values(A);
+}
 
 class IdentityPreconditioner final : public Preconditioner {
 public:

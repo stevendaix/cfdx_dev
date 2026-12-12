@@ -37,10 +37,10 @@ public:
         const bool same_values = same_structure && values_match(matrix);
         bool ready = false;
         if (!same_structure) {
-            ready = preconditioner_.setup(matrix);
+            ready = timed_preconditioner_setup(preconditioner_, matrix);
             if (ready) ++stats_.full_setups;
         } else if (!same_values) {
-            ready = preconditioner_.update_values(matrix);
+            ready = timed_preconditioner_refresh(preconditioner_, matrix);
             if (ready) {
                 ++stats_.numeric_updates;
             } else {
@@ -49,7 +49,7 @@ public:
                 // certify its retained hierarchy), rebuild from the current
                 // matrix before failing the linear solve. This is explicit
                 // full setup, not a silent solver/preconditioner substitution.
-                ready = preconditioner_.setup(matrix);
+                ready = timed_preconditioner_setup(preconditioner_, matrix);
                 if (ready) ++stats_.full_setups;
             }
         } else {

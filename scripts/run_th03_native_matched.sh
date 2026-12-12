@@ -57,12 +57,12 @@ PY
 # Preserve the original OpenFOAM configuration and log both exit statuses,
 # even if one solver does not converge. No speedup claimed on unequal models.
 set +e
-/usr/bin/time -f '%e' -o "$out/openfoam-wall-seconds.txt" timeout 3600 \
+/usr/bin/time -q -f '%e' -o "$out/openfoam-wall-seconds.txt" timeout 3600 \
   docker run --rm -v "$case_dir:/case" -w /case -e OMP_NUM_THREADS=1 "$image" simpleFoam -case /case \
   > "$out/openfoam.log" 2>&1
 of_rc=$?
-/usr/bin/time -f '%e' -o "$out/cfdx-wall-seconds.txt" timeout 3600 \
-  "$solver" --mesh "$out/bfs.cfdx.h5" --experimental-sst --iterations 1500 \
+/usr/bin/time -q -f '%e' -o "$out/cfdx-wall-seconds.txt" timeout 3600 \
+  env CFDX_TIMING=1 "$solver" --mesh "$out/bfs.cfdx.h5" --experimental-sst --iterations 1500 \
   --benchmark-export --output-dir "$out/cfdx" > "$out/cfdx.log" 2>&1
 cfdx_rc=$?
 python scripts/qualify_bfs_driver_seegmiller_v10.py --run "$out/cfdx" \
@@ -89,6 +89,8 @@ report = {
 (out / "comparison.json").write_text(json.dumps(report, indent=2) + "\n")
 print(json.dumps(report, indent=2))
 PY
+# Preserve all attempt-level timings even if either solver is rejected.
+python scripts/summarize_th03_timings.py "$out"
 # Field alignment and timing are independent from the final physical gate.
 # Require genuine nonlinear convergence in both codes before comparing fields.
 python scripts/compare_th03_native_fields.py "$out"

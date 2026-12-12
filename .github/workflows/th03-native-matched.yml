@@ -4,6 +4,8 @@ on:
     paths:
       - '.github/workflows/th03-native-matched.yml'
       - 'scripts/run_th03_native_matched.sh'
+      - 'scripts/summarize_th03_timings.py'
+      - 'tests/python/test_summarize_th03_timings.py'
   workflow_dispatch:
 permissions:
   contents: read
@@ -25,7 +27,8 @@ jobs:
         run: |
           sudo apt-get update
           sudo apt-get install -y cmake ninja-build g++ libhdf5-dev time
-          python -m pip install -e . numpy h5py
+          python -m pip install -e . numpy h5py pytest
+          python -m pytest -q tests/python/test_summarize_th03_timings.py
           mkdir -p evidence
           git rev-parse HEAD > evidence/head.txt
           lscpu > evidence/cpu.txt

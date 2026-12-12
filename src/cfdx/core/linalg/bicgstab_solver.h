@@ -104,21 +104,21 @@ inline SolverResult solve_bicgstab(
         return result;
     }
 
-    if (preconditioner && !preconditioner->setup(A)) {
+    if (preconditioner && !timed_preconditioner_setup(*preconditioner, A)) {
         result.status = SolverStatus::NOT_APPLICABLE;
         result.residual = res;
         result.residual_relative = reference_norm > 0.0 ? res / reference_norm : 0.0;
         return result;
     }
 
-    if (preconditioner && !preconditioner->setup(A)) {
+    if (preconditioner && !timed_preconditioner_setup(*preconditioner, A)) {
         result.status = SolverStatus::NOT_APPLICABLE;
         result.residual = res;
         result.residual_relative = reference_norm > 0.0 ? res / reference_norm : 0.0;
         return result;
     }
 
-    if (preconditioner && !preconditioner->setup(A)) {
+    if (preconditioner && !timed_preconditioner_setup(*preconditioner, A)) {
         result.status = SolverStatus::NOT_APPLICABLE;
         result.residual = res;
         result.residual_relative = reference_norm > 0.0 ? res / reference_norm : 0.0;
