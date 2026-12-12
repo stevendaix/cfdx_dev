@@ -4,6 +4,7 @@
 #include "cfdx/core/linalg/linear_operator.h"
 
 #include <cmath>
+#include <iostream>
 #include <limits>
 #include <stdexcept>
 #include <utility>
@@ -275,6 +276,11 @@ bool NativeAMGPreconditioner::update_values(const SparseMatrix& matrix) {
         impl_->error = "native AMG numeric update failed";
         const auto& detail = impl_->amg->last_setup_error();
         if (!detail.empty()) impl_->error += ": " + detail;
+        // The reusable context may immediately rebuild and clear last_error().
+        // Preserve the rejection reason in qualification logs before that happens.
+        std::clog << "CFDX_AMG_NUMERIC_REFRESH_REJECT rows=" << matrix.n_rows()
+                  << " nnz=" << matrix.nnz()
+                  << " reason=" << impl_->error << '\n';
         return false;
     }
     impl_->op->update(matrix);
