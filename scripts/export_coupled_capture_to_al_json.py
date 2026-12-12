@@ -7,6 +7,7 @@ cell. It preserves the assembled/gauged blocks exactly. The experimental
 metric is W=I and the augmentation lift is H=G; these choices are explicit
 research settings, not a production or physical-qualification claim.
 """
+
 from __future__ import annotations
 
 import argparse
@@ -63,8 +64,9 @@ def read_matrix_market_vector(path: Path) -> np.ndarray:
     return values
 
 
-def convert(prefix: Path, nx: int, ny: int, reynolds: float,
-            gammas: list[float]) -> dict:
+def convert(
+    prefix: Path, nx: int, ny: int, reynolds: float, gammas: list[float]
+) -> dict:
     matrix = read_matrix_market(Path(f"{prefix}_A.mtx"))
     rhs = read_matrix_market_vector(Path(f"{prefix}_b.mtx"))
     initial_guess = read_matrix_market_vector(Path(f"{prefix}_x0.mtx"))
@@ -72,7 +74,7 @@ def convert(prefix: Path, nx: int, ny: int, reynolds: float,
     n_velocity, n_pressure = 3 * cells, cells
     if matrix.shape != (4 * cells, 4 * cells):
         raise ValueError(
-            f"captured matrix shape {matrix.shape} does not match 4*nx*ny={4*cells}; "
+            f"captured matrix shape {matrix.shape} does not match 4*nx*ny={4 * cells}; "
             "check mesh dimensions and CFDX unknown ordering"
         )
     if rhs.shape != (4 * cells,) or initial_guess.shape != (4 * cells,):
@@ -82,14 +84,21 @@ def convert(prefix: Path, nx: int, ny: int, reynolds: float,
     D = matrix[n_velocity:, :n_velocity]
     C = matrix[n_velocity:, n_velocity:]
     return {
-        "A": A.tolist(), "G": G.tolist(), "D": D.tolist(), "C": C.tolist(),
-        "H": G.tolist(), "W": np.eye(n_pressure).tolist(),
-        "f": rhs[:n_velocity].tolist(), "g": rhs[n_velocity:].tolist(),
+        "A": A.tolist(),
+        "G": G.tolist(),
+        "D": D.tolist(),
+        "C": C.tolist(),
+        "H": G.tolist(),
+        "W": np.eye(n_pressure).tolist(),
+        "f": rhs[:n_velocity].tolist(),
+        "g": rhs[n_velocity:].tolist(),
         "gamma": gammas,
         "metadata": {
             "source": "CFDX real finite-volume driven cavity capture",
-            "capture_prefix": str(prefix), "reynolds": reynolds,
-            "grid_cells": [nx, ny], "cells": cells,
+            "capture_prefix": str(prefix),
+            "reynolds": reynolds,
+            "grid_cells": [nx, ny],
+            "cells": cells,
             "unknown_order": "[u_x(0:nc), u_y(0:nc), u_z(0:nc), p(0:nc)]",
             "pressure_gauge": "preserved from captured solver matrix and RHS",
             "augmentation_lift": "H=G (captured discrete pressure-gradient block)",
@@ -102,21 +111,32 @@ def convert(prefix: Path, nx: int, ny: int, reynolds: float,
 
 def main() -> int:
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("prefix", type=Path, help="prefix passed to CFDX_CAPTURE_COUPLED_PREFIX")
+    parser.add_argument(
+        "prefix", type=Path, help="prefix passed to CFDX_CAPTURE_COUPLED_PREFIX"
+    )
     parser.add_argument("--nx", type=int, required=True)
     parser.add_argument("--ny", type=int, required=True)
     parser.add_argument("--reynolds", type=float, default=100.0)
     parser.add_argument("--gamma", type=float, nargs="+", default=[0.1, 0.5, 1.0, 5.0])
     parser.add_argument("-o", "--output", type=Path, required=True)
     args = parser.parse_args()
-    if args.nx < 1 or args.ny < 1 or not np.isfinite(args.reynolds) or args.reynolds <= 0:
+    if (
+        args.nx < 1
+        or args.ny < 1
+        or not np.isfinite(args.reynolds)
+        or args.reynolds <= 0
+    ):
         parser.error("nx, ny and Reynolds number must be positive")
     if any(not np.isfinite(value) or value <= 0 for value in args.gamma):
         parser.error("gamma values must be finite and positive")
     payload = convert(args.prefix, args.nx, args.ny, args.reynolds, args.gamma)
     args.output.parent.mkdir(parents=True, exist_ok=True)
-    args.output.write_text(json.dumps(payload, indent=2, allow_nan=False) + "\n", encoding="utf-8")
-    print(f"CFDX_AL_INPUT: {args.output} velocity={3*args.nx*args.ny} pressure={args.nx*args.ny}")
+    args.output.write_text(
+        json.dumps(payload, indent=2, allow_nan=False) + "\n", encoding="utf-8"
+    )
+    print(
+        f"CFDX_AL_INPUT: {args.output} velocity={3 * args.nx * args.ny} pressure={args.nx * args.ny}"
+    )
     return 0
 
 

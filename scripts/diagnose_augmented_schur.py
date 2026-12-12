@@ -80,10 +80,13 @@ def _relative_frobenius_error(actual: np.ndarray, expected: np.ndarray) -> float
 
 
 def analyze(
-    payload: dict[str, Any], *, max_unknowns: int = 64, identity_tolerance: float = 1e-10
+    payload: dict[str, Any],
+    *,
+    max_unknowns: int = 64,
+    identity_tolerance: float = 1e-10,
 ) -> dict[str, Any]:
     if not isinstance(payload, dict):
-        raise ValueError("input document must be a JSON object")
+        raise TypeError("input document must be a JSON object")
     if max_unknowns < 1:
         raise ValueError("max_unknowns must be positive")
     if not math.isfinite(identity_tolerance) or identity_tolerance <= 0:
@@ -125,13 +128,16 @@ def analyze(
     ):
         gammas = [float(value) for value in gammas_raw]
     else:
-        raise ValueError("gamma must be a non-zero number or a non-empty array of numbers")
+        raise ValueError(
+            "gamma must be a non-zero number or a non-empty array of numbers"
+        )
     if any(not math.isfinite(gamma) or gamma == 0.0 for gamma in gammas):
         raise ValueError("every gamma must be finite and non-zero")
 
-    base_ops = {name: _rank_condition(matrix) for name, matrix in {
-        "A": A, "D": D, "G": G, "H": H, "W": W, "C": C
-    }.items()}
+    base_ops = {
+        name: _rank_condition(matrix)
+        for name, matrix in {"A": A, "D": D, "G": G, "H": H, "W": W, "C": C}.items()
+    }
 
     # Find the least-squares L for C ~= L G, without assuming that G is full rank.
     least_squares_solution, _, factor_rank, _ = np.linalg.lstsq(G.T, C.T, rcond=None)
@@ -161,21 +167,27 @@ def analyze(
     for gamma in gammas:
         case: dict[str, Any] = {"gamma": gamma}
         if base_failure is not None:
-            case.update({
-                "status": "not_evaluable",
-                "reason": base_failure,
-                "identity_error_relative_frobenius": None,
-                "identity_within_tolerance": None,
-            })
+            case.update(
+                {
+                    "status": "not_evaluable",
+                    "reason": base_failure,
+                    "identity_error_relative_frobenius": None,
+                    "identity_within_tolerance": None,
+                }
+            )
             cases.append(case)
             continue
         assert base_R is not None and base_X is not None and base_schur is not None
         A_gamma = A + gamma * H @ W_inv_D
         T = W / gamma + base_R
-        case_ops = {name: _rank_condition(matrix) for name, matrix in {
-            "A_gamma": A_gamma, "T": T,
-            "S_base": base_schur,
-        }.items()}
+        case_ops = {
+            name: _rank_condition(matrix)
+            for name, matrix in {
+                "A_gamma": A_gamma,
+                "T": T,
+                "S_base": base_schur,
+            }.items()
+        }
         case["operators"] = case_ops
         try:
             if not case_ops["A_gamma"]["full_rank"]:
@@ -190,14 +202,20 @@ def analyze(
             case["woodbury_predicted_schur"] = predicted_schur.tolist()
             case["identity_error_relative_frobenius"] = error
             case["identity_within_tolerance"] = error <= identity_tolerance
-            case["status"] = "algebraic_identity_consistent" if error <= identity_tolerance else "algebraic_identity_mismatch"
+            case["status"] = (
+                "algebraic_identity_consistent"
+                if error <= identity_tolerance
+                else "algebraic_identity_mismatch"
+            )
         except np.linalg.LinAlgError as exc:
-            case.update({
-                "status": "not_evaluable",
-                "reason": str(exc),
-                "identity_error_relative_frobenius": None,
-                "identity_within_tolerance": None,
-            })
+            case.update(
+                {
+                    "status": "not_evaluable",
+                    "reason": str(exc),
+                    "identity_error_relative_frobenius": None,
+                    "identity_within_tolerance": None,
+                }
+            )
         cases.append(case)
 
     return {
@@ -222,25 +240,50 @@ def analyze(
 
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("input", type=Path, help="JSON file containing dense A,D,G,H,W,C matrices and gamma")
-    parser.add_argument("-o", "--output", type=Path, help="write report JSON here (default: stdout)")
-    parser.add_argument("--max-unknowns", type=int, default=64, help="dense block-size limit (default: 64)")
-    parser.add_argument("--identity-tolerance", type=float, default=1e-10, help="relative algebraic residual tolerance")
+    parser.add_argument(
+        "input",
+        type=Path,
+        help="JSON file containing dense A,D,G,H,W,C matrices and gamma",
+    )
+    parser.add_argument(
+        "-o", "--output", type=Path, help="write report JSON here (default: stdout)"
+    )
+    parser.add_argument(
+        "--max-unknowns",
+        type=int,
+        default=64,
+        help="dense block-size limit (default: 64)",
+    )
+    parser.add_argument(
+        "--identity-tolerance",
+        type=float,
+        default=1e-10,
+        help="relative algebraic residual tolerance",
+    )
     args = parser.parse_args(argv)
     try:
         payload = json.loads(args.input.read_text(encoding="utf-8"))
-        report = analyze(payload, max_unknowns=args.max_unknowns, identity_tolerance=args.identity_tolerance)
+        report = analyze(
+            payload,
+            max_unknowns=args.max_unknowns,
+            identity_tolerance=args.identity_tolerance,
+        )
         text = json.dumps(report, indent=2, sort_keys=True, allow_nan=False) + "\n"
         if args.output is None:
             sys.stdout.write(text)
         else:
             args.output.write_text(text, encoding="utf-8")
-        if any(case["status"] == "algebraic_identity_mismatch" for case in report["cases"]):
+        if any(
+            case["status"] == "algebraic_identity_mismatch" for case in report["cases"]
+        ):
             return 2
-        if any(case["status"] != "algebraic_identity_consistent" for case in report["cases"]):
+        if any(
+            case["status"] != "algebraic_identity_consistent"
+            for case in report["cases"]
+        ):
             return 3
         return 0
-    except (OSError, json.JSONDecodeError, ValueError, np.linalg.LinAlgError) as exc:
+    except (OSError, json.JSONDecodeError, TypeError, ValueError, np.linalg.LinAlgError) as exc:
         print(f"augmented Schur diagnostic: {exc}", file=sys.stderr)
         return 1
 

@@ -1,4 +1,3 @@
-import json
 import sys
 import tempfile
 import unittest
@@ -8,21 +7,23 @@ import numpy as np
 
 ROOT = Path(__file__).resolve().parents[2]
 sys.path.insert(0, str(ROOT / "scripts"))
-import export_coupled_capture_to_al_json as exporter  # noqa: E402
+import export_coupled_capture_to_al_json as exporter
 
 
 class CoupledCaptureExportTests(unittest.TestCase):
     def _capture(self, directory: Path, matrix: np.ndarray, rhs: np.ndarray) -> Path:
         prefix = directory / "capture"
         rows, cols = matrix.shape
-        entries = [(i + 1, j + 1, value)
-                   for i, row in enumerate(matrix)
-                   for j, value in enumerate(row) if value != 0.0]
+        entries = [
+            (i + 1, j + 1, value)
+            for i, row in enumerate(matrix)
+            for j, value in enumerate(row)
+            if value != 0.0
+        ]
         with Path(f"{prefix}_A.mtx").open("w", encoding="ascii") as stream:
             stream.write("%%MatrixMarket matrix coordinate real general\n")
             stream.write(f"{rows} {cols} {len(entries)}\n")
-            for i, j, value in entries:
-                stream.write(f"{i} {j} {value:.17g}\n")
+            stream.writelines(f"{i} {j} {value:.17g}\n" for i, j, value in entries)
         for suffix, value in (("_b.mtx", rhs), ("_x0.mtx", np.zeros_like(rhs))):
             with Path(f"{prefix}{suffix}").open("w", encoding="ascii") as stream:
                 stream.write("%%MatrixMarket matrix array real general\n")

@@ -10,8 +10,8 @@ from pathlib import Path
 ROOT = Path(__file__).resolve().parents[2]
 sys.path.insert(0, str(ROOT / "scripts"))
 
-from diagnose_augmented_schur import analyze  # noqa: E402
-from prototype_augmented_lagrangian_coupling import run_prototype  # noqa: E402
+from diagnose_augmented_schur import analyze
+from prototype_augmented_lagrangian_coupling import run_prototype
 
 
 def nonsymmetric_payload() -> dict:
@@ -94,7 +94,9 @@ class AugmentedSchurDiagnosticTests(unittest.TestCase):
             tmp_path = Path(directory)
             payload_path = tmp_path / "operators.json"
             output_path = tmp_path / "report.json"
-            payload_path.write_text(json.dumps(nonsymmetric_payload()), encoding="utf-8")
+            payload_path.write_text(
+                json.dumps(nonsymmetric_payload()), encoding="utf-8"
+            )
             completed = subprocess.run(
                 [
                     sys.executable,
@@ -188,7 +190,9 @@ class AugmentedSchurDiagnosticTests(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "original block system is singular"):
             run_prototype(payload)
 
-    def test_prototype_cli_records_input_hash_and_reproducibility_parameters(self) -> None:
+    def test_prototype_cli_records_input_hash_and_reproducibility_parameters(
+        self,
+    ) -> None:
         import tempfile
 
         payload = nonsymmetric_payload()
@@ -203,10 +207,21 @@ class AugmentedSchurDiagnosticTests(unittest.TestCase):
             completed = subprocess.run(
                 [
                     sys.executable,
-                    str(ROOT / "scripts" / "prototype_augmented_lagrangian_coupling.py"),
-                    str(input_path), "--tolerance", "1e-10", "--restart", "12",
-                    "--max-iterations", "80", "--preconditioner", "identity", "block-lower",
-                    "--output", str(output_path),
+                    str(
+                        ROOT / "scripts" / "prototype_augmented_lagrangian_coupling.py"
+                    ),
+                    str(input_path),
+                    "--tolerance",
+                    "1e-10",
+                    "--restart",
+                    "12",
+                    "--max-iterations",
+                    "80",
+                    "--preconditioner",
+                    "identity",
+                    "block-lower",
+                    "--output",
+                    str(output_path),
                 ],
                 capture_output=True,
                 text=True,
@@ -215,15 +230,21 @@ class AugmentedSchurDiagnosticTests(unittest.TestCase):
             self.assertEqual(completed.returncode, 0, completed.stderr)
             report = json.loads(output_path.read_text(encoding="utf-8"))
             repro = report["reproducibility"]
-            self.assertEqual(repro["input_sha256"], hashlib.sha256(input_bytes).hexdigest())
+            self.assertEqual(
+                repro["input_sha256"], hashlib.sha256(input_bytes).hexdigest()
+            )
             self.assertEqual(repro["input_bytes"], len(input_bytes))
             self.assertEqual(repro["restart"], 12)
             self.assertEqual(repro["max_iterations"], 80)
             self.assertEqual(repro["preconditioners"], ["identity", "block-lower"])
-            self.assertEqual(len(report["runs"][0]["original_relative_residual_history"]),
-                             report["runs"][0]["iterations"] + 1)
+            self.assertEqual(
+                len(report["runs"][0]["original_relative_residual_history"]),
+                report["runs"][0]["iterations"] + 1,
+            )
 
-    def test_prototype_preconditioner_ablation_preserves_original_solution(self) -> None:
+    def test_prototype_preconditioner_ablation_preserves_original_solution(
+        self,
+    ) -> None:
         payload = nonsymmetric_payload()
         payload["f"] = [1.0, 0.2, -0.1]
         payload["g"] = [0.1, -0.2]
