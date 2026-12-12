@@ -240,6 +240,34 @@ int main() {
         EXPECT_TRUE(!pcd.setup(blocks));
     });
 
+    run_case("pcd_rejects_pending_csr_before_hashing_or_indexing", [&] {
+        SparseMatrix pending(2, 2);
+        pending.push_back(0, 0, 1.0);
+        EXPECT_TRUE(!pending.is_consistent());
+        const BlockOperator invalid_blocks(Auu, pending, D, C);
+        EXPECT_TRUE(invalid_blocks.is_valid()); // dimensions alone are insufficient
+
+        PcdSchurApproximation invalid_pressure(Mp, Kp, pending, solve_K, solve_F);
+        EXPECT_TRUE(!invalid_pressure.setup(blocks));
+        PcdSchurApproximation invalid_block(Mp, Kp, Fp, solve_K, solve_F);
+        EXPECT_TRUE(!invalid_block.setup(invalid_blocks));
+
+        PcdSchurApproximation pcd(Mp, Kp, Fp, solve_K, solve_F);
+        EXPECT_TRUE(pcd.setup(blocks));
+        const Vector rhs(2, 1.0);
+        Vector before, after;
+        EXPECT_TRUE(pcd.apply(rhs, before));
+        EXPECT_TRUE(!pcd.update_values(invalid_blocks));
+        EXPECT_TRUE(!pcd.update_pressure_values(invalid_blocks, Mp, Kp, Fp));
+        EXPECT_TRUE(!pcd.update_pressure_values(blocks, Mp, Kp, pending));
+        EXPECT_TRUE(!pcd.update_pressure_values_and_solves(
+            invalid_blocks, Mp, Kp, Fp, solve_K, solve_F));
+        EXPECT_TRUE(!pcd.update_pressure_values_and_solves(
+            blocks, Mp, Kp, pending, solve_K, solve_F));
+        EXPECT_TRUE(pcd.apply(rhs, after));
+        assert_close(before, after, 0.0);
+    });
+
     run_case("pcd_rejects_pressure_graph_change", [&] {
         PcdSchurApproximation pcd(Mp, Kp, Fp, solve_K, solve_F);
         EXPECT_TRUE(pcd.setup(blocks));
