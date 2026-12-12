@@ -33,9 +33,7 @@ def test_native_field_error_uses_independent_reference():
 
 
 def test_paired_profiles_on_skewed_mesh_exclude_extrapolation():
-    xy = np.array(
-        [[0.5 + i + 0.12 * j, 0.5 + j] for i in range(4) for j in range(3)]
-    )
+    xy = np.array([[0.5 + i + 0.12 * j, 0.5 + j] for i in range(4) for j in range(3)])
     reference = np.column_stack(
         (2 * xy[:, 0] + xy[:, 1], xy[:, 1] - xy[:, 0], np.zeros(len(xy)))
     )
