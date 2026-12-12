@@ -515,9 +515,7 @@ ITER= 2
 
     # The cache must not alter any accepted field, including the face flux.
     uncached_dir = tmp_path / "uncached"
-    uncached = _run(
-        solver, production_case, uncached_dir, 2, rebuild_geometry=True
-    )
+    uncached = _run(solver, production_case, uncached_dir, 2, rebuild_geometry=True)
     _assert_completed_run(uncached, uncached_dir, 2)
     uncached_state = read_dat_restart(uncached_dir / "restart.dat")
     assert continuous_state.fields.keys() == uncached_state.fields.keys()
