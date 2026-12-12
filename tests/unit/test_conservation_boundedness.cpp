@@ -405,6 +405,92 @@ int main()
         EXPECT_TRUE(d.nonfinite_faces == 1);
     });
 
+    run_case("raw_face_power_oracle_matches_independent_cell_scatter", [] {
+        const Mesh mesh = make_two_cell_chain();
+        Field<double,Location::CELL> velocity(2,"U","m/s",3);
+        velocity(0,0)=1.0; velocity(0,1)=-0.5; velocity(0,2)=2.0;
+        velocity(1,0)=-0.25; velocity(1,1)=1.5; velocity(1,2)=0.75;
+
+        using V = cfdx::physics::MomentumVector3;
+        cfdx::physics::MomentumRawFacePowerInput input;
+        input.convection_face_forces.resize(mesh.n_faces());
+        input.viscous_face_forces.resize(mesh.n_faces());
+        input.transpose_viscous_face_forces.resize(mesh.n_faces());
+        for (std::size_t f=0; f<mesh.n_faces(); ++f) {
+            const double q=static_cast<double>(f+1);
+            input.convection_face_forces[f]={0.1*q,-0.2*q,0.05*q};
+            input.viscous_face_forces[f]={-0.03*q,0.04*q,0.02*q};
+            input.transpose_viscous_face_forces[f]={0.01*q,0.015*q,-0.025*q};
+        }
+        input.pressure_cell_forces={{0.7,-0.2,0.1},{-0.3,0.6,0.2}};
+        input.body_force_cell_forces={{0.1,0.2,-0.4},{0.5,-0.1,0.3}};
+        input.temporal_cell_forces={{-0.2,0.1,0.05},{0.15,-0.25,0.4}};
+
+        const auto power=cfdx::physics::evaluate_momentum_raw_face_power(mesh,velocity,input);
+        EXPECT_TRUE(std::isfinite(power.physical_residual));
+
+        // Independent cell-scatter route for each face contribution. This
+        // does not reuse the oracle's direct owner-neighbour velocity jump.
+        const auto independent_face_work = [&](const std::vector<V>& face_forces) {
+            std::vector<V> cell_force(2,V{0.0,0.0,0.0});
+            for (std::size_t f=0; f<mesh.n_faces(); ++f) {
+                const auto owner=mesh.ownership().owner(f);
+                const auto neighbour=mesh.ownership().neighbour(f);
+                for (std::size_t d=0; d<3; ++d) {
+                    cell_force[owner][d]+=face_forces[f][d];
+                    if (neighbour>=0)
+                        cell_force[static_cast<std::size_t>(neighbour)][d]-=face_forces[f][d];
+                }
+            }
+            double work=0.0;
+            for (std::size_t cell=0; cell<2; ++cell)
+                for (std::size_t d=0; d<3; ++d)
+                    work+=velocity(cell,d)*cell_force[cell][d];
+            return work;
+        };
+        EXPECT_NEAR(power.convection,
+                    independent_face_work(input.convection_face_forces),1e-14);
+        EXPECT_NEAR(power.viscous,
+                    independent_face_work(input.viscous_face_forces),1e-14);
+        EXPECT_NEAR(power.transpose_viscous,
+                    independent_face_work(input.transpose_viscous_face_forces),1e-14);
+
+        const auto independent_source_work = [&](const std::vector<V>& cell_forces) {
+            double work=0.0;
+            for (std::size_t cell=0; cell<2; ++cell)
+                for (std::size_t d=0; d<3; ++d)
+                    work+=velocity(cell,d)*cell_forces[cell][d];
+            return work;
+        };
+        EXPECT_NEAR(power.pressure,
+                    independent_source_work(input.pressure_cell_forces),1e-14);
+        EXPECT_NEAR(power.body_force,
+                    independent_source_work(input.body_force_cell_forces),1e-14);
+        EXPECT_NEAR(power.temporal,
+                    independent_source_work(input.temporal_cell_forces),1e-14);
+        const double scattered_work =
+            independent_face_work(input.convection_face_forces) +
+            independent_face_work(input.viscous_face_forces) +
+            independent_face_work(input.transpose_viscous_face_forces) +
+            independent_source_work(input.pressure_cell_forces) +
+            independent_source_work(input.body_force_cell_forces) +
+            independent_source_work(input.temporal_cell_forces);
+        EXPECT_NEAR(power.physical_residual,scattered_work,2e-14);
+
+        // Reversing an internal face orientation and its force must preserve work.
+        Mesh reversed=mesh;
+        reversed.ownership().set_owner(1,1);
+        reversed.ownership().set_neighbour(1,0);
+        auto reversed_input=input;
+        for (auto* forces : {&reversed_input.convection_face_forces,
+                             &reversed_input.viscous_face_forces,
+                             &reversed_input.transpose_viscous_face_forces})
+            for (double& value : (*forces)[1]) value=-value;
+        const auto reversed_power=cfdx::physics::evaluate_momentum_raw_face_power(
+            reversed,velocity,reversed_input);
+        EXPECT_NEAR(reversed_power.physical_residual,power.physical_residual,2e-14);
+    });
+
     run_case("raw_face_power_oracle_matches_independent_cell_scatter_per_operator", [] {
         const Mesh mesh=make_two_cell_chain();
         Field<double,Location::CELL> velocity(2,"U","m/s",3);

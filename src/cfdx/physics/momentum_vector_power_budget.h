@@ -298,6 +298,8 @@ inline MomentumRawFacePower evaluate_momentum_raw_face_power(
                     owner_velocity[2] - neighbour_velocity[2]};
                 work[0] += dot(jump, force);
             } else {
+                if (neighbour != cfdx::core::FaceOwnership::BOUNDARY)
+                    throw std::invalid_argument("raw momentum face power: invalid boundary sentinel");
                 work[1] += dot(owner_velocity, force);
             }
             if (!std::isfinite(work[0]) || !std::isfinite(work[1]))
