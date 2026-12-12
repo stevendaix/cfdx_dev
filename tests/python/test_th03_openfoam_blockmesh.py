@@ -19,6 +19,7 @@ from cfdx.io.adapters.openfoam import OpenFOAMAdapter
 from cfdx.io.schema import BCType
 
 from scripts import generate_th03_openfoam_blockmesh as b
+from scripts.require_th03_native_geometry import require_native_geometry
 
 
 def _fake_ascii_polymesh(root: Path, mesh: dict) -> None:
@@ -112,8 +113,17 @@ def test_full_six_block_mesh_counts_and_stretch():
     assert mesh["minimum_cell_area_m2"] > 0
 
 
-def test_real_ascii_poly_mesh_roundtrip_and_patch_semantics(tmp_path: Path):
+@pytest.mark.parametrize("openfoam_cap_order", [False, True])
+def test_real_ascii_poly_mesh_roundtrip_and_patch_semantics(
+    tmp_path: Path, openfoam_cap_order: bool
+):
     original = b.make_structured_mesh("smoke")
+    if openfoam_cap_order:
+        patches = {p["name"]: p for p in original["boundary_patch_assignment"]}
+        patches["front"]["face_ids"], patches["back"]["face_ids"] = (
+            patches["back"]["face_ids"],
+            patches["front"]["face_ids"],
+        )
     _fake_ascii_polymesh(tmp_path, original)
     read = b.load_openfoam_polymesh(tmp_path)
     assert read["n_cells"] == original["n_cells"]
@@ -127,7 +137,7 @@ def test_real_ascii_poly_mesh_roundtrip_and_patch_semantics(tmp_path: Path):
     }
     output = tmp_path / "imported.h5"
     summary = b.write_case(
-        output, read, mesh_source="fixture ASCII polyMesh", max_iterations=2
+        output, read, mesh_source=f"OpenFOAM polyMesh, {tmp_path}", max_iterations=2
     )
     assert summary["cells"] == original["n_cells"]
     with h5py.File(output) as h5:
@@ -151,6 +161,29 @@ def test_real_ascii_poly_mesh_roundtrip_and_patch_semantics(tmp_path: Path):
         assert int(np.count_nonzero(h5["neighbour"][:] < 0)) == sum(
             summary["patch_faces"].values()
         )
+
+    report = require_native_geometry(output)
+    assert (
+        report["geometry_provenance"]
+        == "NATIVE_OPENFOAM_POLYMESH_REIMPORTED_AND_HASH_MATCHED"
+    )
+    with h5py.File(output, "r+") as h5:
+        ids = h5["patch_face_ids"]
+        ids[0] = ids[-1]
+    with pytest.raises(ValueError, match="patch assignments do not match"):
+        require_native_geometry(output)
+
+
+def test_openfoam_import_does_not_accept_mixed_empty_caps(tmp_path: Path):
+    mesh = b.make_structured_mesh("smoke")
+    patches = {p["name"]: p["face_ids"] for p in mesh["boundary_patch_assignment"]}
+    patches["front"][0], patches["back"][0] = patches["back"][0], patches["front"][0]
+    _fake_ascii_polymesh(tmp_path, mesh)
+    imported = b.load_openfoam_polymesh(tmp_path)
+    assert b.count_invalid_extrusion_patch_faces(imported) == 2
+    with pytest.raises(ValueError, match="EMPTY/wall patch geometry"):
+        b.write_case(tmp_path / "rejected.h5", imported, mesh_source="mixed caps")
+    assert not (tmp_path / "rejected.h5").exists()
 
 
 def test_generic_openfoam_patch_is_not_mapped_to_a_wall():

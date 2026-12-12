@@ -30,7 +30,11 @@ import numpy as np
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "src/cfdx/python"))
 
-from cfdx.io.hdf5_writer import _boundary_patch_metadata, _integrity_hashes
+from cfdx.io.hdf5_writer import (
+    _boundary_patch_integrity_hash,
+    _boundary_patch_metadata,
+    _integrity_hashes,
+)
 from cfdx.io.schema import (
     BCType,
     BCValueType,
@@ -409,6 +413,9 @@ def load_openfoam_polymesh(case: Path) -> dict:
         raise ValueError(
             f"polyMesh domain does not match OpenFOAM BFS: {bounds_min}, {bounds_max}"
         )
+    # Both patches are EMPTY: keep the original names and face membership.
+    # The v2606 tutorial calls z=H "front"; the analytical fixture calls it "back".
+    mesh["openfoam_empty_cap_names"] = True
     return mesh
 
 
@@ -801,6 +808,8 @@ def count_invalid_extrusion_patch_faces(mesh: dict) -> int:
     vertices = np.asarray(mesh["face_vertices"], dtype=np.int64)
     nf = int(mesh["n_faces"])
     invalid = 0
+    misplaced_default = 0
+    misplaced_swapped = 0
     for patch in mesh["boundary_patch_assignment"]:
         name = patch["name"]
         if name not in PATCH_TYPES:
@@ -821,16 +830,18 @@ def count_invalid_extrusion_patch_faces(mesh: dict) -> int:
                 continue
             z = points[face_vertices, 2]
             cap = float(np.ptp(z)) <= 1e-10 * H
-            on_declared_plane = cap and (
-                abs(float(z[0])) <= 1e-10 * H
-                if name == "front"
-                else abs(float(z[0] - H)) <= 1e-10 * H
-                if name == "back"
-                else False
-            )
-            if (expects_cap and not on_declared_plane) or (not expects_cap and cap):
+            if expects_cap:
+                at_bottom = cap and abs(float(z[0])) <= 1e-10 * H
+                at_top = cap and abs(float(z[0] - H)) <= 1e-10 * H
+                misplaced_default += not (at_bottom if name == "front" else at_top)
+                misplaced_swapped += not (at_top if name == "front" else at_bottom)
+            elif cap:
                 invalid += 1
-    return invalid
+    # Accept a single naming permutation for the entire OpenFOAM mesh.
+    # Mixed caps, non-planar caps, and lateral faces in EMPTY still fail.
+    if mesh.get("openfoam_empty_cap_names", False):
+        return invalid + min(misplaced_default, misplaced_swapped)
+    return invalid + misplaced_default
 
 
 def write_case(
@@ -972,6 +983,9 @@ def write_case(
             "geometry_hash": geometry_hash,
             "mesh_hash": mesh_hash,
             "boundary_patches": metadata,
+            "boundary_patch_hash": _boundary_patch_integrity_hash(
+                metadata, face_ids, face_offsets
+            ),
             "source_solver": "OpenFOAM",
             "source_format": "openfoam",
             "source_version": "v2606",

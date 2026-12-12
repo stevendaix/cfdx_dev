@@ -83,3 +83,35 @@ PCD, NativeFieldSplit/Full Schur, réglages PIMPLE et relaxation adaptative sont
 
 - M. Benzi, G. H. Golub, J. Liesen, “Numerical solution of saddle point problems”, *Acta Numerica*, 14, 2005, pp. 1–137. DOI: 10.1017/S0962492904000212.
 - H. C. Elman, D. J. Silvester, A. J. Wathen, *Finite Elements and Fast Iterative Solvers*, 2nd ed., Oxford University Press, 2014. ISBN: 9780199678792.
+
+### Regraded TH03 mesh experiment (OpenFOAM v2606)
+
+This is a geometry experiment, not a replacement for the upstream control.
+Keep separate case directories. Generate the experimental dictionary from the
+unaltered upstream v2606 `backwardFacingStep2D/system/blockMeshDict`:
+
+```sh
+python3 scripts/regrade_th03_openfoam_mesh.py \
+  /path/to/upstream/system/blockMeshDict /path/to/new-blockMeshDict
+```
+
+The generator pins the input and output SHA-256 fingerprints and refuses to
+overwrite a dictionary. Put its output in the experimental case, regenerate
+the mesh with `blockMesh`, and import that same ASCII `constant/polyMesh`
+into CFDX for a matched CFDX/OpenFOAM comparison. Keep the upstream fields
+and physics settings separately versioned; matching geometry is not evidence
+of matching turbulence or convergence behavior.
+
+Local OpenFOAM v2606 geometry results, both with 20,540 cells:
+
+| Case | Max aspect ratio | Max non-orthogonality | Standard `checkMesh` | Cells with determinant < 0.001 (extended checks) |
+| --- | ---: | ---: | --- | ---: |
+| Upstream dictionary | 7601.12 | 83.3362° | FAIL | 2407 |
+| Experimental regrading | 918.803 | 10.8038° | PASS | 3067 |
+
+The candidate redistributes streamwise cells and matches the upper
+outlet-side stretching to the adjacent block edge; it does not change the
+domain, wall patches, thickness, or cell count. Both cases fail extended
+`checkMesh -allTopology -allGeometry`; the larger determinant-failure
+count is a trade-off, not an accepted relaxation. Reattachment, velocity
+profiles, wall resolution (y+), and solution/mesh convergence remain unverified.
