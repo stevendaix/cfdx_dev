@@ -283,7 +283,13 @@ def main(argv: list[str] | None = None) -> int:
         ):
             return 3
         return 0
-    except (OSError, json.JSONDecodeError, TypeError, ValueError, np.linalg.LinAlgError) as exc:
+    except (
+        OSError,
+        json.JSONDecodeError,
+        TypeError,
+        ValueError,
+        np.linalg.LinAlgError,
+    ) as exc:
         print(f"augmented Schur diagnostic: {exc}", file=sys.stderr)
         return 1
 
