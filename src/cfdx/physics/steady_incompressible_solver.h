@@ -6413,6 +6413,14 @@ inline IncompressibleSolveResult solve_steady_incompressible(
             throw std::invalid_argument("SST DAT predictor history targets must be the active runtime state");
         effective_restart_fields.sst_strain_rate = &sst_state.strain_rate;
         effective_restart_fields.sst_nu_t = &sst_state.nu_t;
+        // Exact SST continuation needs the accepted face flux as well as
+        // the relaxed turbulence history. Do not silently reconstruct it
+        // from U when the caller has not supplied a restore target.
+        if (!effective_restart_fields.face_mass_flux) {
+            restored_face_flux = cfdx::core::Field<double,cfdx::core::Location::FACE>(
+                mesh.n_faces(), "mdot", "kg/s", 1);
+            effective_restart_fields.face_mass_flux = &restored_face_flux;
+        }
     }
 
     apply_initialization(
