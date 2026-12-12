@@ -21,7 +21,7 @@ namespace CFDX.FiniteVolume
 /-- Integrated vector momentum residual in one cell. faceFlux is the
 shared owner-oriented integrated vector flux; sourceDensity contains
 per-volume vector sources with their physical signs already applied. -/
-def cellVectorIntegratedMomentumResidual
+noncomputable def cellVectorIntegratedMomentumResidual
     {Cell Face : Type*} [Fintype Cell] [Fintype Face]
     (topology : OwnerNeighbourTopology Cell Face)
     (faceFlux : Face → Fin 3 → ℝ)
@@ -33,7 +33,7 @@ def cellVectorIntegratedMomentumResidual
 
 /-- Global velocity pairing with the integrated cell momentum residual.
 Its physical dimension is power when the inputs carry consistent SI units. -/
-def meshIntegratedMomentumResidualPower
+noncomputable def meshIntegratedMomentumResidualPower
     {Cell Face : Type*} [Fintype Cell] [Fintype Face]
     (topology : OwnerNeighbourTopology Cell Face)
     (velocity : Cell → Fin 3 → ℝ)

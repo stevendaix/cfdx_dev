@@ -37,6 +37,7 @@
 #include "cfdx/physics/pcd_fp_capture.h"
 #include "cfdx/physics/pcd_pressure_operator_capture_v38.h"
 #include "cfdx/physics/pcd_schur_row_audit_v40.h"
+#include "cfdx/physics/coupled_matrix_capture_v16.h"
 #include "cfdx/physics/pcd_fp_bisided_basis_v13.h"
 #include "cfdx/physics/pcd_fp_deflated_quality_v14.h"
 #include "cfdx/physics/pcd_fp_basis_registry_v15.h"
@@ -4468,6 +4469,14 @@ inline cfdx::core::SolverResult solve_coupled_momentum_continuity(
     // the assembled matrix, not an unrelated control field.
     if (!has_fixed_pressure)
         x(nv + reference_cell) = reference_value;
+
+    // Opt-in forensic export of the exact gauged monolithic system at the
+    // Krylov boundary. Layout is [u_x(0:nc), u_y(0:nc), u_z(0:nc), p(0:nc)].
+    // This diagnostic does not modify A, b, x, solver controls, or acceptance.
+    if (const char* capture_prefix = std::getenv("CFDX_CAPTURE_COUPLED_PREFIX")) {
+        if (*capture_prefix != '\0')
+            capture_coupled_matrix_v16(A, b, x, capture_prefix);
+    }
 
     // Reject non-finite coefficients before entering GMRES. A bad local
     // coefficient must be diagnosed at assembly time rather than surfacing as

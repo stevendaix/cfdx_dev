@@ -30,6 +30,8 @@ bridge to the production structures.
 
 namespace CFDX.FiniteVolume
 
+open Classical
+
 variable {Cell Face : Type*} [Fintype Cell] [Fintype Face]
 
 /-- CSR-style per-cell face storage attached to an owner/neighbour topology.
@@ -43,7 +45,7 @@ structure CsrCellFaceStorage (topology : OwnerNeighbourTopology Cell Face) where
   /-- Per-cell stored face lists, as in the CSR cells() structure. -/
   cellFaces : Cell → List Face
   /-- A cell never stores the same face twice (exactly-once CSR reference). -/
-  nodup : ∀ c, (cellFaces c).NoDup
+  nodup : ∀ c, (cellFaces c).Nodup
   /-- Every face is stored by its owner cell. -/
   owner_stores : ∀ f, f ∈ cellFaces (topology.owner f)
   /-- Every internal face is also stored by its neighbour cell. -/
@@ -59,9 +61,10 @@ structure CsrCellFaceStorage (topology : OwnerNeighbourTopology Cell Face) where
           ∃ n, topology.neighbour f = some n ∧ c = n)
 
 /-- Number of cells whose stored list contains face `f`. -/
-def storingCellCount (topology : OwnerNeighbourTopology Cell Face)
-    (storage : CsrCellFaceStorage topology) (f : Face) : ℕ :=
-  ∑ c : Cell, if f ∈ storage.cellFaces c then 1 else 0
+noncomputable def storingCellCount (topology : OwnerNeighbourTopology Cell Face)
+    (storage : CsrCellFaceStorage topology) (f : Face) : ℕ := by
+  classical
+  exact ∑ c : Cell, if f ∈ storage.cellFaces c then 1 else 0
 
 /-- Characterization of the cells storing an internal face: exactly the
 owner and the given neighbour. -/
@@ -83,12 +86,14 @@ theorem storing_cells_internal_iff
       refine Or.inr ?_
       rw [hnn]
       exact hc'
-  · rintro (rfl | rfl)
-    · exact storage.owner_stores f
-    · obtain ⟨n', hn'', hc'⟩ := storage.neighbour_stores f hf
-      have hnn : n = n' := Option.some.inj (hn.symm.trans hn'')
-      rw [hnn]
-      exact hc'
+  · intro h
+    rcases h with howner | hneigh
+    · rw [howner]
+      exact storage.owner_stores f
+    · rw [hneigh]
+      obtain ⟨n', hn'', hc'⟩ := storage.neighbour_stores f hf
+      have hnn : n' = n := Option.some.inj (hn''.symm.trans hn)
+      exact hnn ▸ hc'
 
 /-- Characterization of the cells storing a boundary face: only the owner. -/
 theorem storing_cells_boundary_iff
@@ -127,10 +132,8 @@ theorem internal_face_storing_count
     · rcases (storing_cells_internal_iff topology storage hf hn).mp h with hc | hc
       · have hcn : c ≠ n := fun h2 => hdistinct (hc.symm.trans h2)
         rw [if_pos h, if_pos hc, if_neg hcn]
-        norm_num
       · have hco : c ≠ topology.owner f := fun h2 => hdistinct (h2.symm.trans hc)
         rw [if_pos h, if_neg hco, if_pos hc]
-        norm_num
     · have hco : c ≠ topology.owner f :=
         fun h2 => h (by have hs := storage.owner_stores f; rw [← h2] at hs; exact hs)
       have hcn : c ≠ n := by
@@ -141,9 +144,9 @@ theorem internal_face_storing_count
         rw [h2, hnn]
         exact hc'
       rw [if_neg h, if_neg hco, if_neg hcn]
-      norm_num
   calc storingCellCount topology storage f
-      = ∑ c : Cell, (if f ∈ storage.cellFaces c then 1 else 0) := rfl
+      = ∑ c : Cell, (if f ∈ storage.cellFaces c then 1 else 0) := by
+          simp [storingCellCount]
     _ = ∑ c : Cell,
           ((if c = topology.owner f then 1 else 0) + (if c = n then 1 else 0)) :=
         Finset.sum_congr rfl (fun c _ => key c)
@@ -171,7 +174,8 @@ theorem boundary_face_storing_count
     · rw [if_neg h,
         if_neg (fun hc => h ((storing_cells_boundary_iff topology storage hf).mpr hc))]
   calc storingCellCount topology storage f
-      = ∑ c : Cell, (if f ∈ storage.cellFaces c then 1 else 0) := rfl
+      = ∑ c : Cell, (if f ∈ storage.cellFaces c then 1 else 0) := by
+          simp [storingCellCount]
     _ = ∑ c : Cell, (if c = topology.owner f then 1 else 0) :=
         Finset.sum_congr rfl (fun c _ => key c)
     _ = 1 := by
@@ -190,8 +194,8 @@ theorem csr_stored_incidence_eq_topology
       = ownerNeighbourIncidence topology c f := by
   classical
   by_cases h : f ∈ storage.cellFaces c
-  · rw [if_pos h]
-  · rw [if_neg h]
+  · simp only [if_pos h]
+  · simp only [if_neg h]
     have hco : topology.owner f ≠ c :=
       fun h2 => h (by have hs := storage.owner_stores f; rw [h2] at hs; exact hs)
     by_cases hint : f ∈ topology.internalFaces
@@ -202,15 +206,13 @@ theorem csr_stored_incidence_eq_topology
         refine h ?_
         rw [hnn]
         exact hc'
-      simp only [ownerNeighbourIncidence]
-      rw [if_neg hco, if_neg hnc]
+      rw [ownerNeighbourIncidence, if_neg hco, if_neg hnc]
       norm_num
     · have hnc : topology.neighbour f ≠ some c := by
         intro h2
         rw [topology.boundary_face_has_no_neighbour f hint] at h2
         exact Option.noConfusion h2
-      simp only [ownerNeighbourIncidence]
-      rw [if_neg hco, if_neg hnc]
+      rw [ownerNeighbourIncidence, if_neg hco, if_neg hnc]
       norm_num
 
 /-- The CSR-stored signed incidence of an internal face cancels over all
@@ -265,9 +267,7 @@ theorem csr_boundary_face_incidence_eq_one
         intro h2
         rw [hnone] at h2
         exact Option.noConfusion h2
-      simp only [ownerNeighbourIncidence]
-      rw [if_neg hco, if_neg hnc]
-      norm_num
+      rw [if_neg (Ne.symm hco)]
   calc ∑ c : Cell,
           (if f ∈ storage.cellFaces c then
             ownerNeighbourIncidence topology c f else (0 : ℝ))
