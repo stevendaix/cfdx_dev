@@ -108,9 +108,10 @@ int main(int argc,char** argv) {
         bool all=true;
         for(const auto& sc:cases) {
             const auto base=diffusion(n,sc.ax,sc.ay,sc.ad,1.);
-            const auto changed=diffusion(n,sc.ax,sc.ay,sc.ad,1.25);
+            // Change relative coefficients, not only the common scale.
+            const auto changed=diffusion(n,1.10*sc.ax,0.90*sc.ay,sc.ad,1.25);
             // Rotate the full stencil by 90 degrees, including diagonal couplings.
-            const auto rotated=diffusion(n,sc.ay,sc.ax,sc.ad,1.25,true);
+            const auto rotated=diffusion(n,0.90*sc.ay,1.10*sc.ax,sc.ad,1.25,true);
             Vector exact(n*n,0.0), second(n*n,0.0);
             for(std::size_t i=0;i<exact.size();++i) {
                 exact(i)=1.+std::sin(.018*static_cast<double>(i))+

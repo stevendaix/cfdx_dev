@@ -205,7 +205,8 @@ public:
                 return false;
             }
             if (!build_level_lines(next)) {
-                last_setup_error_ = "invalid coarse algebraic-line factorization";
+                last_setup_error_ = "invalid coarse algebraic-line factorization at level " +
+                                    std::to_string(levels_.size());
                 levels_.clear();
                 return false;
             }
@@ -265,6 +266,7 @@ public:
             A.n_cols() != op_.cols() || !same_pattern(levels_.front().A, A) ||
             !matrix_is_valid(A) ||
             (constant_null_space_ && !has_constant_null_space(A))) {
+            last_setup_error_ = "numeric refresh requires a valid matrix, unchanged CSR and compatible null space";
             return false;
         }
 
@@ -286,7 +288,10 @@ public:
                 refreshed[level].line_pc = levels_[level].line_pc;
         }
         refreshed.front().A = A;
-        if (!build_diagonal(refreshed.front())) return false;
+        if (!build_diagonal(refreshed.front())) {
+            last_setup_error_ = "invalid finest diagonal during numeric refresh";
+            return false;
+        }
         if (guard_fine_strength_reuse_ && levels_.size() > 1) {
             std::size_t count = 0;
             bool same = setup_strong_mask_.size() == A.nnz();
@@ -301,8 +306,10 @@ public:
                 return false; // caller can explicitly rebuild; old state intact
             }
         }
-        if (!refresh_level_lines(refreshed.front(), true, refreshed_line_fallbacks))
+        if (!refresh_level_lines(refreshed.front(), true, refreshed_line_fallbacks)) {
+            last_setup_error_ = "finest line topology or factor rejected during numeric refresh";
             return false;
+        }
 
         std::size_t dropped_entries = 0;
         for (std::size_t level = 0; level + 1 < refreshed.size(); ++level) {
@@ -316,16 +323,24 @@ public:
                     refreshed[level].A, levels_[level].prolongation,
                     refreshed[level + 1].A, &dropped_entries) ||
                 !matrix_is_valid(refreshed[level + 1].A) ||
-                refreshed[level + 1].A.n_rows() != coarse_n) return false;
-            if (!build_diagonal(refreshed[level + 1]) ||
-                !refresh_level_lines(refreshed[level + 1], false, refreshed_line_fallbacks))
+                refreshed[level + 1].A.n_rows() != coarse_n) {
+                last_setup_error_ = "invalid Galerkin numeric refresh from level " +
+                                    std::to_string(level);
                 return false;
+            }
+            if (!build_diagonal(refreshed[level + 1]) ||
+                !refresh_level_lines(refreshed[level + 1], false, refreshed_line_fallbacks)) {
+                last_setup_error_ = "invalid diagonal or line factor during numeric refresh at level " +
+                                    std::to_string(level + 1);
+                return false;
+            }
         }
 
         double refreshed_omega = 0.0;
-        if (!compute_stable_smoother_omega(refreshed, refreshed_omega)) {
+        if (!compute_stable_smoother_omega(refreshed, refreshed_omega, &last_setup_error_)) {
             if (require_smoother_certificate_) return false;
             refreshed_omega = omega_;
+            last_setup_error_.clear();
         }
 
         // Numeric-only commit: aggregate and interpolation storage is never

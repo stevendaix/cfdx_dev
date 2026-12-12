@@ -213,7 +213,7 @@ int main() {
         EXPECT_TRUE(relative_true_residual(rotated,x,b)<=1e-10);
     });
 
-    run_case("native_boomer_rebuilds_after_oblique_strength_rotation", [] {
+    run_case("native_amg_rebuilds_after_oblique_strength_rotation", [] {
         const auto diffusion = [](bool rotated) {
             constexpr std::size_t n = 12;
             SparseMatrix matrix(n * n, n * n);
@@ -250,24 +250,35 @@ int main() {
         EXPECT_TRUE(!std::equal(initial.values_data(),
             initial.values_data() + initial.nnz(), rotated.values_data()));
 
-        NativeBoomerAMGPreconditioner pc(false, false);
-        ReusablePreconditionerContext context(pc);
-        EXPECT_TRUE(context.prepare(initial));
-        EXPECT_TRUE(context.prepare(initial));
-        EXPECT_TRUE(context.stats().unchanged_reuses == 1);
-        EXPECT_TRUE(!pc.update_values(rotated));
-        EXPECT_TRUE(context.prepare(rotated));
-        EXPECT_TRUE(context.stats().full_setups == 2);
-        EXPECT_TRUE(pc.hierarchy_builds() == 2);
-        Vector exact(rotated.n_rows());
-        for (std::size_t i = 0; i < exact.size(); ++i)
-            exact(i) = 1.0 + std::sin(0.13 * static_cast<double>(i));
-        const auto rhs = multiply(rotated, exact);
-        Vector solution(rotated.n_rows(), 0.0);
-        const auto result = solve_fgmres(rotated, rhs, solution, 30, 300,
-            1e-10, &pc, PrecisionPolicy{}, false);
-        EXPECT_TRUE(result.status == SolverStatus::CONVERGED);
-        EXPECT_TRUE(relative_true_residual(rotated, solution, rhs) <= 1e-10);
+        NativeBoomerAMGPreconditioner boomer(false, false);
+        NativeAnisotropicSmoothedAggregationAMGPreconditioner sa;
+        for (auto* pc : {static_cast<NativeAMGPreconditioner*>(&boomer),
+                         static_cast<NativeAMGPreconditioner*>(&sa)}) {
+            ReusablePreconditionerContext context(*pc);
+            EXPECT_TRUE(context.prepare(initial));
+            EXPECT_TRUE(pc->hierarchy_level_sizes().size() > 1);
+            EXPECT_TRUE(context.prepare(initial));
+            EXPECT_TRUE(context.stats().unchanged_reuses == 1);
+            Vector probe(initial.n_rows(), 1.0), before, after;
+            EXPECT_TRUE(pc->apply(probe, before));
+            EXPECT_TRUE(!pc->update_values(rotated));
+            EXPECT_TRUE(pc->last_error().find("fine strength graph changed") !=
+                        std::string::npos);
+            EXPECT_TRUE(pc->apply(probe, after));
+            EXPECT_TRUE((before - after).norm_inf() == 0.0);
+            EXPECT_TRUE(context.prepare(rotated));
+            EXPECT_TRUE(context.stats().full_setups == 2);
+            EXPECT_TRUE(pc->hierarchy_builds() == 2);
+            Vector exact(rotated.n_rows());
+            for (std::size_t i = 0; i < exact.size(); ++i)
+                exact(i) = 1.0 + std::sin(0.13 * static_cast<double>(i));
+            const auto rhs = multiply(rotated, exact);
+            Vector solution(rotated.n_rows(), 0.0);
+            const auto result = solve_fgmres(rotated, rhs, solution, 30, 300,
+                1e-10, pc, PrecisionPolicy{}, false);
+            EXPECT_TRUE(result.status == SolverStatus::CONVERGED);
+            EXPECT_TRUE(relative_true_residual(rotated, solution, rhs) <= 1e-10);
+        }
     });
 
     run_case("scalar_dispatch_reuses_native_hierarchy_and_certifies_residual", [] {

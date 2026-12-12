@@ -217,7 +217,8 @@ bool NativeAMGPreconditioner::setup(const SparseMatrix& matrix) {
                                             : AMGSmootherPolicy::DampedJacobi,
         impl_->prolongator_filter, impl_->cf_interpolation_limit,
         impl_->max_coarsening_fraction,
-        impl_->method == NativeAMGMethod::BoomerStyle);
+        impl_->method == NativeAMGMethod::BoomerStyle ||
+            impl_->algebraic_line_smoother || impl_->directional_semicoarsening);
     if (!next_amg->setup(next_op->matrix())) {
         impl_->error = "native AMG hierarchy construction failed";
         const auto& detail = next_amg->last_setup_error();
