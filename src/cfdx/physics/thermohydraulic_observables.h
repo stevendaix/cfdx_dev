@@ -223,6 +223,8 @@ inline ThermohydraulicObservableSummary write_thermohydraulic_observables(
                         ? molecular_kinematic_viscosity + sst->nu_t(owner)
                         : molecular_kinematic_viscosity;
                     const double multiplier = density*nu_eff/distance;
+                    // Keep the legacy CSV identifier for compatible readers.
+                    // It does not imply a molecular-only traction when SST is active.
                     out << distance << ',' << multiplier*(ux - dot*nx)
                         << ',' << multiplier*(uy - dot*ny)
                         << ',' << multiplier*(uz - dot*nz)

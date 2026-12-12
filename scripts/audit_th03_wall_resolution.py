@@ -133,6 +133,10 @@ def audit(
         "status": "PREFLIGHT_PASS" if maximum <= max_y_plus else "BLOCKED",
         "physical_qualification": "NOT_QUALIFIED",
         "wall_method": "first_order_one_sided_diagnostic",
+        "wall_shear_limitation": (
+            "Legacy label is a one-sided estimate; in native SST exports "
+            "the coefficient uses molecular plus owner-cell eddy viscosity."
+        ),
         "n_faces": len(entries),
         "min_y_plus_estimate": minimum,
         "max_y_plus_estimate": maximum,

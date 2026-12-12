@@ -24,6 +24,9 @@ def test_timing_summary_retains_rejected_attempt_scopes():
     assert report["committed_outer_timing_us"]["sst"] == 200
     assert report["detail"]["pressure_assembly"] is None
     assert summarize(log, 2.0, True)["time_to_qualified_solution_seconds"] == 2.0
+    certified = summarize(log, 2.0, False, nonlinear_certified=True)
+    assert certified["time_to_nonlinear_convergence_seconds"] == 2.0
+    assert certified["time_to_qualified_solution_seconds"] is None
 
 
 def test_no_timing_is_not_a_zero_cost_measurement():

@@ -28,7 +28,10 @@ PHASES = (
 )
 
 
-def summarize(log: str, wall_seconds: float, physical_qualified: bool) -> dict:
+def summarize(
+    log: str, wall_seconds: float, physical_qualified: bool,
+    *, nonlinear_certified: bool = False,
+) -> dict:
     if not 0 <= wall_seconds < float("inf"):
         raise ValueError("Invalid measured wall time")
     calls: Counter[str] = Counter()
@@ -58,6 +61,9 @@ def summarize(log: str, wall_seconds: float, physical_qualified: bool) -> dict:
         "schema": "CFDX-TH03-TIMING/1",
         "wall_seconds": wall_seconds,
         "physical_qualified": physical_qualified,
+        "nonlinear_v8_certified": nonlinear_certified,
+        "time_to_nonlinear_convergence_seconds": wall_seconds
+        if nonlinear_certified else None,
         "time_to_qualified_solution_seconds": wall_seconds if physical_qualified else None,
         "committed_outer_iterations_observed": len(outer) if outer else None,
         "committed_outer_timing_us": {
@@ -96,6 +102,10 @@ def main() -> int:
         (out / "cfdx.log").read_text(errors="replace"),
         float(comparison["cfdx_wall_seconds_raw"]),
         qualified,
+        nonlinear_certified=(
+            comparison["cfdx_exit_code"] == 0
+            and physical.get("v8_nonlinear_certificate_passed") is True
+        ),
     )
     (out / "timing-summary.json").write_text(json.dumps(report, indent=2) + "\n")
     print(json.dumps(report, indent=2))
