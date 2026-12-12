@@ -2358,7 +2358,7 @@ struct WallDistanceGodunovRow {
     }
     // Diffusion-only root is an upper bound because H_G >= 0.
     // The global independent residual remains authoritative.
-    double solve() const {
+    double solve(double initial=std::numeric_limits<double>::quiet_NaN()) const {
         double diagonal=0.0,rhs=1.0;
         for(std::size_t f=0;f<6;++f) {
             if(!std::isfinite(neighbour[f]) || neighbour[f]<0.0 ||
@@ -2370,8 +2370,11 @@ struct WallDistanceGodunovRow {
         }
         if(!(diagonal>0.0)||!std::isfinite(diagonal)||!std::isfinite(rhs))
             return std::numeric_limits<double>::quiet_NaN();
-        double lower=0.0,upper=rhs/diagonal,value=upper;
+        double lower=0.0,upper=rhs/diagonal;
         if(!std::isfinite(upper)) return std::numeric_limits<double>::quiet_NaN();
+        // Reuse the previous cell value as a Newton seed, not as a
+        // convergence certificate. The same bracket and residual apply.
+        double value=std::isfinite(initial)?std::clamp(initial,lower,upper):upper;
         for(unsigned int it=0;it<64;++it) {
             const auto [residual,derivative]=residual_and_derivative(value);
             if(!std::isfinite(residual)||!std::isfinite(derivative)||!(derivative>0.0))
@@ -2391,12 +2394,12 @@ struct WallDistanceGodunovRow {
 
 inline WallDistanceGodunovRow wall_distance_godunov_row(
         const std::vector<double>& d,const WallDistanceGrid& g,std::size_t id,
-        double gamma,const WallDistanceCutFaceOffsetCache& offsets) {
+        double gamma,const WallDistanceCutFaceOffsetCache* offsets) {
     WallDistanceGodunovRow row;
     const std::size_t k=id/(g.nx*g.ny),rem=id%(g.nx*g.ny),j=rem/g.nx,i=rem%g.nx;
     const auto face=[&](std::size_t f,std::size_t q,bool exists,bool paired,double h) {
         if(!exists) return;
-        const double delta=offsets.delta(id,f);
+        const double delta=offsets?offsets->delta(id,f):h;
         row.neighbour[f]=g.solid[q]?0.0:d[q];
         row.inverse_delta[f]=1.0/delta;
         if(paired) row.diffusion_weight[f]=gamma/(h*delta);
@@ -2414,18 +2417,21 @@ inline WallDistanceGodunovRow wall_distance_godunov_row(
 // iteration, and explicitly sum the diffusion fluxes.
 inline double wall_distance_godunov_advection_residual(
         const std::vector<double>& d,const WallDistanceGrid& g,
-        const std::vector<unsigned char>& fixed,double gamma,
-        const WallDistanceBvh& bvh,const WallDistanceCutFaceOffsetCache& offsets) {
-    if(d.size()!=g.points.size()||fixed.size()!=d.size()||g.solid.size()!=d.size())
+        const std::vector<unsigned char>* fixed,double gamma,
+        const WallDistanceBvh* bvh,const WallDistanceCutFaceOffsetCache* offsets) {
+    if(d.size()!=g.points.size()||(fixed&&fixed->size()!=d.size())||g.solid.size()!=d.size())
         throw std::invalid_argument("Godunov residual shape mismatch");
+    if(!(gamma>0.0)||!std::isfinite(gamma)||((bvh!=nullptr)!=(offsets!=nullptr)))
+        throw std::invalid_argument("Godunov residual requires positive gamma and compatible geometry");
     double residual=0.0;
     for(std::size_t id=0;id<d.size();++id) {
         if(g.solid[id]) continue;
         if(!std::isfinite(d[id])||d[id]<0.0)
             return std::numeric_limits<double>::infinity();
-        if(fixed[id]) continue;
+        if(fixed&&(*fixed)[id]) continue;
         const auto row=wall_distance_godunov_row(d,g,id,gamma,offsets);
-        double value=godunov_gradient_at(bvh,d,g,id,&offsets)-1.0;
+        double value=(bvh?godunov_gradient_at(*bvh,d,g,id,offsets)
+                         :godunov_gradient_at(d,g,id))-1.0;
         for(std::size_t f=0;f<6;++f)
             value+=row.diffusion_weight[f]*(d[id]-row.neighbour[f]);
         if(!std::isfinite(value)) return std::numeric_limits<double>::infinity();
@@ -2456,13 +2462,13 @@ inline std::vector<double> godunov_advection_diffusion_distance(
             if(!g.solid[id]&&!fixed[id]) ++*active_nodes_out;
     }
     std::size_t used=0;
-    double residual=wall_distance_godunov_advection_residual(d,g,fixed,gamma,bvh,offsets);
+    double residual=wall_distance_godunov_advection_residual(d,g,&fixed,gamma,&bvh,&offsets);
     for(std::size_t it=0;it<max_iter && !(residual<wall_distance_transport_residual_tolerance);++it) {
         double max_change=0.0;
         for(std::size_t ii=0;ii<d.size();++ii) {
             const auto id=(it&1u)?d.size()-1-ii:ii;
             if(g.solid[id]||fixed[id]) continue;
-            const double next=wall_distance_godunov_row(d,g,id,gamma,offsets).solve();
+            const double next=wall_distance_godunov_row(d,g,id,gamma,&offsets).solve(d[id]);
             if(!std::isfinite(next)||next<0.0) {
                 d[id]=std::numeric_limits<double>::quiet_NaN();
                 if(used_iter) *used_iter=it+1;
@@ -2474,7 +2480,7 @@ inline std::vector<double> godunov_advection_diffusion_distance(
         }
         used=it+1;
         if((it&3u)==3u||max_change<1e-10*h||used==max_iter)
-            residual=wall_distance_godunov_advection_residual(d,g,fixed,gamma,bvh,offsets);
+            residual=wall_distance_godunov_advection_residual(d,g,&fixed,gamma,&bvh,&offsets);
     }
     if(used_iter) *used_iter=used;
     if(residual_out) *residual_out=residual;
@@ -2722,6 +2728,17 @@ inline double wall_distance_pde_residual_inf(WallDistanceMethod method,
     if(d.size()!=g.points.size() || g.solid.size()!=g.points.size() ||
        (fixed && fixed->size()!=g.points.size()))
         throw std::invalid_argument("wall_distance_pde_residual_inf: field/grid size mismatch");
+    if(method==WallDistanceMethod::ADVECTION_DIFFUSION_GODUNOV) {
+        // The breakdown structure describes historical signed transport
+        // only. The new scalar residual uses its own Hamiltonian.
+        if(bvh) {
+            const WallDistanceCutFaceOffsetCache offsets(*bvh,g);
+            return wall_distance_godunov_advection_residual(
+                d,g,fixed,advection_diffusion_gamma,bvh,&offsets);
+        }
+        return wall_distance_godunov_advection_residual(
+            d,g,fixed,advection_diffusion_gamma,nullptr,nullptr);
+    }
     double rmax=0.0;
     std::size_t fluid_samples=0;
     const auto accumulate=[&](double residual) {
@@ -2758,10 +2775,6 @@ inline double wall_distance_pde_residual_inf(WallDistanceMethod method,
                                  : laplacian_at(d,g,id);
             accumulate(grad-1.0-gamma*lap);
             continue;
-        }
-        if(method==WallDistanceMethod::ADVECTION_DIFFUSION_GODUNOV) {
-            // Distinct evaluator requires explicit fixed rows and offsets.
-            return std::numeric_limits<double>::infinity();
         }
         if(method==WallDistanceMethod::ADVECTION_DIFFUSION) {
             const std::size_t k=id/(g.nx*g.ny), rem=id%(g.nx*g.ny), j=rem/g.nx, i=rem%g.nx;

@@ -107,6 +107,23 @@ int main() {
     expect(std::abs(root-(.25+1./5.6))<1e-12,"Godunov ridge root incorrect");
     expect(std::abs(row.residual_and_derivative(root).first)<1e-12,
         "Godunov local root residual too high");
+    for(double initial:{0.0,root,100.0})
+        expect(std::abs(row.solve(initial)-root)<1e-12,
+            "Godunov warm start changed the local equation root");
+    // Certify the manufactured ridge through the public generic residual,
+    // with the transverse planes constant at the central value.
+    for(std::size_t id=0;id<d.size();++id)
+        if(!g.solid[id]) d[id]=g.points[id].x==.5?root:.25;
+    expect(wall_distance_pde_residual_inf(
+        WallDistanceMethod::ADVECTION_DIFFUSION_GODUNOV,d,g,&fixed,.05)<1e-12,
+        "generic Godunov residual does not certify the manufactured ridge");
+    expect(wall_distance_pde_residual_inf(
+        WallDistanceMethod::ADVECTION_DIFFUSION_GODUNOV,quadratic,cut,&mask,.05,&bvh)<1e-12,
+        "generic Godunov cut residual differs from the solved stencil");
+    d[g.index(1,1,1)]=std::numeric_limits<double>::quiet_NaN();
+    expect(!std::isfinite(wall_distance_pde_residual_inf(
+        WallDistanceMethod::ADVECTION_DIFFUSION_GODUNOV,d,g,&fixed,.05)),
+        "generic Godunov residual accepted a corrupt fixed value");
     row.neighbour[1]+=.000001;
     expect(std::abs(row.solve()-root)<.000001,
         "Godunov ridge update discontinuous under asymmetric perturbation");
