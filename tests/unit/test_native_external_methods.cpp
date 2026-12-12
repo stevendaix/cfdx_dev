@@ -1,5 +1,6 @@
 #include "cfdx/core/linalg/cg_solver.h"
 #include "cfdx/core/linalg/gmres_solver.h"
+#include "cfdx/core/linalg/galerkin_csr_product.h"
 #include "cfdx/core/linalg/hypre_amg.h"
 #include "cfdx/core/linalg/linear_solver_context.h"
 #include "cfdx/core/linalg/linear_solver_dispatch.h"
@@ -77,6 +78,39 @@ double relative_true_residual(const SparseMatrix& matrix,
 } // namespace
 
 int main() {
+    run_case("filtered_sa_orphan_column_restores_distinct_anchors", [] {
+        const std::vector<std::size_t> aggregate{0, 0, 1, 1, 2, 2};
+        GalerkinCSRProduct::TransferRows P{
+            {{1, 1.0}}, {{0, 1.0}}, {{0, 1.0}},
+            {{0, 1.0}}, {{1, 1.0}}, {{1, 1.0}}};
+        const auto matrix = make_poisson(6);
+        GalerkinCSRProduct product;
+        SparseMatrix before;
+        EXPECT_TRUE(product.symbolic(matrix, P, 3));
+        EXPECT_TRUE(product.numeric(matrix, P, before));
+        // Column 2 has vanished, so its coarse row is structurally empty.
+        EXPECT_TRUE(before.row_offsets_data()[2] == before.row_offsets_data()[3]);
+        std::size_t repairs = 0;
+        EXPECT_TRUE(restore_orphaned_aggregate_columns(aggregate, 3, P, repairs));
+        EXPECT_TRUE(repairs == 3);
+        for (std::size_t j = 0; j < 3; ++j) {
+            EXPECT_TRUE(P[2 * j].size() == 1);
+            EXPECT_TRUE(P[2 * j][0].first == j);
+            EXPECT_NEAR(P[2 * j][0].second, 1.0, 0.0);
+        }
+        EXPECT_TRUE(product.symbolic(matrix, P, 3));
+        SparseMatrix coarse;
+        EXPECT_TRUE(product.numeric(matrix, P, coarse));
+        Vector direction(3, 0.0);
+        direction(2) = 1.0;
+        const auto image = multiply(coarse, direction);
+        EXPECT_TRUE(image(2) > 0.0);
+        const auto repaired = P;
+        EXPECT_TRUE(restore_orphaned_aggregate_columns(aggregate, 3, P, repairs));
+        EXPECT_TRUE(repairs == 0 && P == repaired);
+        EXPECT_TRUE(!restore_orphaned_aggregate_columns({0, 0, 1, 1, 1, 1}, 3, P, repairs));
+    });
+
     run_case("boomer_style_amg_reduces_true_residual", [] {
         const auto matrix = make_poisson(64);
         Vector rhs(64);

@@ -325,4 +325,42 @@ private:
     mutable std::size_t workspace_growth_events_ = 0;
 };
 
+// Filtering a smoothed tentative prolongator may erase every entry of an
+// aggregate column. In that case P^T A P necessarily has a zero row/column,
+// independently of A. Restore one distinct injection row for EVERY aggregate
+// (not just the orphan: replacing a row can orphan a different column).
+// The resulting P contains an identity submatrix and still maps 1 to 1
+// whenever the original rows do. Never change a transfer with full support.
+// This is an explicit interpolation construction rule, not diagonal shifting.
+inline bool restore_orphaned_aggregate_columns(
+    const std::vector<std::size_t>& aggregate, std::size_t coarse_size,
+    GalerkinCSRProduct::TransferRows& P, std::size_t& repaired_rows) {
+    repaired_rows = 0;
+    if (P.size() != aggregate.size() || coarse_size == 0 ||
+        coarse_size > P.size()) return false;
+    const auto n = P.size();
+    std::vector<std::size_t> anchors(coarse_size, n);
+    std::vector<bool> supported(coarse_size, false);
+    for (std::size_t i = 0; i < n; ++i) {
+        if (aggregate[i] >= coarse_size || P[i].empty()) return false;
+        if (anchors[aggregate[i]] == n) anchors[aggregate[i]] = i;
+        for (const auto& [j, w] : P[i]) {
+            if (j >= coarse_size || !std::isfinite(w)) return false;
+            if (w != 0.0) supported[j] = true;
+        }
+    }
+    if (std::find(anchors.begin(), anchors.end(), n) != anchors.end())
+        return false;
+    if (std::find(supported.begin(), supported.end(), false) == supported.end())
+        return true;
+    for (std::size_t j = 0; j < coarse_size; ++j) {
+        auto& row = P[anchors[j]];
+        if (row.size() == 1 && row.front().first == j && row.front().second == 1.0)
+            continue;
+        row.assign(1, {j, 1.0});
+        ++repaired_rows;
+    }
+    return true;
+}
+
 } // namespace cfdx::core

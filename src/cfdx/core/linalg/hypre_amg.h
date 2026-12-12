@@ -80,6 +80,7 @@ public:
     double finest_line_coupling_share() const;
     std::size_t line_factor_fallback_levels() const;
     std::size_t numeric_line_fallbacks() const;
+    std::size_t orphan_column_anchor_rows() const;
     std::size_t finest_longest_line() const;
     double prolongation_row_sum_min() const;
     double prolongation_row_sum_max() const;

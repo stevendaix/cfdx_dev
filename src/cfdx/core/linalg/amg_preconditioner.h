@@ -178,6 +178,23 @@ public:
                 break;
             }
 
+            // Filtered SA (including the directional SA construction) must
+            // not publish an orphaned coarse basis function. Record the
+            // deterministic injection repair before the Galerkin product.
+            if (interpolation_ == AMGInterpolationPolicy::SmoothedAggregation ||
+                interpolation_ == AMGInterpolationPolicy::DirectionalSemiCoarsening) {
+                std::size_t repaired_rows = 0;
+                if (!restore_orphaned_aggregate_columns(
+                        aggregate, coarse_n, prolongation, repaired_rows)) {
+                    last_setup_error_ = "invalid aggregate transfer at level " +
+                                        std::to_string(levels_.size() - 1);
+                    levels_.clear();
+                    first_aggregate_.clear();
+                    return false;
+                }
+                last_footprint_.orphan_column_anchor_rows += repaired_rows;
+            }
+
             GalerkinCSRProduct product;
             SparseMatrix coarse;
             if (!product.symbolic(levels_.back().A, prolongation, coarse_n) ||

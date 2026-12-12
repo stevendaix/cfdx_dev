@@ -87,8 +87,9 @@ bool evaluate(const char* scenario,const char* stage,const char* mode,
               << ',' << ms(t0,t1) << ',' << ms(t1,t2) << ',' << ms(t0,t2)
               << ',' << stats.full_setups << ',' << stats.numeric_updates
               << ',' << stats.unchanged_reuses << ',';
-    if(amg) std::cout << amg->hierarchy_builds() << ',' << amg->numeric_updates();
-    else std::cout << "NA,NA";
+    if(amg) std::cout << amg->hierarchy_builds() << ',' << amg->numeric_updates()
+                      << ',' << amg->orphan_column_anchor_rows();
+    else std::cout << "NA,NA,NA";
     std::cout << ',' << pass << '\n';
     return pass;
 }
@@ -104,7 +105,7 @@ int main(int argc,char** argv) {
             << "n,scenario,stage,mode,preconditioner,setup_ok,status,iterations,"
             << "true_relative_residual,relative_solution_error,prepare_ms,solve_ms,total_ms,"
             << "context_full_setups,context_numeric_updates,context_unchanged_reuses,"
-            << "native_hierarchy_builds,native_numeric_updates,qualified\n";
+            << "native_hierarchy_builds,native_numeric_updates,orphan_column_anchor_rows,qualified\n";
         bool all=true;
         for(const auto& sc:cases) {
             const auto base=diffusion(n,sc.ax,sc.ay,sc.ad,1.);

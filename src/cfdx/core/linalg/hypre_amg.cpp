@@ -377,6 +377,10 @@ std::vector<std::size_t> NativeAMGPreconditioner::hierarchy_level_nnz() const {
                       : std::vector<std::size_t>{};
 }
 
+std::size_t NativeAMGPreconditioner::orphan_column_anchor_rows() const {
+    return impl_->amg ? impl_->amg->setup_footprint().orphan_column_anchor_rows : 0;
+}
+
 double NativeAMGPreconditioner::operator_complexity() const {
     return impl_->amg ? impl_->amg->operator_complexity() : 0.0;
 }
