@@ -335,7 +335,12 @@ def _run(
     if restart is not None:
         command.extend(["--restart", str(restart)])
     return subprocess.run(
-        command, capture_output=True, text=True, timeout=120, check=False
+        command,
+        capture_output=True,
+        text=True,
+        timeout=120,
+        check=False,
+        env={**os.environ, "CFDX_TIMING": "1"},
     )
 
 
@@ -370,6 +375,29 @@ def _assert_completed_run(
     # performed its full iteration budget so the field comparison below
     # compares equivalent iteration counts.
     assert summary["iterations"] == iterations
+    records = [
+        dict(token.split("=", 1) for token in line.split()[1:])
+        for line in run.stderr.splitlines()
+        if line.startswith("TIMING iter=")
+    ]
+    assert len(records) == iterations
+    phase_keys = ("mom_us", "pres_us", "sst_us", "audit_us")
+    for record in records:
+        assert int(record["attempts"]) >= 1
+        phases = [int(record[key]) for key in phase_keys]
+        assert min(phases) >= 0
+        assert sum(phases) <= int(record["total_us"])
+    sst_records = [
+        dict(token.split("=", 1) for token in line.split()[1:])
+        for line in run.stderr.splitlines()
+        if line.startswith("SST_TIMING ")
+    ]
+    assert len(sst_records) >= iterations
+    for record in sst_records:
+        assert all(
+            int(record[key]) >= 0
+            for key in ("geometry_us", "refresh_us", "transport_us")
+        )
     assert summary["artifacts"]["restart_dat"] is True
     assert summary["artifacts"]["convergence_json"] is True
     expected_converged = run.returncode == 0

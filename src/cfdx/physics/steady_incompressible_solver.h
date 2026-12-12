@@ -6887,12 +6887,27 @@ inline IncompressibleSolveResult solve_steady_incompressible(
         bool stop_after_iteration = false;
         // Timing instrumentation (CFDX_TIMING=1)
         const bool timing_enabled = std::getenv("CFDX_TIMING") != nullptr;
-        std::chrono::steady_clock::time_point t_iter_start, t_iter_end;
-        std::chrono::steady_clock::time_point t_mom_start, t_mom_end;
-        std::chrono::steady_clock::time_point t_pres_start, t_pres_end;
-        std::chrono::steady_clock::time_point t_sst_start, t_sst_end;
-        std::chrono::steady_clock::time_point t_audit_start, t_audit_end;
-        double t_mom_total = 0, t_pres_total = 0, t_sst_total = 0, t_audit_total = 0;
+        // All counters cover the same outer iteration, including retries.
+        // Each phase timer stops on both normal exit and stack unwinding.
+        using TimingClock = std::chrono::steady_clock;
+        const auto t_iter_start = timing_enabled ? TimingClock::now() : TimingClock::time_point{};
+        long long t_mom_total = 0, t_pres_total = 0, t_sst_total = 0, t_audit_total = 0;
+        std::size_t timing_attempts = 0;
+        struct ScopedPhaseTimer {
+            bool active;
+            long long& total;
+            TimingClock::time_point start;
+            ScopedPhaseTimer(bool enabled, long long& target)
+                : active(enabled), total(target),
+                  start(enabled ? TimingClock::now() : TimingClock::time_point{}) {}
+            void stop() {
+                if (!active) return;
+                total += std::chrono::duration_cast<std::chrono::microseconds>(
+                    TimingClock::now() - start).count();
+                active = false;
+            }
+            ~ScopedPhaseTimer() { stop(); }
+        };
         auto nonlinear_retry_controls = controls.nonlinear_retry;
         if (controls.bfs_local_step_trust_v88_experimental) {
             // The V87 retry floors (0.1 U / 0.05 p) were hit after one
@@ -6922,7 +6937,7 @@ inline IncompressibleSolveResult solve_steady_incompressible(
         // a rejected prediction must not seed the next nonlinear proposal.
         bool picard_fallback_after_multisecant = false;
         while (!iteration_completed) {
-            t_iter_start = std::chrono::steady_clock::now();
+            ++timing_attempts;
             // A retry must restore not only physical fields but also any
             // convergence/history state tentatively updated before the outer
             // transaction commits.
@@ -7603,7 +7618,7 @@ inline IncompressibleSolveResult solve_steady_incompressible(
             if (std::getenv("CFDX_BFS_STAGE_TRACE"))
                 std::cerr << "BFS_PHASE_V10 iteration=" << iter
                           << " phase=COUPLED_LINEAR_BEGIN\n";
-            if (timing_enabled) t_mom_start = std::chrono::steady_clock::now();
+            ScopedPhaseTimer coupled_timer(timing_enabled, t_mom_total);
             const auto coupled_result = solve_coupled_momentum_continuity(
                 mesh, geometry, ex, ey, ez, U_old, p_old,
                 velocity_bcs, pressure_bcs, controls.density,
@@ -7620,7 +7635,7 @@ inline IncompressibleSolveResult solve_steady_incompressible(
                 U, p, &result.coupled_linear_plan,
                 (v51_requested && opt_in_v51("CFDX_FPHYS_JFNK_V52"))
                     ? &v52_native_preconditioner : nullptr);
-            if (timing_enabled) { t_mom_end = std::chrono::steady_clock::now(); t_mom_total += std::chrono::duration_cast<std::chrono::microseconds>(t_mom_end - t_mom_start).count(); }
+            coupled_timer.stop();
             result.coupled_linear_plan_resolved = true;
             if (std::getenv("CFDX_BFS_STAGE_TRACE"))
                 std::cerr << "BFS_PHASE_V10 iteration=" << iter
@@ -8030,9 +8045,12 @@ inline IncompressibleSolveResult solve_steady_incompressible(
         momentum_solve_controls.relaxation = 1.0;
         momentum_solve_controls.problem = LinearProblemKind::Momentum;
         momentum_solve_controls.linear_solver = controls.momentum_linear_solver;
-        rx = solve_scalar_equation(ex, ux, momentum_solve_controls);
-        ry = solve_scalar_equation(ey, uy, momentum_solve_controls);
-        rz = solve_scalar_equation(ez, uz, momentum_solve_controls);
+        {
+            ScopedPhaseTimer momentum_timer(timing_enabled, t_mom_total);
+            rx = solve_scalar_equation(ex, ux, momentum_solve_controls);
+            ry = solve_scalar_equation(ey, uy, momentum_solve_controls);
+            rz = solve_scalar_equation(ez, uz, momentum_solve_controls);
+        }
 
         auto require_linear_convergence = [](const char* component, const auto& solve) {
             if (solve.status != cfdx::core::SolverStatus::CONVERGED) {
@@ -8297,6 +8315,7 @@ inline IncompressibleSolveResult solve_steady_incompressible(
 
 
         for (std::size_t corr = 0; corr < pressure_correctors; ++corr) {
+            ScopedPhaseTimer pressure_timer(timing_enabled, t_pres_total);
             const std::size_t nc = mesh.n_cells();
             SparseMatrix A(nc, nc);
             Vector b(nc, 0.0);
@@ -9976,7 +9995,7 @@ inline IncompressibleSolveResult solve_steady_incompressible(
         // Expected zero up to round-off; a nonzero value flags a stale or
         // mutated flux, or an omitted/duplicated SIMPLEC response term.
         {
-            if (timing_enabled) t_audit_start = std::chrono::steady_clock::now();
+            ScopedPhaseTimer rc_audit_timer(timing_enabled, t_audit_total);
             auto rederived_flux = make_rhie_chow_mass_flux(
                 mesh, geometry, HbyA, v19_flux_pressure_state,
                 controls.algorithm == PressureVelocityAlgorithm::SIMPLEC
@@ -10003,9 +10022,10 @@ inline IncompressibleSolveResult solve_steady_incompressible(
                     rhie_chow_identity_audit_linf,
                     std::abs(mass_flux(f) - rederived_flux(f)));
             rhie_chow_identity_evaluated = true;
-            if (timing_enabled) { t_audit_end = std::chrono::steady_clock::now(); t_audit_total += std::chrono::duration_cast<std::chrono::microseconds>(t_audit_end - t_audit_start).count(); }
+
         }
         if (controls.momentum_same_state_face_callback) {
+            ScopedPhaseTimer face_audit_timer(timing_enabled, t_audit_total);
             // Capture the EXACT live predictor and pressure states before
             // the nonlinear step can advance or replace the flux. Keep it
             // pending until the transaction is committed.
@@ -10026,7 +10046,7 @@ inline IncompressibleSolveResult solve_steady_incompressible(
                 RhieChowVelocityContract::HBYA_PREDICTOR,
                 controls.pressure_skew_corrected_gradient,
                 controls.pressure_projected_face_interpolation);
-            if (timing_enabled) { t_audit_end = std::chrono::steady_clock::now(); t_audit_total += std::chrono::duration_cast<std::chrono::microseconds>(t_audit_end - t_audit_start).count(); }
+
             // Independent internal-face pressure Schur action at the same
             // flux-pressure state and rAU/rAtU. Boundaries are not compared
             // to the internal-face formula (they have different BC terms).
@@ -10475,10 +10495,11 @@ inline IncompressibleSolveResult solve_steady_incompressible(
         // identity. Neither channel is an acceptance metric: no criterion
         // consumes them (see the N9/S9 test suite for the sensitivity
         // proofs).
+        ScopedPhaseTimer flux_audit_timer(timing_enabled, t_audit_total);
         auto reconstructed_flux = make_mass_flux(
             mesh, geometry, U, controls.density, velocity_bcs,
             {}, controls.pressure_projected_face_interpolation);
-        if (timing_enabled) { t_audit_end = std::chrono::steady_clock::now(); t_audit_total += std::chrono::duration_cast<std::chrono::microseconds>(t_audit_end - t_audit_start).count(); }
+        flux_audit_timer.stop();
         double reconstructed_linf = 0.0;
         for (std::size_t c = 0; c < mesh.n_cells(); ++c) {
             double div_reconstructed = 0.0;
@@ -11369,6 +11390,7 @@ inline IncompressibleSolveResult solve_steady_incompressible(
             //   when the carrier is still far from converged.
             // Final "Converged" is declared only when ALL gates pass together
             // (carrier + non-provisional converged SST + nu_t/change criteria).
+            ScopedPhaseTimer sst_timer(timing_enabled, t_sst_total);
             bool try_certification = false;
             bool advanced_bootstrap = false;
             std::size_t cert_inner = controls.sst_runtime->max_transport_iterations;
@@ -11416,7 +11438,6 @@ inline IncompressibleSolveResult solve_steady_incompressible(
                         : controls.sst_runtime->transport_tolerance;
                 }
             }
-            if (timing_enabled) t_sst_start = std::chrono::steady_clock::now();
             if (try_certification) {
                 if (controls.sst_runtime->skip_transactional_save) {
                     // No backup/restore: measure pure compute time.
@@ -11516,7 +11537,7 @@ inline IncompressibleSolveResult solve_steady_incompressible(
                         need_wall_operator ? &wall_refresh_v17 : nullptr);
                 }
             }
-            if (timing_enabled) { t_sst_end = std::chrono::steady_clock::now(); t_sst_total += std::chrono::duration_cast<std::chrono::microseconds>(t_sst_end - t_sst_start).count(); }
+            sst_timer.stop();
             if (std::getenv("CFDX_BFS_STAGE_TRACE"))
                 std::cerr << "BFS_PHASE_V10 iteration=" << iter
                           << " phase=SST_TRANSPORT_END committed=" << sst_step.committed
@@ -16582,15 +16603,16 @@ inline IncompressibleSolveResult solve_steady_incompressible(
                 sst_step.committed && !sst_step.provisional &&
                 sst_step.transport.converged)
                 controls.sst_runtime->coupled_ptc_v30.outer_commit();
-            t_iter_end = std::chrono::steady_clock::now();
             if (timing_enabled) {
-                auto t_iter_us = std::chrono::duration_cast<std::chrono::microseconds>(t_iter_end - t_iter_start).count();
+                const auto t_iter_us = std::chrono::duration_cast<std::chrono::microseconds>(
+                    TimingClock::now() - t_iter_start).count();
                 std::cerr << "TIMING iter=" << iter
                           << " total_us=" << t_iter_us
                           << " mom_us=" << t_mom_total
                           << " pres_us=" << t_pres_total
                           << " sst_us=" << t_sst_total
                           << " audit_us=" << t_audit_total
+                          << " attempts=" << timing_attempts
                           << "\n";
             }
             iteration_completed = true;

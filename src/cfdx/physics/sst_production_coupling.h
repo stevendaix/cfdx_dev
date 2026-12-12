@@ -9,6 +9,9 @@
 #include <algorithm>
 #include <array>
 #include <cmath>
+#include <chrono>
+#include <cstdlib>
+#include <iostream>
 #include <cstddef>
 #include <cstdint>
 #include <limits>
@@ -860,15 +863,16 @@ inline void refresh_sst_production_derived_state_from_mesh(
     const TurbulenceTransportControls& controls,
     const cfdx::core::Field<double, cfdx::core::Location::CELL>& velocity,
     const std::map<std::string, std::array<double, 3>>& fixed_velocity_boundary_values,
-    const std::vector<std::string>& wall_patch_names = {})
+    const std::vector<std::string>& wall_patch_names,
+    const FvGeometry& geometry)
 {
     const std::size_t n = mesh.n_cells();
     if (n == 0 || velocity.size() != n || velocity.dimension() != 3)
         throw std::invalid_argument("refresh_sst_production_derived_state_from_mesh: velocity field shape mismatch");
     validate_sst_production_state(state, n);
-    const FvGeometry geometry = build_fv_geometry(mesh);
     const auto wall_distance = compute_mesh_cell_wall_distance(mesh, geometry, wall_patch_names);
-    const auto strain_field = compute_sst_strain_rate_with_boundary_values(velocity, mesh, fixed_velocity_boundary_values);
+    const auto strain_field = compute_sst_strain_rate_with_boundary_values(
+        velocity, mesh, fixed_velocity_boundary_values, geometry);
     SSTProductionState candidate = state;
     for (std::size_t cell = 0; cell < n; ++cell) {
         candidate.wall_distance(cell) = wall_distance.distance[cell];
@@ -884,6 +888,21 @@ inline void refresh_sst_production_derived_state_from_mesh(
     state = candidate;
 }
 
+
+// Standalone callers still build their own geometry.
+inline void refresh_sst_production_derived_state_from_mesh(
+    SSTProductionState& state,
+    const cfdx::core::Mesh& mesh,
+    const TurbulenceTransportControls& controls,
+    const cfdx::core::Field<double, cfdx::core::Location::CELL>& velocity,
+    const std::map<std::string, std::array<double, 3>>& fixed_velocity_boundary_values,
+    const std::vector<std::string>& wall_patch_names = {})
+{
+    const FvGeometry geometry = build_fv_geometry(mesh);
+    refresh_sst_production_derived_state_from_mesh(
+        state, mesh, controls, velocity, fixed_velocity_boundary_values,
+        wall_patch_names, geometry);
+}
 
 // Execute the production-side SST state update as one accept/reject unit.
 // Derived wall distance and strain are refreshed from the current carrier
@@ -920,15 +939,31 @@ inline SSTProductionStepResult advance_sst_production_iterate_transactionally(
     SSTCoupledStateTransaction transaction(velocity, pressure, mass_flux, state);
     transaction.begin();
     try {
+        using Clock = std::chrono::steady_clock;
+        const bool timing = std::getenv("CFDX_TIMING") != nullptr;
+        const auto t0 = timing ? Clock::now() : Clock::time_point{};
+        const FvGeometry geometry = build_fv_geometry(mesh);
+        const auto t1 = timing ? Clock::now() : Clock::time_point{};
         refresh_sst_production_derived_state_from_mesh(
             state, mesh, controls, velocity, fixed_velocity_boundary_values,
-            wall_patch_names);
-        const FvGeometry geometry = build_fv_geometry(mesh);
+            wall_patch_names, geometry);
+        const auto t2 = timing ? Clock::now() : Clock::time_point{};
         auto result = advance_sst_transport_transactionally(
             mesh, geometry, mass_flux, state.k, state.omega, state.strain_rate,
             state.wall_distance, controls, state.nu_t, k_bcs, omega_bcs,
             max_iterations, tolerance, omega_face_values,
             allow_bounded_provisional, wall_refresh);
+        if (timing) {
+            const auto t3 = Clock::now();
+            const auto us = [](auto a, auto b) {
+                return std::chrono::duration_cast<std::chrono::microseconds>(b-a).count();
+            };
+            std::cerr << "SST_TIMING geometry_us=" << us(t0,t1)
+                      << " refresh_us=" << us(t1,t2)
+                      << " transport_us=" << us(t2,t3)
+                      << " inner_iterations=" << result.transport.iterations
+                      << " committed=" << result.committed << '\n';
+        }
         if (!result.committed) {
             transaction.rollback();
             result.reason =
