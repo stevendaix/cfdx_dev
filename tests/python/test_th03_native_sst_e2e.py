@@ -6,6 +6,7 @@ but physically wrong reattachment. This test must never certify TH-03.
 
 from __future__ import annotations
 
+import csv
 import json
 import os
 import subprocess
@@ -60,6 +61,11 @@ def test_real_sst_bfs_debug_is_never_physically_qualified(tmp_path: Path) -> Non
         "40",
         "--experimental-sst",
         "--benchmark-export",
+        "--momentum-budget-csv",
+        "momentum_budget.csv",
+        "--momentum-budget-every",
+        "1",
+        "--momentum-budget-all-cells",
     ]
     with (tmp_path / "solver.log").open("w") as log:
         run = subprocess.run(
@@ -67,6 +73,14 @@ def test_real_sst_bfs_debug_is_never_physically_qualified(tmp_path: Path) -> Non
         )
     solver_log = (tmp_path / "solver.log").read_text()
     assert run.returncode in (0, 1), solver_log[-5000:]
+    # Exercise the accepted-state face/CSR audit after SST changes nu_t.
+    # A header-only CSV or a skipped audit must not satisfy this regression.
+    with (out / "momentum_budget.csv").open(newline="") as stream:
+        rows = list(csv.DictReader(stream))
+    assert rows, "no committed momentum audit rows"
+    assert {row["component"] for row in rows} == {"0", "1", "2"}
+    assert all(row["matrix_closure_checked"] == "1" for row in rows)
+    assert all(row["matrix_closure_consistent"] == "1" for row in rows)
     execution_path = out / "execution.json"
     assert execution_path.is_file(), (
         "production solver did not write execution.json; "
