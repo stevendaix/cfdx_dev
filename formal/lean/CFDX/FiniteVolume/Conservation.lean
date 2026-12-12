@@ -80,12 +80,14 @@ structure OwnerNeighbourTopology (Cell Face : Type*)
 The owner contributes +1; an existing neighbour contributes -1. A boundary
 face has no neighbour contribution.
 -/
-def ownerNeighbourIncidence
+noncomputable def ownerNeighbourIncidence
     {Cell Face : Type*} [Fintype Cell] [Fintype Face]
     (topology : OwnerNeighbourTopology Cell Face)
     (c : Cell) (f : Face) : ℝ :=
-  (if topology.owner f = c then 1 else 0) +
-  (if topology.neighbour f = some c then -1 else 0)
+  by
+    classical
+    exact (if topology.owner f = c then 1 else 0) +
+      (if topology.neighbour f = some c then -1 else 0)
 
 /-- The signed incidence of every internal owner/neighbour face sums to zero.
 
@@ -99,11 +101,12 @@ theorem owner_neighbour_incidence_cancels
     ∑ c : Cell, ownerNeighbourIncidence topology c f = 0 := by
   classical
   obtain ⟨n, hneighbour⟩ := topology.internal_face_has_neighbour f hf
+  simp_rw [ownerNeighbourIncidence, hneighbour]
   rw [Finset.sum_add_distrib]
-  simp [ownerNeighbourIncidence, hneighbour]
+  simp
 
 /-- Convert owner/neighbour topology to the general oriented-mesh contract. -/
-def OwnerNeighbourTopology.toOrientedMesh
+noncomputable def OwnerNeighbourTopology.toOrientedMesh
     {Cell Face : Type*} [Fintype Cell] [Fintype Face]
     (topology : OwnerNeighbourTopology Cell Face) : OrientedMesh Cell Face where
   incidence := ownerNeighbourIncidence topology
@@ -121,11 +124,13 @@ theorem owner_neighbour_internal_fluxes_cancel
   exact internal_face_fluxes_cancel topology.toOrientedMesh flux
 
 /-- The complete face-flux contribution to one cell, including boundaries. -/
-def cellFluxBalance
+noncomputable def cellFluxBalance
     {Cell Face : Type*} [Fintype Cell] [Fintype Face]
     (topology : OwnerNeighbourTopology Cell Face)
     (flux : Face → ℝ) (c : Cell) : ℝ :=
-  ∑ f : Face, ownerNeighbourIncidence topology c f * flux f
+  by
+    classical
+    exact ∑ f : Face, ownerNeighbourIncidence topology c f * flux f
 
 /-- The global sum of cell face balances equals the outward boundary flux.
 
@@ -134,6 +139,7 @@ its owner, because it has no neighbour cell.
 -/
 theorem global_cell_flux_balance_eq_boundary_flux
     {Cell Face : Type*} [Fintype Cell] [Fintype Face]
+    [DecidableEq Face]
     (topology : OwnerNeighbourTopology Cell Face) (flux : Face → ℝ) :
     ∑ c : Cell, cellFluxBalance topology flux c =
       ∑ f : Face, if f ∉ topology.internalFaces then flux f else 0 := by
@@ -145,8 +151,8 @@ theorem global_cell_flux_balance_eq_boundary_flux
   rw [← Finset.sum_mul]
   by_cases hInternal : f ∈ topology.internalFaces
   · rw [owner_neighbour_incidence_cancels topology hInternal]
-    simp
+    simp [hInternal]
   · have hBoundary := topology.boundary_face_has_no_neighbour f hInternal
-    simp [ownerNeighbourIncidence, hBoundary]
+    simp [ownerNeighbourIncidence, hBoundary, hInternal]
 
 end CFDX.FiniteVolume
