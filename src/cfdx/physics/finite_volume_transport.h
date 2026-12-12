@@ -21,6 +21,8 @@
 #include <iostream>
 #include <cstddef>
 #include <map>
+#include <memory>
+#include <cstdint>
 #include <stdexcept>
 #include <utility>
 #include <vector>
@@ -81,12 +83,89 @@ struct ScalarBoundaryFaceValues {
     std::map<std::string, std::vector<double>> values;
 };
 
+// Symbolic cell adjacency for the implicit two-point transport stencil.
+// Owned by a single fixed-mesh geometry object; numeric coefficients remain
+// separate for each assembly. No global mutable cache.
+class ScalarCsrPattern {
+public:
+    using Index = cfdx::core::SparseMatrix::Index;
+    explicit ScalarCsrPattern(const cfdx::core::Mesh& mesh)
+        : mesh_(&mesh), nc_(mesh.n_cells()), nf_(mesh.n_faces()) {
+        const auto& own = mesh.ownership();
+        const auto limit = static_cast<std::size_t>(std::numeric_limits<Index>::max());
+        if (nc_ > limit || own.size() != nf_ || !own.is_consistent(nc_))
+            throw std::invalid_argument("ScalarCsrPattern: invalid ownership or dimensions");
+        const auto ni = own.n_internal_faces();
+        if (ni > (limit-nc_)/2)
+            throw std::overflow_error("ScalarCsrPattern: directed adjacency exceeds CSR index range");
+        offsets_.assign(nc_+1, 0);
+        for (std::size_t c=0; c<nc_; ++c) offsets_[c+1]=1;
+        for (std::size_t f=0; f<nf_; ++f) {
+            const auto nr=own.neighbour(f);
+            if (nr<0) continue;
+            ++offsets_[own.owner(f)+1];
+            ++offsets_[static_cast<std::size_t>(nr)+1];
+        }
+        for (std::size_t c=0; c<nc_; ++c) offsets_[c+1]+=offsets_[c];
+        columns_.resize(offsets_.back());
+        {
+            auto cursor=offsets_;
+            for (std::size_t c=0; c<nc_; ++c)
+                columns_[cursor[c]++]=static_cast<Index>(c);
+            for (std::size_t f=0; f<nf_; ++f) {
+                const auto nr=own.neighbour(f);
+                if (nr<0) continue;
+                const auto o=static_cast<std::size_t>(own.owner(f));
+                const auto n=static_cast<std::size_t>(nr);
+                columns_[cursor[o]++]=static_cast<Index>(n);
+                columns_[cursor[n]++]=static_cast<Index>(o);
+            }
+        }
+        // Multiple faces between two cells share one matrix entry. Compact
+        // sorted rows in place; preserve a diagonal even for isolated cells.
+        std::size_t write=0;
+        for (std::size_t c=0; c<nc_; ++c) {
+            const auto begin=static_cast<std::size_t>(offsets_[c]);
+            const auto end=static_cast<std::size_t>(offsets_[c+1]);
+            auto first=columns_.begin()+begin;
+            auto last=columns_.begin()+end;
+            std::sort(first,last);
+            last=std::unique(first,last);
+            offsets_[c]=static_cast<Index>(write);
+            for (auto it=first; it!=last; ++it) columns_[write++]=*it;
+        }
+        offsets_[nc_]=static_cast<Index>(write);
+        columns_.resize(write);
+    }
+    void require_match(const cfdx::core::Mesh& mesh) const {
+        if (&mesh!=mesh_ || mesh.n_cells()!=nc_ || mesh.n_faces()!=nf_)
+            throw std::invalid_argument("ScalarCsrPattern: different mesh");
+    }
+    std::size_t slot(std::size_t row, std::size_t col) const {
+        if (row>=nc_ || col>=nc_)
+            throw std::out_of_range("ScalarCsrPattern: row/column out of range");
+        const auto first=columns_.begin()+offsets_[row];
+        const auto last=columns_.begin()+offsets_[row+1];
+        const auto it=std::lower_bound(first,last,static_cast<Index>(col));
+        if (it==last || *it!=col)
+            throw std::logic_error("ScalarCsrPattern: coefficient not in symbolic graph");
+        return static_cast<std::size_t>(it-columns_.begin());
+    }
+    const std::vector<Index>& offsets() const { return offsets_; }
+    const std::vector<Index>& columns() const { return columns_; }
+private:
+    const cfdx::core::Mesh* mesh_;
+    std::size_t nc_, nf_;
+    std::vector<Index> offsets_, columns_;
+};
+
 struct FvGeometry {
     std::vector<cfdx::core::Vec3> face_centres;
     std::vector<cfdx::core::Vec3> face_area_vectors;
     std::vector<cfdx::core::Vec3> cell_centres;
     std::vector<double> cell_volumes;
     std::vector<std::size_t> face_patch;
+    std::shared_ptr<const ScalarCsrPattern> scalar_csr_pattern;
 };
 
 inline FvGeometry build_fv_geometry(const cfdx::core::Mesh& mesh)
@@ -173,6 +252,13 @@ inline FvGeometry build_fv_geometry(const cfdx::core::Mesh& mesh)
         }
     }
 
+    return g;
+}
+
+// Explicit opt-in; callers must retain the same immutable mesh.
+inline FvGeometry build_fv_geometry_with_scalar_csr(const cfdx::core::Mesh& mesh) {
+    auto g=build_fv_geometry(mesh);
+    g.scalar_csr_pattern=std::make_shared<const ScalarCsrPattern>(mesh);
     return g;
 }
 
@@ -922,7 +1008,10 @@ inline ScalarEquation assemble_scalar_equation(
         high_order_fraction > 1.0)
         throw std::invalid_argument("assemble_scalar_equation: high-order fraction must be in [0,1]");
 
-    std::vector<std::map<std::size_t, double>> rows(nc);
+    const auto* pattern=geometry.scalar_csr_pattern.get();
+    if (pattern) pattern->require_match(mesh);
+    std::vector<std::map<std::size_t, double>> rows(pattern ? 0 : nc);
+    std::vector<double> csr_values(pattern ? pattern->columns().size() : 0, 0.0);
     std::vector<double> rhs(nc, 0.0);
     std::vector<double> diag(nc, 0.0);
     std::vector<double> div_phi(nc, 0.0);
@@ -1099,8 +1188,13 @@ inline ScalarEquation assemble_scalar_equation(
             const double a_no = D + std::max(-F, 0.0);
             diag[o] += a_on;
             diag[n] += a_no;
-            rows[o][n] -= a_no;
-            rows[n][o] -= a_on;
+            if (pattern) {
+                csr_values[pattern->slot(o,n)] -= a_no;
+                csr_values[pattern->slot(n,o)] -= a_on;
+            } else {
+                rows[o][n] -= a_no;
+                rows[n][o] -= a_on;
+            }
 
             div_phi[o] += F;
             div_phi[n] -= F;
@@ -1282,25 +1376,33 @@ inline ScalarEquation assemble_scalar_equation(
         rhs[c] += deferred_rhs[c];
         if (extra_rhs) rhs[c] += (*extra_rhs)[c];
 
-        std::vector<std::pair<std::size_t, double>> entries;
-        entries.reserve(rows[c].size() + 1);
-        for (const auto& [col, value] : rows[c]) entries.push_back({col, value});
-        entries.push_back({c, diag[c]});
-        std::sort(entries.begin(), entries.end(),
-                  [](const auto& a, const auto& b) { return a.first < b.first; });
-
-        std::vector<std::pair<std::size_t, double>> merged;
-        for (const auto& e : entries) {
-            if (!merged.empty() && merged.back().first == e.first)
-                merged.back().second += e.second;
-            else
-                merged.push_back(e);
+        if (pattern) {
+            csr_values[pattern->slot(c,c)]=diag[c];
+        } else {
+            std::vector<std::pair<std::size_t, double>> entries;
+            entries.reserve(rows[c].size() + 1);
+            for (const auto& [col, value] : rows[c]) entries.push_back({col, value});
+            entries.push_back({c, diag[c]});
+            std::sort(entries.begin(), entries.end(),
+                      [](const auto& a, const auto& b) { return a.first < b.first; });
+    
+            std::vector<std::pair<std::size_t, double>> merged;
+            for (const auto& e : entries) {
+                if (!merged.empty() && merged.back().first == e.first)
+                    merged.back().second += e.second;
+                else
+                    merged.push_back(e);
+            }
+            for (const auto& [col, value] : merged) eq.matrix.push_back(c, col, value);
         }
-        for (const auto& [col, value] : merged) eq.matrix.push_back(c, col, value);
         eq.rhs(c) = rhs[c];
         eq.diagonal[c] = diag[c];
     }
-    eq.matrix.finalize();
+    if (pattern)
+        eq.matrix=SparseMatrix::from_sorted_csr(
+            nc,nc,pattern->offsets(),pattern->columns(),std::move(csr_values));
+    else
+        eq.matrix.finalize();
     eq.max_abs_face_flux = max_abs_face_flux;
     eq.min_internal_distance = min_internal_distance;
     eq.max_internal_distance = max_internal_distance;

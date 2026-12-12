@@ -86,3 +86,9 @@ is implemented and CI evidence is attached to the same commit.
 - Run Lean/Mathlib verification unchanged; this PR does not modify Lean.
 - Inspect the exact-head CI jobs and preserve all existing gates.
 - Do not infer numerical qualification from topology unit tests.
+
+## 6. Symbolic scalar matrix graph reuse — experimental
+
+`ScalarCsrPattern` constructs a sorted, unique cell-adjacency CSR graph once from the owner/neighbour topology, including explicit diagonal entries and coalescing repeated cell pairs. The finite-volume numeric assembler can accumulate face coefficients directly into this graph in the original face traversal order, then use `SparseMatrix::from_sorted_csr`; the legacy map/COO path remains the default. `CFDX_SCALAR_CSR_ASSEMBLY=1` opts in on a steady fixed mesh. A missing graph slot and a mismatched mesh fail explicitly. Numeric values are per-assembly and no global cache is used. This is not yet a persistent matrix allocation or preconditioner reuse implementation.
+
+The runtime oracle in `tests/unit/test_finite_volume_transport.cpp` compares all CSR offsets/columns/values, source, diagonal and conservation metrics with zero tolerance across signed/zero flux, constant/variable diffusion, bounded/unbounded convection, and ten reconstruction schemes. This is implementation-level evidence pending CI; it does not claim that Lean verifies C++ or that a speedup has been measured. No equation or convergence gate is changed.

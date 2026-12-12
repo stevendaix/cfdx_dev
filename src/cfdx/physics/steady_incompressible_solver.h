@@ -6217,7 +6217,12 @@ inline IncompressibleSolveResult solve_steady_incompressible(
     // Validate the caller-owned SST bundle before initialization can mutate
     // the carrier fields. Derived SST quantities must be refreshed only after
     // initialization/restart has established the actual velocity field.
-    const FvGeometry geometry = build_fv_geometry(mesh);
+    const char* scalar_csr_flag=std::getenv("CFDX_SCALAR_CSR_ASSEMBLY");
+    const bool use_scalar_csr=scalar_csr_flag && std::string(scalar_csr_flag)=="1";
+    if (use_scalar_csr && controls.transient.enabled)
+        throw std::invalid_argument("experimental scalar CSR assembly requires a steady fixed mesh");
+    const FvGeometry geometry=use_scalar_csr
+        ? build_fv_geometry_with_scalar_csr(mesh) : build_fv_geometry(mesh);
     if (!controls.inlet_outlet_velocity_patches.empty()) {
         if (controls.tvd_deferred_memory.enabled ||
             controls.tvd_secant_implicit.enabled ||
