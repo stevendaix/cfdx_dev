@@ -3259,7 +3259,8 @@ inline std::vector<double> momentum_transpose_diffusion_rhs(
     return rhs;
 }
 
-inline ScalarEquation assemble_momentum_component(
+inline void assemble_momentum_component_into(
+    ScalarEquation& target,
     const cfdx::core::Mesh& mesh,
     const FvGeometry& geometry,
     const cfdx::core::Field<double, cfdx::core::Location::FACE>& mass_flux,
@@ -3275,7 +3276,8 @@ inline ScalarEquation assemble_momentum_component(
     double molecular_wall_mu = -1.0,
     double high_order_fraction = 1.0,
     const ScalarBoundaryFaceConditions* face_conditions = nullptr,
-    const std::vector<double>* wall_face_mu_override = nullptr)
+    const std::vector<double>* wall_face_mu_override = nullptr,
+    ScalarAssemblyWorkspace* workspace = nullptr)
 {
     const std::size_t nc = mesh.n_cells();
     if (extra_rhs != nullptr && extra_rhs->size() != nc)
@@ -3311,11 +3313,38 @@ inline ScalarEquation assemble_momentum_component(
             mesh, geometry, cell_effective_dynamic_viscosity,
             velocity_bcs, molecular_wall_mu, wall_face_mu_override)
         : std::vector<double>{};
-    return assemble_scalar_equation(
+    assemble_scalar_equation_into(target,
         mesh, geometry, mass_flux, 0.0, source, sp, velocity_bcs, bounded,
         nullptr, nullptr, extra_rhs, &cell_effective_dynamic_viscosity,
         convection_scheme, convected_field, face_conditions, true,
-        face_mu.empty() ? nullptr : &face_mu, high_order_fraction);
+        face_mu.empty() ? nullptr : &face_mu, high_order_fraction, workspace);
+}
+
+inline ScalarEquation assemble_momentum_component(
+    const cfdx::core::Mesh& mesh,
+    const FvGeometry& geometry,
+    const cfdx::core::Field<double, cfdx::core::Location::FACE>& mass_flux,
+    const cfdx::core::Field<double, cfdx::core::Location::CELL>& pressure_gradient_component,
+    const cfdx::core::Field<double, cfdx::core::Location::CELL>& body_component,
+    const std::vector<double>& cell_effective_dynamic_viscosity,
+    const ScalarBoundaryConditions& velocity_bcs,
+    std::size_t component,
+    bool bounded,
+    ConvectionScheme convection_scheme = ConvectionScheme::UPWIND,
+    const cfdx::core::Field<double, cfdx::core::Location::CELL>* convected_field = nullptr,
+    const std::vector<double>* extra_rhs = nullptr,
+    double molecular_wall_mu = -1.0,
+    double high_order_fraction = 1.0,
+    const ScalarBoundaryFaceConditions* face_conditions = nullptr,
+    const std::vector<double>* wall_face_mu_override = nullptr)
+{
+    ScalarEquation equation;
+    assemble_momentum_component_into(equation, mesh, geometry, mass_flux,
+        pressure_gradient_component, body_component, cell_effective_dynamic_viscosity,
+        velocity_bcs, component, bounded, convection_scheme, convected_field,
+        extra_rhs, molecular_wall_mu, high_order_fraction, face_conditions,
+        wall_face_mu_override);
+    return equation;
 }
 
 // Production wrapper: the full velocity tensor and vector boundary conditions
@@ -6223,6 +6252,15 @@ inline IncompressibleSolveResult solve_steady_incompressible(
         throw std::invalid_argument("experimental scalar CSR assembly requires a steady fixed mesh");
     const FvGeometry geometry=use_scalar_csr
         ? build_fv_geometry_with_scalar_csr(mesh) : build_fv_geometry(mesh);
+    const char* pc_reuse_flag = std::getenv("CFDX_SCALAR_PC_REUSE");
+    const bool reuse_momentum_pc = pc_reuse_flag && std::string(pc_reuse_flag) == "1";
+    if (reuse_momentum_pc && controls.transient.enabled)
+        throw std::invalid_argument("experimental momentum PC reuse requires a steady fixed mesh");
+    // All storage is scoped to this solve; the next assembly overwrites every
+    // coefficient, including diagonals modified by relaxation or a rejected trial.
+    ScalarAssemblyWorkspace momentum_assembly_workspace;
+    ScalarEquation retained_ex, retained_ey, retained_ez;
+    ScalarPreconditionerSession momentum_pc_x, momentum_pc_y, momentum_pc_z;
     if (!controls.inlet_outlet_velocity_patches.empty()) {
         if (controls.tvd_deferred_memory.enabled ||
             controls.tvd_secant_implicit.enabled ||
@@ -7175,27 +7213,36 @@ inline IncompressibleSolveResult solve_steady_incompressible(
 
         const double sst_molecular_wall_mu = controls.sst_runtime
             ? controls.density * controls.kinematic_viscosity : -1.0;
-        auto ex = assemble_momentum_component(
+        ScalarEquation local_ex;
+        auto& ex = use_scalar_csr ? retained_ex : local_ex;
+        assemble_momentum_component_into(ex,
             mesh, geometry, mass_flux, grad_p, body_x, mu_eff, ubc_x, 0,
             controls.use_bounded_convection, controls.convection_scheme,
             &u_x_field, nullptr, sst_molecular_wall_mu,
             outer_high_order_fraction,
             face_velocity_conditions ? &(*face_velocity_conditions)[0] : nullptr,
-            active_wall_face_mu_v17);
-        auto ey = assemble_momentum_component(
+            active_wall_face_mu_v17,
+            use_scalar_csr ? &momentum_assembly_workspace : nullptr);
+        ScalarEquation local_ey;
+        auto& ey = use_scalar_csr ? retained_ey : local_ey;
+        assemble_momentum_component_into(ey,
             mesh, geometry, mass_flux, grad_p, body_y, mu_eff, ubc_y, 1,
             controls.use_bounded_convection, controls.convection_scheme,
             &u_y_field, nullptr, sst_molecular_wall_mu,
             outer_high_order_fraction,
             face_velocity_conditions ? &(*face_velocity_conditions)[1] : nullptr,
-            active_wall_face_mu_v17);
-        auto ez = assemble_momentum_component(
+            active_wall_face_mu_v17,
+            use_scalar_csr ? &momentum_assembly_workspace : nullptr);
+        ScalarEquation local_ez;
+        auto& ez = use_scalar_csr ? retained_ez : local_ez;
+        assemble_momentum_component_into(ez,
             mesh, geometry, mass_flux, grad_p, body_z, mu_eff, ubc_z, 2,
             controls.use_bounded_convection, controls.convection_scheme,
             &u_z_field, nullptr, sst_molecular_wall_mu,
             outer_high_order_fraction,
             face_velocity_conditions ? &(*face_velocity_conditions)[2] : nullptr,
-            active_wall_face_mu_v17);
+            active_wall_face_mu_v17,
+            use_scalar_csr ? &momentum_assembly_workspace : nullptr);
         if (controls.tvd_deferred_memory.enabled ||
             controls.tvd_secant_implicit.enabled) {
             const std::array<
@@ -7782,8 +7829,11 @@ inline IncompressibleSolveResult solve_steady_incompressible(
         momentum_solve_controls.relaxation = 1.0;
         momentum_solve_controls.problem = LinearProblemKind::Momentum;
         momentum_solve_controls.linear_solver = controls.momentum_linear_solver;
+        momentum_solve_controls.reusable_preconditioner = reuse_momentum_pc ? &momentum_pc_x : nullptr;
         rx = solve_scalar_equation(ex, ux, momentum_solve_controls);
+        momentum_solve_controls.reusable_preconditioner = reuse_momentum_pc ? &momentum_pc_y : nullptr;
         ry = solve_scalar_equation(ey, uy, momentum_solve_controls);
+        momentum_solve_controls.reusable_preconditioner = reuse_momentum_pc ? &momentum_pc_z : nullptr;
         rz = solve_scalar_equation(ez, uz, momentum_solve_controls);
 
         auto require_linear_convergence = [](const char* component, const auto& solve) {
@@ -16067,6 +16117,19 @@ inline IncompressibleSolveResult solve_steady_incompressible(
     // evidence for the last accepted U/p state. Do not reconstruct it from U.
     if (pressure_context)
         result.pressure_linear_context = pressure_context->stats();
+    if (reuse_momentum_pc) {
+        const auto report_session=[](const char* component, const ScalarPreconditionerSession& session) {
+            const auto stats=session.stats();
+            std::cerr << "MOMENTUM_PC_REUSE component=" << component
+                      << " model=" << session.name()
+                      << " full_setups=" << stats.full_setups
+                      << " numeric_updates=" << stats.numeric_updates
+                      << " unchanged_reuses=" << stats.unchanged_reuses << '\n';
+        };
+        report_session("x",momentum_pc_x);
+        report_session("y",momentum_pc_y);
+        report_session("z",momentum_pc_z);
+    }
     return result;
 }
 

@@ -68,6 +68,16 @@ bool evaluate(const char* scenario,const char* stage,const char* mode,
         std::isfinite(error) && error<2e-6;
     const auto& stats=context.stats();
     const auto* amg=dynamic_cast<const NativeAMGPreconditioner*>(&pc);
+    if (!pass) {
+        std::cerr << "NATIVE_REUSE_REJECT scenario=" << scenario
+                  << " n=" << A.n_rows() << " stage=" << stage
+                  << " mode=" << mode << " model=" << name
+                  << " setup_ok=" << ready
+                  << " status=" << static_cast<int>(result.status)
+                  << " true_residual=" << residual << " solution_error=" << error;
+        if (amg) std::cerr << " detail=" << amg->last_error();
+        std::cerr << '\n';
+    }
     std::cout << A.n_rows() << ',' << scenario << ',' << stage << ',' << mode
               << ',' << name << ',' << ready << ',' << static_cast<int>(result.status)
               << ',' << result.iterations << ',' << residual << ',' << error

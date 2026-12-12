@@ -391,7 +391,13 @@ def main() -> int:
             )
         )
         report["runs"]["openfoam"] = of
-        for label, flag in (("legacy", "0"), ("csr", "1")):
+        modes = (
+            ("legacy", "0", "0"),
+            ("csr", "1", "0"),
+            ("pc", "0", "1"),
+            ("csr_pc", "1", "1"),
+        )
+        for label, flag, reuse in modes:
             directory = root / label
             result = run(
                 [
@@ -405,7 +411,7 @@ def main() -> int:
                     "--benchmark-export",
                 ],
                 root / f"{label}.log",
-                {**env, "CFDX_SCALAR_CSR_ASSEMBLY": flag, "CFDX_SCALAR_PC_REUSE": "0"},
+                {**env, "CFDX_SCALAR_CSR_ASSEMBLY": flag, "CFDX_SCALAR_PC_REUSE": reuse},
             )
             report["runs"][label] = result
             execution = directory / "execution.json"
@@ -416,8 +422,38 @@ def main() -> int:
             )
             try:
                 result["comparison"] = compare(case, mesh, directory)
-            except (OSError, ValueError, AssertionError) as exc:
+                result["iterations"] = json.loads(execution.read_text())["iterations"]
+                result["pc_reuse_log"] = [
+                    line
+                    for line in (root / f"{label}.log").read_text().splitlines()
+                    if line.startswith("MOMENTUM_PC_REUSE")
+                ]
+            except (OSError, ValueError, AssertionError, KeyError) as exc:
                 result["comparison_error"] = str(exc)
+        # Compare actual aligned fields, not just scalar errors against OF.
+        # CSR-only must be exact; preconditioner changes may alter the
+        # floating-point Krylov trajectory, not the converged physical state.
+        reference = np.loadtxt(
+            root / "legacy/matched_fields.csv", delimiter=",", skiprows=1
+        )
+        for label in ("csr", "pc", "csr_pc"):
+            candidate = np.loadtxt(
+                root / label / "matched_fields.csv", delimiter=",", skiprows=1
+            )
+            delta = np.abs(candidate - reference)
+            equal = bool(np.array_equal(candidate, reference))
+            max_u = float(np.max(delta[:, 6:9]))
+            max_p = float(np.max(delta[:, 10]))
+            max_mass = float(np.max(np.abs(candidate[:, 12])))
+            report["runs"][label]["equivalence"] = {
+                "exact": equal,
+                "velocity_linf_m_s": max_u,
+                "meanfree_pressure_linf_pa": max_p,
+                "max_cell_mass_imbalance_kg_s": max_mass,
+                "passed": equal
+                if label == "csr"
+                else max_u <= 1e-8 and max_p <= 1e-8 and max_mass <= 1e-12,
+            }
     finally:
         (root / "matched_report.json").write_text(
             json.dumps(report, indent=2, allow_nan=False) + "\n"
@@ -425,9 +461,10 @@ def main() -> int:
     runs = report["runs"]
     return int(
         not (
-            len(runs) == 3
+            len(runs) == 5
             and all(r["converged"] for r in runs.values())
-            and all("comparison" in runs[k] for k in ("legacy", "csr"))
+            and all("comparison" in runs[k] for k in ("legacy", "csr", "pc", "csr_pc"))
+            and all(runs[k]["equivalence"]["passed"] for k in ("csr", "pc", "csr_pc"))
         )
     )
 
