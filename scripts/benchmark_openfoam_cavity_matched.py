@@ -411,7 +411,11 @@ def main() -> int:
                     "--benchmark-export",
                 ],
                 root / f"{label}.log",
-                {**env, "CFDX_SCALAR_CSR_ASSEMBLY": flag, "CFDX_SCALAR_PC_REUSE": reuse},
+                {
+                    **env,
+                    "CFDX_SCALAR_CSR_ASSEMBLY": flag,
+                    "CFDX_SCALAR_PC_REUSE": reuse,
+                },
             )
             report["runs"][label] = result
             execution = directory / "execution.json"
