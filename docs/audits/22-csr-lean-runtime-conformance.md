@@ -104,3 +104,7 @@ The full vector-viscosity momentum assembler now has an `into` overload; the leg
 ## Retained numeric staging and non-orthogonal scratch
 
 AMG numeric refresh retains a separate staging level vector, copies into its existing capacity, and swaps certified numeric buffers only after all levels pass. Rejected refreshes leave active levels intact. This trades retained memory for fewer repeated allocations; the level-vector resize counter is not a count of all internal allocations. The native A/B CSV now includes grid/operator complexity and staging resize count. The scalar assembly workspace also retains non-orthogonal face flux scratch, zeroed on every assembly; the standalone returning API is unchanged. No discretization, thresholds or baseline scenarios changed. Exact-head tests and memory/time measurements remain required.
+
+## Avoid redundant copies within retained AMG staging
+
+The finest staging matrix refresh copies only coefficients after exact graph comparison; coarse staging matrices retain their graph and the Galerkin numeric product replaces every coefficient after verifying the pruned graph. The original matrix and transfer remain untouched until the transaction commits. The cumulative `staging_graph_copies` counter records full matrix copies required by this path, not all reads or allocations. A repeated scale-only refresh must not increment the counter; the test also retains independent true residual verification. No change to numerical operators, pruning threshold, or failure policy.

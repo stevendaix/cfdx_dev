@@ -87,6 +87,7 @@ public:
     std::size_t hierarchy_builds() const noexcept;
     std::size_t numeric_updates() const noexcept;
     std::size_t refresh_staging_resize_events() const noexcept;
+    std::size_t refresh_staging_graph_copies() const noexcept;
 
     // Status of the most recent lifecycle operation. Every configure(),
     // setup(), update_values() and apply() stores its failure reason here

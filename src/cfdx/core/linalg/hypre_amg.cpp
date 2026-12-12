@@ -385,6 +385,10 @@ std::size_t NativeAMGPreconditioner::refresh_staging_resize_events() const noexc
     return impl_->amg ? impl_->amg->refresh_staging_resize_events() : 0;
 }
 
+std::size_t NativeAMGPreconditioner::refresh_staging_graph_copies() const noexcept {
+    return impl_->amg ? impl_->amg->refresh_staging_graph_copies() : 0;
+}
+
 double NativeAMGPreconditioner::operator_complexity() const {
     return impl_->amg ? impl_->amg->operator_complexity() : 0.0;
 }

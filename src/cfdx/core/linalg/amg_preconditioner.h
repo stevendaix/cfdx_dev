@@ -80,6 +80,7 @@ public:
         last_setup_error_.clear();
         refresh_staging_.clear();
         refresh_staging_resize_events_ = 0;
+        refresh_staging_graph_copies_ = 0;
         setup_strong_mask_.clear();
         setup_strong_count_ = 0;
         last_footprint_ = AMGSetupFootprint{};
@@ -313,7 +314,15 @@ public:
             if (refreshed[level].use_lines)
                 refreshed[level].line_pc = levels_[level].line_pc;
         }
-        refreshed.front().A = A;
+        // A retained staging matrix already has the exact active CSR graph.
+        // On repeated refreshes only the fine numeric coefficients are needed.
+        if (same_pattern(refreshed.front().A, A)) {
+            std::copy(A.values_data(), A.values_data() + A.nnz(),
+                      refreshed.front().A.values_data());
+        } else {
+            refreshed.front().A = A;
+            ++refresh_staging_graph_copies_;
+        }
         if (!build_diagonal(refreshed.front())) {
             last_setup_error_ = "invalid finest diagonal during numeric refresh";
             return false;
@@ -340,11 +349,14 @@ public:
         std::size_t dropped_entries = 0;
         for (std::size_t level = 0; level + 1 < refreshed.size(); ++level) {
             const std::size_t coarse_n = levels_[level + 1].A.n_rows();
-            // Transactional fixed-graph Galerkin refresh: duplicate the old
-            // coarse CSR once into staging, then recompute only its values.
-            // Unlike a full numeric() build this does not reallocate or
-            // re-copy the row offsets and columns after every multiplication.
-            refreshed[level + 1].A = levels_[level + 1].A;
+            // The product overwrites every coarse value after validating
+            // the complete pruned graph. Old numeric coefficients in staging
+            // are immaterial. Copy the active graph only on first use or
+            // when the staged graph is incompatible.
+            if (!same_pattern(refreshed[level + 1].A, levels_[level + 1].A)) {
+                refreshed[level + 1].A = levels_[level + 1].A;
+                ++refresh_staging_graph_copies_;
+            }
             if (!levels_[level].coarse_product.numeric_into_existing(
                     refreshed[level].A, levels_[level].prolongation,
                     refreshed[level + 1].A, &dropped_entries) ||
@@ -411,6 +423,7 @@ public:
     }
 
     std::size_t refresh_staging_resize_events() const noexcept { return refresh_staging_resize_events_; }
+    std::size_t refresh_staging_graph_copies() const noexcept { return refresh_staging_graph_copies_; }
     const std::string& last_setup_error() const noexcept { return last_setup_error_; }
 
     std::size_t coarse_size() const noexcept
@@ -2770,6 +2783,7 @@ private:
     std::vector<Level> levels_;
     std::vector<Level> refresh_staging_;
     std::size_t refresh_staging_resize_events_ = 0;
+    std::size_t refresh_staging_graph_copies_ = 0;
     std::vector<std::size_t> first_aggregate_;
     AMGSetupFootprint last_footprint_;
     std::string last_setup_error_;

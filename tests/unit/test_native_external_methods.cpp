@@ -205,6 +205,8 @@ int main() {
         EXPECT_TRUE(amg.numeric_updates() == 1);
         EXPECT_TRUE(amg.hierarchy_builds() == 1);
         EXPECT_TRUE(amg.refresh_staging_resize_events() == 1);
+        const auto graph_copies = amg.refresh_staging_graph_copies();
+        EXPECT_TRUE(graph_copies == amg.hierarchy_level_sizes().size());
         const auto updated_again = make_scaled_poisson(96, 1.5);
         solution.fill(0.0);
         const auto rhs_again = multiply(updated_again, exact);
@@ -214,6 +216,7 @@ int main() {
         EXPECT_TRUE(amg.numeric_updates() == 2);
         EXPECT_TRUE(amg.hierarchy_builds() == 1);
         EXPECT_TRUE(amg.refresh_staging_resize_events() == 1);
+        EXPECT_TRUE(amg.refresh_staging_graph_copies() == graph_copies);
     });
 
     run_case("native_boomer_rejects_rotated_strength_graph_and_rebuilds", [] {
