@@ -931,13 +931,18 @@ int main()
         const auto* rhs=eq.rhs.data();
         const auto* diag=eq.diagonal.data();
         const auto* scratch=work.csr_values.data();
+        const auto* diffusion_scratch=work.nonorthogonal_diffusion_flux.data();
+        std::fill(work.nonorthogonal_diffusion_flux.begin(), work.nonorthogonal_diffusion_flux.end(), 99.0);
         su.fill(2.0);
         assemble_scalar_equation_into(eq,mesh,geometry,flux,2.0,su,sp,
             {},true,nullptr,nullptr,nullptr,nullptr,ConvectionScheme::UPWIND,
             nullptr,nullptr,true,nullptr,1.0,&work);
         EXPECT_TRUE(eq.matrix.values_data()==values && eq.matrix.columns_data()==columns &&
             eq.matrix.row_offsets_data()==offsets && eq.rhs.data()==rhs &&
-            eq.diagonal.data()==diag && work.csr_values.data()==scratch);
+            eq.diagonal.data()==diag && work.csr_values.data()==scratch &&
+            work.nonorthogonal_diffusion_flux.data()==diffusion_scratch);
+        EXPECT_TRUE(std::all_of(work.nonorthogonal_diffusion_flux.begin(),
+            work.nonorthogonal_diffusion_flux.end(), [](double v){return v==0.0;}));
         const auto expected=assemble_scalar_equation(
             mesh,build_fv_geometry(mesh),flux,2.0,su,sp);
         EXPECT_TRUE(eq.matrix.nnz()==expected.matrix.nnz());

@@ -78,6 +78,8 @@ public:
     bool setup(const SparseMatrix& A) override
     {
         last_setup_error_.clear();
+        refresh_staging_.clear();
+        refresh_staging_resize_events_ = 0;
         setup_strong_mask_.clear();
         setup_strong_count_ = 0;
         last_footprint_ = AMGSetupFootprint{};
@@ -294,7 +296,14 @@ public:
         // Keep the original transfer operators in levels_ until the staged
         // Galerkin matrices, diagonals, line factorizations and damping have
         // all passed their checks. Failure leaves the old hierarchy intact.
-        std::vector<Level> refreshed(levels_.size());
+        // Keep the staging allocations across refreshes. They contain only
+        // disposable numeric state, never the active transfer operators.
+        // On success exchange buffers; on rejection retain the active levels.
+        if (refresh_staging_.size() != levels_.size()) {
+            refresh_staging_.resize(levels_.size());
+            ++refresh_staging_resize_events_;
+        }
+        auto& refreshed = refresh_staging_;
         std::size_t refreshed_line_fallbacks = 0;
         for (std::size_t level = 0; level < refreshed.size(); ++level) {
             refreshed[level].use_lines = levels_[level].use_lines;
@@ -364,11 +373,11 @@ public:
         // moved or copied.  Move-assignments are noexcept for these standard
         // containers, so no half-updated hierarchy can be observed.
         for (std::size_t level = 0; level < levels_.size(); ++level) {
-            levels_[level].A = std::move(refreshed[level].A);
-            levels_[level].inv_diag = std::move(refreshed[level].inv_diag);
+            std::swap(levels_[level].A, refreshed[level].A);
+            levels_[level].inv_diag.swap(refreshed[level].inv_diag);
             levels_[level].use_lines = refreshed[level].use_lines;
             if (levels_[level].use_lines)
-                levels_[level].line_pc = std::move(refreshed[level].line_pc);
+                std::swap(levels_[level].line_pc, refreshed[level].line_pc);
         }
         numeric_line_fallbacks_ = refreshed_line_fallbacks;
         omega_ = refreshed_omega;
@@ -401,6 +410,7 @@ public:
                levels_.front().line_pc.longest_line();
     }
 
+    std::size_t refresh_staging_resize_events() const noexcept { return refresh_staging_resize_events_; }
     const std::string& last_setup_error() const noexcept { return last_setup_error_; }
 
     std::size_t coarse_size() const noexcept
@@ -2758,6 +2768,8 @@ private:
     std::size_t line_factor_fallback_levels_ = 0;
     std::size_t numeric_line_fallbacks_ = 0;
     std::vector<Level> levels_;
+    std::vector<Level> refresh_staging_;
+    std::size_t refresh_staging_resize_events_ = 0;
     std::vector<std::size_t> first_aggregate_;
     AMGSetupFootprint last_footprint_;
     std::string last_setup_error_;

@@ -381,6 +381,10 @@ std::size_t NativeAMGPreconditioner::orphan_column_anchor_rows() const {
     return impl_->amg ? impl_->amg->setup_footprint().orphan_column_anchor_rows : 0;
 }
 
+std::size_t NativeAMGPreconditioner::refresh_staging_resize_events() const noexcept {
+    return impl_->amg ? impl_->amg->refresh_staging_resize_events() : 0;
+}
+
 double NativeAMGPreconditioner::operator_complexity() const {
     return impl_->amg ? impl_->amg->operator_complexity() : 0.0;
 }

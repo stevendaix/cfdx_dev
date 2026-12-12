@@ -304,6 +304,7 @@ struct ScalarEquation {
 // equations or threads. A rejected assembly may change scratch, not target.
 struct ScalarAssemblyWorkspace {
     std::vector<double> csr_values, rhs, diag, div_phi, deferred_rhs;
+    std::vector<double> nonorthogonal_diffusion_flux;
 };
 
 struct ScalarSolveControls {
@@ -807,7 +808,8 @@ compute_boundary_aware_wls_gradient(
 // assembly and post-solve flux reconstruction. Positive flux is outward from
 // the owner cell. The implicit orthogonal coefficient and this correction use
 // the same over-relaxed decomposition and variable-diffusion face conductance.
-inline std::vector<double> compute_nonorthogonal_diffusion_face_fluxes(
+inline void compute_nonorthogonal_diffusion_face_fluxes_into(
+    std::vector<double>& flux,
     const cfdx::core::Mesh& mesh,
     const FvGeometry& geometry,
     const cfdx::core::Field<double, cfdx::core::Location::CELL>& field,
@@ -855,8 +857,8 @@ inline std::vector<double> compute_nonorthogonal_diffusion_face_fluxes(
                 active = active || gamma > 0.0;
         }
     }
-    std::vector<double> flux(nf, 0.0);
-    if (!active) return flux;
+    flux.assign(nf, 0.0);
+    if (!active) return;
 
     const auto gradient = compute_boundary_aware_wls_gradient(
         field, mesh, geometry, boundary_conditions, face_values, face_conditions);
@@ -963,6 +965,25 @@ inline std::vector<double> compute_nonorthogonal_diffusion_face_fluxes(
                 "compute_nonorthogonal_diffusion_face_fluxes: non-finite correction");
         flux[face] = correction;
     }
+}
+
+// Preserve the standalone returning API; the hot assembly path uses the
+// caller-owned scratch overload.
+inline std::vector<double> compute_nonorthogonal_diffusion_face_fluxes(
+    const cfdx::core::Mesh& mesh,
+    const FvGeometry& geometry,
+    const cfdx::core::Field<double, cfdx::core::Location::CELL>& field,
+    double diffusion_coefficient,
+    const ScalarBoundaryConditions& boundary_conditions,
+    const std::vector<double>* cell_diffusion = nullptr,
+    const ScalarBoundaryFaceValues* face_values = nullptr,
+    const ScalarBoundaryFaceConditions* face_conditions = nullptr,
+    const std::vector<double>* boundary_face_diffusion = nullptr)
+{
+    std::vector<double> flux;
+    compute_nonorthogonal_diffusion_face_fluxes_into(
+        flux, mesh, geometry, field, diffusion_coefficient, boundary_conditions,
+        cell_diffusion, face_values, face_conditions, boundary_face_diffusion);
     return flux;
 }
 
@@ -1143,12 +1164,14 @@ inline void assemble_scalar_equation_into(
         (convected_field->size() != nc || convected_field->dimension() != 1))
         throw std::invalid_argument(
             "assemble_scalar_equation: invalid scalar field for non-orthogonal diffusion");
-    std::vector<double> nonorthogonal_diffusion_flux(nf, 0.0);
+    auto& nonorthogonal_diffusion_flux=work.nonorthogonal_diffusion_flux;
     if (apply_nonorthogonal_correction && needs_nonorthogonal_gradient) {
-        nonorthogonal_diffusion_flux = compute_nonorthogonal_diffusion_face_fluxes(
-            mesh, geometry, *convected_field, diffusion_coefficient,
+        compute_nonorthogonal_diffusion_face_fluxes_into(
+            nonorthogonal_diffusion_flux, mesh, geometry, *convected_field, diffusion_coefficient,
             boundary_conditions, cell_diffusion, face_values, face_conditions,
             boundary_face_diffusion);
+    } else {
+        nonorthogonal_diffusion_flux.assign(nf, 0.0);
     }
 
     double max_abs_face_flux = 0.0;

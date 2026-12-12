@@ -88,8 +88,12 @@ bool evaluate(const char* scenario,const char* stage,const char* mode,
               << ',' << stats.full_setups << ',' << stats.numeric_updates
               << ',' << stats.unchanged_reuses << ',';
     if(amg) std::cout << amg->hierarchy_builds() << ',' << amg->numeric_updates()
-                      << ',' << amg->orphan_column_anchor_rows();
-    else std::cout << "NA,NA,NA";
+                      << ',' << amg->orphan_column_anchor_rows()
+                      << ',' << amg->hierarchy_level_sizes().size()
+                      << ',' << amg->grid_complexity()
+                      << ',' << amg->operator_complexity()
+                      << ',' << amg->refresh_staging_resize_events();
+    else std::cout << "NA,NA,NA,NA,NA,NA,NA";
     std::cout << ',' << pass << '\n';
     return pass;
 }
@@ -105,7 +109,8 @@ int main(int argc,char** argv) {
             << "n,scenario,stage,mode,preconditioner,setup_ok,status,iterations,"
             << "true_relative_residual,relative_solution_error,prepare_ms,solve_ms,total_ms,"
             << "context_full_setups,context_numeric_updates,context_unchanged_reuses,"
-            << "native_hierarchy_builds,native_numeric_updates,orphan_column_anchor_rows,qualified\n";
+            << "native_hierarchy_builds,native_numeric_updates,orphan_column_anchor_rows,"
+            "levels,grid_complexity,operator_complexity,staging_resize_events,qualified\n";
         bool all=true;
         for(const auto& sc:cases) {
             const auto base=diffusion(n,sc.ax,sc.ay,sc.ad,1.);

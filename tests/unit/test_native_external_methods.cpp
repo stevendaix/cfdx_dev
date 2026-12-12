@@ -204,6 +204,16 @@ int main() {
         EXPECT_TRUE(context.stats().numeric_updates == 1);
         EXPECT_TRUE(amg.numeric_updates() == 1);
         EXPECT_TRUE(amg.hierarchy_builds() == 1);
+        EXPECT_TRUE(amg.refresh_staging_resize_events() == 1);
+        const auto updated_again = make_scaled_poisson(96, 1.5);
+        solution.fill(0.0);
+        const auto rhs_again = multiply(updated_again, exact);
+        const auto repeated = context.solve(updated_again, rhs_again, solution, 300, 1e-10);
+        EXPECT_TRUE(repeated.status == SolverStatus::CONVERGED);
+        EXPECT_TRUE(relative_true_residual(updated_again, solution, rhs_again) < 1e-9);
+        EXPECT_TRUE(amg.numeric_updates() == 2);
+        EXPECT_TRUE(amg.hierarchy_builds() == 1);
+        EXPECT_TRUE(amg.refresh_staging_resize_events() == 1);
     });
 
     run_case("native_boomer_rejects_rotated_strength_graph_and_rebuilds", [] {
