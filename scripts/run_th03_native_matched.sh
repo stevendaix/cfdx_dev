@@ -5,6 +5,12 @@ set -euo pipefail
 solver=$(realpath "$1")
 out=$(realpath "$2")
 mkdir -p "$out"
+variant="${3:-native}"
+case "$variant" in
+  native|regraded) ;;
+  *) echo "Unknown TH03 mesh variant: $variant" >&2; exit 2 ;;
+esac
+printf '%s\n' "$variant" > "$out/mesh-variant.txt"
 image=opencfd/openfoam-run:2606
 tutorial=tutorials/incompressible/simpleFoam/backwardFacingStep2D
 docker pull "$image"
@@ -24,6 +30,17 @@ foam() {
 test -d "$case_dir/0.orig"
 test -s "$case_dir/system/controlDict"
 test -s "$case_dir/system/blockMeshDict"
+# Always archive the untouched upstream dictionary. Only modify the private
+# experimental case, after the generator validates both SHA-256 fingerprints.
+cp "$case_dir/system/blockMeshDict" "$out/upstream-blockMeshDict"
+if [[ "$variant" == regraded ]]; then
+  python scripts/regrade_th03_openfoam_mesh.py \
+    "$out/upstream-blockMeshDict" "$out/regraded-blockMeshDict" \
+    | tee "$out/regrade.json"
+  cp "$out/regraded-blockMeshDict" "$case_dir/system/blockMeshDict"
+fi
+sha256sum "$out/upstream-blockMeshDict" "$case_dir/system/blockMeshDict" \
+  > "$out/mesh-dictionaries.sha256"
 cp -a "$case_dir/0.orig" "$case_dir/0"
 foam bash -c 'pwd; ls -la /case/system /case/constant; test -s /case/system/controlDict' \
   | tee "$out/container-preflight.log"
@@ -31,8 +48,39 @@ foam foamDictionary /case/system/controlDict -entry writeFormat -set ascii
 foam foamDictionary /case/system/controlDict -entry writeCompression -set off
 foam foamDictionary /case/constant/turbulenceProperties -entry RAS.RASModel -set kOmegaSST
 foam blockMesh -case /case 2>&1 | tee "$out/blockMesh.log"
-foam checkMesh -case /case 2>&1 | tee "$out/checkMesh.log"
-grep -q 'Mesh OK' "$out/checkMesh.log"
+# Record both independent checks, even when the upstream standard check
+# rejects the mesh. The standard gate remains mandatory before solving.
+standard_rc=0
+foam checkMesh -case /case 2>&1 | tee "$out/checkMesh.log" || standard_rc=$?
+extended_rc=0
+foam checkMesh -case /case -allTopology -allGeometry 2>&1 \
+  | tee "$out/checkMesh-extended.log" || extended_rc=$?
+standard_ok=false
+extended_ok=false
+if [[ "$standard_rc" -eq 0 ]] && grep -q 'Mesh OK' "$out/checkMesh.log"; then
+  standard_ok=true
+fi
+if [[ "$extended_rc" -eq 0 ]] && grep -q 'Mesh OK' "$out/checkMesh-extended.log"; then
+  extended_ok=true
+fi
+python - "$out" "$variant" "$standard_rc" "$extended_rc" "$standard_ok" "$extended_ok" <<'PY'
+import json
+import sys
+from pathlib import Path
+out, variant, standard_rc, extended_rc, standard_ok, extended_ok = sys.argv[1:]
+report = {
+    "mesh_variant": variant,
+    "standard_exit_code": int(standard_rc),
+    "extended_exit_code": int(extended_rc),
+    "standard_passed": standard_ok == "true",
+    "extended_passed": extended_ok == "true",
+    "physical_qualification": False,
+}
+(Path(out) / "mesh-quality.json").write_text(json.dumps(report, indent=2) + "\n")
+PY
+test "$standard_ok" = true
+# An extended-check rejection permits diagnostic-only paired experiments,
+# never a green physical gate. Both raw checkMesh logs are archived.
 for field in points faces owner neighbour boundary; do
   test -s "$case_dir/constant/polyMesh/$field"
 done
@@ -70,12 +118,14 @@ python scripts/qualify_bfs_driver_seegmiller_v10.py --run "$out/cfdx" \
   --density 1.2 --u-ref 44.2 --output "$out/physical-evidence.json"
 qual_rc=$?
 set -e
-python - "$out" "$of_rc" "$cfdx_rc" "$qual_rc" <<'PY'
+python - "$out" "$of_rc" "$cfdx_rc" "$qual_rc" "$variant" "$extended_ok" <<'PY'
 import json
 import sys
 from pathlib import Path
 out = Path(sys.argv[1])
 report = {
+    "mesh_variant": sys.argv[5],
+    "extended_mesh_quality_passed": sys.argv[6] == "true",
     "openfoam_exit_code": int(sys.argv[2]),
     "cfdx_exit_code": int(sys.argv[3]),
     "physical_gate_exit_code": int(sys.argv[4]),
@@ -90,10 +140,33 @@ report = {
 print(json.dumps(report, indent=2))
 PY
 # Preserve all attempt-level timings even if either solver is rejected.
-python scripts/summarize_th03_timings.py "$out"
+timing_rc=0
+python scripts/summarize_th03_timings.py "$out" || timing_rc=$?
 # Field alignment and timing are independent from the final physical gate.
 # Require genuine nonlinear convergence in both codes before comparing fields.
-python scripts/compare_th03_native_fields.py "$out"
-# An exit code alone is not a physical certificate. Keep this gate red
-# until the independent qualification is actually satisfied.
-test "$of_rc" -eq 0 && test "$cfdx_rc" -eq 0 && test "$qual_rc" -eq 0
+fields_rc=0
+python scripts/compare_th03_native_fields.py "$out" || fields_rc=$?
+# Only audit the returned CFDX wall solution after nonlinear certification.
+# The existing resolved-wall threshold is preserved (y+ <= 1).
+wall_rc=2
+if python - "$out/physical-evidence.json" <<'PY'
+import json
+import sys
+from pathlib import Path
+sys.exit(0 if json.loads(Path(sys.argv[1]).read_text()).get(
+    "v8_nonlinear_certificate_passed") is True else 1)
+PY
+then
+  wall_rc=0
+  python scripts/audit_th03_wall_resolution.py \
+    --face-csv "$out/cfdx/benchmark_observables/face_fluxes.csv" \
+    --cell-csv "$out/cfdx/benchmark_observables/cell_fields.csv" \
+    --patch lowerWall --patch upperWall --density 1.2 \
+    --kinematic-viscosity 1.56e-5 --output "$out/wall-resolution.json" \
+    || wall_rc=$?
+fi
+# An exit code alone is not a physical certificate. Extended mesh quality,
+# nonlinear qualification and existing wall preflight must all pass.
+test "$of_rc" -eq 0 && test "$cfdx_rc" -eq 0 && test "$qual_rc" -eq 0 \
+  && test "$timing_rc" -eq 0 && test "$fields_rc" -eq 0 \
+  && test "$wall_rc" -eq 0 && test "$extended_ok" = true
