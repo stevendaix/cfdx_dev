@@ -45,6 +45,97 @@ def field_error(candidate: np.ndarray, reference: np.ndarray) -> dict:
     }
 
 
+def paired_velocity_profiles(
+    xy_m: np.ndarray,
+    reference_u: np.ndarray,
+    candidate_u: np.ndarray,
+    *,
+    step_height: float = 0.0127,
+    u_ref: float = 44.2,
+    stations: tuple[float, ...] = (1.0, 4.0, 6.0, 10.0),
+    y_over_h: np.ndarray | None = None,
+) -> dict:
+    """Compare on common interior samples; do not extrapolate to the walls."""
+    from scipy.interpolate import LinearNDInterpolator
+    from scipy.spatial import Delaunay, QhullError
+
+    if not (
+        np.isfinite(step_height)
+        and step_height > 0
+        and np.isfinite(u_ref)
+        and u_ref > 0
+    ):
+        raise ValueError("Invalid BFS reference units")
+    xy = np.asarray(xy_m, dtype=float) / step_height
+    reference = np.asarray(reference_u, dtype=float)
+    candidate = np.asarray(candidate_u, dtype=float)
+    if (
+        xy.ndim != 2
+        or xy.shape[1] != 2
+        or reference.shape != (len(xy), 3)
+        or candidate.shape != reference.shape
+        or not np.isfinite(xy).all()
+        or not np.isfinite(reference).all()
+        or not np.isfinite(candidate).all()
+    ):
+        raise ValueError("Invalid paired velocity profile inputs")
+    y = np.linspace(0.0, 9.0, 181) if y_over_h is None else np.asarray(y_over_h)
+    if (
+        y.ndim != 1
+        or len(y) < 2
+        or not np.isfinite(y).all()
+        or np.any(np.diff(y) <= 0)
+        or y[0] < 0
+        or y[-1] > 9
+    ):
+        raise ValueError("Invalid wall-normal sampling coordinates")
+    # Restrict to the downstream rectangular domain to avoid interpolation
+    # across the step's non-convex geometry. Both fields share one triangulation.
+    downstream = xy[:, 0] > 0
+    points = xy[downstream]
+    if len(points) < 3 or len(np.unique(points, axis=0)) != len(points):
+        raise ValueError("Insufficient or duplicate downstream cell centres")
+    try:
+        triangulation = Delaunay(points)
+        values = np.column_stack((reference[downstream], candidate[downstream]))
+        interpolate = LinearNDInterpolator(triangulation, values / u_ref)
+    except QhullError as exc:
+        raise ValueError("Invalid downstream interpolation geometry") from exc
+    profiles = {}
+    for station in stations:
+        if not np.isfinite(station) or not 0 < station < 50:
+            raise ValueError("Invalid downstream profile station")
+        query = np.column_stack((np.full(len(y), station), y))
+        sampled = interpolate(query)
+        valid = np.isfinite(sampled).all(axis=1)
+        if np.count_nonzero(valid) < 2:
+            raise ValueError(f"Insufficient common interior samples at x/H={station:g}")
+        ref, cand = sampled[valid, :3], sampled[valid, 3:]
+        profiles[f"x_over_h_{station:g}"] = {
+            "requested_samples": len(y),
+            "common_interior_samples": int(np.count_nonzero(valid)),
+            "excluded_y_over_h": y[~valid].tolist(),
+            "component_errors": {
+                name: field_error(cand[:, i], ref[:, i])
+                for i, name in enumerate(("ux", "uy", "uz"))
+            },
+            "samples": [
+                {
+                    "y_over_h": float(yi),
+                    "openfoam_u_over_uref": ri.tolist(),
+                    "cfdx_u_over_uref": ci.tolist(),
+                }
+                for yi, ri, ci in zip(y[valid], ref, cand, strict=True)
+            ],
+        }
+    return {
+        "method": "common downstream cell-centre linear triangulation",
+        "extrapolation": False,
+        "physical_qualification": False,
+        "profiles": profiles,
+    }
+
+
 def compare(out: Path) -> dict:
     summary = json.loads((out / "comparison.json").read_text())
     physical = json.loads((out / "physical-evidence.json").read_text())
@@ -108,6 +199,11 @@ def compare(out: Path) -> dict:
     report["fields"] = {
         field: field_error(candidate[field], reference[field]) for field in reference
     }
+    report["velocity_profiles"] = paired_velocity_profiles(
+        np.column_stack((data["x_m"], data["y_m"])),
+        reference["U"],
+        candidate["U"],
+    )
     report["openfoam_time"] = latest.name
     report["reason"] = (
         "Diagnostic only; SST wall operators and pressure convention not yet matched"

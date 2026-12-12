@@ -3,7 +3,11 @@
 import numpy as np
 import pytest
 
-from scripts.compare_th03_native_fields import field_error, read_foam_field
+from scripts.compare_th03_native_fields import (
+    field_error,
+    paired_velocity_profiles,
+    read_foam_field,
+)
 
 
 def test_native_field_uniform_and_nonuniform(tmp_path):
@@ -26,3 +30,35 @@ def test_native_field_error_uses_independent_reference():
     assert field_error(candidate, np.zeros(2))["relative_l2"] is None
     with pytest.raises(ValueError):
         field_error(np.array([np.nan, 4.0]), reference)
+
+
+def test_paired_profiles_on_skewed_mesh_exclude_extrapolation():
+    xy = np.array(
+        [[0.5 + i + 0.12 * j, 0.5 + j] for i in range(4) for j in range(3)]
+    )
+    reference = np.column_stack(
+        (2 * xy[:, 0] + xy[:, 1], xy[:, 1] - xy[:, 0], np.zeros(len(xy)))
+    )
+    candidate = reference + [0.25, 0.0, 0.0]
+    result = paired_velocity_profiles(
+        xy,
+        reference,
+        candidate,
+        step_height=1.0,
+        u_ref=1.0,
+        stations=(2.0,),
+        y_over_h=np.array([0.0, 0.75, 1.5, 2.25, 3.0]),
+    )
+    profile = result["profiles"]["x_over_h_2"]
+    assert profile["common_interior_samples"] == 3
+    assert profile["excluded_y_over_h"] == [0.0, 3.0]
+    assert profile["component_errors"]["ux"]["max_absolute"] == pytest.approx(0.25)
+    for row in profile["samples"]:
+        y = row["y_over_h"]
+        np.testing.assert_allclose(row["openfoam_u_over_uref"], [4 + y, y - 2, 0])
+        np.testing.assert_allclose(row["cfdx_u_over_uref"], [4.25 + y, y - 2, 0])
+    assert not result["physical_qualification"]
+    with pytest.raises(ValueError, match="Insufficient common interior samples"):
+        paired_velocity_profiles(
+            xy, reference, candidate, step_height=1.0, stations=(40.0,)
+        )

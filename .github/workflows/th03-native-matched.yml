@@ -40,7 +40,7 @@ jobs:
         run: |
           sudo apt-get update
           sudo apt-get install -y cmake ninja-build g++ libhdf5-dev time
-          python -m pip install -e . numpy h5py pytest
+          python -m pip install -e . numpy h5py pytest 'scipy>=1.11'
           bash -n scripts/run_th03_native_matched.sh
           python -m pytest -q tests/python/test_summarize_th03_timings.py tests/python/test_th03_openfoam_blockmesh.py tests/python/test_compare_th03_native_fields.py
           mkdir -p evidence

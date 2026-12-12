@@ -169,14 +169,28 @@ def make_report(
         result["reason"] = "GLOBAL_U_P_K_OMEGA_NOT_CONVERGED_NO_QOI_COMPUTED"
         return result
     obs = output_dir / "benchmark_observables"
-    result["comparison"] = {
-        "cf_and_reattachment": cf_and_reattachment(
+    # Post-processing is independent of the already verified nonlinear
+    # certificate. In particular, skewed native grids may not have common
+    # cell-centre x stations. Retain the certificate and report missing
+    # observables explicitly, without granting physical qualification.
+    result["comparison"] = {}
+    diagnostic_errors = {}
+    try:
+        result["comparison"]["cf_and_reattachment"] = cf_and_reattachment(
             obs / "face_fluxes.csv", rho=rho, u_ref=u_ref, step_height=step_height
-        ),
-        "velocity_profiles": extract_velocity_profiles(
+        )
+    except (ValueError, KeyError, OSError) as exc:
+        result["comparison"]["cf_and_reattachment"] = None
+        diagnostic_errors["cf_and_reattachment"] = str(exc)
+    try:
+        result["comparison"]["velocity_profiles"] = extract_velocity_profiles(
             obs / "cell_fields.csv", step_height=step_height, u_ref=u_ref
-        ),
-    }
+        )
+    except (ValueError, KeyError, OSError) as exc:
+        result["comparison"]["velocity_profiles"] = None
+        diagnostic_errors["velocity_profiles"] = str(exc)
+    if diagnostic_errors:
+        result["diagnostic_errors"] = diagnostic_errors
     result["reason"] = "DIAGNOSTIC_ONLY_NASA_PROFILES_AND_STRESSES_NOT_CHECKED"
     return result
 
