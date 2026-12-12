@@ -282,3 +282,34 @@ def test_krylov_config_is_exported_and_rejects_invalid_entries(tmp_path):
         settings = json.loads(h.attrs["case_setup_json"])["numerics"]["raw_settings"]
     assert settings["pressure_gmres_restart"] == "192"
     assert settings["pressure_linear_scaling"] == "symmetric_diagonal"
+
+
+@pytest.mark.parametrize("scaling", ["symmetric_diagonal", "row_column"])
+def test_pressure_refinement_rejects_scaled_case_before_writing(tmp_path, scaling):
+    dest = tmp_path / "incompatible.h5"
+    with pytest.raises(ValueError, match="pressure refinement requires unscaled"):
+        b.write_case(
+            dest,
+            b.make_structured_mesh("smoke"),
+            mesh_source="test",
+            pressure_krylov="fgmres",
+            pressure_scaling=scaling,
+            pressure_refinement_steps=3,
+        )
+    assert not dest.exists()
+
+
+def test_unscaled_pressure_refinement_remains_available(tmp_path):
+    dest = tmp_path / "unscaled.h5"
+    summary = b.write_case(
+        dest,
+        b.make_structured_mesh("smoke"),
+        mesh_source="test",
+        pressure_krylov="fgmres",
+        pressure_scaling="none",
+        pressure_refinement_steps=3,
+    )
+    with h5py.File(dest) as h:
+        settings = json.loads(h.attrs["case_setup_json"])["numerics"]["raw_settings"]
+    assert settings["pressure_iterative_refinement_steps"] == "3"
+    assert summary["pressure_refinement_steps"] == 3

@@ -540,6 +540,13 @@ def make_case_setup(
         "symmetric_diagonal",
     ):
         raise ValueError("invalid pressure Krylov controls")
+    if (
+        not isinstance(pressure_refinement_steps, int)
+        or not 0 <= pressure_refinement_steps <= 8
+    ):
+        raise ValueError("pressure refinement steps must be an integer in [0,8]")
+    if pressure_refinement_steps and pressure_scaling != "none":
+        raise ValueError("pressure refinement requires unscaled GMRES/FGMRES")
     if not (math.isfinite(pressure_tolerance) and pressure_tolerance > 0):
         raise ValueError("invalid pressure tolerance")
     if not isinstance(sst_inner_iterations, int) or sst_inner_iterations <= 0:
@@ -766,11 +773,6 @@ def make_case_setup(
     setup.numerics.raw_settings["pressure_krylov"] = pressure_krylov
     setup.numerics.raw_settings["pressure_preconditioner"] = pressure_preconditioner
     setup.numerics.raw_settings["pressure_linear_tolerance"] = str(pressure_tolerance)
-    if (
-        not isinstance(pressure_refinement_steps, int)
-        or not 0 <= pressure_refinement_steps <= 8
-    ):
-        raise ValueError("pressure refinement steps must be an integer in [0,8]")
     if pressure_refinement_steps:
         setup.numerics.raw_settings["pressure_iterative_refinement_steps"] = str(
             pressure_refinement_steps
@@ -1024,6 +1026,7 @@ def write_case(
         "pressure_krylov": pressure_krylov,
         "pressure_preconditioner": pressure_preconditioner,
         "pressure_linear_tolerance": pressure_tolerance,
+        "pressure_refinement_steps": pressure_refinement_steps,
         "reynolds_h": VELOCITY * H / NU,
         "inlet_omega_s_inverse": inlet_omega,
         "initial_omega_s_inverse": initial_omega,

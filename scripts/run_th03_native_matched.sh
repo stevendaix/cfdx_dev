@@ -86,11 +86,13 @@ for field in points faces owner neighbour boundary; do
 done
 find "$case_dir/constant/polyMesh" -maxdepth 1 -type f -print0 | sort -z | xargs -0 sha256sum > "$out/native-mesh.sha256"
 # Import identical native topology; reject a surrogate or a different count.
+# Keep symmetric scaling and the original-system tolerance. V26 iterative
+# refinement is an alternative for unscaled GMRES/FGMRES, not an add-on.
 python scripts/generate_th03_openfoam_blockmesh.py \
   --openfoam-case "$case_dir" --native-reference-fields --output "$out/bfs.cfdx.h5" \
   --max-iterations 1500 --pressure-krylov fgmres \
   --pressure-preconditioner anisotropic_line_amg --pressure-linear-tolerance 1e-11 \
-  --pressure-linear-scaling symmetric_diagonal --pressure-refinement-steps 3 \
+  --pressure-linear-scaling symmetric_diagonal \
   --sst-relative-gate --sst-compensated-gate \
   --openfoam-kqr-wall-v16 --sst-molecular-wall-diffusion --v17-active-wall-operator \
   | tee "$out/import.log"
