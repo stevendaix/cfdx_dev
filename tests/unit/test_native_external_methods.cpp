@@ -343,7 +343,7 @@ int main() {
             const Vector rhs = multiply(*a, exact);
             Vector x(96, 0.0);
             const auto report = solve_linear_system(
-                *a, rhs, x, LinearProblemKind::General, request, 300, 1e-10, &session);
+                *a, rhs, x, LinearProblemKind::PressurePoisson, request, 300, 1e-10, &session);
             EXPECT_TRUE(report.result.status == SolverStatus::CONVERGED);
             EXPECT_TRUE(relative_true_residual(*a, x, rhs) <= 1e-10);
         }
