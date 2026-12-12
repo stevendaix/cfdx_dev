@@ -16,6 +16,7 @@
 #include <cstdint>
 #include <limits>
 #include <map>
+#include <optional>
 #include <stdexcept>
 #include <string>
 #include <utility>
@@ -856,6 +857,30 @@ inline SSTProductionState initialize_sst_production_state_from_mesh(
         mesh, setup, controls, wall_distance.distance, strain_rate);
 }
 
+// Immutable, solve-scoped geometry for the fixed-mesh SST path. The caller
+// must keep mesh and geometry alive and unmodified for this object's lifetime.
+// No process-global cache or reuse across solves/meshes is permitted.
+class SSTFixedMeshGeometry {
+public:
+    SSTFixedMeshGeometry(const cfdx::core::Mesh& mesh, const FvGeometry& geometry,
+                         const std::vector<std::string>& wall_patches)
+        : mesh_(&mesh), geometry_(&geometry), wall_patches_(wall_patches),
+          distance_(compute_mesh_cell_wall_distance(mesh, geometry, wall_patches).distance) {}
+
+    void require_match(const cfdx::core::Mesh& mesh,
+                       const std::vector<std::string>& wall_patches) const {
+        if (&mesh != mesh_ || wall_patches != wall_patches_)
+            throw std::invalid_argument("SST fixed-mesh cache used with different mesh or wall patches");
+    }
+    const FvGeometry& geometry() const { return *geometry_; }
+    const std::vector<double>& distance() const { return distance_; }
+private:
+    const cfdx::core::Mesh* mesh_;
+    const FvGeometry* geometry_;
+    const std::vector<std::string> wall_patches_;
+    const std::vector<double> distance_;
+};
+
 // Refresh mesh- and carrier-derived SST quantities atomically from an accepted iterate.
 inline void refresh_sst_production_derived_state_from_mesh(
     SSTProductionState& state,
@@ -864,18 +889,26 @@ inline void refresh_sst_production_derived_state_from_mesh(
     const cfdx::core::Field<double, cfdx::core::Location::CELL>& velocity,
     const std::map<std::string, std::array<double, 3>>& fixed_velocity_boundary_values,
     const std::vector<std::string>& wall_patch_names,
-    const FvGeometry& geometry)
+    const FvGeometry& geometry,
+    const SSTFixedMeshGeometry* cache = nullptr)
 {
     const std::size_t n = mesh.n_cells();
     if (n == 0 || velocity.size() != n || velocity.dimension() != 3)
         throw std::invalid_argument("refresh_sst_production_derived_state_from_mesh: velocity field shape mismatch");
     validate_sst_production_state(state, n);
-    const auto wall_distance = compute_mesh_cell_wall_distance(mesh, geometry, wall_patch_names);
+    if (cache) {
+        cache->require_match(mesh, wall_patch_names);
+        if (&geometry != &cache->geometry())
+            throw std::invalid_argument("SST fixed-mesh cache geometry mismatch");
+    }
+    const auto uncached_distance = cache ? std::vector<double>{} :
+        compute_mesh_cell_wall_distance(mesh, geometry, wall_patch_names).distance;
+    const auto& wall_distance = cache ? cache->distance() : uncached_distance;
     const auto strain_field = compute_sst_strain_rate_with_boundary_values(
         velocity, mesh, fixed_velocity_boundary_values, geometry);
     SSTProductionState candidate = state;
     for (std::size_t cell = 0; cell < n; ++cell) {
-        candidate.wall_distance(cell) = wall_distance.distance[cell];
+        candidate.wall_distance(cell) = wall_distance[cell];
         candidate.strain_rate(cell) = strain_field(cell);
     }
     cfdx::core::Field<double, cfdx::core::Location::CELL> F2(n, "sst_F2", "1", 1);
@@ -925,7 +958,8 @@ inline SSTProductionStepResult advance_sst_production_iterate_transactionally(
     double tolerance = 1e-8,
     const ScalarBoundaryFaceValues* omega_face_values = nullptr,
     bool allow_bounded_provisional = false,
-    const SSTWallRefreshV17* wall_refresh = nullptr)
+    const SSTWallRefreshV17* wall_refresh = nullptr,
+    const SSTFixedMeshGeometry* cache = nullptr)
 {
     if (velocity.size() != mesh.n_cells() || velocity.dimension() != 3 ||
         pressure.size() != mesh.n_cells() || pressure.dimension() != 1 ||
@@ -942,11 +976,14 @@ inline SSTProductionStepResult advance_sst_production_iterate_transactionally(
         using Clock = std::chrono::steady_clock;
         const bool timing = std::getenv("CFDX_TIMING") != nullptr;
         const auto t0 = timing ? Clock::now() : Clock::time_point{};
-        const FvGeometry geometry = build_fv_geometry(mesh);
+        if (cache) cache->require_match(mesh, wall_patch_names);
+        std::optional<FvGeometry> local_geometry;
+        if (!cache) local_geometry.emplace(build_fv_geometry(mesh));
+        const FvGeometry& geometry = cache ? cache->geometry() : *local_geometry;
         const auto t1 = timing ? Clock::now() : Clock::time_point{};
         refresh_sst_production_derived_state_from_mesh(
             state, mesh, controls, velocity, fixed_velocity_boundary_values,
-            wall_patch_names, geometry);
+            wall_patch_names, geometry, cache);
         const auto t2 = timing ? Clock::now() : Clock::time_point{};
         auto result = advance_sst_transport_transactionally(
             mesh, geometry, mass_flux, state.k, state.omega, state.strain_rate,
@@ -959,6 +996,7 @@ inline SSTProductionStepResult advance_sst_production_iterate_transactionally(
                 return std::chrono::duration_cast<std::chrono::microseconds>(b-a).count();
             };
             std::cerr << "SST_TIMING geometry_us=" << us(t0,t1)
+                      << " cached_geometry=" << (cache ? 1 : 0)
                       << " refresh_us=" << us(t1,t2)
                       << " transport_us=" << us(t2,t3)
                       << " inner_iterations=" << result.transport.iterations
