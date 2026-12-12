@@ -19,13 +19,19 @@ case_dir="$out/openfoam"
 foam() {
   docker run --rm -v "$case_dir:/case" -w /case -e OMP_NUM_THREADS=1 "$image" "$@"
 }
+# The OpenFOAM image entrypoint may reset its working directory. Check
+# the bind mount from inside the container and use absolute case paths.
 test -d "$case_dir/0.orig"
+test -s "$case_dir/system/controlDict"
+test -s "$case_dir/system/blockMeshDict"
 cp -a "$case_dir/0.orig" "$case_dir/0"
-foam foamDictionary system/controlDict -entry writeFormat -set ascii
-foam foamDictionary system/controlDict -entry writeCompression -set off
-foam foamDictionary constant/turbulenceProperties -entry RAS.RASModel -set kOmegaSST
-foam blockMesh 2>&1 | tee "$out/blockMesh.log"
-foam checkMesh 2>&1 | tee "$out/checkMesh.log"
+foam bash -c 'pwd; ls -la /case/system /case/constant; test -s /case/system/controlDict' \
+  | tee "$out/container-preflight.log"
+foam foamDictionary /case/system/controlDict -entry writeFormat -set ascii
+foam foamDictionary /case/system/controlDict -entry writeCompression -set off
+foam foamDictionary /case/constant/turbulenceProperties -entry RAS.RASModel -set kOmegaSST
+foam blockMesh -case /case 2>&1 | tee "$out/blockMesh.log"
+foam checkMesh -case /case 2>&1 | tee "$out/checkMesh.log"
 grep -q 'Mesh OK' "$out/checkMesh.log"
 for field in points faces owner neighbour boundary; do
   test -s "$case_dir/constant/polyMesh/$field"
@@ -52,7 +58,7 @@ PY
 # even if one solver does not converge. No speedup claimed on unequal models.
 set +e
 /usr/bin/time -f '%e' -o "$out/openfoam-wall-seconds.txt" timeout 3600 \
-  docker run --rm -v "$case_dir:/case" -w /case -e OMP_NUM_THREADS=1 "$image" simpleFoam \
+  docker run --rm -v "$case_dir:/case" -w /case -e OMP_NUM_THREADS=1 "$image" simpleFoam -case /case \
   > "$out/openfoam.log" 2>&1
 of_rc=$?
 /usr/bin/time -f '%e' -o "$out/cfdx-wall-seconds.txt" timeout 3600 \
