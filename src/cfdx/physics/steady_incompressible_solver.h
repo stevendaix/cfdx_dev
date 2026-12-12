@@ -6406,6 +6406,13 @@ inline IncompressibleSolveResult solve_steady_incompressible(
                 "SST DAT restart omega target must be the active runtime state");
         effective_restart_fields.k = &sst_state.k;
         effective_restart_fields.omega = &sst_state.omega;
+        if ((effective_restart_fields.sst_strain_rate &&
+             effective_restart_fields.sst_strain_rate != &sst_state.strain_rate) ||
+            (effective_restart_fields.sst_nu_t &&
+             effective_restart_fields.sst_nu_t != &sst_state.nu_t))
+            throw std::invalid_argument("SST DAT predictor history targets must be the active runtime state");
+        effective_restart_fields.sst_strain_rate = &sst_state.strain_rate;
+        effective_restart_fields.sst_nu_t = &sst_state.nu_t;
     }
 
     apply_initialization(
@@ -6431,9 +6438,20 @@ inline IncompressibleSolveResult solve_steady_incompressible(
         // Initialization may replace U (uniform, profile, or DAT restart).
         // Refresh wall distance, strain and nu_t against that final field so
         // the very first momentum predictor cannot use stale SST viscosity.
-        refresh_sst_production_derived_state_from_mesh(
-            *controls.sst_runtime->state, mesh, controls.sst_runtime->transport,
-            U, fixed_velocity_values, controls.sst_runtime->wall_patch_names);
+        if (controls.initialization.mode == InitializationMode::Restart) {
+            // Unlike geometric wall distance, relaxed strain and nu_t carry
+            // accepted iteration history and cannot be reconstructed from U.
+            auto& state = *controls.sst_runtime->state;
+            const auto distance = compute_mesh_cell_wall_distance(
+                mesh, geometry, controls.sst_runtime->wall_patch_names);
+            for (std::size_t cell = 0; cell < mesh.n_cells(); ++cell)
+                state.wall_distance(cell) = distance.distance[cell];
+            validate_sst_production_state(state, mesh.n_cells());
+        } else {
+            refresh_sst_production_derived_state_from_mesh(
+                *controls.sst_runtime->state, mesh, controls.sst_runtime->transport,
+                U, fixed_velocity_values, controls.sst_runtime->wall_patch_names);
+        }
     }
     for (std::size_t cell = 0; cell < mesh.n_cells(); ++cell) {
         const double nu_t = controls.sst_runtime

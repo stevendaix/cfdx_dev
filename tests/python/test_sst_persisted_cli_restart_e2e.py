@@ -475,14 +475,14 @@ ITER= 2
     continuous_dat = tmp_path / "continuous" / "restart.dat"
     assert continuous_dat.is_file()
     continuous_state = read_dat_restart(continuous_dat)
-    assert {"U", "p", "k", "omega"}.issubset(continuous_state.fields)
+    assert {"U", "p", "k", "omega", "sst_strain_rate", "sst_nu_t"}.issubset(continuous_state.fields)
 
     first = _run(solver, production_case, tmp_path / "first_segment", 1)
     _assert_completed_run(first, tmp_path / "first_segment", 1)
     first_dat = tmp_path / "first_segment" / "restart.dat"
     assert first_dat.is_file()
     first_state = read_dat_restart(first_dat)
-    assert {"U", "p", "k", "omega"}.issubset(first_state.fields)
+    assert {"U", "p", "k", "omega", "sst_strain_rate", "sst_nu_t"}.issubset(first_state.fields)
 
     # --iterations is a per-invocation iteration budget, not a global target:
     # the resumed segment performs one more iteration after the first segment.
@@ -672,7 +672,7 @@ ITER= 2
             "first-predictor diagnostic artifact missing from one or both runs"
         )
 
-    for name in ("U", "p", "k", "omega"):
+    for name in ("U", "p", "k", "omega", "sst_strain_rate", "sst_nu_t"):
         try:
             _assert_close_field(
                 continuous_state.fields[name], resumed_state.fields[name], name
@@ -680,6 +680,6 @@ ITER= 2
         except AssertionError as exc:
             field_failures.append(f"{name}: {exc}")
     assert not field_failures, (
-        "continuous-versus-DAT-restarted SST fields differ:\\n"
-        + "\\n".join(field_failures + stage_diagnostics)
+        "continuous-versus-DAT-restarted SST fields differ:\n"
+        + "\n".join(field_failures + stage_diagnostics)
     )

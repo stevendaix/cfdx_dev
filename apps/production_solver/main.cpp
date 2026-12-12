@@ -2204,7 +2204,7 @@ int main(int argc, char** argv)
                 (void)restore_sst_production_state_from_dat(
                     options.restart.string(), mesh, U, p,
                     *experimental_sst_state, wall_distance.distance,
-                    sst_controls, fixed_velocity_values);
+                    sst_controls, fixed_velocity_values, true);
 
                 // Stage A: state immediately after the driver's SST DAT
                 // hydration helper, before the solver performs its own read.
@@ -3044,6 +3044,8 @@ int main(int argc, char** argv)
                     if (experimental_sst_state) {
                         fields.k=&experimental_sst_state->k;
                         fields.omega=&experimental_sst_state->omega;
+                        fields.sst_strain_rate=&experimental_sst_state->strain_rate;
+                        fields.sst_nu_t=&experimental_sst_state->nu_t;
                     }
                     const auto name=options.high_low_checkpoint_prefix +
                         "_iter" + std::to_string(iter) + ".dat";
@@ -3807,6 +3809,8 @@ int main(int argc, char** argv)
             // requests them.
             checkpoint_fields.k = &experimental_sst_state->k;
             checkpoint_fields.omega = &experimental_sst_state->omega;
+            checkpoint_fields.sst_strain_rate = &experimental_sst_state->strain_rate;
+            checkpoint_fields.sst_nu_t = &experimental_sst_state->nu_t;
         }
         // Persist the authoritative face mass flux so the next run replays
         // the same iteration sequence instead of re-deriving a different

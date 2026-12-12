@@ -572,7 +572,8 @@ inline SSTProductionStepResult advance_sst_transport_transactionally(
 // Restore a DAT checkpoint into a candidate carrier + SST state. The
 // checkpoint must contain explicitly named k and omega fields (DAT v4+).
 // Wall distance is geometric state supplied by the caller for this mesh; it is
-// validated, while strain rate and nu_t are recomputed from the restored U/k/omega.
+// validated. Legacy primary-field hydration recomputes strain and nu_t;
+// exact production restart explicitly requires their accepted predictor history.
 // All checkpoint reads and SST closure checks happen on temporaries; validation
 // failures leave U, p, and the production-owned SST state unchanged.
 //
@@ -586,7 +587,8 @@ inline cfdx::io::DatRestartState restore_sst_production_state_from_dat(
     SSTProductionState& state,
     const std::vector<double>& current_wall_distance,
     const TurbulenceTransportControls& controls,
-    const std::map<std::string, std::array<double, 3>>& fixed_velocity_boundary_values = {})
+    const std::map<std::string, std::array<double, 3>>& fixed_velocity_boundary_values = {},
+    bool require_predictor_history = false)
 {
     using cfdx::core::Field;
     using cfdx::core::Location;
@@ -611,14 +613,19 @@ inline cfdx::io::DatRestartState restore_sst_production_state_from_dat(
     cfdx::io::DatRestartFields restart_fields{};
     restart_fields.k = &candidate_k;
     restart_fields.omega = &candidate_omega;
+    SSTProductionState candidate(n);
+    if (require_predictor_history) {
+        restart_fields.sst_strain_rate = &candidate.strain_rate;
+        restart_fields.sst_nu_t = &candidate.nu_t;
+    }
     const auto metadata = cfdx::io::read_dat_restart_fields(
         path, mesh, candidate_velocity, candidate_pressure, restart_fields);
 
-    SSTProductionState candidate(n);
     candidate.k = candidate_k;
     candidate.omega = candidate_omega;
-    candidate.strain_rate = compute_sst_strain_rate_with_boundary_values(
-        candidate_velocity, mesh, fixed_velocity_boundary_values);
+    if (!require_predictor_history)
+        candidate.strain_rate = compute_sst_strain_rate_with_boundary_values(
+            candidate_velocity, mesh, fixed_velocity_boundary_values);
     for (std::size_t cell = 0; cell < n; ++cell)
         candidate.wall_distance(cell) = current_wall_distance[cell];
 
@@ -637,8 +644,9 @@ inline cfdx::io::DatRestartState restore_sst_production_state_from_dat(
             controls.density, controls.sst_sigma_w2);
         F2(cell) = blending.second;
     }
-    refresh_sst_production_eddy_viscosity(
-        candidate.k, candidate.omega, candidate.strain_rate, F2, controls, candidate.nu_t);
+    if (!require_predictor_history)
+        refresh_sst_production_eddy_viscosity(
+            candidate.k, candidate.omega, candidate.strain_rate, F2, controls, candidate.nu_t);
     validate_sst_production_state(candidate, n);
 
     velocity = candidate_velocity;

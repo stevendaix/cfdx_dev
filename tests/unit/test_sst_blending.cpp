@@ -1669,6 +1669,30 @@ int main()
         EXPECT_TRUE(std::isfinite(state.strain_rate(0)) && state.strain_rate(0) > 0.0);
         EXPECT_TRUE(std::isfinite(state.nu_t(0)) && state.nu_t(0) >= 0.0);
         validate_sst_production_state(state, mesh.n_cells());
+        // Legacy hydration is not exact predictor replay. Requiring history
+        // must reject an old checkpoint without mutating its targets.
+        const auto legacy_state = state;
+        EXPECT_THROW(restore_sst_production_state_from_dat(
+            path.string(), mesh, U, p, state, std::vector<double>{0.01}, controls,
+            fixed_velocity_boundary_values, true), std::runtime_error);
+        EXPECT_NEAR(state.strain_rate(0), legacy_state.strain_rate(0), 0.0);
+        EXPECT_NEAR(state.nu_t(0), legacy_state.nu_t(0), 0.0);
+        Field<double, Location::CELL> saved_strain(mesh.n_cells(), "sst_strain_rate", "1/s", 1);
+        Field<double, Location::CELL> saved_nut(mesh.n_cells(), "sst_nu_t", "m2/s", 1);
+        saved_strain(0) = 7.5;
+        saved_nut(0) = 0.0025;
+        write_fields.sst_strain_rate = &saved_strain;
+        EXPECT_THROW(cfdx::io::write_dat_restart_fields(
+            path.string(), mesh, saved_u, saved_p, write_fields, 17, 2.5),
+            std::invalid_argument);
+        write_fields.sst_nu_t = &saved_nut;
+        cfdx::io::write_dat_restart_fields(
+            path.string(), mesh, saved_u, saved_p, write_fields, 17, 2.5);
+        restore_sst_production_state_from_dat(
+            path.string(), mesh, U, p, state, std::vector<double>{0.01}, controls,
+            fixed_velocity_boundary_values, true);
+        EXPECT_NEAR(state.strain_rate(0), 7.5, 0.0);
+        EXPECT_NEAR(state.nu_t(0), 0.0025, 0.0);
         std::filesystem::remove(path);
     });
 

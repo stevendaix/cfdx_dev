@@ -203,6 +203,10 @@ struct DatRestartFields {
     // Only DAT6 may carry the low part of the production pressure; a requested
     // field MUST be present and needs the authoritative face mass flux as well.
     cfdx::core::Field<double, cfdx::core::Location::CELL>* pressure_low = nullptr;
+    // Accepted, potentially relaxed SST predictor history. Unlike raw strain
+    // reconstructed from U, these fields may depend on the previous iterate.
+    cfdx::core::Field<double, cfdx::core::Location::CELL>* sst_strain_rate = nullptr;
+    cfdx::core::Field<double, cfdx::core::Location::CELL>* sst_nu_t = nullptr;
 };
 
 inline void validate_optional_restart_field(
@@ -244,6 +248,11 @@ inline void write_dat_restart_fields(
     validate_optional_restart_field(mesh, fields.k, "k");
     validate_optional_restart_field(mesh, fields.second_turbulence, "second turbulence");
     validate_optional_restart_field(mesh, fields.omega, "omega");
+    validate_optional_restart_field(mesh, fields.sst_strain_rate, "sst_strain_rate");
+    validate_optional_restart_field(mesh, fields.sst_nu_t, "sst_nu_t");
+    if (bool(fields.sst_strain_rate) != bool(fields.sst_nu_t) ||
+        (fields.sst_strain_rate && (!fields.k || !fields.omega)))
+        throw std::invalid_argument("DAT SST predictor history requires both fields and k/omega");
     validate_optional_restart_field(mesh, fields.pressure_low, "pressure low");
     validate_optional_restart_face_field(mesh, fields.face_mass_flux, "face mass flux");
     if (fields.pressure_low && !fields.face_mass_flux)
@@ -270,6 +279,13 @@ inline void write_dat_restart_fields(
     reject_non_finite(fields.k, "k");
     reject_non_finite(fields.second_turbulence, "second turbulence");
     reject_non_finite(fields.omega, "omega");
+    reject_non_finite(fields.sst_strain_rate, "sst_strain_rate");
+    reject_non_finite(fields.sst_nu_t, "sst_nu_t");
+    if (fields.sst_strain_rate) {
+        for (std::size_t c = 0; c < mesh.n_cells(); ++c)
+            if ((*fields.sst_strain_rate)(c) < 0.0 || (*fields.sst_nu_t)(c) < 0.0)
+                throw std::invalid_argument("DAT SST predictor history must be non-negative");
+    }
     reject_non_finite(fields.pressure_low, "pressure low");
     if (fields.face_mass_flux) {
         for (std::size_t f = 0; f < fields.face_mass_flux->size(); ++f)
@@ -308,6 +324,8 @@ inline void write_dat_restart_fields(
     write_field("k", fields.k);
     write_field("second_turbulence", fields.second_turbulence);
     write_field("omega", fields.omega);
+    write_field("sst_strain_rate", fields.sst_strain_rate);
+    write_field("sst_nu_t", fields.sst_nu_t);
     write_field("p_low", fields.pressure_low);
     // Facial section: appended after the cellular optional fields so cellular
     // readers stop before it. The declared face count lets a reader reject a
@@ -345,6 +363,11 @@ inline DatRestartState read_dat_restart_fields(
     validate_optional_restart_field(mesh, fields.k, "k");
     validate_optional_restart_field(mesh, fields.second_turbulence, "second turbulence");
     validate_optional_restart_field(mesh, fields.omega, "omega");
+    validate_optional_restart_field(mesh, fields.sst_strain_rate, "sst_strain_rate");
+    validate_optional_restart_field(mesh, fields.sst_nu_t, "sst_nu_t");
+    if (bool(fields.sst_strain_rate) != bool(fields.sst_nu_t) ||
+        (fields.sst_strain_rate && (!fields.k || !fields.omega)))
+        throw std::invalid_argument("DAT SST predictor history requires both fields and k/omega");
     validate_optional_restart_field(mesh, fields.pressure_low, "pressure low");
     validate_optional_restart_face_field(mesh, fields.face_mass_flux, "face mass flux");
     if (fields.pressure_low && !fields.face_mass_flux)
@@ -368,11 +391,17 @@ inline DatRestartState read_dat_restart_fields(
     auto candidate_pressure_low = fields.pressure_low
         ? *fields.pressure_low
         : cfdx::core::Field<double, cfdx::core::Location::CELL>{};
+    auto candidate_sst_strain_rate = fields.sst_strain_rate ? *fields.sst_strain_rate
+        : cfdx::core::Field<double, cfdx::core::Location::CELL>{};
+    auto candidate_sst_nu_t = fields.sst_nu_t ? *fields.sst_nu_t
+        : cfdx::core::Field<double, cfdx::core::Location::CELL>{};
     const auto target_fields = fields;
     if (fields.temperature) fields.temperature = &candidate_temperature;
     if (fields.k) fields.k = &candidate_k;
     if (fields.second_turbulence) fields.second_turbulence = &candidate_second;
     if (fields.omega) fields.omega = &candidate_omega;
+    if (fields.sst_strain_rate) fields.sst_strain_rate = &candidate_sst_strain_rate;
+    if (fields.sst_nu_t) fields.sst_nu_t = &candidate_sst_nu_t;
     if (fields.face_mass_flux) fields.face_mass_flux = &candidate_face_flux;
     if (fields.pressure_low) fields.pressure_low = &candidate_pressure_low;
     auto& U = candidate_U;
@@ -425,6 +454,7 @@ inline DatRestartState read_dat_restart_fields(
     if (!(in >> key) || key != "optional_fields")
         throw std::runtime_error("read_dat_restart_fields: missing optional fields section");
     bool got_t=false, got_k=false, got_second=false, got_omega=false, got_mdot=false, got_p_low=false;
+    bool got_sst_strain_rate=false, got_sst_nu_t=false;
     while (in >> key) {
         if (key == "face_fields") {
             if (version < DatRestartVersionFaceFields)
@@ -479,30 +509,42 @@ inline DatRestartState read_dat_restart_fields(
                        name == "k" ? fields.k :
                        name == "second_turbulence" ? fields.second_turbulence :
                        name == "omega" ? fields.omega :
+                       name == "sst_strain_rate" ? fields.sst_strain_rate :
+                       name == "sst_nu_t" ? fields.sst_nu_t :
                        name == "p_low" ? fields.pressure_low : nullptr;
         if (name == "T") got_t=true;
         else if (name == "k") got_k=true;
         else if (name == "second_turbulence") got_second=true;
         else if (name == "omega") got_omega=true;
+        else if (name == "sst_strain_rate" || name == "sst_nu_t") {
+            auto& seen = name == "sst_strain_rate" ? got_sst_strain_rate : got_sst_nu_t;
+            if (version < DatRestartVersionFaceFields || seen)
+                throw std::runtime_error("DAT: invalid or duplicate SST predictor history field " + name);
+            seen = true;
+        }
         else if (name == "p_low") {
             if (version < DatRestartVersionCompensatedPressure || got_p_low)
                 throw std::runtime_error("DAT6: invalid or duplicate p_low field");
             got_p_low=true;
         }
         else throw std::runtime_error("read_dat_restart_fields: unknown optional field " + name);
-        if (!target) {
-            for (std::size_t i=0;i<mesh.n_cells();++i) { double ignored; if (!(in>>ignored) || !std::isfinite(ignored)) throw std::runtime_error("read_dat_restart_fields: invalid optional values"); }
-        } else {
-            for (std::size_t i=0;i<mesh.n_cells();++i) {
-                double value; if (!(in>>value) || !std::isfinite(value)) throw std::runtime_error("read_dat_restart_fields: invalid optional value");
-                (*target)(i)=value;
-            }
+        const bool sst_predictor_field = name == "sst_strain_rate" || name == "sst_nu_t";
+        for (std::size_t i=0;i<mesh.n_cells();++i) {
+            double value;
+            if (!(in>>value) || !std::isfinite(value) || (sst_predictor_field && value < 0.0))
+                throw std::runtime_error("read_dat_restart_fields: invalid optional value " + name);
+            if (target) (*target)(i)=value;
         }
     }
     if (fields.temperature && !got_t) throw std::runtime_error("read_dat_restart_fields: requested T but DAT has none");
     if (fields.k && !got_k) throw std::runtime_error("read_dat_restart_fields: requested k but DAT has none");
     if (fields.second_turbulence && !got_second) throw std::runtime_error("read_dat_restart_fields: requested turbulence field but DAT has none");
     if (fields.omega && !got_omega) throw std::runtime_error("read_dat_restart_fields: requested omega but DAT has none");
+    if (got_sst_strain_rate != got_sst_nu_t ||
+        (got_sst_strain_rate && (!got_k || !got_omega)))
+        throw std::runtime_error("DAT: incomplete SST predictor history");
+    if (fields.sst_strain_rate && !got_sst_strain_rate)
+        throw std::runtime_error("DAT: exact SST restart requires accepted predictor history (sst_strain_rate and sst_nu_t)");
     if (fields.pressure_low && (!got_p_low || version < DatRestartVersionCompensatedPressure))
         throw std::runtime_error("DAT6: requested pressure low but checkpoint has none");
     if (fields.face_mass_flux && !got_mdot)
@@ -513,6 +555,8 @@ inline DatRestartState read_dat_restart_fields(
     if (target_fields.k) *target_fields.k = candidate_k;
     if (target_fields.second_turbulence) *target_fields.second_turbulence = candidate_second;
     if (target_fields.omega) *target_fields.omega = candidate_omega;
+    if (target_fields.sst_strain_rate) *target_fields.sst_strain_rate = candidate_sst_strain_rate;
+    if (target_fields.sst_nu_t) *target_fields.sst_nu_t = candidate_sst_nu_t;
     if (target_fields.face_mass_flux) *target_fields.face_mass_flux = candidate_face_flux;
     if (target_fields.pressure_low) *target_fields.pressure_low = candidate_pressure_low;
     return state;
