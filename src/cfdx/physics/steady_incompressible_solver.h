@@ -16179,8 +16179,44 @@ inline IncompressibleSolveResult solve_steady_incompressible(
                     // Comparing maxima alone cannot detect displaced errors.
                     const ScalarEquation* final_equations[] = {
                         &final_ex, &final_ey, &final_ez};
-                    reconcile_momentum_budget_with_matrix(
-                        budget, *final_equations[d], component);
+                    if (controls.sst_runtime) {
+                        // final_ex/ey/ez precede SST transport. In particular,
+                        // nu_t and the modified-pressure boundary gradient can
+                        // change during that transport. Reassemble a diagnostic
+                        // CSR row at the very state used by the face audit.
+                        auto audit_body = momentum_body;
+                        if (include_transpose_stress) {
+                            const auto audit_stress_source = viscous_face_flux_divergence(
+                                mesh, geometry, audit_transpose_flux);
+                            for (std::size_t cell = 0; cell < mesh.n_cells(); ++cell)
+                                audit_body(cell) += audit_stress_source(cell, d);
+                        }
+                        const auto& audit_bcs = d == 0 ? ubc_x : d == 1 ? ubc_y : ubc_z;
+                        auto audit_equation = assemble_momentum_component(
+                            mesh, geometry, mass_flux, final_grad_p, audit_body,
+                            mu_eff, audit_bcs, d, controls.use_bounded_convection,
+                            controls.convection_scheme, &component, nullptr,
+                            sst_molecular_wall_mu, outer_high_order_fraction,
+                            final_face_velocity_conditions
+                                ? &(*final_face_velocity_conditions)[d] : nullptr,
+                            post_wall_face_mu_v17);
+                        if (controls.transient.enabled) {
+                            const auto& prior = *controls.transient.previous;
+                            const auto& older = controls.transient.history_valid
+                                ? *controls.transient.previous_previous : prior;
+                            const bool bdf2 =
+                                controls.transient.scheme == cfdx::core::TimeScheme::BDF2 &&
+                                controls.transient.history_valid;
+                            add_dual_time_mass_term(
+                                audit_equation, prior, older, geometry, controls.density,
+                                controls.transient.dt, controls.transient.dt_previous, bdf2, d);
+                        }
+                        reconcile_momentum_budget_with_matrix(
+                            budget, audit_equation, component);
+                    } else {
+                        reconcile_momentum_budget_with_matrix(
+                            budget, *final_equations[d], component);
+                    }
                     budget.independent_face_residual_linf = physical.local_linf;
                     budget.independent_face_residual_difference = std::abs(
                         budget.worst_absolute_residual - physical.local_linf);
