@@ -9,6 +9,8 @@
 #include <cmath>
 #include <cstddef>
 #include <limits>
+#include <iomanip>
+#include <sstream>
 #include <map>
 #include <queue>
 #include <stdexcept>
@@ -337,7 +339,69 @@ public:
                         same = false;
                 });
             if (!same || count != setup_strong_count_) {
-                last_setup_error_ = "fine strength graph changed since hierarchy setup";
+                // Diagnose only rejected refreshes: compare the proposed
+                // mask with the setup mask, and report margins on the last
+                // accepted matrix and candidate (not a reconstructed setup A).
+                std::vector<bool> candidate_mask(A.nnz(), false);
+                visit_strong_edges(refreshed.front(), strength_threshold_,
+                    [&](std::size_t, std::size_t k, std::size_t) {
+                        candidate_mask[k] = true;
+                    });
+                std::size_t added = 0, removed = 0;
+                std::size_t first_added = A.nnz(), first_removed = A.nnz();
+                for (std::size_t k = 0; k < A.nnz(); ++k) {
+                    const bool was_strong =
+                        k < setup_strong_mask_.size() && setup_strong_mask_[k];
+                    if (candidate_mask[k] && !was_strong) {
+                        if (added++ == 0) first_added = k;
+                    } else if (!candidate_mask[k] && was_strong) {
+                        if (removed++ == 0) first_removed = k;
+                    }
+                }
+                std::ostringstream detail;
+                detail << std::setprecision(17)
+                       << "fine strength graph changed since hierarchy setup"
+                       << " setup_edges=" << setup_strong_count_
+                       << " candidate_edges=" << count
+                       << " added=" << added << " removed=" << removed;
+                const auto describe_edge = [&](const char* label, std::size_t k) {
+                    if (k == A.nnz()) return;
+                    const auto* offsets = A.row_offsets_data();
+                    const auto i = static_cast<std::size_t>(
+                        std::upper_bound(offsets, offsets + A.n_rows() + 1, k)
+                        - offsets - 1);
+                    const auto j = A.columns_data()[k];
+                    detail << ' ' << label << "_row=" << i
+                           << " col=" << j;
+                    const auto describe_state = [&](const char* state, const Level& L) {
+                        const double di = 1.0 / L.inv_diag[i];
+                        const auto* values = L.A.values_data();
+                        double row_sum = di, opposite_max = 0.0, absolute_max = 0.0;
+                        for (std::size_t q = offsets[i]; q < offsets[i + 1]; ++q) {
+                            if (A.columns_data()[q] == i) continue;
+                            row_sum += values[q];
+                            absolute_max = std::max(absolute_max, std::abs(values[q]));
+                            if (di * values[q] < 0.0)
+                                opposite_max = std::max(opposite_max, std::abs(values[q]));
+                        }
+                        const double scale = opposite_max > 0.0 ? opposite_max : absolute_max;
+                        detail << ' ' << state << "_value=" << values[k]
+                               << " diag=" << di
+                               << " scale=" << scale
+                               << " strength_margin="
+                               << (std::abs(values[k]) + std::numeric_limits<double>::epsilon()
+                                   - strength_threshold_ * scale)
+                               << " row_sum_margin="
+                               << (0.9 * std::abs(di) - std::abs(row_sum))
+                               << " opposite_sign=" << (di * values[k] < 0.0)
+                               << " use_opposite_sign=" << (opposite_max > 0.0);
+                    };
+                    describe_state("accepted", levels_.front());
+                    describe_state("candidate", refreshed.front());
+                };
+                describe_edge("first_added", first_added);
+                describe_edge("first_removed", first_removed);
+                last_setup_error_ = detail.str();
                 return false; // caller can explicitly rebuild; old state intact
             }
         }
