@@ -417,25 +417,47 @@ int main()
         seed_p.fill(0.0);
         seed_k.fill(0.02);
         seed_omega.fill(4.0);
+        auto seed_strain = c.state.strain_rate;
+        auto seed_nu_t = c.state.nu_t;
+        seed_strain.fill(0.0);
+        seed_nu_t.fill(0.02/4.0);
+        // A relaxed accepted viscosity can differ from k/omega; the next
+        // predictor must consume the persisted value, not reconstruct it.
+        seed_nu_t(1) = 0.004;
+        auto seed_flux = make_mass_flux(
+            c.mesh, build_fv_geometry(c.mesh), seed_u, c.controls.density, c.ubc);
+        cfdx::io::DatRestartFields seed_fields;
+        seed_fields.k = &seed_k;
+        seed_fields.omega = &seed_omega;
+        seed_fields.face_mass_flux = &seed_flux;
+        seed_fields.sst_strain_rate = &seed_strain;
+        seed_fields.sst_nu_t = &seed_nu_t;
         const auto dat = unique_temp_path("_sst_runtime_restart.dat");
         cfdx::io::write_dat_restart_fields(dat.string(), c.mesh, seed_u, seed_p,
-            cfdx::io::DatRestartFields{nullptr, &seed_k, nullptr, &seed_omega},
-            4, 0.2);
+            seed_fields, 4, 0.2);
         c.controls.initialization.mode = InitializationMode::Restart;
         c.controls.initialization.restart_path = dat.string();
-        double first_predictor_mu = std::numeric_limits<double>::quiet_NaN();
+        std::vector<double> first_predictor_mu;
+        Field<double, Location::FACE> first_predictor_flux;
         c.controls.momentum_predictor_callback =
             [&](std::size_t, const std::vector<double>& mu,
                 const Field<double, Location::CELL>&,
-                const Field<double, Location::FACE>&) {
-                if (!std::isfinite(first_predictor_mu))
-                    first_predictor_mu = mu.at(0);
+                const Field<double, Location::FACE>& flux) {
+                if (first_predictor_mu.empty()) {
+                    first_predictor_mu = mu;
+                    first_predictor_flux = flux;
+                }
             };
         const auto accepted = solve_steady_incompressible(
             c.mesh, c.U, c.p, c.ubc, c.pbc, c.controls);
         EXPECT_TRUE(accepted.iterations == 1);
-        EXPECT_NEAR(first_predictor_mu,
-            c.controls.density * (c.controls.kinematic_viscosity + 0.02/4.0), 1e-12);
+        EXPECT_TRUE(first_predictor_mu.size() == c.mesh.n_cells());
+        EXPECT_TRUE(first_predictor_flux.size() == c.mesh.n_faces());
+        for (std::size_t cell = 0; cell < c.mesh.n_cells(); ++cell)
+            EXPECT_NEAR(first_predictor_mu.at(cell),
+                c.controls.density * (c.controls.kinematic_viscosity + seed_nu_t(cell)), 1e-12);
+        for (std::size_t face = 0; face < c.mesh.n_faces(); ++face)
+            EXPECT_NEAR(first_predictor_flux(face), seed_flux(face), 0.0);
         const auto accepted_U = c.U;
         const auto accepted_p = c.p;
         const auto accepted_state = snapshot_sst_production_state(c.state);
@@ -479,8 +501,41 @@ int main()
             for (std::size_t d = 0; d < 3; ++d)
                 EXPECT_NEAR(c.U(cell,d), accepted_U(cell,d), 0.0);
         }
+        // Independently reject checkpoints that lack accepted predictor
+        // history or authoritative flux. Both reads must remain atomic.
+        const auto no_history = unique_temp_path("_sst_no_predictor_history.dat");
+        auto no_history_fields = seed_fields;
+        no_history_fields.sst_strain_rate = nullptr;
+        no_history_fields.sst_nu_t = nullptr;
+        cfdx::io::write_dat_restart_fields(no_history.string(), c.mesh,
+            seed_u, seed_p, no_history_fields, 5, 0.25);
+        c.controls.initialization.restart_path = no_history.string();
+        EXPECT_THROW_WITH(solve_steady_incompressible(
+            c.mesh, c.U, c.p, c.ubc, c.pbc, c.controls),
+            std::runtime_error, "exact SST restart requires accepted predictor history");
+
+        const auto no_flux = unique_temp_path("_sst_no_flux.dat");
+        auto no_flux_fields = seed_fields;
+        no_flux_fields.face_mass_flux = nullptr;
+        cfdx::io::write_dat_restart_fields(no_flux.string(), c.mesh,
+            seed_u, seed_p, no_flux_fields, 5, 0.25);
+        c.controls.initialization.restart_path = no_flux.string();
+        EXPECT_THROW_WITH(solve_steady_incompressible(
+            c.mesh, c.U, c.p, c.ubc, c.pbc, c.controls),
+            std::runtime_error, "requested mdot but DAT has none");
+        for (std::size_t cell = 0; cell < c.mesh.n_cells(); ++cell) {
+            EXPECT_NEAR(c.p(cell), accepted_p(cell), 0.0);
+            EXPECT_NEAR(c.state.k(cell), accepted_state.k(cell), 0.0);
+            EXPECT_NEAR(c.state.omega(cell), accepted_state.omega(cell), 0.0);
+            EXPECT_NEAR(c.state.nu_t(cell), accepted_state.nu_t(cell), 0.0);
+            EXPECT_NEAR(c.state.strain_rate(cell), accepted_state.strain_rate(cell), 0.0);
+            for (std::size_t d = 0; d < 3; ++d)
+                EXPECT_NEAR(c.U(cell,d), accepted_U(cell,d), 0.0);
+        }
         std::filesystem::remove(dat);
         std::filesystem::remove(incomplete);
+        std::filesystem::remove(no_history);
+        std::filesystem::remove(no_flux);
     });
 
     run_case("steady_incompressible_sst_continuous_and_dat_restarted_trajectories_match", [] {
@@ -499,7 +554,8 @@ int main()
         cfdx::io::write_dat_restart_fields(dat.string(), split.mesh,
             split.U, split.p,
             cfdx::io::DatRestartFields{nullptr, &split.state.k, nullptr,
-                                        &split.state.omega, &persisted_flux}, 4, 0.1);
+                &split.state.omega, &persisted_flux, nullptr,
+                &split.state.strain_rate, &split.state.nu_t}, 4, 0.1);
         SSTChannelCase restarted;
         restarted.controls.initialization.mode = InitializationMode::Restart;
         restarted.controls.initialization.restart_path = dat.string();
@@ -514,6 +570,7 @@ int main()
             EXPECT_NEAR(restarted.state.k(cell), continuous.state.k(cell), 1e-12);
             EXPECT_NEAR(restarted.state.omega(cell), continuous.state.omega(cell), 1e-12);
             EXPECT_NEAR(restarted.state.nu_t(cell), continuous.state.nu_t(cell), 1e-12);
+            EXPECT_NEAR(restarted.state.strain_rate(cell), continuous.state.strain_rate(cell), 1e-12);
         }
         for (std::size_t face = 0; face < continuous.mesh.n_faces(); ++face)
             EXPECT_NEAR(resumed.authoritative_mass_flux(face),
