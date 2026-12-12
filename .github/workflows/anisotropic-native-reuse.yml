@@ -1,0 +1,56 @@
+name: Native anisotropic preconditioner reuse A-B
+on:
+  pull_request:
+    paths:
+      - 'tools/benchmarks/benchmark_anisotropic_reuse.cpp'
+      - '.github/workflows/anisotropic-native-reuse.yml'
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: anisotropic-native-reuse-${{ github.event.pull_request.number || github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  native:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 45
+    strategy:
+      fail-fast: false
+      matrix:
+        side: [64, 128]
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          ref: ${{ github.event.pull_request.head.sha || github.sha }}
+      - name: Install build dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y cmake ninja-build g++ libhdf5-dev
+      - name: Build native benchmark
+        run: |
+          set -euo pipefail
+          mkdir -p evidence
+          git rev-parse HEAD > evidence/head.txt
+          g++ --version > evidence/compiler.txt
+          lscpu > evidence/cpu.txt
+          cmake -S . -B build-aniso -G Ninja -DCMAKE_BUILD_TYPE=Release \
+            -DCFDX_BUILD_TESTS=ON -DCFDX_BUILD_PYTHON=OFF \
+            -DCFDX_USE_HDF5_SERIAL=OFF -DCFDX_ENABLE_MPI=OFF
+          cmake --build build-aniso --target cfdx_benchmark_anisotropic_reuse --parallel 2
+      - name: Measure matched native solves
+        run: |
+          set -euo pipefail
+          export OMP_NUM_THREADS=1
+          build-aniso/cfdx_benchmark_anisotropic_reuse ${{ matrix.side }} \
+            2> evidence/stderr.log | tee evidence/native-reuse.csv
+      - name: Upload all evidence, including failed solves
+        if: always()
+        uses: actions/upload-artifact@v7
+        with:
+          name: native-anisotropic-reuse-${{ matrix.side }}-${{ github.event.pull_request.head.sha || github.sha }}
+          path: evidence/
+          if-no-files-found: error
+          retention-days: 30

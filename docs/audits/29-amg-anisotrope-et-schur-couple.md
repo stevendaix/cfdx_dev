@@ -72,3 +72,6 @@ Pour COUPLED, vérifier numériquement `S v` **et** l'action du solveur `S^{-1}b
 ## 8. Journal
 
 - 2026-11-06 : création sur archive locale lors du traitement des échecs CI signalés dans le document joint ; **DRAFT**.
+## Native anisotropic reuse A/B — 2026-12-12
+
+The new optional benchmark `cfdx_benchmark_anisotropic_reuse` compares Jacobi, algebraic lines, Line-AMG, native AMG, anisotropic SA and directional semi-coarsening on identical 64² and 128² graph-diffusion operators. It records cold setup, RHS-only reuse, scaled coefficient refresh and rotated dominant coupling, with original-system relative residual <= 1e-10 and manufactured relative solution error < 2e-6. All attempted cases are reported; failed solves make the campaign fail and are not admissible speedups. Context counters are not evidence of actual native hierarchy reuse unless the native hierarchy/numeric update counters confirm it. The dedicated workflow checks out the exact head and uploads CSV and provenance. Synthetic linear evidence does not establish turbulent CFD qualification.
