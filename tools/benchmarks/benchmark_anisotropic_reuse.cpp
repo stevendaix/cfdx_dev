@@ -15,7 +15,8 @@ using Clock=std::chrono::steady_clock;
 double ms(Clock::time_point a,Clock::time_point b) {
     return std::chrono::duration<double,std::milli>(b-a).count();
 }
-SparseMatrix diffusion(std::size_t n,double ax,double ay,double ad,double scale) {
+SparseMatrix diffusion(std::size_t n,double ax,double ay,double ad,double scale,
+                       bool rotate_diagonals=false) {
     SparseMatrix A(n*n,n*n);
     for(std::size_t y=0;y<n;++y) for(std::size_t x=0;x<n;++x) {
         const auto i=y*n+x;
@@ -26,10 +27,12 @@ SparseMatrix diffusion(std::size_t n,double ax,double ay,double ad,double scale)
         if(x+1<n) link(i+1,ax);
         if(y) link(i-n,ay);
         if(y+1<n) link(i+n,ay);
-        if(x && y) link(i-n-1,ad);
-        if(x+1<n && y+1<n) link(i+n+1,ad);
-        if(x+1<n && y) link(i-n+1,0.01);
-        if(x && y+1<n) link(i+n-1,0.01);
+        const double diagonal = rotate_diagonals ? 0.01 : ad;
+        const double antidiagonal = rotate_diagonals ? ad : 0.01;
+        if(x && y) link(i-n-1,diagonal);
+        if(x+1<n && y+1<n) link(i+n+1,diagonal);
+        if(x+1<n && y) link(i-n+1,antidiagonal);
+        if(x && y+1<n) link(i+n-1,antidiagonal);
         A.push_back(i,i,scale*(1.+2.*ax+2.*ay+2.*ad+0.02));
     }
     A.finalize();
@@ -106,7 +109,8 @@ int main(int argc,char** argv) {
         for(const auto& sc:cases) {
             const auto base=diffusion(n,sc.ax,sc.ay,sc.ad,1.);
             const auto changed=diffusion(n,sc.ax,sc.ay,sc.ad,1.25);
-            const auto rotated=diffusion(n,sc.ay,sc.ax,sc.ad,1.25);
+            // Rotate the full stencil by 90 degrees, including diagonal couplings.
+            const auto rotated=diffusion(n,sc.ay,sc.ax,sc.ad,1.25,true);
             Vector exact(n*n,0.0), second(n*n,0.0);
             for(std::size_t i=0;i<exact.size();++i) {
                 exact(i)=1.+std::sin(.018*static_cast<double>(i))+
