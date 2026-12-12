@@ -445,6 +445,21 @@ int main()
         EXPECT_NEAR(power.transpose_viscous,
                     scattered_face_work(input.transpose_viscous_face_forces),1e-14);
 
+        // Check each cell source separately to exclude cancellation between channels.
+        const auto independent_source_work = [&](const std::vector<V>& cell_forces) {
+            double work=0.0;
+            for (std::size_t cell=0; cell<2; ++cell)
+                for (std::size_t d=0; d<3; ++d)
+                    work+=velocity(cell,d)*cell_forces[cell][d];
+            return work;
+        };
+        EXPECT_NEAR(power.pressure,
+                    independent_source_work(input.pressure_cell_forces),1e-14);
+        EXPECT_NEAR(power.body_force,
+                    independent_source_work(input.body_force_cell_forces),1e-14);
+        EXPECT_NEAR(power.temporal,
+                    independent_source_work(input.temporal_cell_forces),1e-14);
+
         // Independent cell-scatter route: assemble signed forces per cell,
         // then pair with cell velocity. This is intentionally separate from
         // the oracle's (U_owner-U_neighbour).F face-jump evaluation.
