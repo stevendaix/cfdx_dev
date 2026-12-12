@@ -12,6 +12,7 @@ import pytest
 ROOT = Path(__file__).resolve().parents[2]
 sys.path.insert(0, str(ROOT))
 from scripts import generate_th03_bfs_case as bfs
+from scripts import generate_th03_openfoam_blockmesh as native_bfs
 from scripts import run_cfdx_coupled_campaign as coupled_campaign
 from scripts import run_thermohydraulic_cases as campaign
 
@@ -132,3 +133,37 @@ def test_sst_v41_two_cycle_rescue_is_explicit_bfs_variant(tmp_path: Path) -> Non
     with h5py.File(baseline) as base_h5, h5py.File(rescued) as rescued_h5:
         assert base_h5.attrs["topology_hash"] == rescued_h5.attrs["topology_hash"]
         assert base_h5.attrs["geometry_hash"] == rescued_h5.attrs["geometry_hash"]
+
+
+def test_native_uniform_fields_use_source_not_surrogate(tmp_path: Path) -> None:
+    fields = tmp_path / "0.orig"
+    fields.mkdir()
+    for field, initial, inlet in (
+        ("U", "uniform (1e-8 0 0)", "uniform (44.2 0 0)"),
+        ("k", "uniform 0.00109", "$internalField"),
+        ("omega", "uniform 181728", "$internalField"),
+    ):
+        (fields / field).write_text(
+            f"internalField {initial};\n"
+            f"boundaryField {{ inlet {{ type fixedValue; value {inlet}; }} }}\n"
+        )
+    source = native_bfs.read_native_initial_fields(tmp_path)
+    assert source["initial_velocity"] == 1e-8
+    assert source["initial_omega"] == source["inlet_omega"] == 181728
+    assert set(source["sha256"]) == {"U", "k", "omega"}
+    setup = native_bfs.make_case_setup(
+        100,
+        0.25,
+        0.1,
+        initial_velocity=source["initial_velocity"],
+        inlet_omega=source["inlet_omega"],
+        initial_omega=source["initial_omega"],
+    )
+    assert setup.initial_condition.velocity_vector == [1e-8, 0.0, 0.0]
+    assert setup.initial_condition.scalar_fields["omega"] == 181728
+    (fields / "omega").write_text(
+        "internalField uniform 181728;\n"
+        "boundaryField { inlet { type zeroGradient; } }\n"
+    )
+    with pytest.raises(ValueError, match="fixedValue inlet"):
+        native_bfs.read_native_initial_fields(tmp_path)

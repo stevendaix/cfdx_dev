@@ -17,8 +17,10 @@ scheme and wall functions; numerical equivalence is not assumed.
 from __future__ import annotations
 
 import argparse
+import hashlib
 import json
 import math
+import re
 import sys
 from collections import OrderedDict
 from pathlib import Path
@@ -410,6 +412,65 @@ def load_openfoam_polymesh(case: Path) -> dict:
     return mesh
 
 
+def read_native_initial_fields(case_dir: Path) -> dict:
+    """Read the supported uniform U/k/omega subset, rejecting unknown syntax.
+
+    This is not a general OpenFOAM dictionary parser or a wall-law certificate.
+    """
+    values = {}
+    hashes = {}
+    for field in ("U", "k", "omega"):
+        raw = (case_dir / "0.orig" / field).read_bytes()
+        hashes[field] = hashlib.sha256(raw).hexdigest()
+        source = re.sub(r"/\*.*?\*/|//[^\n]*", "", raw.decode("utf-8"), flags=re.S)
+        initial = re.findall(r"\binternalField\s+([^;]+);", source)
+        inlet = re.findall(r"\binlet\s*\{([^{}]*)\}", source, flags=re.S)
+        if len(initial) != 1 or len(inlet) != 1:
+            raise ValueError(f"{field}: unsupported native internal/inlet dictionary")
+        types = re.findall(r"\btype\s+([^;]+);", inlet[0])
+        entries = re.findall(r"\bvalue\s+([^;]+);", inlet[0])
+        if types != ["fixedValue"] or len(entries) != 1:
+            raise ValueError(f"{field}: expected native fixedValue inlet")
+
+        def uniform(entry: str, vector: bool = field == "U") -> tuple[float, ...]:
+            match = re.fullmatch(r"uniform\s+(.*)", entry.strip(), flags=re.S)
+            if match is None:
+                raise ValueError(f"{field}: expected uniform native field")
+            payload = match[1].strip()
+            if vector:
+                if not (payload.startswith("(") and payload.endswith(")")):
+                    raise ValueError(f"{field}: expected native vector")
+                payload = payload[1:-1]
+            result = tuple(float(part) for part in payload.split())
+            if len(result) != (3 if vector else 1) or not all(
+                math.isfinite(part) for part in result
+            ):
+                raise ValueError(f"{field}: invalid native field")
+            return result
+
+        init = uniform(initial[0])
+        boundary = (
+            init if entries[0].strip() == "$internalField" else uniform(entries[0])
+        )
+        values[field] = (init, boundary)
+
+    u0, u_in = values["U"]
+    k0, k_in = values["k"]
+    omega0, omega_in = values["omega"]
+    if u_in != (VELOCITY, 0.0, 0.0) or u0[1:] != (0.0, 0.0):
+        raise ValueError("native U differs from supported streamwise inlet contract")
+    if k0 != (K_IN,) or k_in != (K_IN,):
+        raise ValueError("native k differs from supported k contract")
+    if min(omega0[0], omega_in[0]) <= 0.0:
+        raise ValueError("native omega must be strictly positive")
+    return {
+        "initial_velocity": u0[0],
+        "initial_omega": omega0[0],
+        "inlet_omega": omega_in[0],
+        "sha256": hashes,
+    }
+
+
 def make_case_setup(
     max_iterations: int,
     alpha_u: float,
@@ -453,6 +514,7 @@ def make_case_setup(
     v21_adaptive_relaxation: bool = False,
     convection_scheme: str = "upwind",
     pressure_refinement_steps: int = 0,
+    initial_velocity: float = VELOCITY,
 ) -> CaseSetup:
     convection_keys = {
         "upwind": "numerics.convection.upwind",
@@ -605,9 +667,11 @@ def make_case_setup(
             )
         bcs.append(bc)
     setup.boundary_conditions = bcs
+    if not math.isfinite(initial_velocity):
+        raise ValueError("initial velocity must be finite")
     setup.initial_condition = InitialCondition(
-        velocity=VELOCITY,
-        velocity_vector=[VELOCITY, 0.0, 0.0],
+        velocity=initial_velocity,
+        velocity_vector=[initial_velocity, 0.0, 0.0],
         pressure=0.0,
         scalar_fields={"k": K_IN, "omega": initial_omega},
     )
@@ -811,7 +875,11 @@ def write_case(
     v21_adaptive_relaxation: bool = False,
     convection_scheme: str = "upwind",
     pressure_refinement_steps: int = 0,
+    native_fields: dict | None = None,
 ) -> dict:
+    if native_fields is not None:
+        inlet_omega = native_fields["inlet_omega"]
+        initial_omega = native_fields["initial_omega"]
     # A mislabeled lateral wall must never reach the CFDX solver as EMPTY.
     # Audit and case writer intentionally use this single geometry contract.
     if count_invalid_extrusion_patch_faces(mesh):
@@ -859,6 +927,9 @@ def write_case(
         v21_adaptive_relaxation=v21_adaptive_relaxation,
         convection_scheme=convection_scheme,
         pressure_refinement_steps=pressure_refinement_steps,
+        initial_velocity=(
+            VELOCITY if native_fields is None else native_fields["initial_velocity"]
+        ),
     )
     setup.source.case_path = mesh_source
     setup.source_metadata["physical_qualification"] = "NOT_QUALIFIED"
@@ -866,6 +937,11 @@ def write_case(
         "derived from OpenFOAM documented inlet nut/nu=0.009; "
         "0.orig/omega has not been byte-verified"
     )
+    if native_fields is not None:
+        setup.source_metadata["inlet_omega_origin"] = "native 0.orig/omega"
+        setup.source_metadata["native_U_k_omega_sha256"] = json.dumps(
+            native_fields["sha256"], sort_keys=True
+        )
     setup.source_metadata["initial_omega_must_not_be_assumed_inlet"] = "true"
     setup.source_metadata["inlet_eddy_viscosity_ratio"] = str(K_IN / (NU * inlet_omega))
     setup.source_metadata["mesh_description"] = mesh_source
@@ -946,7 +1022,11 @@ def write_case(
             "experimental SST opt-in",
             f"CFDX momentum convection={convection_scheme} (not yet physically qualified)",
             "wall treatment not equivalent to OpenFOAM tutorial",
-            "OpenFOAM omega inlet is derived from published nut/nu, not verified from raw file",
+            (
+                "OpenFOAM omega inlet is derived from published nut/nu, not verified from raw file"
+                if native_fields is None
+                else "Native uniform U/k/omega fields read; wall laws still unverified"
+            ),
             "initial profile and grid convergence not verified",
         ],
     }
@@ -968,6 +1048,11 @@ def main() -> int:
         choices=("upwind", "second_order_upwind", "tvd_minmod"),
         default="upwind",
         help="V22 opt-in bounded momentum convection; keep legacy upwind by default.",
+    )
+    parser.add_argument(
+        "--native-reference-fields",
+        action="store_true",
+        help="Read and verify uniform U/k/omega from native 0.orig; no surrogate fallback",
     )
     parser.add_argument("--max-iterations", type=int, default=100)
     parser.add_argument("--alpha-u", type=float, default=0.25)
@@ -1159,6 +1244,11 @@ def main() -> int:
     )
     args = parser.parse_args()
     try:
+        native_fields = None
+        if args.native_reference_fields:
+            if args.openfoam_case is None:
+                raise ValueError("native reference fields require --openfoam-case")
+            native_fields = read_native_initial_fields(args.openfoam_case)
         if args.openfoam_case is not None:
             mesh = load_openfoam_polymesh(args.openfoam_case)
             source = f"OpenFOAM polyMesh, {args.openfoam_case}"
@@ -1169,6 +1259,7 @@ def main() -> int:
             args.output,
             mesh,
             mesh_source=source,
+            native_fields=native_fields,
             max_iterations=args.max_iterations,
             alpha_u=args.alpha_u,
             alpha_p=args.alpha_p,
