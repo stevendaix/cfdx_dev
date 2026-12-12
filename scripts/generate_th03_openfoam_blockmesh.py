@@ -422,9 +422,9 @@ def read_native_initial_fields(case_dir: Path) -> dict:
     for field in ("U", "k", "omega"):
         raw = (case_dir / "0.orig" / field).read_bytes()
         hashes[field] = hashlib.sha256(raw).hexdigest()
-        source = re.sub(r"/\*.*?\*/|//[^\n]*", "", raw.decode("utf-8"), flags=re.S)
+        source = re.sub(r"/\*.*?\*/|//[^\n]*", "", raw.decode("utf-8"), flags=re.DOTALL)
         initial = re.findall(r"\binternalField\s+([^;]+);", source)
-        inlet = re.findall(r"\binlet\s*\{([^{}]*)\}", source, flags=re.S)
+        inlet = re.findall(r"\binlet\s*\{([^{}]*)\}", source, flags=re.DOTALL)
         if len(initial) != 1 or len(inlet) != 1:
             raise ValueError(f"{field}: unsupported native internal/inlet dictionary")
         types = re.findall(r"\btype\s+([^;]+);", inlet[0])
@@ -433,7 +433,7 @@ def read_native_initial_fields(case_dir: Path) -> dict:
             raise ValueError(f"{field}: expected native fixedValue inlet")
 
         def uniform(entry: str, vector: bool = field == "U") -> tuple[float, ...]:
-            match = re.fullmatch(r"uniform\s+(.*)", entry.strip(), flags=re.S)
+            match = re.fullmatch(r"uniform\s+(.*)", entry.strip(), flags=re.DOTALL)
             if match is None:
                 raise ValueError(f"{field}: expected uniform native field")
             payload = match[1].strip()
