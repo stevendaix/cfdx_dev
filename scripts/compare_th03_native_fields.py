@@ -52,7 +52,7 @@ def compare(out: Path) -> dict:
     report = {
         "schema": "CFDX-TH03-NATIVE-PAIRED-FIELDS/1",
         "openfoam_converged": summary["openfoam_exit_code"] == 0
-        and bool(re.search(r"SIMPLE\s+solution\s+converged", log, re.I)),
+        and bool(re.search(r"SIMPLE\s+solution\s+converged", log, re.IGNORECASE)),
         "cfdx_converged": summary["cfdx_exit_code"] == 0
         and physical.get("v8_nonlinear_certificate_passed") is True,
         "physical_qualification": False,
@@ -61,14 +61,20 @@ def compare(out: Path) -> dict:
         "fields": None,
     }
     if not (report["openfoam_converged"] and report["cfdx_converged"]):
-        report["reason"] = "At least one solver lacks a nonlinear convergence certificate"
+        report["reason"] = (
+            "At least one solver lacks a nonlinear convergence certificate"
+        )
         return report
     geometry = json.loads((out / "geometry.json").read_text())
-    if geometry.get("geometry_provenance") != "NATIVE_OPENFOAM_POLYMESH_REIMPORTED_AND_HASH_MATCHED":
+    if (
+        geometry.get("geometry_provenance")
+        != "NATIVE_OPENFOAM_POLYMESH_REIMPORTED_AND_HASH_MATCHED"
+    ):
         raise ValueError("Missing native mesh identity certificate")
     times = sorted(
         (
-            p for p in (out / "openfoam").iterdir()
+            p
+            for p in (out / "openfoam").iterdir()
             if p.is_dir() and re.fullmatch(r"\d+(?:\.\d+)?", p.name)
         ),
         key=lambda p: float(p.name),
@@ -103,14 +109,25 @@ def compare(out: Path) -> dict:
         field: field_error(candidate[field], reference[field]) for field in reference
     }
     report["openfoam_time"] = latest.name
-    report["reason"] = "Diagnostic only; SST wall operators and pressure convention not yet matched"
+    report["reason"] = (
+        "Diagnostic only; SST wall operators and pressure convention not yet matched"
+    )
     np.savetxt(
         out / "aligned_fields.csv",
         np.column_stack(
             (
-                data["cell_id"], data["x_m"], data["y_m"], data["z_m"],
-                reference["U"], candidate["U"], reference["p"], candidate["p"],
-                reference["k"], candidate["k"], reference["omega"], candidate["omega"],
+                data["cell_id"],
+                data["x_m"],
+                data["y_m"],
+                data["z_m"],
+                reference["U"],
+                candidate["U"],
+                reference["p"],
+                candidate["p"],
+                reference["k"],
+                candidate["k"],
+                reference["omega"],
+                candidate["omega"],
             )
         ),
         delimiter=",",

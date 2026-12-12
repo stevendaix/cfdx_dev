@@ -29,8 +29,11 @@ PHASES = (
 
 
 def summarize(
-    log: str, wall_seconds: float, physical_qualified: bool,
-    *, nonlinear_certified: bool = False,
+    log: str,
+    wall_seconds: float,
+    physical_qualified: bool,
+    *,
+    nonlinear_certified: bool = False,
 ) -> dict:
     if not 0 <= wall_seconds < float("inf"):
         raise ValueError("Invalid measured wall time")
@@ -54,8 +57,7 @@ def summarize(
             outer[values[0]] = values[1:]
     names = ("total", "momentum", "pressure", "sst", "audit", "attempts")
     committed = {
-        name: sum(row[i] for row in outer.values())
-        for i, name in enumerate(names)
+        name: sum(row[i] for row in outer.values()) for i, name in enumerate(names)
     }
     return {
         "schema": "CFDX-TH03-TIMING/1",
@@ -63,16 +65,20 @@ def summarize(
         "physical_qualified": physical_qualified,
         "nonlinear_v8_certified": nonlinear_certified,
         "time_to_nonlinear_convergence_seconds": wall_seconds
-        if nonlinear_certified else None,
-        "time_to_qualified_solution_seconds": wall_seconds if physical_qualified else None,
+        if nonlinear_certified
+        else None,
+        "time_to_qualified_solution_seconds": wall_seconds
+        if physical_qualified
+        else None,
         "committed_outer_iterations_observed": len(outer) if outer else None,
-        "committed_outer_timing_us": {
-            name: committed[name] for name in names[:-1]
-        } if outer else None,
+        "committed_outer_timing_us": {name: committed[name] for name in names[:-1]}
+        if outer
+        else None,
         "attempts_in_committed_iterations": committed["attempts"] if outer else None,
         "detail": {
             phase: {"calls": calls[phase], "seconds": micros[phase] / 1e6}
-            if calls[phase] else None
+            if calls[phase]
+            else None
             for phase in PHASES
         },
         "scope": (

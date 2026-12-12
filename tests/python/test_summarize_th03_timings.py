@@ -6,14 +6,12 @@ from scripts.summarize_th03_timings import summarize
 
 
 def test_timing_summary_retains_rejected_attempt_scopes():
-    log = "\n".join(
-        [
-            "TIMING_DETAIL kind=scalar_assembly elapsed_us=100",
-            "TIMING_DETAIL kind=preconditioner_setup elapsed_us=200",
-            "TIMING_DETAIL kind=scalar_linear elapsed_us=500",
-            "TIMING iter=1 total_us=1000 mom_us=500 pres_us=100 sst_us=200 audit_us=50 attempts=2",
-            "TIMING_DETAIL kind=scalar_assembly elapsed_us=300",
-        ]
+    log = (
+        "TIMING_DETAIL kind=scalar_assembly elapsed_us=100\n"
+        "TIMING_DETAIL kind=preconditioner_setup elapsed_us=200\n"
+        "TIMING_DETAIL kind=scalar_linear elapsed_us=500\n"
+        "TIMING iter=1 total_us=1000 mom_us=500 pres_us=100 sst_us=200 audit_us=50 attempts=2\n"
+        "TIMING_DETAIL kind=scalar_assembly elapsed_us=300"
     )
     report = summarize(log, 2.0, False)
     assert report["committed_outer_iterations_observed"] == 1

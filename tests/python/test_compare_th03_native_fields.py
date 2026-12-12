@@ -19,7 +19,10 @@ def test_native_field_uniform_and_nonuniform(tmp_path):
 def test_native_field_error_uses_independent_reference():
     reference = np.array([3.0, 4.0])
     candidate = np.array([6.0, 4.0])
-    assert field_error(candidate, reference) == {"relative_l2": 0.6, "max_absolute": 3.0}
+    assert field_error(candidate, reference) == {
+        "relative_l2": 0.6,
+        "max_absolute": 3.0,
+    }
     assert field_error(candidate, np.zeros(2))["relative_l2"] is None
     with pytest.raises(ValueError):
         field_error(np.array([np.nan, 4.0]), reference)
