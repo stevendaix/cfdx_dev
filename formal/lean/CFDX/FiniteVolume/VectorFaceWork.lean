@@ -1,4 +1,4 @@
-import Mathlib
+import CFDX.FiniteVolume.GaussGradient
 
 /-!
 # Vector-valued finite-volume face work
@@ -13,10 +13,6 @@ implements this contract.
 -/
 
 namespace CFDX.FiniteVolume
-
-/-- Euclidean dot product for three-component vectors. -/
-def dot3 (a b : Fin 3 → ℝ) : ℝ :=
-  a 0 * b 0 + a 1 * b 1 + a 2 * b 2
 
 /-- Velocity jump across a face, with owner minus neighbour orientation. -/
 def velocityJump3 (owner neighbour : Fin 3 → ℝ) : Fin 3 → ℝ :=
@@ -74,9 +70,9 @@ theorem internal_face_vector_work_is_zero_for_zero_velocity
 
 /-- Concrete positive-work example for an internal vector traction. -/
 theorem internal_face_vector_work_can_inject_energy :
-    let ownerVelocity : Fin 3 → ℝ := fun i => if i = 0 then 1 else 0
+    let ownerVelocity : Fin 3 → ℝ := fun i => if i.val = 0 then 1 else 0
     let neighbourVelocity : Fin 3 → ℝ := fun _ => 0
-    let traction : Fin 3 → ℝ := fun i => if i = 0 then 1 else 0
+    let traction : Fin 3 → ℝ := fun i => if i.val = 0 then 1 else 0
     internalFaceCellWork3 ownerVelocity neighbourVelocity traction = 1 := by
   norm_num [internalFaceCellWork3, dot3]
 
@@ -84,8 +80,8 @@ theorem internal_face_vector_work_can_inject_energy :
 changing the equal-and-opposite internal scatter. -/
 theorem internal_face_vector_work_can_remove_energy :
     let ownerVelocity : Fin 3 → ℝ := fun _ => 0
-    let neighbourVelocity : Fin 3 → ℝ := fun i => if i = 0 then 1 else 0
-    let traction : Fin 3 → ℝ := fun i => if i = 0 then 1 else 0
+    let neighbourVelocity : Fin 3 → ℝ := fun i => if i.val = 0 then 1 else 0
+    let traction : Fin 3 → ℝ := fun i => if i.val = 0 then 1 else 0
     internalFaceCellWork3 ownerVelocity neighbourVelocity traction = -1 := by
   norm_num [internalFaceCellWork3, dot3]
 
