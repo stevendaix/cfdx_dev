@@ -115,6 +115,18 @@ of_rc=$?
   env CFDX_TIMING=1 "$solver" --mesh "$out/bfs.cfdx.h5" --experimental-sst --iterations 1500 \
   --benchmark-export --output-dir "$out/cfdx" > "$out/cfdx.log" 2>&1
 cfdx_rc=$?
+# Reproduce a first-iteration pressure failure separately: capture I/O must
+# not contaminate the measured solver time or replace the original exit code.
+if [[ "$cfdx_rc" -ne 0 ]] && grep -Eq \
+    '^CFDX nonlinear iteration 1 rejected;.*pressure-correction solve did not converge' "$out/cfdx.log"; then
+  replay_dir="$out/pressure-replay"
+  mkdir -p "$replay_dir"
+  timeout 120 env CFDX_KRYLOV_DIAGNOSTICS=1 "$solver" \
+    --mesh "$out/bfs.cfdx.h5" --experimental-sst --iterations 1500 --benchmark-export \
+    --pressure-replay-prefix "$replay_dir/pressure" --pressure-replay-iterations 1 \
+    --output-dir "$replay_dir" > "$replay_dir/solver.log" 2>&1
+  printf '%s\n' "$?" > "$replay_dir/exit-code.txt"
+fi
 python scripts/qualify_bfs_driver_seegmiller_v10.py --run "$out/cfdx" \
   --case "$out/bfs.cfdx.h5" --algorithm simple --exit-code "$cfdx_rc" \
   --density 1.2 --u-ref 44.2 --output "$out/physical-evidence.json"

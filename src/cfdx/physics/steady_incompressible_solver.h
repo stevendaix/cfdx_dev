@@ -8831,9 +8831,9 @@ inline IncompressibleSolveResult solve_steady_incompressible(
                         std::find(controls.pressure_replay_iterations.begin(),
                                   controls.pressure_replay_iterations.end(), iter) !=
                         controls.pressure_replay_iterations.end()) {
-                        const auto path = controls.pressure_replay_prefix +
-                            "_i" + std::to_string(iter) +
-                            "_c" + std::to_string(corr) + ".cfdxlin";
+                        const auto path = cfdx::core::pressure_replay_capture_path(
+                            controls.pressure_replay_prefix, iter, corr,
+                            retry_controller.retries());
                         cfdx::core::write_linear_system_capture(
                             path, matrix, rhs, correction,
                             cfdx::core::LinearProblemKind::PressurePoisson,
