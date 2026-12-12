@@ -83,6 +83,9 @@ report = {
 (out / "comparison.json").write_text(json.dumps(report, indent=2) + "\n")
 print(json.dumps(report, indent=2))
 PY
+# Field alignment and timing are independent from the final physical gate.
+# Require genuine nonlinear convergence in both codes before comparing fields.
+python scripts/compare_th03_native_fields.py "$out"
 # An exit code alone is not a physical certificate. Keep this gate red
 # until the independent qualification is actually satisfied.
 test "$of_rc" -eq 0 && test "$cfdx_rc" -eq 0 && test "$qual_rc" -eq 0
