@@ -18,8 +18,8 @@ import numpy as np
 ROOT = Path(__file__).resolve().parents[1]
 if str(ROOT) not in sys.path:
     sys.path.insert(0, str(ROOT))
-if str(ROOT / "src/cfdx/python") not in sys.path:
-    sys.path.insert(0, str(ROOT / "src/cfdx/python"))
+# Always precede scripts/cfdx.py, including with an editable installation.
+sys.path.insert(0, str(ROOT / "src/cfdx/python"))
 
 from cfdx.io.hdf5_writer import (
     _boundary_patch_integrity_hash,
