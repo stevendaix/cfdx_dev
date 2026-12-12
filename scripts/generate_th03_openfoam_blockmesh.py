@@ -417,6 +417,24 @@ def read_native_initial_fields(case_dir: Path) -> dict:
 
     This is not a general OpenFOAM dictionary parser or a wall-law certificate.
     """
+
+    def uniform(entry: str, field: str) -> tuple[float, ...]:
+        vector = field == "U"
+        match = re.fullmatch(r"uniform\s+(.*)", entry.strip(), flags=re.DOTALL)
+        if match is None:
+            raise ValueError(f"{field}: expected uniform native field")
+        payload = match[1].strip()
+        if vector:
+            if not (payload.startswith("(") and payload.endswith(")")):
+                raise ValueError(f"{field}: expected native vector")
+            payload = payload[1:-1]
+        result = tuple(float(part) for part in payload.split())
+        if len(result) != (3 if vector else 1) or not all(
+            math.isfinite(part) for part in result
+        ):
+            raise ValueError(f"{field}: invalid native field")
+        return result
+
     values = {}
     hashes = {}
     for field in ("U", "k", "omega"):
@@ -432,25 +450,11 @@ def read_native_initial_fields(case_dir: Path) -> dict:
         if types != ["fixedValue"] or len(entries) != 1:
             raise ValueError(f"{field}: expected native fixedValue inlet")
 
-        def uniform(entry: str, vector: bool = field == "U") -> tuple[float, ...]:
-            match = re.fullmatch(r"uniform\s+(.*)", entry.strip(), flags=re.DOTALL)
-            if match is None:
-                raise ValueError(f"{field}: expected uniform native field")
-            payload = match[1].strip()
-            if vector:
-                if not (payload.startswith("(") and payload.endswith(")")):
-                    raise ValueError(f"{field}: expected native vector")
-                payload = payload[1:-1]
-            result = tuple(float(part) for part in payload.split())
-            if len(result) != (3 if vector else 1) or not all(
-                math.isfinite(part) for part in result
-            ):
-                raise ValueError(f"{field}: invalid native field")
-            return result
-
-        init = uniform(initial[0])
+        init = uniform(initial[0], field)
         boundary = (
-            init if entries[0].strip() == "$internalField" else uniform(entries[0])
+            init
+            if entries[0].strip() == "$internalField"
+            else uniform(entries[0], field)
         )
         values[field] = (init, boundary)
 
