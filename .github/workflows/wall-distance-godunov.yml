@@ -31,11 +31,35 @@ jobs:
           cmake -S . -B build-godunov -G Ninja -DCMAKE_BUILD_TYPE=Release -DCFDX_BUILD_TESTS=ON -DCFDX_BUILD_PYTHON=OFF -DCFDX_USE_HDF5_SERIAL=OFF -DCFDX_ENABLE_MPI=OFF
           cmake --build build-godunov --target cfdx_wall_distance_controlled_benchmark test_wall_distance_advection_residual --parallel 2
           ctest --test-dir build-godunov -R '^test_wall_distance_advection_residual$' --no-tests=error --output-on-failure
+      - name: Measure Eikonal reference
+        run: |
+          set -euo pipefail
+          export OMP_NUM_THREADS=1
+          build-godunov/cfdx_wall_distance_controlled_benchmark evidence/eikonal.csv ${{ matrix.side }} --method=eikonal 2>&1 | tee evidence/eikonal.log
       - name: Measure experimental operator
         run: |
           set -euo pipefail
           export OMP_NUM_THREADS=1
           build-godunov/cfdx_wall_distance_controlled_benchmark evidence/godunov.csv ${{ matrix.side }} --method=advection_diffusion_godunov 2>&1 | tee evidence/run.log
+      - name: Compare raw metrics (including failed runs)
+        if: always()
+        run: |
+          python3 - <<'PY'
+          import csv, json
+          from pathlib import Path
+          result = {}
+          for label in ('eikonal', 'godunov'):
+              path = Path('evidence') / (label + '.csv')
+              if path.exists():
+                  with path.open(newline='') as stream:
+                      result[label] = list(csv.DictReader(stream))
+              else:
+                  result[label] = None
+          Path('evidence/comparison.json').write_text(json.dumps(result, indent=2))
+          print(json.dumps(result, indent=2))
+          if any(not rows for rows in result.values()):
+              raise SystemExit('Missing one or both benchmark outputs')
+          PY
       - uses: actions/upload-artifact@v7
         if: always()
         with:
