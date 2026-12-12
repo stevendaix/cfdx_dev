@@ -242,6 +242,11 @@ std::vector<std::size_t> parse_sizes(const std::vector<std::string>& args)
 
 bool method_from_name(const std::string& name, WallDistanceMethod& out)
 {
+    // Explicit experiment; preserve the historical default method set.
+    if(name=="advection_diffusion_godunov") {
+        out=WallDistanceMethod::ADVECTION_DIFFUSION_GODUNOV;
+        return true;
+    }
     for (const auto m : methods()) {
         const std::string canonical = wall_distance_method_name(m);
         if (name.size() != canonical.size())

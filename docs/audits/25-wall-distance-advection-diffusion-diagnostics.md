@@ -94,3 +94,7 @@ Tests ciblés : `test_wall_distance_advection_residual`. Validation exacte atten
 - PR d'instrumentation : #1231, Draft.
 - Écart code ↔ fiche : à vérifier sur CI exacte. Le correctif n'est pas déclaré qualifié tant que la compilation, les tests et la campagne N=128 ne sont pas terminés.
 - Décision actuelle : conserver l'opérateur, le coefficient de diffusivité, le budget et les seuils ; diagnostiquer spatialement et temporellement avant toute proposition de correction numérique.
+
+## Experimental monotone Godunov regularized distance
+
+The historical signed-normal transport can cancel opposite upwind slopes at medial ridges. The explicitly named `advection_diffusion_godunov` method solves a different, viscosity-consistent discrete Hamiltonian: H_G(d) + sum_f gamma*(d_P-d_f)/(h_f*delta_f) = 1, with H_G the norm of the maximum positive outward slope on each axis. With positive diffusion its local row is continuous and strictly increasing in d_P, and non-increasing in each neighbour. Bracketed Newton uses the diffusion-only upper bound and verifies the global PDE residual independently. Coefficient, boundary data, geometry and global residual threshold are retained. The historical method and default selection are unchanged. Compare 16/32/64/128, residual, monotonicity violations, distance error and time before considering replacement. No convergence or performance result is asserted prior to CI.

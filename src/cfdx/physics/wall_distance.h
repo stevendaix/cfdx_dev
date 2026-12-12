@@ -162,7 +162,8 @@ enum class WallDistanceMethod {
     HAMILTON_JACOBI,
     ADVECTION_DIFFUSION,
     HYBRID_POISSON_EIKONAL,
-    EIKONAL_SECOND_ORDER
+    EIKONAL_SECOND_ORDER,
+    ADVECTION_DIFFUSION_GODUNOV
 };
 
 // The generic default is now the exact BVH geometric distance on the input
@@ -197,6 +198,7 @@ inline const char* wall_distance_method_name(WallDistanceMethod m) {
         case WallDistanceMethod::EIKONAL_SECOND_ORDER: return "eikonal_second_order";
         case WallDistanceMethod::HAMILTON_JACOBI: return "hamilton_jacobi";
         case WallDistanceMethod::ADVECTION_DIFFUSION: return "advection_diffusion";
+        case WallDistanceMethod::ADVECTION_DIFFUSION_GODUNOV: return "advection_diffusion_godunov";
         case WallDistanceMethod::HYBRID_POISSON_EIKONAL: return "hybrid_poisson_eikonal";
     }
     return "unknown";
@@ -229,6 +231,7 @@ inline std::size_t wall_distance_iteration_budget(WallDistanceMethod method,
         return static_cast<std::size_t>(200.0*ratio);
     case WallDistanceMethod::HAMILTON_JACOBI:
     case WallDistanceMethod::ADVECTION_DIFFUSION:
+    case WallDistanceMethod::ADVECTION_DIFFUSION_GODUNOV:
     case WallDistanceMethod::HYBRID_POISSON_EIKONAL:
         return static_cast<std::size_t>(1000.0*ratio*ratio);
     default:
@@ -2330,6 +2333,154 @@ inline std::vector<double> advection_diffusion_distance(const WallSurface& s,con
     return d;
 }
 
+// Experimental monotone discretization of |grad d| - gamma Laplacian(d)=1.
+// Opposing positive slopes do not cancel. Retain the historical cut-face
+// diffusion stencil. For positive diffusion, the row is strictly increasing
+// in the unknown and non-increasing in every neighbour.
+struct WallDistanceGodunovRow {
+    std::array<double,6> neighbour{}, inverse_delta{}, diffusion_weight{};
+    std::pair<double,double> residual_and_derivative(double value) const {
+        double diffusion=-1.0, diagonal=0.0, norm2=0.0, dot=0.0;
+        for(std::size_t f=0;f<6;++f) {
+            diffusion+=diffusion_weight[f]*(value-neighbour[f]);
+            diagonal+=diffusion_weight[f];
+        }
+        for(std::size_t m=0;m<6;m+=2) {
+            const auto p=m+1;
+            const double a=(value-neighbour[m])*inverse_delta[m];
+            const double b=(value-neighbour[p])*inverse_delta[p];
+            const double slope=std::max({a,b,0.0});
+            norm2+=slope*slope;
+            if(slope>0.0) dot+=slope*(a>=b?inverse_delta[m]:inverse_delta[p]);
+        }
+        const double norm=std::sqrt(norm2);
+        return {diffusion+norm,diagonal+(norm>0.0?dot/norm:0.0)};
+    }
+    // Diffusion-only root is an upper bound because H_G >= 0.
+    // The global independent residual remains authoritative.
+    double solve() const {
+        double diagonal=0.0,rhs=1.0;
+        for(std::size_t f=0;f<6;++f) {
+            if(!std::isfinite(neighbour[f]) || neighbour[f]<0.0 ||
+               !std::isfinite(inverse_delta[f]) || inverse_delta[f]<0.0 ||
+               !std::isfinite(diffusion_weight[f]) || diffusion_weight[f]<0.0)
+                return std::numeric_limits<double>::quiet_NaN();
+            diagonal+=diffusion_weight[f];
+            rhs+=diffusion_weight[f]*neighbour[f];
+        }
+        if(!(diagonal>0.0)||!std::isfinite(diagonal)||!std::isfinite(rhs))
+            return std::numeric_limits<double>::quiet_NaN();
+        double lower=0.0,upper=rhs/diagonal,value=upper;
+        if(!std::isfinite(upper)) return std::numeric_limits<double>::quiet_NaN();
+        for(unsigned int it=0;it<64;++it) {
+            const auto [residual,derivative]=residual_and_derivative(value);
+            if(!std::isfinite(residual)||!std::isfinite(derivative)||!(derivative>0.0))
+                return std::numeric_limits<double>::quiet_NaN();
+            if(std::abs(residual)<=1e-12) return value;
+            if(residual>0.0) upper=value;
+            else lower=value;
+            const double candidate=value-residual/derivative;
+            const double next=(candidate>lower && candidate<upper)
+                ? candidate : lower+0.5*(upper-lower);
+            if(next==value) return value;
+            value=next;
+        }
+        return value;
+    }
+};
+
+inline WallDistanceGodunovRow wall_distance_godunov_row(
+        const std::vector<double>& d,const WallDistanceGrid& g,std::size_t id,
+        double gamma,const WallDistanceCutFaceOffsetCache& offsets) {
+    WallDistanceGodunovRow row;
+    const std::size_t k=id/(g.nx*g.ny),rem=id%(g.nx*g.ny),j=rem/g.nx,i=rem%g.nx;
+    const auto face=[&](std::size_t f,std::size_t q,bool exists,bool paired,double h) {
+        if(!exists) return;
+        const double delta=offsets.delta(id,f);
+        row.neighbour[f]=g.solid[q]?0.0:d[q];
+        row.inverse_delta[f]=1.0/delta;
+        if(paired) row.diffusion_weight[f]=gamma/(h*delta);
+    };
+    face(0,i?g.index(i-1,j,k):0,i>0,i+1<g.nx,g.spacing.x);
+    face(1,i+1<g.nx?g.index(i+1,j,k):0,i+1<g.nx,i>0,g.spacing.x);
+    face(2,j?g.index(i,j-1,k):0,j>0,j+1<g.ny,g.spacing.y);
+    face(3,j+1<g.ny?g.index(i,j+1,k):0,j+1<g.ny,j>0,g.spacing.y);
+    face(4,k?g.index(i,j,k-1):0,k>0,k+1<g.nz,g.spacing.z);
+    face(5,k+1<g.nz?g.index(i,j,k+1):0,k+1<g.nz,k>0,g.spacing.z);
+    return row;
+}
+
+// Evaluate the existing Godunov gradient independently of the scalar Newton
+// iteration, and explicitly sum the diffusion fluxes.
+inline double wall_distance_godunov_advection_residual(
+        const std::vector<double>& d,const WallDistanceGrid& g,
+        const std::vector<unsigned char>& fixed,double gamma,
+        const WallDistanceBvh& bvh,const WallDistanceCutFaceOffsetCache& offsets) {
+    if(d.size()!=g.points.size()||fixed.size()!=d.size()||g.solid.size()!=d.size())
+        throw std::invalid_argument("Godunov residual shape mismatch");
+    double residual=0.0;
+    for(std::size_t id=0;id<d.size();++id) {
+        if(g.solid[id]) continue;
+        if(!std::isfinite(d[id])||d[id]<0.0)
+            return std::numeric_limits<double>::infinity();
+        if(fixed[id]) continue;
+        const auto row=wall_distance_godunov_row(d,g,id,gamma,offsets);
+        double value=godunov_gradient_at(bvh,d,g,id,&offsets)-1.0;
+        for(std::size_t f=0;f<6;++f)
+            value+=row.diffusion_weight[f]*(d[id]-row.neighbour[f]);
+        if(!std::isfinite(value)) return std::numeric_limits<double>::infinity();
+        residual=std::max(residual,std::abs(value));
+    }
+    return residual;
+}
+
+inline std::vector<double> godunov_advection_diffusion_distance(
+        const WallSurface& s,const WallDistanceGrid& g,std::size_t max_iter,
+        double gamma,std::size_t* used_iter,double* residual_out,
+        std::size_t* active_nodes_out,std::size_t* seed_count_out) {
+    if(!(gamma>0.0)||!std::isfinite(gamma))
+        throw std::invalid_argument("Godunov advection-diffusion requires positive finite gamma");
+    const double h=std::min({g.spacing.x,g.spacing.y,g.spacing.z});
+    const WallDistanceBvh bvh(s);
+    const WallDistanceCutFaceOffsetCache offsets(bvh,g);
+    const auto seeds=wall_seed_nodes(bvh,g,1.6*std::max({g.spacing.x,g.spacing.y,g.spacing.z}));
+    auto d=eikonal_fast_sweep(bvh,g,std::max<std::size_t>(8,max_iter/2));
+    std::vector<unsigned char> fixed(d.size(),0);
+    for(std::size_t id=0;id<d.size();++id) if(g.solid[id]) d[id]=0.0;
+    for(const auto id:seeds) {d[id]=bvh.nearest_distance(g.points[id]);fixed[id]=1;}
+    set_distance_outer_boundary(bvh,g,d,fixed);
+    if(seed_count_out) *seed_count_out=seeds.size();
+    if(active_nodes_out) {
+        *active_nodes_out=0;
+        for(std::size_t id=0;id<d.size();++id)
+            if(!g.solid[id]&&!fixed[id]) ++*active_nodes_out;
+    }
+    std::size_t used=0;
+    double residual=wall_distance_godunov_advection_residual(d,g,fixed,gamma,bvh,offsets);
+    for(std::size_t it=0;it<max_iter && !(residual<wall_distance_transport_residual_tolerance);++it) {
+        double max_change=0.0;
+        for(std::size_t ii=0;ii<d.size();++ii) {
+            const auto id=(it&1u)?d.size()-1-ii:ii;
+            if(g.solid[id]||fixed[id]) continue;
+            const double next=wall_distance_godunov_row(d,g,id,gamma,offsets).solve();
+            if(!std::isfinite(next)||next<0.0) {
+                d[id]=std::numeric_limits<double>::quiet_NaN();
+                if(used_iter) *used_iter=it+1;
+                if(residual_out) *residual_out=std::numeric_limits<double>::infinity();
+                return d;
+            }
+            max_change=std::max(max_change,std::abs(next-d[id]));
+            d[id]=next;
+        }
+        used=it+1;
+        if((it&3u)==3u||max_change<1e-10*h||used==max_iter)
+            residual=wall_distance_godunov_advection_residual(d,g,fixed,gamma,bvh,offsets);
+    }
+    if(used_iter) *used_iter=used;
+    if(residual_out) *residual_out=residual;
+    return d;
+}
+
 inline std::vector<double> hybrid_poisson_hamilton_jacobi_distance(
     const WallSurface& s,const WallDistanceGrid& g,std::size_t max_iter,
     double epsilon=0.25,double relaxation=0.9,
@@ -2608,6 +2759,10 @@ inline double wall_distance_pde_residual_inf(WallDistanceMethod method,
             accumulate(grad-1.0-gamma*lap);
             continue;
         }
+        if(method==WallDistanceMethod::ADVECTION_DIFFUSION_GODUNOV) {
+            // Distinct evaluator requires explicit fixed rows and offsets.
+            return std::numeric_limits<double>::infinity();
+        }
         if(method==WallDistanceMethod::ADVECTION_DIFFUSION) {
             const std::size_t k=id/(g.nx*g.ny), rem=id%(g.nx*g.ny), j=rem/g.nx, i=rem%g.nx;
             auto value=[&](std::size_t q)->double { return g.solid[q] ? 0.0 : d[q]; };
@@ -2840,6 +2995,19 @@ inline WallDistanceResult compute_wall_distance(WallDistanceMethod method,const 
                                 (r.iterations >= iterations ? "max_iter" : "residual_too_high");
             break;
         }
+        case WallDistanceMethod::ADVECTION_DIFFUSION_GODUNOV: {
+            r.distance=godunov_advection_diffusion_distance(s,g,iterations,
+                wall_distance_refinement_diffusivity(g),&r.iterations,&r.residual_inf,
+                &r.active_pde_samples,&r.exact_wall_seed_samples);
+            r.converged=std::isfinite(r.residual_inf) &&
+                r.residual_inf<wall_distance_transport_residual_tolerance;
+            r.convergence_status=r.converged?WallDistanceConvergenceStatus::CONVERGED:
+                (r.iterations>=iterations?WallDistanceConvergenceStatus::MAX_ITER:
+                 WallDistanceConvergenceStatus::RESIDUAL_TOO_HIGH);
+            r.stopping_reason=r.converged?"converged":
+                (r.iterations>=iterations?"max_iter":"residual_too_high");
+            break;
+        }
         case WallDistanceMethod::HYBRID_POISSON_EIKONAL: {
             std::size_t poisson_iter=0; double poisson_residual=0.0;
             r.distance=hybrid_poisson_hamilton_jacobi_distance(s,g,iterations,wall_distance_refinement_epsilon(g),0.45,
@@ -2869,6 +3037,7 @@ inline WallDistanceResult compute_wall_distance(WallDistanceMethod method,const 
        method==WallDistanceMethod::EIKONAL_SECOND_ORDER ||
        method==WallDistanceMethod::HAMILTON_JACOBI ||
        method==WallDistanceMethod::ADVECTION_DIFFUSION ||
+       method==WallDistanceMethod::ADVECTION_DIFFUSION_GODUNOV ||
        method==WallDistanceMethod::HYBRID_POISSON_EIKONAL) {
         std::size_t fluid_count=0;
         for(const auto solid:g.solid) if(!solid) ++fluid_count;
@@ -2886,6 +3055,7 @@ inline WallDistanceResult compute_wall_distance(WallDistanceMethod method,const 
     }
     if(method==WallDistanceMethod::HAMILTON_JACOBI ||
        method==WallDistanceMethod::ADVECTION_DIFFUSION ||
+       method==WallDistanceMethod::ADVECTION_DIFFUSION_GODUNOV ||
        method==WallDistanceMethod::HYBRID_POISSON_EIKONAL) {
         for(std::size_t k=0;k<g.nz;++k)
         for(std::size_t j=0;j<g.ny;++j)

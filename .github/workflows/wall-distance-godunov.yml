@@ -1,0 +1,44 @@
+name: Experimental Godunov wall distance
+on:
+  pull_request:
+    paths:
+      - 'src/cfdx/physics/wall_distance.h'
+      - 'tests/unit/test_wall_distance_advection_residual.cpp'
+      - 'apps/verification/wall_distance_controlled_benchmark.cpp'
+      - '.github/workflows/wall-distance-godunov.yml'
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  compare:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 90
+    strategy:
+      fail-fast: false
+      matrix:
+        side: [16, 32, 64, 128]
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          ref: ${{ github.event.pull_request.head.sha || github.sha }}
+      - name: Dependencies
+        run: sudo apt-get update && sudo apt-get install -y cmake ninja-build g++ libhdf5-dev
+      - name: Build
+        run: |
+          set -euo pipefail
+          mkdir -p evidence
+          git rev-parse HEAD > evidence/head.txt
+          cmake -S . -B build-godunov -G Ninja -DCMAKE_BUILD_TYPE=Release -DCFDX_BUILD_TESTS=ON -DCFDX_BUILD_PYTHON=OFF -DCFDX_USE_HDF5_SERIAL=OFF -DCFDX_ENABLE_MPI=OFF
+          cmake --build build-godunov --target cfdx_wall_distance_controlled_benchmark test_wall_distance_advection_residual --parallel 2
+          ctest --test-dir build-godunov -R '^test_wall_distance_advection_residual$' --no-tests=error --output-on-failure
+      - name: Measure experimental operator
+        run: |
+          set -euo pipefail
+          export OMP_NUM_THREADS=1
+          build-godunov/cfdx_wall_distance_controlled_benchmark evidence/godunov.csv ${{ matrix.side }} --method=advection_diffusion_godunov 2>&1 | tee evidence/run.log
+      - uses: actions/upload-artifact@v7
+        if: always()
+        with:
+          name: godunov-wall-distance-${{ matrix.side }}-${{ github.event.pull_request.head.sha || github.sha }}
+          path: evidence/
+          if-no-files-found: error

@@ -98,6 +98,30 @@ int main() {
                "two/three cut-axis residual classification or provenance is wrong");
     }
 
+    // The old signed direction cancels at a symmetric ridge.
+    WallDistanceGodunovRow row;
+    row.neighbour={.25,.25,0.,0.,0.,0.};
+    row.inverse_delta={4.,4.,0.,0.,0.,0.};
+    row.diffusion_weight={.8,.8,0.,0.,0.,0.};
+    const double root=row.solve();
+    expect(std::abs(root-(.25+1./5.6))<1e-12,"Godunov ridge root incorrect");
+    expect(std::abs(row.residual_and_derivative(root).first)<1e-12,
+        "Godunov local root residual too high");
+    row.neighbour[1]+=.000001;
+    expect(std::abs(row.solve()-root)<.000001,
+        "Godunov ridge update discontinuous under asymmetric perturbation");
+    row.neighbour[0]+=.05;
+    expect(row.solve()>=root,"Godunov row violates monotone neighbour dependence");
+    auto plane_grid=make_wall_distance_grid(17,9,9,{0.,-1.,-1.},{.125,.25,.25},
+        [](const WallDistanceVec3& p){return p.x<.1;});
+    const auto experimental=compute_wall_distance(
+        WallDistanceMethod::ADVECTION_DIFFUSION_GODUNOV,wall,plane_grid,500);
+    expect(experimental.active_pde_samples>0,"Godunov test has no active PDE samples");
+    expect(experimental.converged && experimental.residual_inf<1e-8,
+        "Godunov plane solve did not satisfy strict residual gate");
+    expect(!experimental.geometrically_exact_on_input_mesh,
+        "Godunov PDE incorrectly reported exact geometric distance");
+
     std::cout<<"stationary_residual="<<stationary<<" fractional_residual="<<fractional
              <<" stationary_cut_residual="<<stationary_cut<<" failed="<<failed<<'\n';
     return failed==0?0:1;
