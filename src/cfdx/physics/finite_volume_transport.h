@@ -314,7 +314,6 @@ struct ScalarSolveControls {
     cfdx::core::LinearProblemKind problem =
         cfdx::core::LinearProblemKind::ScalarTransport;
     cfdx::core::LinearSolverRequest linear_solver;
-    cfdx::core::ScalarPreconditionerSession* reusable_preconditioner = nullptr;
 
     ScalarSolveControls() = default;
     ScalarSolveControls(
@@ -1830,8 +1829,7 @@ inline cfdx::core::SolverResult solve_scalar_equation(
 
     const auto selected = cfdx::core::solve_linear_system(
         equation.matrix, equation.rhs, candidate, controls.problem,
-        controls.linear_solver, controls.max_iterations, controls.tolerance,
-        controls.reusable_preconditioner);
+        controls.linear_solver, controls.max_iterations, controls.tolerance);
     auto result = selected.result;
     const auto log_attempt = [](const char* stage,
                                 const cfdx::core::SolverResult& attempt) {
