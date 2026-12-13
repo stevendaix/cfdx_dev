@@ -40,3 +40,30 @@ def test_malformed_and_duplicate_records_rejected():
     line = "TIMING iter=1 total_us=1000 mom_us=500 pres_us=100 sst_us=200 audit_us=50 attempts=2"
     with pytest.raises(ValueError):
         summarize(line + "\n" + line, 1.0, False)
+
+
+def test_batched_scopes_preserve_counts_and_nested_totals():
+    detail = (
+        "TIMING_DETAIL kind=scalar_assembly elapsed_us=100\n"
+        "TIMING_DETAIL kind=scalar_assembly elapsed_us=0\n"
+        "TIMING_DETAIL kind=scalar_assembly elapsed_us=200\n"
+        "TIMING_DETAIL kind=pressure_linear elapsed_us=400\n"
+    )
+    mixed = (
+        "TIMING_BATCH kind=scalar_assembly calls=3 elapsed_us=300\n"
+        "TIMING_DETAIL kind=pressure_linear elapsed_us=400\n"
+    )
+    assert summarize(detail, 2.0, False) == summarize(mixed, 2.0, False)
+
+
+@pytest.mark.parametrize(
+    "line",
+    [
+        "TIMING_BATCH kind=scalar_assembly calls=0 elapsed_us=10",
+        "TIMING_BATCH kind=scalar_assembly calls=2 elapsed_us=-10",
+        "TIMING_BATCH kind=unknown calls=1 elapsed_us=0",
+    ],
+)
+def test_malformed_timing_batches_are_rejected(line):
+    with pytest.raises(ValueError, match="Malformed timing batch"):
+        summarize(line, 1.0, False)

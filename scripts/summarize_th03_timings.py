@@ -14,6 +14,7 @@ from collections import Counter
 from pathlib import Path
 
 DETAIL = re.compile(r"TIMING_DETAIL kind=(\w+) elapsed_us=(\d+)")
+BATCH = re.compile(r"TIMING_BATCH kind=(\w+) calls=([1-9]\d*) elapsed_us=(\d+)")
 OUTER = re.compile(
     r"TIMING iter=(\d+) total_us=(\d+) mom_us=(\d+) pres_us=(\d+) "
     r"sst_us=(\d+) audit_us=(\d+) attempts=(\d+)"
@@ -47,6 +48,12 @@ def summarize(
                 raise ValueError(f"Malformed timing detail: {line}")
             calls[match[1]] += 1
             micros[match[1]] += int(match[2])
+        elif line.startswith("TIMING_BATCH "):
+            match = BATCH.fullmatch(line)
+            if match is None or match[1] not in PHASES:
+                raise ValueError(f"Malformed timing batch: {line}")
+            calls[match[1]] += int(match[2])
+            micros[match[1]] += int(match[3])
         elif line.startswith("TIMING iter="):
             match = OUTER.fullmatch(line)
             if match is None:

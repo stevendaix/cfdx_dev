@@ -16768,6 +16768,7 @@ inline IncompressibleSolveResult solve_steady_incompressible(
             if (timing_enabled) {
                 const auto t_iter_us = std::chrono::duration_cast<std::chrono::microseconds>(
                     TimingClock::now() - t_iter_start).count();
+                cfdx::core::ScopedSolverTiming::flush_summary();
                 std::cerr << "TIMING iter=" << iter
                           << " total_us=" << t_iter_us
                           << " mom_us=" << t_mom_total
