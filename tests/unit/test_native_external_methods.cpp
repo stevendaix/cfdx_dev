@@ -262,6 +262,40 @@ int main() {
         EXPECT_TRUE((unchanged - after).norm_inf() == 0.0);
     });
 
+    run_case("native_boomer_refresh_certifies_actual_zero_start_cg_budget", [] {
+        const auto diffusion=[](double vertical) {
+            constexpr std::size_t n=8;
+            SparseMatrix a(n*n,n*n);
+            for (std::size_t y=0;y<n;++y) for (std::size_t x=0;x<n;++x) {
+                const auto i=y*n+x;
+                if (x) a.push_back(i,i-1,-1.0);
+                if (x+1<n) a.push_back(i,i+1,-1.0);
+                if (y) a.push_back(i,i-n,-vertical);
+                if (y+1<n) a.push_back(i,i+n,-vertical);
+                a.push_back(i,i,2.25+2.0*vertical);
+            }
+            a.finalize();
+            return a;
+        };
+        const auto initial=diffusion(0.25-0x1p-22);
+        const auto crossing=diffusion(0.25+0x1p-22);
+        NativeBoomerAMGPreconditioner pc(false,true);
+        EXPECT_TRUE(pc.setup(initial));
+        Vector rhs(initial.n_rows(),1.0),before,after;
+        EXPECT_TRUE(pc.apply(rhs,before));
+        EXPECT_TRUE(!pc.update_values(crossing)); // no zero-start CG contract
+        EXPECT_TRUE(!pc.update_values_for_zero_start_cg(crossing,{1,1e-12}));
+        EXPECT_TRUE(pc.apply(rhs,after));
+        EXPECT_TRUE((before-after).norm_inf()==0.0);
+        EXPECT_TRUE(pc.update_values_for_zero_start_cg(crossing,{2000,1e-12}));
+        EXPECT_TRUE(pc.hierarchy_builds()==1 && pc.numeric_updates()==1);
+        Vector solution(rhs.size(),0.0);
+        const auto result=solve_cg_prepared(
+            crossing,rhs,solution,pc,2000,1e-12,PrecisionPolicy{},KrylovReductionPolicy{},nullptr);
+        EXPECT_TRUE(result.status==SolverStatus::CONVERGED);
+        EXPECT_TRUE(relative_true_residual(crossing,solution,rhs)<=1e-12);
+    });
+
     run_case("native_boomer_rejects_rotated_strength_graph_and_rebuilds", [] {
         const auto diffusion=[](double ax,double ay,double scale) {
             constexpr std::size_t n=12;

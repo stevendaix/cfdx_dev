@@ -239,6 +239,16 @@ bool NativeAMGPreconditioner::setup(const SparseMatrix& matrix) {
 }
 
 bool NativeAMGPreconditioner::update_values(const SparseMatrix& matrix) {
+    return refresh_impl(matrix,nullptr);
+}
+
+bool NativeAMGPreconditioner::update_values_for_zero_start_cg(
+    const SparseMatrix& matrix,const ZeroStartCgRefreshBudget& budget) {
+    return refresh_impl(matrix,&budget);
+}
+
+bool NativeAMGPreconditioner::refresh_impl(
+    const SparseMatrix& matrix,const ZeroStartCgRefreshBudget* budget) {
     // update_values() is a numeric-only operation. Symbolic ownership remains
     // with the caller: an uninitialized hierarchy or a changed CSR graph must
     // be rejected rather than silently invoking setup().
@@ -272,7 +282,10 @@ bool NativeAMGPreconditioner::update_values(const SparseMatrix& matrix) {
         impl_->error = "bounded AMG update requires safe diagonal";
         return false;
     }
-    if (!impl_->amg->update_values(matrix)) {
+    const bool ready = budget && impl_->max_image_ratio==0.0
+        ? impl_->amg->update_values_for_zero_start_cg(matrix,*budget)
+        : impl_->amg->update_values(matrix);
+    if (!ready) {
         impl_->error = "native AMG numeric update failed";
         const auto& detail = impl_->amg->last_setup_error();
         if (!detail.empty()) impl_->error += ": " + detail;

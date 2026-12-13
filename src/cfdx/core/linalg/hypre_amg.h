@@ -62,6 +62,8 @@ public:
     std::size_t bounded_action_fallbacks() const noexcept;
     bool setup(const SparseMatrix& matrix) override;
     bool update_values(const SparseMatrix& matrix) override;
+    bool update_values_for_zero_start_cg(
+        const SparseMatrix& matrix,const ZeroStartCgRefreshBudget& budget) override;
     bool apply(const Vector& residual, Vector& correction) const override;
     const char* name() const override;
 
@@ -99,6 +101,7 @@ public:
     const std::string& last_error() const noexcept;
 
 private:
+    bool refresh_impl(const SparseMatrix& matrix,const ZeroStartCgRefreshBudget* budget);
     struct Impl;
     std::unique_ptr<Impl> impl_;
 };

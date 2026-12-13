@@ -27,7 +27,8 @@ public:
     explicit ReusablePreconditionerContext(Preconditioner& preconditioner)
         : preconditioner_(preconditioner) {}
 
-    bool prepare(const SparseMatrix& matrix) {
+    bool prepare(const SparseMatrix& matrix,
+        const ZeroStartCgRefreshBudget* budget = nullptr) {
         if (matrix.n_rows() == 0 || matrix.n_rows() != matrix.n_cols() ||
             !matrix.is_consistent()) {
             return false;
@@ -40,7 +41,8 @@ public:
             ready = preconditioner_.setup(matrix);
             if (ready) ++stats_.full_setups;
         } else if (!same_values) {
-            ready = preconditioner_.update_values(matrix);
+            ready = budget ? preconditioner_.update_values_for_zero_start_cg(matrix,*budget)
+                           : preconditioner_.update_values(matrix);
             if (ready) {
                 ++stats_.numeric_updates;
             } else {
@@ -181,6 +183,7 @@ public:
         PrecisionPolicy precision = {},
         KrylovReductionPolicy reduction = {},
         const NullSpaceProjector* null_space = nullptr) {
+        bool budget_eligible=false;
         // Match solve_cg_impl's zero-iteration contract before asking the
         // reusable context to build/update a preconditioner. A converged
         // initial guess needs no Krylov direction and must not fail because
@@ -189,13 +192,15 @@ public:
             matrix.n_rows() == matrix.n_cols() &&
             rhs.size() == matrix.n_rows() &&
             solution.size() == matrix.n_cols() && matrix.is_consistent()) {
-            bool finite_input = true;
+            bool finite_input = true, zero_initial = true;
             for (std::size_t k = 0; k < matrix.nnz(); ++k)
                 finite_input = finite_input &&
                     std::isfinite(matrix.values_data()[k]);
-            for (std::size_t i = 0; i < rhs.size(); ++i)
+            for (std::size_t i = 0; i < rhs.size(); ++i) {
                 finite_input = finite_input && std::isfinite(rhs(i)) &&
                     std::isfinite(solution(i));
+                zero_initial=zero_initial && solution(i)==0.0;
+            }
             const bool compatible_null_space = !null_space ||
                 (null_space->dimension() == matrix.n_rows() &&
                  null_space->is_compatible(rhs) &&
@@ -210,6 +215,11 @@ public:
                     rhs, SolverPrecision::FP64, reduction);
                 const double residual_norm = krylov_norm2(
                     initial_residual, SolverPrecision::FP64, reduction);
+                budget_eligible=zero_initial && null_space==nullptr &&
+                    (!precision.enabled || (precision.operator_precision==SolverPrecision::FP64 &&
+                     precision.reduction_precision==SolverPrecision::FP64)) &&
+                    std::isfinite(rhs_norm) && rhs_norm>0.0 &&
+                    max_iterations>0 && std::isfinite(tolerance) && tolerance>0.0;
                 const double tolerance_absolute =
                     tolerance * std::max(rhs_norm, 1e-300);
                 if (residual_norm <= tolerance_absolute) {
@@ -227,7 +237,8 @@ public:
             }
         }
 
-        if (!state_.prepare(matrix)) {
+        const ZeroStartCgRefreshBudget budget{max_iterations,tolerance};
+        if (!state_.prepare(matrix,budget_eligible ? &budget : nullptr)) {
             SolverResult result;
             result.status = SolverStatus::NOT_APPLICABLE;
             result.iterations = 0;

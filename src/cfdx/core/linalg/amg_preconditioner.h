@@ -1,5 +1,6 @@
 #pragma once
 #include "cfdx/core/linalg/amg_setup_footprint.h"
+#include "cfdx/core/linalg/amg_reuse_budget_proof.h"
 #include "cfdx/core/linalg/galerkin_csr_product.h"
 #include "cfdx/core/linalg/algebraic_line_preconditioner.h"
 #include "cfdx/core/linalg/linear_operator.h"
@@ -102,6 +103,8 @@ public:
         refresh_staging_.clear();
         refresh_staging_resize_events_ = 0;
         refresh_staging_graph_copies_ = 0;
+        cg_budget_proof_.reset();
+        cg_budget_prepare_attempted_=false;
         setup_strong_mask_.clear();
         setup_strong_count_ = 0;
         last_footprint_ = AMGSetupFootprint{};
@@ -147,6 +150,7 @@ public:
         const bool mirror_symmetric_pairs = require_smoother_certificate_ &&
             !constant_null_space_ && smoother_policy_==AMGSmootherPolicy::DampedJacobi &&
             is_exactly_symmetric_for_galerkin(A);
+        has_mirrored_galerkin_=mirror_symmetric_pairs;
         while (levels_.back().A.n_rows() > coarse_direct_limit &&
                levels_.size() < max_levels_) {
             std::vector<TransferRow> prolongation;
@@ -309,7 +313,17 @@ public:
         return true;
     }
 
-    bool update_values(const SparseMatrix& A) override
+    bool update_values(const SparseMatrix& A) override {
+        return update_with_budget(A,nullptr);
+    }
+
+    bool update_values_for_zero_start_cg(
+        const SparseMatrix& A,const ZeroStartCgRefreshBudget& budget) override {
+        return update_with_budget(A,&budget);
+    }
+
+private:
+    bool update_with_budget(const SparseMatrix& A,const ZeroStartCgRefreshBudget* budget)
     {
         last_setup_error_.clear();
         if (levels_.empty() || A.n_rows() != op_.rows() ||
@@ -357,6 +371,7 @@ public:
             last_setup_error_ = "invalid finest diagonal during numeric refresh";
             return false;
         }
+        bool verify_candidate_budget=false;
         if (guard_fine_strength_reuse_ && levels_.size() > 1) {
             std::size_t count = 0;
             bool same = setup_strong_mask_.size() == A.nnz();
@@ -366,7 +381,15 @@ public:
                     if (k >= setup_strong_mask_.size() || !setup_strong_mask_[k])
                         same = false;
                 });
-            if (!same || count != setup_strong_count_) {
+            const bool graph_changed=!same || count!=setup_strong_count_;
+            if (graph_changed && budget && has_mirrored_galerkin_ &&
+                pre_==post_ && pre_>0 && !cg_budget_prepare_attempted_) {
+                cg_budget_prepare_attempted_=true;
+                cg_budget_proof_.emplace();
+                if (!cg_budget_proof_->prepare(levels_)) cg_budget_proof_.reset();
+            }
+            verify_candidate_budget=graph_changed && budget && cg_budget_proof_.has_value();
+            if (graph_changed && !verify_candidate_budget) {
                 // Diagnose only rejected refreshes: compare the proposed
                 // mask with the setup mask, and report margins on the last
                 // accepted matrix and candidate (not a reconstructed setup A).
@@ -472,6 +495,17 @@ public:
             last_setup_error_.clear();
         }
 
+        if (verify_candidate_budget) {
+            // Prove compatibility with the actual existing CG request.
+            // No structural rejection is bypassed on unavailable proof.
+            const auto checked=cg_budget_proof_->check(refreshed,levels_,refreshed_omega,
+                budget->max_iterations,budget->rhs_relative_tolerance);
+            if (!checked) {
+                last_setup_error_="fine strength graph changed; could not verify the retained hierarchy within CG budget";
+                return false;
+            }
+        }
+
         // Numeric-only commit: aggregate and interpolation storage is never
         // moved or copied.  Move-assignments are noexcept for these standard
         // containers, so no half-updated hierarchy can be observed.
@@ -488,6 +522,7 @@ public:
         return true;
     }
 
+public:
     std::size_t finest_directional_pairs() const {
         if (interpolation_ != AMGInterpolationPolicy::DirectionalSemiCoarsening ||
             levels_.size() < 2) return 0;
@@ -2875,6 +2910,9 @@ private:
     const double prolongator_filter_;
     const std::size_t max_cf_interpolation_entries_;
     const double max_coarsening_fraction_;
+    std::optional<detail::AMGReuseBudgetProof> cg_budget_proof_;
+    bool has_mirrored_galerkin_=false;
+    bool cg_budget_prepare_attempted_=false;
     const bool guard_fine_strength_reuse_;
     std::vector<bool> setup_strong_mask_;
     std::size_t setup_strong_count_ = 0;

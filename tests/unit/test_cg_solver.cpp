@@ -226,6 +226,37 @@ int main() {
         }
     });
 
+    run_case("cg_context_passes_only_the_verified_zero_start_budget", [] {
+        class RecordingPreconditioner final : public Preconditioner {
+        public:
+            bool setup(const SparseMatrix&) override { return true; }
+            bool update_values(const SparseMatrix&) override { ++ordinary;return true; }
+            bool update_values_for_zero_start_cg(
+                const SparseMatrix&,const ZeroStartCgRefreshBudget& b) override {
+                ++verified;
+                last=b;
+                return true;
+            }
+            bool apply(const Vector& r,Vector& z) const override { z=r;return true; }
+            const char* name() const override { return "recording"; }
+            std::size_t ordinary=0,verified=0;
+            ZeroStartCgRefreshBudget last{0,0.0};
+        } pc;
+        ReusableCgContext context(pc);
+        auto a=make_poisson_1d(5);
+        Vector rhs(5,1.0),solution(5,0.0);
+        EXPECT_TRUE(context.solve(a,rhs,solution,200,1e-12).status==SolverStatus::CONVERGED);
+        for(std::size_t i=0;i<a.nnz();++i) a.values_data()[i]*=1.5;
+        solution=Vector(5,0.0);
+        EXPECT_TRUE(context.solve(a,rhs,solution,173,2e-12).status==SolverStatus::CONVERGED);
+        EXPECT_TRUE(pc.verified==1 && pc.ordinary==0 &&
+                    pc.last.max_iterations==173 && pc.last.rhs_relative_tolerance==2e-12);
+        for(std::size_t i=0;i<a.nnz();++i) a.values_data()[i]*=1.1;
+        EXPECT_TRUE(context.solve(a,rhs,solution,123,3e-12).status==SolverStatus::CONVERGED);
+        EXPECT_TRUE(pc.verified==1 && pc.ordinary==1);
+        EXPECT_TRUE(context.stats().full_setups==1 && context.stats().numeric_updates==2);
+    });
+
     run_case("reusable_cg_context_rejects_empty_system", [] {
         // The context's zero-iteration shortcut must not turn a vacuous 0x0
         // system into a successful solve. Empty systems are rejected by the

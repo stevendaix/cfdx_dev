@@ -42,6 +42,18 @@ symétriques, les cas à espace nul constant et les autres lisseurs gardent leur
 arithmétique existante. Cette règle ne rend pas à elle seule une matrice
 définie positive et n’autorise pas à réutiliser un transfert non vérifié.
 
+Lorsque le graphe fort change, le contexte CG réutilisable ne transmet le
+budget réel au préconditionneur que pour une correction initialement nulle,
+un calcul FP64 et un système sans espace nul projeté. Sur les petites
+hiérarchies de Jacobi symétriques épinglées, le transfert retenu peut
+être vérifié par une borne d’approximation sur les chemins du graphe et
+une borne de l’écart à l’opérateur de Galerkin à chaque niveau. Le
+certificat donne une borne de travail CG en arithmétique exacte pour ce
+budget et ne se substitue jamais au résidu vrai FP64. Une hypothèse
+invalide, un graphe CSR différent ou une borne trop pessimiste conserve le
+refus et le remontage complet existants. Les autres solveurs n’utilisent
+pas cette preuve. Aucun seuil d’arrêt ni test physique n’est modifié.
+
 ## 4. Traitement des frontières
 
 Cette correction est algébrique : elle ne modifie aucune condition limite, aucun flux de face, aucune jauge de pression ni aucune ligne de matrice CFD. Elle ne modifie pas la discrétisation SIMPLE/SIMPLEC/COUPLED. Si une matrice de pression ou ses diagonales ne satisfont pas les hypothèses nécessaires au calcul de la borne, l’actualisation numérique échoue explicitement et le contexte propriétaire tente un setup complet ; aucune méthode de solveur de substitution n’est introduite.
