@@ -714,6 +714,36 @@ compute_boundary_aware_wls_gradient(
 // assembly and post-solve flux reconstruction. Positive flux is outward from
 // the owner cell. The implicit orthogonal coefficient and this correction use
 // the same over-relaxed decomposition and variable-diffusion face conductance.
+// Conductance of the two diffusion resistances in series. Keep the common
+// path and operation order unchanged; only normalize exponents when the
+// intermediate resistance is outside the normal double range.
+inline double scalar_two_sided_diffusion_conductance(
+    double area, double d_owner, double d_neighbour, double gamma_owner, double gamma_neighbour)
+{
+    const double resistance = d_owner / gamma_owner + d_neighbour / gamma_neighbour;
+    if (std::isnormal(resistance)) return area / resistance;
+    if (!(area > 0.0) || !std::isfinite(area) ||
+        !(d_owner > 0.0) || !std::isfinite(d_owner) ||
+        !(d_neighbour > 0.0) || !std::isfinite(d_neighbour) ||
+        !(gamma_owner > 0.0) || !std::isfinite(gamma_owner) ||
+        !(gamma_neighbour > 0.0) || !std::isfinite(gamma_neighbour))
+        return area / resistance;
+
+    int area_exp, owner_d_exp, neighbour_d_exp, owner_g_exp, neighbour_g_exp;
+    const double area_mantissa = std::frexp(area, &area_exp);
+    const double owner_distance = std::frexp(d_owner, &owner_d_exp);
+    const double neighbour_distance = std::frexp(d_neighbour, &neighbour_d_exp);
+    const double owner_gamma = std::frexp(gamma_owner, &owner_g_exp);
+    const double neighbour_gamma = std::frexp(gamma_neighbour, &neighbour_g_exp);
+    const int owner_exp = owner_d_exp - owner_g_exp;
+    const int neighbour_exp = neighbour_d_exp - neighbour_g_exp;
+    const int exponent = std::max(owner_exp, neighbour_exp);
+    const double scaled_resistance =
+        std::scalbn(owner_distance / owner_gamma, owner_exp - exponent) +
+        std::scalbn(neighbour_distance / neighbour_gamma, neighbour_exp - exponent);
+    return std::scalbn(area_mantissa / scaled_resistance, area_exp - exponent);
+}
+
 inline std::vector<double> compute_nonorthogonal_diffusion_face_fluxes(
     const cfdx::core::Mesh& mesh,
     const FvGeometry& geometry,
@@ -835,7 +865,7 @@ inline std::vector<double> compute_nonorthogonal_diffusion_face_fluxes(
                 const double go = (*cell_diffusion)[owner];
                 const double gn = (*cell_diffusion)[neighbour];
                 if (go > 0.0 && gn > 0.0)
-                    conductance = area / (d_owner / go + d_neighbour / gn);
+                    conductance = scalar_two_sided_diffusion_conductance(area, d_owner, d_neighbour, go, gn);
             } else {
                 conductance = diffusion_coefficient * area / (d_owner + d_neighbour);
             }
@@ -1090,7 +1120,7 @@ inline ScalarEquation assemble_scalar_equation(
                     !std::isfinite(go) || !std::isfinite(gn))
                     throw std::invalid_argument("assemble_scalar_equation: invalid cell diffusion");
                 if (go > 0.0 && gn > 0.0)
-                    D = area / (d_owner / go + d_neighbour / gn);
+                    D = scalar_two_sided_diffusion_conductance(area, d_owner, d_neighbour, go, gn);
             } else {
                 D = diffusion_coefficient * area / (d_owner + d_neighbour);
             }
@@ -1439,7 +1469,7 @@ reconstruct_scalar_transport_flux(
                     throw std::invalid_argument(
                         "reconstruct_scalar_transport_flux: invalid cell diffusion");
                 if (go > 0.0 && gn > 0.0)
-                    diffusion_conductance = area / (d_owner / go + d_neighbour / gn);
+                    diffusion_conductance = scalar_two_sided_diffusion_conductance(area, d_owner, d_neighbour, go, gn);
             } else {
                 diffusion_conductance =
                     diffusion_coefficient * area / (d_owner + d_neighbour);
