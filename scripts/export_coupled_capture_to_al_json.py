@@ -34,10 +34,18 @@ def read_matrix_market(path: Path) -> np.ndarray:
             raise ValueError(f"{path}: only real/general matrices are supported")
         lines = iter(_data_lines(stream))
         rows, cols, count = map(int, next(lines).split())
+        if count < 0:
+            raise ValueError(f"{path}: matrix entry count must be non-negative")
         matrix = np.zeros((rows, cols), dtype=float)
         for _ in range(count):
-            row, col, value = next(lines).split()
-            matrix[int(row) - 1, int(col) - 1] += float(value)
+            row_token, col_token, value = next(lines).split()
+            row, col = int(row_token), int(col_token)
+            if not (1 <= row <= rows and 1 <= col <= cols):
+                raise ValueError(
+                    f"{path}: coordinate ({row}, {col}) out of bounds "
+                    f"for {rows}x{cols} matrix"
+                )
+            matrix[row - 1, col - 1] += float(value)
         if next(lines, None) is not None:
             raise ValueError(f"{path}: unexpected trailing matrix data")
     if not np.isfinite(matrix).all():
