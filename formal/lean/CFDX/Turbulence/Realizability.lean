@@ -72,4 +72,34 @@ theorem sst_scalar_counterexample :
     2*(1 : ℝ)/3 - 2*nu*2 < 0 := by
   norm_num
 
+/-- Removing the mean principal strain gives a trace-free triple. -/
+theorem deviatoric_trace (a b c : ℝ) :
+    (a-(a+b+c)/3)+(b-(a+b+c)/3)+(c-(a+b+c)/3) = 0 := by
+  ring
+
+/-- Exact Frobenius energy decomposition in principal coordinates. -/
+theorem deviatoric_energy (a b c : ℝ) :
+    (a-(a+b+c)/3)^2+(b-(a+b+c)/3)^2+(c-(a+b+c)/3)^2 =
+      a^2+b^2+c^2-(a+b+c)^2/3 := by
+  ring
+
+theorem deviatoric_energy_le (a b c : ℝ) :
+    (a-(a+b+c)/3)^2+(b-(a+b+c)/3)^2+(c-(a+b+c)/3)^2 ≤
+      a^2+b^2+c^2 := by
+  rw [deviatoric_energy]
+  nlinarith [sq_nonneg (a+b+c)]
+
+/-- A cap based on the full strain energy is sufficient for the
+deviatoric closure even when the discrete trace is nonzero. -/
+theorem full_energy_cap_deviatoric_psd (k nu a b c x y z : ℝ)
+    (hk : 0 ≤ k) (hnu : 0 ≤ nu)
+    (hcap : 6*nu^2*(a^2+b^2+c^2) ≤ k^2) :
+    0 ≤ (2*k/3-2*nu*(a-(a+b+c)/3))*x^2 +
+        (2*k/3-2*nu*(b-(a+b+c)/3))*y^2 +
+        (2*k/3-2*nu*(c-(a+b+c)/3))*z^2 := by
+  apply invariant_cap_principal_psd _ _ _ _ _ _ _ _ hk hnu
+    (deviatoric_trace a b c)
+  exact le_trans (mul_le_mul_of_nonneg_left (deviatoric_energy_le a b c)
+    (by positivity)) hcap
+
 end CFDX.Turbulence
