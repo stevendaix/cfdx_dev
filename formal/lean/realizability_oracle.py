@@ -29,9 +29,10 @@ def run() -> None:
         ]
         assert sum(rotated[i][i] for i in range(3)) == 2 * k
         for x in ((1, 0, 0), (0, 1, 0), (0, 0, 1), (1, -2, 3)):
-            assert sum(
-                x[i] * rotated[i][j] * x[j] for i in range(3) for j in range(3)
-            ) >= 0
+            assert (
+                sum(x[i] * rotated[i][j] * x[j] for i in range(3) for j in range(3))
+                >= 0
+            )
         n += 1
     assert n > 0
     # SST denominator with F2=0: nu=k/omega=1, admissible scalar inputs.
