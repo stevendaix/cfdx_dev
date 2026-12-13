@@ -545,8 +545,14 @@ def make_case_setup(
         or not 0 <= pressure_refinement_steps <= 8
     ):
         raise ValueError("pressure refinement steps must be an integer in [0,8]")
-    if pressure_refinement_steps and pressure_scaling != "none":
-        raise ValueError("pressure refinement requires unscaled GMRES/FGMRES")
+    if pressure_refinement_steps and (
+        pressure_scaling not in ("none", "symmetric_diagonal")
+        or pressure_krylov not in ("auto", "fgmres", "gmres")
+        or (pressure_scaling == "symmetric_diagonal" and pressure_krylov == "auto")
+    ):
+        raise ValueError(
+            "pressure refinement requires GMRES/FGMRES with no or symmetric-diagonal scaling"
+        )
     if not (math.isfinite(pressure_tolerance) and pressure_tolerance > 0):
         raise ValueError("invalid pressure tolerance")
     if not isinstance(sst_inner_iterations, int) or sst_inner_iterations <= 0:

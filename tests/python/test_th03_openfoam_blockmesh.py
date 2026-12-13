@@ -284,32 +284,46 @@ def test_krylov_config_is_exported_and_rejects_invalid_entries(tmp_path):
     assert settings["pressure_linear_scaling"] == "symmetric_diagonal"
 
 
-@pytest.mark.parametrize("scaling", ["symmetric_diagonal", "row_column"])
-def test_pressure_refinement_rejects_scaled_case_before_writing(tmp_path, scaling):
+@pytest.mark.parametrize(
+    ("scaling", "krylov"),
+    [
+        ("row_column", "fgmres"),
+        ("symmetric_diagonal", "cg"),
+        ("symmetric_diagonal", "auto"),
+    ],
+)
+def test_pressure_refinement_rejects_unsupported_case_before_writing(
+    tmp_path, scaling, krylov
+):
     dest = tmp_path / "incompatible.h5"
-    with pytest.raises(ValueError, match="pressure refinement requires unscaled"):
+    with pytest.raises(ValueError, match="pressure refinement requires GMRES/FGMRES"):
         b.write_case(
             dest,
             b.make_structured_mesh("smoke"),
             mesh_source="test",
-            pressure_krylov="fgmres",
+            pressure_krylov=krylov,
             pressure_scaling=scaling,
             pressure_refinement_steps=3,
         )
     assert not dest.exists()
 
 
-def test_unscaled_pressure_refinement_remains_available(tmp_path):
-    dest = tmp_path / "unscaled.h5"
+@pytest.mark.parametrize("scaling", ["none", "symmetric_diagonal"])
+def test_pressure_refinement_is_explicit_and_preserves_original_tolerance(
+    tmp_path, scaling
+):
+    dest = tmp_path / "refined.h5"
     summary = b.write_case(
         dest,
         b.make_structured_mesh("smoke"),
         mesh_source="test",
         pressure_krylov="fgmres",
-        pressure_scaling="none",
+        pressure_scaling=scaling,
         pressure_refinement_steps=3,
     )
     with h5py.File(dest) as h:
         settings = json.loads(h.attrs["case_setup_json"])["numerics"]["raw_settings"]
     assert settings["pressure_iterative_refinement_steps"] == "3"
+    assert settings["pressure_linear_scaling"] == scaling
+    assert settings["pressure_linear_tolerance"] == "1e-11"
     assert summary["pressure_refinement_steps"] == 3

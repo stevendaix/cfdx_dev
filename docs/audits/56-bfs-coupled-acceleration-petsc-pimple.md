@@ -115,3 +115,36 @@ domain, wall patches, thickness, or cell count. Both cases fail extended
 `checkMesh -allTopology -allGeometry`; the larger determinant-failure
 count is a trade-off, not an accepted relaxation. Reattachment, velocity
 profiles, wall resolution (y+), and solution/mesh convergence remain unverified.
+
+### Rejeu de la correction de pression TH-03
+
+L'[artefact `th03-regraded-562a854…`](https://github.com/stevendaix/cfdx_dev/actions/runs/49040794502)
+contient les quatre captures de la première itération (une tentative, trois
+reprises). Elles décrivent trois systèmes distincts de 20 540 inconnues et
+102 034 coefficients : les deux dernières reprises ont la même empreinte.
+Sur la première capture, FGMRES/Line-AMG atteint $9,48\times10^{-13}$
+dans le système symétriquement équilibré, mais $1,37\times10^{-11}$
+sur le système original. L'ancien rejet au seuil $10^{-11}$ est donc justifié.
+
+Les quatre rejeux passent le seuil après une seule correction : résidus
+de 7,33e-12 à 8,27e-12, en 58 itérations linéaires (35 + 23).
+Sans correction, aucun des quatre rejeux avec équilibrage ne passe.
+
+Le correctif ne modifie pas ce seuil. Pour $A_s=D_r A D_c$, une passe
+optionnelle reconstruit $r=b-Ax$ en précision étendue, résout
+$A_s d_s=D_r r$ en réutilisant le préconditionneur, puis essaie
+$x+D_c d_s$. Le résidu FP64 du système original doit strictement
+diminuer avant acceptation de la correction. La convergence ne peut être
+certifiée que par ce même résidu original. L'option reste désactivée par
+défaut et exclut le noyau projeté.
+
+Pour rejouer les captures vérifiées (après extraction de l'artefact) :
+
+```bash
+cmake --build build --target test_v26_pressure_refinement
+OMP_NUM_THREADS=1 build/test_v26_pressure_refinement pressure-replay/*.cfdxlin
+```
+
+Le rejeu est une preuve algébrique sur les systèmes capturés. Il ne valide
+ni la convergence globale $U,p,k,\omega$, ni le déterminant du maillage,
+ni le recollement expérimental.

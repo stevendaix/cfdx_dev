@@ -270,15 +270,17 @@ inline LinearSolveReport solve_linear_system(
 
     if (request.residual_refinement_steps > 8)
         throw std::invalid_argument("residual refinement supports at most eight passes");
+    const bool symmetric_refinement =
+        request.scaling == LinearScalingModel::SymmetricDiagonal;
     if (request.residual_refinement_steps != 0 &&
         ((problem != LinearProblemKind::PressurePoisson &&
           problem != LinearProblemKind::General) ||
-         request.scaling != LinearScalingModel::None ||
+         (request.scaling != LinearScalingModel::None && !symmetric_refinement) ||
          request.null_space != NullSpaceModel::None ||
          (report.plan.krylov != KrylovModel::FGMRES &&
           report.plan.krylov != KrylovModel::GMRES)))
         throw std::invalid_argument(
-            "original-system refinement requires unscaled GMRES/FGMRES without a projected null space");
+            "original-system refinement requires GMRES/FGMRES, no or symmetric-diagonal scaling, and no projected null space");
 
     if (report.plan.krylov == KrylovModel::CG &&
         request.scaling != LinearScalingModel::None &&
@@ -420,56 +422,58 @@ inline LinearSolveReport solve_linear_system(
         if (const auto* native = dynamic_cast<const NativeAMGPreconditioner*>(pc))
             report.preconditioner_error = native->last_error();
     }
-    // Do not restart the solve or rebuild the preconditioner when the
-    // original system has already passed. This is a guarded, explicitly
-    // requested fallback for finite-precision Krylov stagnation only.
-    if (request.residual_refinement_steps != 0 &&
-        report.result.status == SolverStatus::MAX_ITER_REACHED && pc) {
-        double previous = physical_relative_residual(matrix, solution, rhs);
+    if (request.scaling != LinearScalingModel::None) {
+        for (std::size_t i = 0; i < solution.size(); ++i)
+            solution(i) = column_scale[i] * scaled_solution(i);
+    }
+    const double reference = physical_rhs_norm > 0.0
+        ? physical_rhs_norm : homogeneous_initial_norm;
+    // Refine only after an eligible solve missed the original FP64 gate.
+    // The correction RHS uses the extended-precision original residual.
+    // With A_s = D_r A D_c, solve A_s d_s = D_r r and try x + D_c d_s.
+    // Keep the hierarchy in the coordinates it was built for; never accept
+    // a trial without a strict decrease measured against the original A, b.
+    if (request.residual_refinement_steps != 0 && pc &&
+        (report.result.status == SolverStatus::MAX_ITER_REACHED ||
+         (symmetric_refinement && report.result.status == SolverStatus::CONVERGED))) {
+        double previous = physical_residual_norm(matrix, solution, rhs);
+        const double target = reference * tolerance;
         for (std::size_t pass = 0;
              pass < request.residual_refinement_steps &&
-             std::isfinite(previous) && previous > tolerance; ++pass) {
+             std::isfinite(previous) && previous > target; ++pass) {
             Vector residual(rhs.size(), 0.0);
             Vector delta(rhs.size(), 0.0);
             if (!extended_precision_original_residual(
                     matrix, solution, rhs, residual)) break;
-            // The correction solve has its own *internal* tolerance; the
-            // caller's original tolerance remains the final, authoritative
-            // condition on A*x=b. Reuse the existing AMG/ILU hierarchy.
+            if (symmetric_refinement) {
+                for (std::size_t i = 0; i < residual.size(); ++i)
+                    residual(i) *= scaling_result.row_scale[i];
+            }
             const auto correction = solve_fgmres(
-                matrix, residual, delta, request.gmres_restart,
+                *solve_matrix, residual, delta, request.gmres_restart,
                 std::min<std::size_t>(std::max<std::size_t>(max_iterations, 40), 200), 1e-3,
                 pc, PrecisionPolicy{}, false);
             report.result.iterations += correction.iterations;
             if (correction.status != SolverStatus::CONVERGED) break;
             Vector trial = solution;
             for (std::size_t i = 0; i < trial.size(); ++i)
-                trial(i) += delta(i);
-            const double trial_relative = physical_relative_residual(
-                matrix, trial, rhs);
-            if (!std::isfinite(trial_relative) ||
-                !(trial_relative < previous)) break;
+                trial(i) += column_scale[i] * delta(i);
+            const double trial_residual = physical_residual_norm(matrix, trial, rhs);
+            if (!std::isfinite(trial_residual) || !(trial_residual < previous)) break;
             solution = trial;
-            previous = trial_relative;
+            previous = trial_residual;
         }
-        report.result.residual_relative = previous;
-        long double bnorm2 = 0.0L;
-        for (std::size_t i = 0; i < rhs.size(); ++i)
-            bnorm2 += static_cast<long double>(rhs(i)) * rhs(i);
-        report.result.residual =
-            previous * static_cast<double>(std::sqrt(bnorm2));
-        report.result.status = std::isfinite(previous) && previous <= tolerance
+        report.result.residual = previous;
+        report.result.residual_relative = reference > 0.0
+            ? previous / reference
+            : (previous == 0.0 ? 0.0 : std::numeric_limits<double>::infinity());
+        report.result.status = std::isfinite(report.result.residual_relative) &&
+            report.result.residual_relative <= tolerance
             ? SolverStatus::CONVERGED : SolverStatus::MAX_ITER_REACHED;
-    }
-    if (request.scaling != LinearScalingModel::None) {
-        for (std::size_t i = 0; i < solution.size(); ++i)
-            solution(i) = column_scale[i] * scaled_solution(i);
     }
     // Every dispatch path uses the ORIGINAL unscaled physical system for
     // its final convergence certificate, including the homogeneous b=0 case.
     const double final_residual = physical_residual_norm(matrix, solution, rhs);
-    const double reference = physical_rhs_norm > 0.0
-        ? physical_rhs_norm : homogeneous_initial_norm;
     report.physical_residual_relative = reference > 0.0
         ? final_residual / reference
         : (final_residual == 0.0 ? 0.0 : std::numeric_limits<double>::infinity());
@@ -478,11 +482,8 @@ inline LinearSolveReport solve_linear_system(
         // while the physical pressure equation fails. Expose the ORIGINAL
         // matrix's true residual in the authoritative result as well, so
         // callers and logs never confuse scaled and physical metrics.
-        double original_rhs_norm = 0.0;
-        for (std::size_t i = 0; i < rhs.size(); ++i)
-            original_rhs_norm = std::hypot(original_rhs_norm, rhs(i));
         report.result.residual_relative = report.physical_residual_relative;
-        report.result.residual = report.physical_residual_relative * original_rhs_norm;
+        report.result.residual = final_residual;
     }
     if (report.result.status == SolverStatus::CONVERGED &&
         (!std::isfinite(report.physical_residual_relative) ||
