@@ -1,0 +1,86 @@
+name: TH-01 SST native channel precursor
+
+on:
+  pull_request:
+    paths:
+      - 'scripts/run_th01_sst_channel.py'
+      - '.github/workflows/th01-sst-native.yml'
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  dns-reference:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v7
+      - name: Fetch original MKM profiles and retain raw checksums
+        run: |
+          set -euo pipefail
+          mkdir -p build/th01-dns
+          cd build/th01-dns
+          date -u +%FT%TZ > retrieved-utc.txt
+          for re in 180 395 590; do
+            for ext in means reystress; do
+              file="chan${re}.${ext}"
+              url="https://turbulence.oden.utexas.edu/data/MKM/chan${re}/profiles/${file}"
+              printf '%s %s\n' "$file" "$url" >> sources.txt
+              curl --fail --show-error --silent --location --retry 2 --max-time 60 "$url" --output "$file"
+              test -s "$file"
+              if grep -qiE '<html|<!doctype' "$file"; then
+                echo "Not an original text profile: $file" >&2
+                exit 1
+              fi
+            done
+          done
+          sha256sum chan*.means chan*.reystress > SHA256SUMS
+      - uses: actions/upload-artifact@v7
+        if: always()
+        with:
+          name: th01-mkm-original-profiles-${{ github.sha }}
+          path: build/th01-dns/
+          if-no-files-found: error
+          retention-days: 30
+  native-sst:
+    name: Open-channel diagnostic (ny=${{ matrix.ny }})
+    runs-on: ubuntu-24.04
+    timeout-minutes: 45
+    strategy:
+      fail-fast: false
+      matrix:
+        ny: [192, 384, 768]
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/setup-python@v7
+        with:
+          python-version: '3.12'
+      - name: Install native dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends libhdf5-dev zlib1g-dev
+          python -m pip install h5py numpy pydantic pytest
+      - name: Build native solver
+        run: |
+          set -o pipefail
+          mkdir -p build
+          cmake -S . -B build/th01 -G Ninja -DCMAKE_BUILD_TYPE=Release -DCFDX_ENABLE_MPI=OFF -DCFDX_BUILD_RUNTIME_TESTS=OFF 2>&1 | tee build/th01-configure.log
+          grep -q 'Using system HDF5' build/th01-configure.log
+          cmake --build build/th01 --parallel 2 --target cfdx_production_solver
+      - name: Execute production SST and retain diagnostics
+        run: |
+          python scripts/run_th01_sst_channel.py --solver build/th01/cfdx_production_solver --ny ${{ matrix.ny }} --output build/th01-evidence
+      - uses: actions/upload-artifact@v7
+        if: always()
+        with:
+          name: th01-sst-ny${{ matrix.ny }}-${{ github.sha }}
+          path: |
+            build/th01-evidence/
+            build/th01-configure.log
+          if-no-files-found: error
+          retention-days: 30
+      - name: Explicit evidence boundary
+        if: always()
+        run: |
+          echo 'Open axial boundaries and fixed k/omega: diagnostic only. This workflow does not qualify periodic mass-flux-controlled TH-01.' >> "$GITHUB_STEP_SUMMARY"
