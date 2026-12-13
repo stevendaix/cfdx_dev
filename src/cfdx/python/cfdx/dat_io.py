@@ -298,7 +298,9 @@ def _read_hdf5(path: Path) -> DatRestart:
         if "face_fields" in h5:
             if mesh_identity is None:
                 raise ValueError("DAT facial fields require a mesh identity")
-            face_fields = _read_hdf5_fields(h5["face_fields"], mesh_identity[1])
+            face_fields = _read_hdf5_fields(
+                h5["face_fields"], mesh_identity[1], require_real_dtype=True
+            )
     return _validate(
         DatRestart(
             version,
@@ -313,13 +315,19 @@ def _read_hdf5(path: Path) -> DatRestart:
     )
 
 
-def _read_hdf5_fields(group: h5py.Group, count: int) -> dict[str, DatField]:
+def _read_hdf5_fields(
+    group: h5py.Group, count: int, *, require_real_dtype: bool = False
+) -> dict[str, DatField]:
     if not isinstance(group, h5py.Group):
         raise TypeError("DAT HDF5 fields must be stored in a group")
     fields: dict[str, DatField] = {}
     for name, dataset in group.items():
         if not isinstance(dataset, h5py.Dataset):
             raise TypeError(f"DAT HDF5 field {name!r} is not a dataset")
+        # DAT face data represents real physical quantities. Check the
+        # on-disk type before a float conversion can discard information.
+        if require_real_dtype and dataset.dtype.kind not in "fiu":
+            raise ValueError(f"face field {name!r} must use a real numeric dtype")
         values = np.asarray(dataset[()], dtype=float)
         if values.ndim == 1:
             dimension = 1

@@ -399,3 +399,42 @@ def test_save_case_with_native_v5_preserves_identity_and_face_mass_flux(
     )
 
     assert read_dat_restart(canonical) == read_dat_restart(source)
+
+
+@pytest.mark.parametrize(
+    "values",
+    [
+        [1.0 + 9.0j, 2.0 + 10.0j],
+        [1.0 + 0.0j, 2.0 + 0.0j],
+        [True, False],
+        [b"0.5", b"-0.25"],
+    ],
+)
+def test_hdf5_dat_rejects_nonreal_face_datasets(tmp_path: Path, values) -> None:
+    path = tmp_path / "checkpoint.h5"
+    with h5py.File(path, "w") as h5:
+        h5.attrs.update(format="CFDX-DAT", version=5, cells=1, iteration=0, time=0.0)
+        h5.create_group("fields")["p"] = [1.0]
+        h5.create_dataset("mesh_identity", data=(4, 2, 1, 42), dtype="uint64")
+        h5.create_group("face_fields")["mdot"] = values
+
+    with pytest.raises(ValueError, match="mdot.*real numeric dtype"):
+        read_dat_restart(path)
+
+
+def test_hdf5_dat_preserves_binary64_face_precision(tmp_path: Path) -> None:
+    path = tmp_path / "checkpoint.h5"
+    values = [float.fromhex("0x1.0000000000001p+0"), -0.0]
+    with h5py.File(path, "w") as h5:
+        h5.attrs.update(format="CFDX-DAT", version=5, cells=1, iteration=0, time=0.0)
+        h5.create_group("fields")["p"] = [1.0]
+        h5.create_dataset("mesh_identity", data=(4, 2, 1, 2**64 - 1), dtype="uint64")
+        h5.create_group("face_fields").create_dataset(
+            "mdot", data=values, dtype="float64"
+        )
+
+    result = read_dat_restart(path)
+    assert result.mesh_identity == (4, 2, 1, 2**64 - 1)
+    assert [v.hex() for v in result.face_fields["mdot"].values] == [
+        v.hex() for v in values
+    ]
