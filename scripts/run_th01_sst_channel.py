@@ -276,9 +276,7 @@ def main() -> int:
                 check=False,
             )
         report["exit_code"] = completed.returncode
-        if (run / "execution.json").is_file() and (
-            run / "convergence.json"
-        ).is_file():
+        if (run / "execution.json").is_file() and (run / "convergence.json").is_file():
             report["native_convergence"] = convergence_evidence(run)
         if (run / "benchmark_observables/cell_fields.csv").is_file():
             report["diagnostics"] = diagnostics(run, args.ny)
