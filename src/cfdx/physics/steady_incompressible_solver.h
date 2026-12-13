@@ -127,6 +127,7 @@
 #include <iomanip>
 #include <sstream>
 #include <string>
+#include <string_view>
 #include <vector>
 #include <utility>
 #include <functional>
@@ -6818,15 +6819,17 @@ inline IncompressibleSolveResult solve_steady_incompressible(
     CoupledPhaseEscapeLedgerV45 coupled_phase_escape_v45;
     CoupledInverseMomentumDiagonalV48 committed_rAU_v48;
     bool committed_rAU_valid_v48 = false;
+    const char* outer_fields_trace_v43 = std::getenv("CFDX_OUTER_FIELDS_V43");
+    const bool v43_field_trace = outer_fields_trace_v43 &&
+        std::string_view(outer_fields_trace_v43) == "1";
     const bool v43_field_probe_enabled = controls.sst_runtime &&
         (controls.coupled_period_four_mean_v43_experimental ||
          controls.coupled_period_four_full_state_v44_experimental ||
-         (std::getenv("CFDX_OUTER_FIELDS_V43") &&
-          std::string(std::getenv("CFDX_OUTER_FIELDS_V43"))=="1"));
+         v43_field_trace);
     std::unique_ptr<OuterFieldPeriodProbeV43> v43_field_probe;
     if (v43_field_probe_enabled)
         v43_field_probe=std::make_unique<OuterFieldPeriodProbeV43>(
-            mesh.n_cells(),mesh.n_faces());
+            mesh.n_cells(),mesh.n_faces(),v43_field_trace);
     double effective_alpha_u = controls.coupling.alpha_u;
     double effective_alpha_p = controls.coupling.alpha_p;
     std::size_t adaptive_u_improvement_streak = 0;
@@ -16484,7 +16487,12 @@ inline IncompressibleSolveResult solve_steady_incompressible(
                     throw NonlinearRetryableFailure(error.what());
                 }
             }
-            // Validate/snapshot the candidate fields BEFORE irreversible
+            if (controls.coupled_flux_homotopy_v48_experimental &&
+                !pending_rAU_v48)
+                throw NonlinearRetryableFailure(
+                    "V48 coupled transaction missing rAU: reject candidate");
+            // Validate/snapshot the candidate fields only after every other
+            // rejection check and BEFORE irreversible
             // commit. If a field observer refuses a nonfinite candidate, the
             // U/p/phi/SST transaction remains eligible for full rollback.
             std::optional<OuterFieldPeriodReportV43> field_period_report_v44;
@@ -16501,10 +16509,6 @@ inline IncompressibleSolveResult solve_steady_incompressible(
                         return state.nu_t(index);
                     });
             }
-            if (controls.coupled_flux_homotopy_v48_experimental &&
-                !pending_rAU_v48)
-                throw NonlinearRetryableFailure(
-                    "V48 coupled transaction missing rAU: reject candidate");
             transaction.commit();
             for (const auto& [component_index, budget] : pending_momentum_face_budgets)
                 controls.momentum_face_budget_callback(
@@ -16566,6 +16570,22 @@ inline IncompressibleSolveResult solve_steady_incompressible(
             if (controls.coupled_period_four_damping_v45_experimental > 0.0)
                 coupled_phase_escape_v45.commit(phase_escape_trial_v45,iter,
                     controls.coupled_period_four_damping_steps_v45);
+            if (field_period_report_v44 && field_period_report_v44->has_two_back) {
+                const auto& report=*field_period_report_v44;
+                const auto& d=report.relative_two_back;
+                std::ostringstream trace;
+                trace<<std::scientific<<std::setprecision(12)
+                         <<"OUTER_FIELD_PERIOD_TWO_V43 iteration="<<iter
+                         <<" Ux_two="<<d[0]<<" Uy_two="<<d[1]<<" Uz_two="<<d[2]
+                         <<" p_gauge_two="<<d[3]<<" phi_two="<<d[4]
+                         <<" k_two="<<d[5]<<" omega_two="<<d[6]<<" nut_two="<<d[7]
+                         <<" max_two="<<report.maximum_two_back
+                         <<" max_previous="<<report.maximum_previous
+                         <<" same_phase_count="<<report.consecutive_two_back
+                         <<" period_two_candidate="<<report.period_two_candidate
+                         <<" physical_qualified=0\n";
+                std::cerr<<trace.str();
+            }
             if (field_period_report_v44 && field_period_report_v44->has_four_back) {
                 const auto& report=*field_period_report_v44;
                 std::cerr<<"OUTER_FIELD_PERIOD_V43 iteration="<<iter

@@ -1,8 +1,8 @@
 name: BFS/SST convergence experiment (SIMPLE, V41, PCD legacy and commutator)
 
+# The open PR's synchronize event already covers branch pushes. Running
+# both events starts two identical, multi-hour campaigns per revision.
 on:
-  push:
-    branches: [feat/bfs-convergence-petsc-openfoam]
   pull_request:
     paths:
       - '.github/workflows/bfs-pcd-convergence.yml'
@@ -31,6 +31,7 @@ jobs:
       RESULTS_DIR: build-bfs-pcd/results
       OMP_NUM_THREADS: '2'
       OPENBLAS_NUM_THREADS: '1'
+      CFDX_OUTER_FIELDS_V43: '1'
     steps:
       - name: Checkout exact PR revision
         uses: actions/checkout@v7

@@ -111,8 +111,11 @@ set +e
   docker run --rm -v "$case_dir:/case" -w /case -e OMP_NUM_THREADS=1 "$image" simpleFoam -case /case \
   > "$out/openfoam.log" 2>&1
 of_rc=$?
-/usr/bin/time -q -f '%e' -o "$out/cfdx-wall-seconds.txt" timeout 3600 \
-  env CFDX_TIMING=1 "$solver" --mesh "$out/bfs.cfdx.h5" --experimental-sst --iterations 1500 \
+# The production signal handler cooperatively stops between outer
+# iterations. A stalled inner solve may not observe SIGTERM, so enforce a
+# hard stop before the CI job itself kills the evidence/reporting phase.
+/usr/bin/time -q -f '%e' -o "$out/cfdx-wall-seconds.txt" timeout --kill-after=15s 3600s \
+  env CFDX_TIMING=summary "$solver" --mesh "$out/bfs.cfdx.h5" --experimental-sst --iterations 1500 \
   --benchmark-export --output-dir "$out/cfdx" > "$out/cfdx.log" 2>&1
 cfdx_rc=$?
 # Reproduce a first-iteration pressure failure separately: capture I/O must
@@ -121,7 +124,7 @@ if [[ "$cfdx_rc" -ne 0 ]] && grep -Eq \
     '^CFDX nonlinear iteration 1 rejected;.*pressure-correction solve did not converge' "$out/cfdx.log"; then
   replay_dir="$out/pressure-replay"
   mkdir -p "$replay_dir"
-  timeout 120 env CFDX_KRYLOV_DIAGNOSTICS=1 "$solver" \
+  timeout --kill-after=5s 120s env CFDX_KRYLOV_DIAGNOSTICS=1 "$solver" \
     --mesh "$out/bfs.cfdx.h5" --experimental-sst --iterations 1500 --benchmark-export \
     --pressure-replay-prefix "$replay_dir/pressure" --pressure-replay-iterations 1 \
     --output-dir "$replay_dir" > "$replay_dir/solver.log" 2>&1
