@@ -113,6 +113,9 @@ inline Field<double, Location::CELL> compute_vector_convection(
     if (vector.dimension() != 3) {
         throw std::runtime_error("compute_vector_convection: 3-component field required");
     }
+    if (vector.size() != mesh.n_cells()) {
+        throw std::runtime_error("compute_vector_convection: field size != n_cells");
+    }
     Field<double, Location::CELL> result(
         mesh.n_cells(), vector.name() + "_convection",
         vector.metadata().unit + "/s", 3);
