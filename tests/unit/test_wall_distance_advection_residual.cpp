@@ -98,6 +98,41 @@ int main() {
                "two/three cut-axis residual classification or provenance is wrong");
     }
 
+    // A budget not divisible by the residual check cadence must certify
+    // the field after the last sweep, not the preceding checkpoint.
+    WallSurface finite_wall;
+    finite_wall.points={{.1,-.25,-.25},{.1,.25,-.25},{.1,.25,.25},{.1,-.25,.25}};
+    finite_wall.triangles={{{0,1,2}},{{0,2,3}}};
+    const auto budget_grid=make_wall_distance_grid(17,9,9,{0.,-1.,-1.},{.125,.25,.25},
+        [](const WallDistanceVec3& p){
+            return p.x<.1 && std::abs(p.y)<=.25 && std::abs(p.z)<=.25;
+        });
+    const WallDistanceBvh budget_bvh(finite_wall);
+    const auto budget_seeds=wall_seed_nodes(budget_bvh,budget_grid,1.6*.25);
+    for(const std::size_t budget:{0u,1u,5u}) {
+        WallDistanceAdvectionDiffusionDiagnostics trace;
+        const auto exhausted=compute_wall_distance(
+            WallDistanceMethod::ADVECTION_DIFFUSION,finite_wall,budget_grid,budget,&trace);
+        auto returned_field=exhausted.distance;
+        std::vector<unsigned char> returned_fixed(budget_grid.points.size(),0);
+        for(const auto seed:budget_seeds) returned_fixed[seed]=1;
+        set_distance_outer_boundary(budget_bvh,budget_grid,returned_field,returned_fixed);
+        const double independently_measured=wall_distance_pde_residual_inf(
+            WallDistanceMethod::ADVECTION_DIFFUSION,returned_field,budget_grid,&returned_fixed,
+            wall_distance_refinement_diffusivity(budget_grid),&budget_bvh);
+        expect(exhausted.iterations==budget && !exhausted.converged,
+            "short transport run was not reported as exhausted");
+        expect(std::isfinite(independently_measured) &&
+            std::abs(exhausted.residual_inf-independently_measured)<1e-13,
+            "exhausted transport reported a residual from a different iterate");
+        expect(!trace.history.empty() && trace.history.back().iteration==budget,
+            "transport trace omitted the returned iterate");
+        if(budget==0 && !trace.history.empty())
+            expect(std::isinf(trace.history.back().max_change),
+                "a zero-sweep diagnostic must not invent a measured update");
+
+    }
+
     // The old signed direction cancels at a symmetric ridge.
     WallDistanceGodunovRow row;
     row.neighbour={.25,.25,0.,0.,0.,0.};
