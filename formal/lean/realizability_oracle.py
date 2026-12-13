@@ -43,5 +43,37 @@ def run() -> None:
     )
 
 
+def check_deviatoric() -> None:
+    """Check nonzero trace, full-energy cap, and exact rotated stresses."""
+    q = (
+        (F(3, 5), F(-4, 5), F(0)),
+        (F(4, 5), F(3, 5), F(0)),
+        (F(0), F(0), F(1)),
+    )
+    count = 0
+    for a, b, c in product(range(-3, 4), repeat=3):
+        strain = (a, b, c)
+        trace = sum(strain)
+        dev = tuple(s - F(trace, 3) for s in strain)
+        energy = sum(s * s for s in strain)
+        dev_energy = sum(s * s for s in dev)
+        assert sum(dev) == 0
+        assert dev_energy == energy - F(trace * trace, 3)
+        assert 0 <= dev_energy <= energy
+        for k, nu in product(range(4), (F(0), F(1, 10), F(1, 2))):
+            if 6 * nu * nu * energy > k * k:
+                continue
+            stress = tuple(F(2 * k, 3) - 2 * nu * s for s in dev)
+            assert min(stress) >= 0
+            assert sum(stress) == 2 * k
+            for x in ((1, 0, 0), (0, 1, 0), (0, 0, 1), (1, -2, 3)):
+                y = tuple(sum(q[i][j] * x[i] for i in range(3)) for j in range(3))
+                assert sum(s * t * t for s, t in zip(stress, y, strict=True)) >= 0
+            count += 1
+    assert count > 0
+    print(f"PASS: {count} full-energy capped deviatoric states")
+
+
 if __name__ == "__main__":
     run()
+    check_deviatoric()
