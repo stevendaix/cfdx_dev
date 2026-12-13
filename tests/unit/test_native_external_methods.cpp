@@ -219,6 +219,49 @@ int main() {
         EXPECT_TRUE(amg.refresh_staging_graph_copies() == graph_copies);
     });
 
+    run_case("native_boomer_strength_is_invariant_under_positive_rescaling", [] {
+        const auto diffusion = [](double weak, double scale) {
+            constexpr std::size_t n = 12;
+            SparseMatrix matrix(n * n, n * n);
+            for (std::size_t y = 0; y < n; ++y) {
+                for (std::size_t x = 0; x < n; ++x) {
+                    const auto i = y * n + x;
+                    if (x > 0) matrix.push_back(i, i - 1, -scale);
+                    if (x + 1 < n) matrix.push_back(i, i + 1, -scale);
+                    if (y > 0) matrix.push_back(i, i - n, -scale * weak);
+                    if (y + 1 < n) matrix.push_back(i, i + n, -scale * weak);
+                    matrix.push_back(i, i, scale * (2.125 + 2.0 * weak));
+                }
+            }
+            matrix.finalize();
+            return matrix;
+        };
+        // Powers of two change only the exponent, not the strength ratios.
+        constexpr double weak = 0.25 - 0x1p-22;
+        constexpr double scale = 0x1p-36;
+        const auto reference = diffusion(weak, 1.0);
+        const auto scaled = diffusion(weak, scale);
+        NativeBoomerAMGPreconditioner pc(false, false);
+        EXPECT_TRUE(pc.setup(reference));
+        EXPECT_TRUE(pc.hierarchy_level_sizes().size() > 1);
+        Vector rhs(reference.n_rows(), 1.0), before(reference.n_rows(), 0.0);
+        EXPECT_TRUE(pc.apply(rhs, before));
+        EXPECT_TRUE(pc.update_values(scaled));
+        EXPECT_TRUE(pc.hierarchy_builds() == 1 && pc.numeric_updates() == 1);
+
+        Vector scaled_rhs(reference.n_rows(), scale), after(reference.n_rows(), 0.0);
+        EXPECT_TRUE(pc.apply(scaled_rhs, after));
+        EXPECT_NEAR((before - after).norm_inf(), 0.0, 1e-10);
+
+        // A genuine threshold crossing at the small scale still rejects,
+        // and must leave the preceding numeric factors untouched.
+        EXPECT_TRUE(!pc.update_values(diffusion(0.25 + 0x1p-22, scale)));
+        EXPECT_TRUE(pc.last_error().find("fine strength graph changed") != std::string::npos);
+        Vector unchanged(reference.n_rows(), 0.0);
+        EXPECT_TRUE(pc.apply(scaled_rhs, unchanged));
+        EXPECT_TRUE((unchanged - after).norm_inf() == 0.0);
+    });
+
     run_case("native_boomer_rejects_rotated_strength_graph_and_rebuilds", [] {
         const auto diffusion=[](double ax,double ay,double scale) {
             constexpr std::size_t n=12;

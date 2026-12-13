@@ -389,8 +389,7 @@ public:
                                << " diag=" << di
                                << " scale=" << scale
                                << " strength_margin="
-                               << (std::abs(values[k]) + std::numeric_limits<double>::epsilon()
-                                   - strength_threshold_ * scale)
+                               << strong_edge_margin(values[k], scale, strength_threshold_)
                                << " row_sum_margin="
                                << (0.9 * std::abs(di) - std::abs(row_sum))
                                << " opposite_sign=" << (di * values[k] < 0.0)
@@ -1613,6 +1612,15 @@ private:
         return true;
     }
 
+    static double strong_edge_margin(double coefficient, double scale, double threshold)
+    {
+        // Strength is a ratio to the row scale. An absolute epsilon in
+        // coefficient units can change the graph when the whole matrix is
+        // multiplied by a positive constant, even for an exact binary scale.
+        return (std::abs(coefficient) - threshold * scale) +
+               std::numeric_limits<double>::epsilon() * scale;
+    }
+
     template<class Visitor>
     static void visit_strong_edges(const Level& level, double strength_threshold,
                                    Visitor&& visit)
@@ -1647,8 +1655,8 @@ private:
                 const std::size_t j = col[k];
                 if (j == i || j >= n) continue;
                 if (use_opposite_sign && di * val[k] >= 0.0) continue;
-                if (std::abs(val[k]) + std::numeric_limits<double>::epsilon() <
-                    strength_threshold * scale) continue;
+                if (strong_edge_margin(val[k], scale, strength_threshold) < 0.0)
+                    continue;
                 visit(i,k,j);
             }
         }

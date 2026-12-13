@@ -113,8 +113,12 @@ into full symbolic setup, same-pattern numeric refresh and unchanged-operator
 reuse. The segregated incompressible solver owns one CG context for its whole
 run, so SIMPLE, SIMPLEC, PISO, PIMPLE and fractional-step pressure corrections
 do not rebuild the AMG hierarchy on every solve. A changed CSR pattern triggers
-a full setup; changed values with the same pattern refresh level coefficients;
-an unchanged matrix reuses the prepared hierarchy directly. The counters in
+a full setup; changed values with the same pattern attempt a numeric refresh;
+an unchanged matrix reuses the prepared hierarchy directly. For guarded native
+AMG variants, a changed fine-level strength graph rejects the refresh and
+requires a full setup. The comparison uses the row's coefficient scale:
+uniform positive rescaling alone must not change the strength classification.
+The counters in
 `IncompressibleSolveResult::pressure_linear_context` make this behavior
 observable in tests and performance measurements.
 
