@@ -14,6 +14,7 @@ import math
 import subprocess
 import sys
 import time
+from collections import deque
 from pathlib import Path
 
 import h5py
@@ -34,7 +35,9 @@ ITERATIONS = 3000
 MESHES = {192: 2, 384: 4, 768: 8}
 
 
-def write_case(path: Path, ny: int) -> None:
+def write_case(path: Path, ny: int, algorithm: str = "simple") -> None:
+    if algorithm not in ("simple", "simplec"):
+        raise ValueError("unsupported diagnostic algorithm")
     channel.NX, channel.NY = MESHES[ny], ny
     channel.DENSITY = RHO
     channel.DYNAMIC_VISCOSITY = RHO * NU
@@ -45,6 +48,10 @@ def write_case(path: Path, ny: int) -> None:
     k, omega = 0.1, 10.0
     with h5py.File(path, "r+") as h5:
         setup = json.loads(h5.attrs["case_setup_json"])
+        setup["source"]["case_name"] = "th01_open_channel_precursor"
+        for entry in setup["numerics"]["selection"]["entries"]:
+            if entry["family"] == "pressure_velocity":
+                entry["configuration_key"] = f"pressure_velocity.{algorithm}"
         setup["turbulence_model"] = "k_omega_sst"
         setup["materials"][0]["turbulence_model"] = "k_omega_sst"
         setup["initial_condition"]["scalar_fields"] = {"k": k, "omega": omega}
@@ -106,6 +113,7 @@ def diagnostics(directory: Path, ny: int) -> dict:
         raise ValueError("inadmissible SST field")
     net = [0.0] * len(cells)
     boundary = []
+    patch_fluxes: dict[str, float] = {}
     walls = []
     for row in faces:
         owner, neighbour = int(row["owner"]), int(row["neighbour"])
@@ -117,6 +125,8 @@ def diagnostics(directory: Path, ny: int) -> dict:
             net[neighbour] -= flux
         else:
             boundary.append(flux)
+            patch = row["patch"]
+            patch_fluxes[patch] = patch_fluxes.get(patch, 0.0) + flux
             if row["patch"] in ("bottom", "top"):
                 walls.append(row)
     if len(walls) != 2 * MESHES[ny] or not boundary:
@@ -142,6 +152,7 @@ def diagnostics(directory: Path, ny: int) -> dict:
         "body_force_N": forcing,
         "developed_force_drag_relative_difference": abs(drag - forcing) / forcing,
         "global_mass_imbalance": abs(sum(boundary)) / throughflow,
+        "boundary_mass_flux_by_patch_kg_s": patch_fluxes,
         "max_cell_net_mass_flux_kg_s": max(map(abs, net)),
         "first_cell_y_plus_target": RE_TAU / ny,
         "max_wall_y_plus_estimate": max(
@@ -180,11 +191,48 @@ def diagnostics(directory: Path, ny: int) -> dict:
     return result
 
 
+def convergence_evidence(directory: Path) -> dict:
+    """Expose native stopping reason and accepted-state residual, even on failure."""
+    execution = json.loads((directory / "execution.json").read_text())
+    convergence = json.loads((directory / "convergence.json").read_text())
+    history = convergence["history"]
+    if not history:
+        raise ValueError("empty native convergence history")
+    if execution["iterations"] != convergence["iterations"]:
+        raise ValueError("inconsistent native iteration count")
+    if execution["converged"] != convergence["converged"]:
+        raise ValueError("inconsistent native convergence status")
+    final = history[-1]
+    fields = (
+        "iteration",
+        "momentum_equation_residual",
+        "momentum_equation_residual_rhs_relative",
+        "momentum_equation_residual_relative",
+        "momentum_equation_residual_internal",
+        "momentum_equation_residual_boundary",
+        "momentum_residual_cell",
+        "momentum_residual_patch",
+        "momentum_conservation_residual",
+        "momentum_conservation_normalized",
+        "continuity_normalized",
+        "velocity_change_inf",
+        "pressure_residual",
+        "global_nonlinear_v8",
+    )
+    return {
+        "converged": execution["converged"],
+        "iterations": execution["iterations"],
+        "reason": execution["convergence_reason"],
+        "final": {key: final[key] for key in fields if key in final},
+    }
+
+
 def main() -> int:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--solver", required=True, type=Path)
     parser.add_argument("--ny", required=True, type=int, choices=MESHES)
     parser.add_argument("--output", required=True, type=Path)
+    parser.add_argument("--algorithm", choices=("simple", "simplec"), default="simple")
     args = parser.parse_args()
     args.output.mkdir(parents=True, exist_ok=False)
     report = {
@@ -194,13 +242,14 @@ def main() -> int:
         "ny": args.ny,
         "nx": MESHES[args.ny],
         "target_re_tau": RE_TAU,
+        "algorithm": args.algorithm,
         "status": "FAILED",
     }
     case = args.output / "channel.cfdx.h5"
     run = args.output / "native"
     start = time.monotonic()
     try:
-        write_case(case, args.ny)
+        write_case(case, args.ny, args.algorithm)
         report["case_sha256"] = hashlib.sha256(case.read_bytes()).hexdigest()
         report["solver_sha256"] = hashlib.sha256(args.solver.read_bytes()).hexdigest()
         command = [
@@ -211,6 +260,9 @@ def main() -> int:
             str(run.resolve()),
             "--experimental-sst",
             "--benchmark-export",
+            "--cell-hotspots",
+            "--cell-hotspots-every",
+            "20",
             "--iterations",
             str(ITERATIONS),
         ]
@@ -224,10 +276,15 @@ def main() -> int:
                 check=False,
             )
         report["exit_code"] = completed.returncode
+        if (run / "execution.json").is_file() and (
+            run / "convergence.json"
+        ).is_file():
+            report["native_convergence"] = convergence_evidence(run)
         if (run / "benchmark_observables/cell_fields.csv").is_file():
             report["diagnostics"] = diagnostics(run, args.ny)
         if completed.returncode != 0:
-            raise ValueError("native solver returned nonzero")
+            reason = report.get("native_convergence", {}).get("reason", "unknown")
+            raise ValueError(f"native solver returned nonzero: {reason}")
         execution = json.loads((run / "execution.json").read_text())
         if execution.get("converged") is not True:
             raise ValueError("native solver did not converge")
@@ -241,6 +298,9 @@ def main() -> int:
         report["elapsed_seconds"] = time.monotonic() - start
         (args.output / "report.json").write_text(json.dumps(report, indent=2) + "\n")
         print(json.dumps(report, indent=2))
+        if report["status"] == "FAILED" and (args.output / "solver.log").is_file():
+            with (args.output / "solver.log").open() as stream:
+                print("".join(deque(stream, maxlen=15)))
     return 0 if report["status"] == "EXECUTED_DIAGNOSTIC" else 1
 
 
