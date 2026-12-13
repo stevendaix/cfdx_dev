@@ -1290,21 +1290,36 @@ private:
     {
         const auto* row = A.row_offsets_data();
         const auto* val = A.values_data();
+        double max_entry = 0.0;
+        for (std::size_t k = 0; k < A.nnz(); ++k) {
+            if (!std::isfinite(val[k])) return false;
+            max_entry = std::max(max_entry, std::abs(val[k]));
+        }
+        if (max_entry == 0.0) return false;
+
+        // A * 1 = 0 is homogeneous. Rescale by one finite power of two
+        // before accumulating to prevent overflow and avoid an absolute
+        // unit floor accepting a materially anchored small matrix.
+        constexpr int min_shift = std::numeric_limits<double>::min_exponent - 1;
+        constexpr int max_shift = std::numeric_limits<double>::max_exponent - 1;
+        const int shift = std::clamp(-std::ilogb(max_entry), min_shift, max_shift);
+        const double factor = std::scalbn(1.0, shift);
         double matrix_scale = 0.0;
         double residual_scale = 0.0;
         for (std::size_t i = 0; i < A.n_rows(); ++i) {
             double row_sum = 0.0;
             double row_norm = 0.0;
             for (std::size_t k = row[i]; k < row[i + 1]; ++k) {
-                row_sum += val[k];
-                row_norm += std::abs(val[k]);
+                const double entry = val[k] * factor;
+                row_sum += entry;
+                row_norm += std::abs(entry);
             }
             matrix_scale = std::max(matrix_scale, row_norm);
             residual_scale = std::max(residual_scale, std::abs(row_sum));
         }
         const double tolerance = 256.0 * std::numeric_limits<double>::epsilon() *
-                                 std::max(1.0, matrix_scale);
-        return std::isfinite(residual_scale) && residual_scale <= tolerance;
+                                 matrix_scale;
+        return residual_scale <= tolerance;
     }
 
     static void remove_constant(Vector& values)

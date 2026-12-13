@@ -10,6 +10,7 @@
 #include <algorithm>
 #include <cmath>
 #include <cstddef>
+#include <string>
 #include <vector>
 
 using namespace cfdx::core;
@@ -37,6 +38,19 @@ SparseMatrix make_scaled_poisson(std::size_t n, double scale) {
     }
     matrix.finalize();
     return matrix;
+}
+
+SparseMatrix make_small_pressure_chain(double scale, double shift) {
+    SparseMatrix result(3, 3);
+    result.push_back(0, 0, (1.0 + shift) * scale);
+    result.push_back(0, 1, -scale);
+    result.push_back(1, 0, -scale);
+    result.push_back(1, 1, (2.0 + shift) * scale);
+    result.push_back(1, 2, -scale);
+    result.push_back(2, 1, -scale);
+    result.push_back(2, 2, (1.0 + shift) * scale);
+    result.finalize();
+    return result;
 }
 
 SparseMatrix make_two_field_system() {
@@ -77,6 +91,52 @@ double relative_true_residual(const SparseMatrix& matrix,
 } // namespace
 
 int main() {
+    for (const int exponent : {-43, 0, 1022}) {
+        run_case("amg_constant_mode_uses_relative_row_defect_" + std::to_string(exponent),
+                 [exponent] {
+            const double scale = std::scalbn(1.0, exponent);
+            const auto neumann = make_small_pressure_chain(scale, 0.0);
+            const auto anchored = make_small_pressure_chain(scale, 0.25);
+            NativeBoomerAMGPreconditioner amg(true);
+            EXPECT_TRUE(amg.setup(neumann));
+            Vector rhs(3, 0.0), before;
+            rhs(0) = scale;
+            rhs(2) = -scale;
+            if (exponent != 1022) EXPECT_TRUE(amg.apply(rhs, before));
+
+            // A_anchored * 1 has a normalized infinity defect of 1/17 at
+            // every scale. The rejected refresh must retain the old hierarchy.
+            const auto updates = amg.numeric_updates();
+            EXPECT_TRUE(!amg.update_values(anchored));
+            EXPECT_TRUE(amg.is_ready());
+            EXPECT_TRUE(amg.numeric_updates() == updates);
+            if (exponent != 1022) {
+                Vector after;
+                EXPECT_TRUE(amg.apply(rhs, after));
+                EXPECT_TRUE(after(0) == before(0));
+                EXPECT_TRUE(after(1) == before(1));
+                EXPECT_TRUE(after(2) == before(2));
+                const double r0 = after(0) - after(1) - 1.0;
+                const double r1 = 2.0 * after(1) - after(0) - after(2);
+                const double r2 = after(2) - after(1) + 1.0;
+                EXPECT_TRUE(std::hypot(r0, r1, r2) / std::sqrt(2.0) <= 1e-12);
+            }
+            if (exponent == 0) {
+                NativeBoomerAMGPreconditioner nongauged(false);
+                Vector correction;
+                EXPECT_TRUE(nongauged.setup(anchored));
+                EXPECT_TRUE(nongauged.apply(rhs, correction));
+                EXPECT_TRUE(relative_true_residual(anchored, correction, rhs) <= 1e-12);
+            }
+        });
+        run_case("amg_fresh_setup_rejects_anchored_constant_mode_" + std::to_string(exponent),
+                 [exponent] {
+            const auto anchored = make_small_pressure_chain(std::scalbn(1.0, exponent), 0.25);
+            NativeBoomerAMGPreconditioner fresh(true);
+            EXPECT_TRUE(!fresh.setup(anchored));
+            EXPECT_TRUE(!fresh.is_ready());
+        });
+    }
     run_case("boomer_style_amg_reduces_true_residual", [] {
         const auto matrix = make_poisson(64);
         Vector rhs(64);
