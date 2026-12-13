@@ -11,6 +11,23 @@ import xml.etree.ElementTree as ET
 from pathlib import Path
 
 
+def testcase_status(case: ET.Element) -> str:
+    for result in ("failure", "error", "skipped"):
+        if case.find(result) is not None:
+            return result.upper()
+    # CTest emits status="run" on success. A minimal JUnit record can omit
+    # status; an explicit unrecognized state is not evidence of execution.
+    match case.get("status"):
+        case None | "run":
+            return "PASS"
+        case "notrun" | "skipped":
+            return "SKIPPED"
+        case "fail":
+            return "FAILURE"
+        case _:
+            return "UNKNOWN"
+
+
 def summarize(paths: list[Path]) -> dict:
     records = []
     for path in paths:
@@ -21,11 +38,6 @@ def summarize(paths: list[Path]) -> dict:
         if not cases:
             raise ValueError(f"no testcase in CTest JUnit: {path}")
         for case in cases:
-            status = "PASS"
-            for result in ("failure", "error", "skipped"):
-                if case.find(result) is not None:
-                    status = result.upper()
-                    break
             try:
                 seconds = float(case.get("time", "0"))
             except ValueError as exc:
@@ -38,7 +50,7 @@ def summarize(paths: list[Path]) -> dict:
                 {
                     "name": case.get("name", ""),
                     "seconds": seconds,
-                    "status": status,
+                    "status": testcase_status(case),
                     "file": str(path),
                 }
             )
@@ -74,10 +86,7 @@ def main() -> int:
             name = case.get("name", "")
             if name in counts:
                 counts[name] += 1
-                if any(
-                    case.find(kind) is not None
-                    for kind in ("failure", "error", "skipped")
-                ):
+                if testcase_status(case) != "PASS":
                     incomplete.append(name)
         missing_or_duplicate = [name for name, n in counts.items() if n != 1]
         if not expected or missing_or_duplicate or incomplete:
