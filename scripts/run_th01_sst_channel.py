@@ -3,6 +3,7 @@
 NOT periodic DNS qualification: the axial ends use the existing production
 open-channel adapter, and fixed k/omega at the ends. Preserve all raw evidence.
 """
+
 from __future__ import annotations
 
 import argparse
@@ -124,9 +125,7 @@ def diagnostics(directory: Path, ny: int) -> dict:
     if throughflow <= 0 or ub <= 0:
         raise ValueError("missing positive bulk flow")
     area = sum(finite(r, "area_m2") for r in walls)
-    drag = sum(
-        finite(r, "wall_shear_x_Pa") * finite(r, "area_m2") for r in walls
-    )
+    drag = sum(finite(r, "wall_shear_x_Pa") * finite(r, "area_m2") for r in walls)
     if area <= 0 or drag <= 0:
         raise ValueError("missing positive wall drag")
     tau = drag / area
@@ -156,18 +155,28 @@ def diagnostics(directory: Path, ny: int) -> dict:
     # Preserve each half separately: averaging can hide asymmetric solutions.
     with (directory / "channel_profiles.csv").open("w", newline="") as stream:
         writer = csv.writer(stream)
-        writer.writerow(["x_over_h", "side", "y_plus_target", "u_plus_target",
-                         "k_plus_target", "nu_t_over_nu"])
+        writer.writerow(
+            [
+                "x_over_h",
+                "side",
+                "y_plus_target",
+                "u_plus_target",
+                "k_plus_target",
+                "nu_t_over_nu",
+            ]
+        )
         for row in sorted(cells, key=lambda r: (float(r["x_m"]), float(r["y_m"]))):
             y = finite(row, "y_m")
-            writer.writerow([
-                finite(row, "x_m") / H,
-                "bottom" if y <= H else "top",
-                min(y, 2 * H - y) * U_TAU / NU,
-                finite(row, "u_x_m_s") / U_TAU,
-                finite(row, "k_m2_s2") / U_TAU**2,
-                finite(row, "nu_t_m2_s") / NU,
-            ])
+            writer.writerow(
+                [
+                    finite(row, "x_m") / H,
+                    "bottom" if y <= H else "top",
+                    min(y, 2 * H - y) * U_TAU / NU,
+                    finite(row, "u_x_m_s") / U_TAU,
+                    finite(row, "k_m2_s2") / U_TAU**2,
+                    finite(row, "nu_t_m2_s") / NU,
+                ]
+            )
     return result
 
 
@@ -195,15 +204,24 @@ def main() -> int:
         report["case_sha256"] = hashlib.sha256(case.read_bytes()).hexdigest()
         report["solver_sha256"] = hashlib.sha256(args.solver.read_bytes()).hexdigest()
         command = [
-            str(args.solver.resolve()), "--mesh", str(case.resolve()),
-            "--output-dir", str(run.resolve()), "--experimental-sst",
-            "--benchmark-export", "--iterations", str(ITERATIONS),
+            str(args.solver.resolve()),
+            "--mesh",
+            str(case.resolve()),
+            "--output-dir",
+            str(run.resolve()),
+            "--experimental-sst",
+            "--benchmark-export",
+            "--iterations",
+            str(ITERATIONS),
         ]
         report["command"] = command
         with (args.output / "solver.log").open("w") as log:
             completed = subprocess.run(
-                command, stdout=log, stderr=subprocess.STDOUT,
-                timeout=1200, check=False,
+                command,
+                stdout=log,
+                stderr=subprocess.STDOUT,
+                timeout=1200,
+                check=False,
             )
         report["exit_code"] = completed.returncode
         if (run / "benchmark_observables/cell_fields.csv").is_file():
