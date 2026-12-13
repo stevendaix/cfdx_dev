@@ -890,15 +890,13 @@ inline TurbulenceTransportResult solve_sst_transport(
             gamma_k[i]=q.gamma_k; gamma_w[i]=q.gamma_w;
         }
 
-        // Preserve the steady physical source before adding the artificial
-        // pseudo-time mass. The shifted system is only a candidate generator:
-        // its residual is NOT the steady SST residual and must never certify
-        // convergence. The physical twins below are assembled from these
-        // unshifted sources.
-        const auto sk_physical = sk;
-        const auto spk_physical = spk;
-        const auto sw_physical = sw;
-        const auto spw_physical = spw;
+        // Only V19 consumes a frozen, unshifted omega operator. The
+        // convergence certificate below always assembles at the returned state.
+        cfdx::core::ScalarCellField sw_physical, spw_physical;
+        if (controls.sst_equilibrated_defect_correction_v19) {
+            sw_physical = sw;
+            spw_physical = spw;
+        }
 
         // Pseudo-time stepping: add artificial mass term (k - k_old)/dt and
         // (omega - omega_old)/dt as implicit diagonal + explicit source.
@@ -920,45 +918,40 @@ inline TurbulenceTransportResult solve_sst_transport(
             }
         }
 
-        const auto k_wall_gamma = controls.sst_molecular_wall_diffusion
-            ? sst_face_diffusion_coefficients(mesh,geometry,gamma_k,k_bcs,nullptr,controls)
-            : std::vector<double>{};
+        const auto assemble_k_predictor = [&] {
+            const auto k_wall_gamma = controls.sst_molecular_wall_diffusion
+                ? sst_face_diffusion_coefficients(mesh,geometry,gamma_k,k_bcs,nullptr,controls)
+                : std::vector<double>{};
+            return assemble_scalar_equation(
+                mesh,geometry,mass_flux,0.0,sk,spk,k_bcs,true,
+                nullptr,nullptr,nullptr,&gamma_k,ConvectionScheme::UPWIND,&k,
+                nullptr,true,controls.sst_molecular_wall_diffusion ? &k_wall_gamma : nullptr,
+                1.0,current_relaxation);
+        };
+        // Omega-first rebuilds k's coefficients after solving omega. The
+        // old-state k predictor was overwritten without ever being used.
+        const bool omega_first = controls.sst_sequential_omega_first &&
+            !controls.sst_coupled_2x2_komega;
+        ScalarEquation eqk;
+        if (!omega_first) eqk=assemble_k_predictor();
         const auto omega_wall_gamma = controls.sst_molecular_wall_diffusion
             ? sst_face_diffusion_coefficients(mesh,geometry,gamma_w,omega_bcs,
                                               omega_face_values,controls)
             : std::vector<double>{};
-        auto eqk=assemble_scalar_equation(
-            mesh,geometry,mass_flux,0.0,sk,spk,k_bcs,true,
-            nullptr,nullptr,nullptr,&gamma_k, ConvectionScheme::UPWIND, &k,
-            nullptr,true,controls.sst_molecular_wall_diffusion ? &k_wall_gamma : nullptr,
-            1.0,current_relaxation);
-        auto eqw=assemble_scalar_equation(
-            mesh,geometry,mass_flux,0.0,sw,spw,omega_bcs,true,
-            omega_face_values,nullptr,nullptr,&gamma_w, ConvectionScheme::UPWIND, &omega,
-            nullptr,true,controls.sst_molecular_wall_diffusion ? &omega_wall_gamma : nullptr,
-            1.0,current_relaxation);
-        if (controls.sst_weighted_wall_matrix_v29_experimental)
-            sst_apply_omega_owner_constraints_v29(eqw,wall_production);
-        else
-            sst_apply_omega_owner_constraints_v18(eqw,wall_production);
-
-        // Unrelaxed twins of eqk/eqw. The Krylov solve uses the implicitly
-        // relaxed system (better conditioned), but every reported residual
-        // and convergence defect must describe the PHYSICAL operator of the
-        // returned state. Measuring them against the relaxed matrix would
-        // report ~0 by construction and silently weaken the acceptance gate.
-        auto eqk_phys=assemble_scalar_equation(
-            mesh,geometry,mass_flux,0.0,sk_physical,spk_physical,k_bcs,true,
-            nullptr,nullptr,nullptr,&gamma_k, ConvectionScheme::UPWIND, &k,
-            nullptr,true,controls.sst_molecular_wall_diffusion ? &k_wall_gamma : nullptr);
-        auto eqw_phys=assemble_scalar_equation(
-            mesh,geometry,mass_flux,0.0,sw_physical,spw_physical,omega_bcs,true,
-            omega_face_values,nullptr,nullptr,&gamma_w, ConvectionScheme::UPWIND, &omega,
-            nullptr,true,controls.sst_molecular_wall_diffusion ? &omega_wall_gamma : nullptr);
-        if (controls.sst_weighted_wall_matrix_v29_experimental)
-            sst_apply_omega_owner_constraints_v29(eqw_phys,wall_production);
-        else
-            sst_apply_omega_owner_constraints_v18(eqw_phys,wall_production);
+        const auto assemble_omega = [&](const auto& source, const auto& sink,
+                                        const auto& field, double relaxation) {
+            auto equation=assemble_scalar_equation(
+                mesh,geometry,mass_flux,0.0,source,sink,omega_bcs,true,
+                omega_face_values,nullptr,nullptr,&gamma_w,ConvectionScheme::UPWIND,&field,
+                nullptr,true,controls.sst_molecular_wall_diffusion ? &omega_wall_gamma : nullptr,
+                1.0,relaxation);
+            if (controls.sst_weighted_wall_matrix_v29_experimental)
+                sst_apply_omega_owner_constraints_v29(equation,wall_production);
+            else
+                sst_apply_omega_owner_constraints_v18(equation,wall_production);
+            return equation;
+        };
+        const auto eqw=assemble_omega(sw,spw,omega,current_relaxation);
 
         // Relative mode converts the requested dimensionless tolerance into
         // each field's physical solution units before the Krylov solve.
@@ -975,8 +968,6 @@ inline TurbulenceTransportResult solve_sst_transport(
             ? effective_tolerance * k_scale : effective_tolerance;
         const double omega_linear_target = controls.sst_scale_aware_convergence
             ? effective_tolerance * omega_scale : effective_tolerance;
-        const ScalarSolveControls k_sc{
-            2000,sst_linear_tolerance_for_solution_defect(eqk,k_linear_target),current_relaxation};
         const ScalarSolveControls omega_sc{
             2000,sst_linear_tolerance_for_solution_defect(eqw,omega_linear_target),current_relaxation};
         cfdx::core::Vector k_solution(n, 0.0);
@@ -1053,7 +1044,7 @@ inline TurbulenceTransportResult solve_sst_transport(
             rk.residual_relative_after_relaxation = cres.res_k_norm;
             rw.residual_relative_before_relaxation = cres.res_w_norm;
             rw.residual_relative_after_relaxation = cres.res_w_norm;
-        } else if (controls.sst_sequential_omega_first) {
+        } else if (omega_first) {
             // Reuse the existing scalar transport assembly: no second
             // discretization of gradients, wall values or mass fluxes.
             rw = solve_scalar_equation(eqw, omega_solution, omega_sc);
@@ -1079,8 +1070,6 @@ inline TurbulenceTransportResult solve_sst_transport(
             // pseudo-time contribution. The sequential omega-first branch
             // rebuilds k after updating omega; it must retain the same
             // pseudo-time diagonal/source as the original k equation.
-            const auto updated_sk_physical = sk;
-            const auto updated_spk_physical = spk;
             if (inv_dt > 0.0) {
                 for (std::size_t cell=0;cell<n;++cell) {
                     sk(cell) += inv_dt * oldk(cell);
@@ -1090,22 +1079,13 @@ inline TurbulenceTransportResult solve_sst_transport(
                     spk(cell) -= inv_dt;
                 }
             }
-            const auto updated_k_wall_gamma = controls.sst_molecular_wall_diffusion
-                ? sst_face_diffusion_coefficients(mesh,geometry,gamma_k,k_bcs,nullptr,controls)
-                : std::vector<double>{};
-            eqk=assemble_scalar_equation(
-                mesh,geometry,mass_flux,0.0,sk,spk,k_bcs,true,
-                nullptr,nullptr,nullptr,&gamma_k,ConvectionScheme::UPWIND,&k,
-                nullptr,true,controls.sst_molecular_wall_diffusion ? &updated_k_wall_gamma : nullptr,
-                1.0,current_relaxation);
-            eqk_phys=assemble_scalar_equation(
-                mesh,geometry,mass_flux,0.0,updated_sk_physical,updated_spk_physical,k_bcs,true,
-                nullptr,nullptr,nullptr,&gamma_k,ConvectionScheme::UPWIND,&k,
-                nullptr,true,controls.sst_molecular_wall_diffusion ? &updated_k_wall_gamma : nullptr);
+            eqk=assemble_k_predictor();
             const ScalarSolveControls updated_k_sc{
                 2000,sst_linear_tolerance_for_solution_defect(eqk,k_linear_target),current_relaxation};
             rk=solve_scalar_equation(eqk,k_solution,updated_k_sc);
         } else {
+            const ScalarSolveControls k_sc{
+                2000,sst_linear_tolerance_for_solution_defect(eqk,k_linear_target),current_relaxation};
             rk=solve_scalar_equation(eqk,k_solution,k_sc);
             rw=solve_scalar_equation(eqw,omega_solution,omega_sc);
         }
@@ -1114,6 +1094,9 @@ inline TurbulenceTransportResult solve_sst_transport(
             for (std::size_t i=0;i<n;++i)
                 omega_step=std::max(omega_step,std::abs(omega_solution(i)-oldw(i)));
             if (omega_step<=1e-5) {
+                // Recreate exactly the old-state steady operator, not the
+                // relaxed/shifted predictor, and only for this V19 trial.
+                const auto eqw_phys=assemble_omega(sw_physical,spw_physical,oldw,1.0);
                 const auto before=omega_solution;
                 const auto correction=sst_equilibrated_defect_correction_v19(
                     eqw_phys,omega_solution,tolerance);
@@ -1360,11 +1343,11 @@ inline TurbulenceTransportResult solve_sst_transport(
             ? sst_face_diffusion_coefficients(
                 mesh,geometry,returned_gamma_w,omega_bcs,omega_face_values,controls)
             : std::vector<double>{};
-        eqk_phys=assemble_scalar_equation(
+        const auto eqk_phys=assemble_scalar_equation(
             mesh,geometry,mass_flux,0.0,returned_sk,returned_spk,k_bcs,true,
             nullptr,nullptr,nullptr,&returned_gamma_k,ConvectionScheme::UPWIND,&k,
             nullptr,true,controls.sst_molecular_wall_diffusion ? &returned_k_wall_gamma : nullptr);
-        eqw_phys=assemble_scalar_equation(
+        auto eqw_phys=assemble_scalar_equation(
             mesh,geometry,mass_flux,0.0,returned_sw,returned_spw,omega_bcs,true,
             omega_face_values,nullptr,nullptr,&returned_gamma_w,ConvectionScheme::UPWIND,&omega,
             nullptr,true,controls.sst_molecular_wall_diffusion ? &returned_omega_wall_gamma : nullptr);

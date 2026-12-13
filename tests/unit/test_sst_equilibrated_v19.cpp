@@ -70,6 +70,40 @@ int main() {
         cfdx::core::Vector x(2,0.);
         EXPECT_THROW(sst_equilibrated_defect_correction_v19(eq,x,1e-8),std::invalid_argument);
     });
+    run_case("v19_transport_uses_unshifted_omega_then_audits_returned_state", [] {
+        const auto mesh=make_1d_chain(1);
+        const auto geometry=build_fv_geometry(mesh);
+        ScalarFaceField flux(mesh.n_faces(),"phi","kg/s",1);
+        flux.fill(0.0);
+        ScalarCellField k(1,"k","m2/s2",1),omega(1,"omega","1/s",1),
+            strain(1,"strain","1/s",1),F1(1,"F1","1",1),F2(1,"F2","1",1);
+        k.fill(0.4); omega.fill(20.0); strain.fill(0.0);
+        F1.fill(1.0); F2.fill(1.0);
+        TurbulenceTransportControls controls;
+        controls.model=TurbulenceModel::SST;
+        controls.sst_sequential_omega_first=true;
+        controls.sst_omega_newton_sink=true;
+        controls.sst_pseudo_transient_dt=1.e-8;
+        controls.sst_linear_relaxation=0.8;
+        auto predictor_k=k,predictor_omega=omega;
+        const auto predictor=solve_sst_transport(mesh,geometry,flux,
+            predictor_k,predictor_omega,strain,F1,F2,controls,{},{},1,1.e-8);
+        EXPECT_TRUE(!predictor.converged);
+        EXPECT_TRUE(std::abs(predictor_omega(0)-20.0)<1.e-5);
+
+        controls.sst_equilibrated_defect_correction_v19=true;
+        const auto corrected=solve_sst_transport(mesh,geometry,flux,
+            k,omega,strain,F1,F2,controls,{},{},1,1.e-8);
+        // No transport or production here. The Newton tangent of -beta*w^2
+        // linearized at w=20 has its zero at w=10, unlike the shifted predictor.
+        EXPECT_NEAR(omega(0),10.0,1.e-10);
+        EXPECT_NEAR(k(0),predictor_k(0),1.e-14);
+        // The returned-state nonlinear residual must still see destruction.
+        const double defect=controls.density*controls.beta1*omega(0)*omega(0)*
+            geometry.cell_volumes[0];
+        EXPECT_NEAR(corrected.second_residual,defect,1.e-10);
+        EXPECT_TRUE(!corrected.converged);
+    });
     run_case("v19_openfoam_corner_face_count_vs_legacy_area_weight", [] {
         const auto mesh=make_1d_chain(3);
         const auto geometry=build_fv_geometry(mesh);
