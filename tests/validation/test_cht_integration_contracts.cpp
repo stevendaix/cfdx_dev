@@ -93,6 +93,44 @@ int main()
         EXPECT_THROW_WITH(f.solve(),std::invalid_argument,"region source");
         f.unchanged();
     });
+    run_case("cht_uses_regional_heat_rates_across_nearly_matching_interfaces", [] {
+        for (const bool area_mismatch : {false,true}) {
+            PairFixture f;
+            if (area_mismatch) {
+                for (std::size_t i=0;i<f.b.n_points();++i)
+                    f.b.points().set(i,f.b.points().x(i),
+                                     f.b.points().y(i)*(1.0+5e-9),
+                                     f.b.points().z(i));
+                f.gb=build_fv_geometry(f.b);
+                EXPECT_TRUE(f.ga.face_area_vectors[1].mag()!=f.gb.face_area_vectors[0].mag());
+            } else {
+                // Both declarations agree within the interface input tolerance;
+                // the regional equation is authoritative even in that case.
+                f.c.conductivity2=1.0+8e-13;
+            }
+            f.tb.fill(400.0);
+            f.ea.dt=f.eb.dt=0.05;
+            f.c.tolerance=1e-14;
+            f.c.temperature_tolerance=1e-12;
+
+            const auto result=f.solve();
+            EXPECT_TRUE(result.converged);
+            // Adiabatic elsewhere, no sources, rho*cp=1: the only exchanged
+            // power is the signed storage change of each regional control volume.
+            const double p1=f.ga.cell_volumes[0]*(f.ta(0)-300.0)/f.ea.dt;
+            const double p2=f.gb.cell_volumes[0]*(f.tb(0)-400.0)/f.eb.dt;
+            EXPECT_TRUE(p1>0.0 && p2<0.0);
+            const double regional_imbalance=std::abs(p1+p2)/std::max(std::abs(p1),std::abs(p2));
+            const double a1=f.ga.face_area_vectors[1].mag();
+            const double a2=f.gb.face_area_vectors[0].mag();
+            const double resistance=0.5/a1+0.5/a2
+                +f.ea.dt/f.ga.cell_volumes[0]+f.eb.dt/f.gb.cell_volumes[0];
+            const double exact_power=100.0/resistance;
+            EXPECT_NEAR(p1,exact_power,2e-10);
+            EXPECT_NEAR(p2,-exact_power,2e-10);
+            EXPECT_TRUE(regional_imbalance<5e-14);
+        }
+    });
     run_case("cht_rejects_nonboundary_interface_face", [] {
         PairFixture f;
         f.a.ownership().set_neighbour(1,0);

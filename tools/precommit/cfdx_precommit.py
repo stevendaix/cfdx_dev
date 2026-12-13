@@ -68,7 +68,14 @@ def existing_ctest_names() -> set[str]:
     if not (BUILD / "CTestTestfile.cmake").exists():
         return set()
     listing = output(["ctest", "--test-dir", str(BUILD), "-N"])
-    return set(re.findall(r"Test #\d+: ([^\n]+)", listing))
+    # CTest pads shorter test IDs on the left of the '#' to align the list.
+    # Match the entire line so executable-discovery diagnostics cannot be names.
+    test_line = re.compile(r"[ \t]*Test[ \t]+#[0-9]+:[ \t]+(\S(?:.*\S)?)[ \t]*")
+    return {
+        match[1]
+        for line in listing.splitlines()
+        if (match := test_line.fullmatch(line)) is not None
+    }
 
 
 def configure() -> None:
