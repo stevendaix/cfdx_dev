@@ -162,6 +162,41 @@ class ProfileTests(unittest.TestCase):
                 subprocess.run(cmd, check=False, capture_output=True).returncode, 0
             )
 
+    def test_junit_nonpassing_status_is_not_coverage(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp)
+            junit = path / "results.xml"
+            names = path / "tests.txt"
+            names.write_text("a\n")
+            output = path / "timings.json"
+            cmd = [
+                sys.executable,
+                str(ROOT / "scripts/ci/ctest_timings.py"),
+                str(junit),
+                "--output",
+                str(output),
+            ]
+            for raw, expected in (
+                ("run", "PASS"),
+                ("notrun", "SKIPPED"),
+                ("skipped", "SKIPPED"),
+                ("fail", "FAILURE"),
+                ("unknown", "UNKNOWN"),
+            ):
+                with self.subTest(status=raw):
+                    junit.write_text(
+                        f'<testsuite><testcase name="a" status="{raw}"/></testsuite>'
+                    )
+                    guarded = subprocess.run(
+                        [*cmd, "--require-names-file", str(names)],
+                        check=False,
+                        capture_output=True,
+                    )
+                    self.assertEqual(guarded.returncode, 0 if expected == "PASS" else 2)
+                    subprocess.run(cmd, check=True, capture_output=True)
+                    report = json.loads(output.read_text())
+                    self.assertEqual(report["slowest"][0]["status"], expected)
+
 
 class TriggerTests(unittest.TestCase):
     def pr(self, labels):
