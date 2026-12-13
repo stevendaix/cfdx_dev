@@ -77,6 +77,25 @@ public:
         }
     }
 
+private:
+    static bool is_exactly_symmetric_for_galerkin(const SparseMatrix& a) {
+        const auto* row=a.row_offsets_data();
+        const auto* col=a.columns_data();
+        const auto* value=a.values_data();
+        for (std::size_t i=0;i<a.n_rows();++i) {
+            for (auto k=row[i]; k<row[i+1]; ++k) {
+                const auto j=col[k];
+                if (j==i) continue;
+                const auto* end=col+row[j+1];
+                const auto* reverse=std::lower_bound(col+row[j],end,i);
+                if (reverse==end || *reverse!=i || value[reverse-col]!=value[k])
+                    return false;
+            }
+        }
+        return true;
+    }
+
+public:
     bool setup(const SparseMatrix& A) override
     {
         last_setup_error_.clear();
@@ -120,6 +139,14 @@ public:
         // a direct solve of <=16 unknowns is negligible and gives a cleaner
         // multilevel correction.
         constexpr std::size_t coarse_direct_limit = 16;
+        // A certified Jacobi V-cycle for pinned CG should not lose exact
+        // symmetry solely through round-off order in P^T(AP). Preserve it
+        // on all coarse levels when the finest input is exactly symmetric;
+        // leave approximate-symmetry, null-space and other smoother paths
+        // on their existing arithmetic.
+        const bool mirror_symmetric_pairs = require_smoother_certificate_ &&
+            !constant_null_space_ && smoother_policy_==AMGSmootherPolicy::DampedJacobi &&
+            is_exactly_symmetric_for_galerkin(A);
         while (levels_.back().A.n_rows() > coarse_direct_limit &&
                levels_.size() < max_levels_) {
             std::vector<TransferRow> prolongation;
@@ -202,7 +229,8 @@ public:
 
             GalerkinCSRProduct product;
             SparseMatrix coarse;
-            if (!product.symbolic(levels_.back().A, prolongation, coarse_n) ||
+            if (!product.symbolic(levels_.back().A, prolongation, coarse_n,
+                                  mirror_symmetric_pairs) ||
                 !product.numeric(levels_.back().A, prolongation, coarse,
                                  &last_footprint_.galerkin_dropped_entries) ||
                 !matrix_is_valid(coarse)) {
