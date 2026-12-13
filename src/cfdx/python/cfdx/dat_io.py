@@ -87,8 +87,14 @@ def _validate(restart: DatRestart) -> DatRestart:
             isinstance(v, bool) or not isinstance(v, int) for v in restart.mesh_identity
         ):
             raise ValueError("DAT checkpoint mesh identity must be integers")
-        if any(v < 0 for v in restart.mesh_identity):
-            raise ValueError("DAT checkpoint mesh identity must be non-negative")
+        if any(not 0 <= v < 2**64 for v in restart.mesh_identity):
+            raise ValueError(
+                "DAT checkpoint mesh identity must fit unsigned 64-bit integers"
+            )
+        if restart.mesh_identity[2] != restart.cells:
+            raise ValueError(
+                "DAT checkpoint mesh identity cell count differs from cells"
+            )
     if restart.cell_ids is not None:
         if len(restart.cell_ids) != restart.cells:
             raise ValueError("DAT checkpoint cell_ids count differs from cells")
@@ -274,23 +280,59 @@ def _read_hdf5(path: Path) -> DatRestart:
             if ids.ndim != 1:
                 raise ValueError("DAT HDF5 cell_ids must be one-dimensional")
             cell_ids = tuple(int(value) for value in ids)
+        mesh_identity = None
+        if "mesh_identity" in h5:
+            dataset = h5["mesh_identity"]
+            if (
+                not isinstance(dataset, h5py.Dataset)
+                or dataset.shape != (4,)
+                or dataset.dtype.kind not in "iu"
+            ):
+                raise ValueError("DAT HDF5 mesh identity must contain four integers")
+            points, faces, identity_cells, checksum = map(int, dataset[()])
+            mesh_identity = (points, faces, identity_cells, checksum)
         if "fields" not in h5:
             raise ValueError("DAT HDF5 checkpoint has no fields group")
-        fields: dict[str, DatField] = {}
-        for name, dataset in h5["fields"].items():
-            values = np.asarray(dataset[()], dtype=float)
-            if values.ndim == 1:
-                dimension = 1
-                flat = values
-            elif values.ndim == 2:
-                dimension = int(values.shape[1])
-                flat = values.reshape(-1)
-            else:
-                raise ValueError(f"invalid HDF5 shape for field {name!r}")
-            if values.shape[0] != cells:
-                raise ValueError(f"field {name!r} cell count mismatch")
-            fields[name] = DatField(name, dimension, flat.tolist())
-    return _validate(DatRestart(version, cells, iteration, time, fields, cell_ids))
+        fields = _read_hdf5_fields(h5["fields"], cells)
+        face_fields = None
+        if "face_fields" in h5:
+            if mesh_identity is None:
+                raise ValueError("DAT facial fields require a mesh identity")
+            face_fields = _read_hdf5_fields(h5["face_fields"], mesh_identity[1])
+    return _validate(
+        DatRestart(
+            version,
+            cells,
+            iteration,
+            time,
+            fields,
+            cell_ids,
+            mesh_identity,
+            face_fields,
+        )
+    )
+
+
+def _read_hdf5_fields(group: h5py.Group, count: int) -> dict[str, DatField]:
+    if not isinstance(group, h5py.Group):
+        raise TypeError("DAT HDF5 fields must be stored in a group")
+    fields: dict[str, DatField] = {}
+    for name, dataset in group.items():
+        if not isinstance(dataset, h5py.Dataset):
+            raise TypeError(f"DAT HDF5 field {name!r} is not a dataset")
+        values = np.asarray(dataset[()], dtype=float)
+        if values.ndim == 1:
+            dimension = 1
+            flat = values
+        elif values.ndim == 2:
+            dimension = int(values.shape[1])
+            flat = values.reshape(-1)
+        else:
+            raise ValueError(f"invalid HDF5 shape for field {name!r}")
+        if values.shape[0] != count:
+            raise ValueError(f"field {name!r} has an invalid value count")
+        fields[name] = DatField(name, dimension, flat.tolist())
+    return fields
 
 
 def read_dat_restart(path: str | Path) -> DatRestart:
@@ -330,15 +372,30 @@ def write_dat_hdf5(
             h5.create_dataset(
                 "cell_ids", data=np.asarray(restart.cell_ids, dtype=np.uint64)
             )
-        group = h5.create_group("fields")
-        for name, field in restart.fields.items():
-            values = np.asarray(field.values, dtype=np.float64).reshape(
-                restart.cells, field.dimension
+        if restart.mesh_identity is not None:
+            h5.create_dataset(
+                "mesh_identity", data=np.asarray(restart.mesh_identity, dtype=np.uint64)
             )
-            if field.dimension == 1:
-                values = values[:, 0]
-            group.create_dataset(name, data=values)
+        _write_hdf5_fields(h5.create_group("fields"), restart.fields, restart.cells)
+        if restart.face_fields is not None and restart.mesh_identity is not None:
+            _write_hdf5_fields(
+                h5.create_group("face_fields"),
+                restart.face_fields,
+                restart.mesh_identity[1],
+            )
     return path
+
+
+def _write_hdf5_fields(
+    group: h5py.Group, fields: dict[str, DatField], count: int
+) -> None:
+    for name, field in fields.items():
+        values = np.asarray(field.values, dtype=np.float64).reshape(
+            count, field.dimension
+        )
+        if field.dimension == 1:
+            values = values[:, 0]
+        group.create_dataset(name, data=values)
 
 
 def remap_dat_restart(
