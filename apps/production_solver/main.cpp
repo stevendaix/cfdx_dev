@@ -1949,6 +1949,17 @@ int main(int argc, char** argv)
             sst_controls.model = TurbulenceModel::SST;
             sst_controls.density = controls.density;
             sst_controls.molecular_viscosity = controls.kinematic_viscosity;
+            const auto sweeps = case_setup.numerics.raw_settings.find(
+                "sst_frozen_blending_sweeps");
+            if (sweeps != case_setup.numerics.raw_settings.end()) {
+                const auto& value = sweeps->second;
+                if (value.empty() || value.find_first_not_of("0123456789") != std::string::npos)
+                    throw std::invalid_argument("sst_frozen_blending_sweeps requires an integer in [1, 200]");
+                const auto count = std::stoul(value);
+                if (count < 1 || count > 200)
+                    throw std::invalid_argument("sst_frozen_blending_sweeps must be in [1, 200]");
+                sst_controls.sst_frozen_blending_sweeps = count;
+            }
             const auto damping = case_setup.numerics.raw_settings.find(
                 "sst_picard_damping");
             if (damping != case_setup.numerics.raw_settings.end()) {

@@ -2060,7 +2060,7 @@ inline TurbulenceTransportResult solve_sst_transport_dynamic_blending(
         }
         const auto inner=solve_sst_transport(
             mesh,geometry,mass_flux,k,omega,strain_rate,F1,F2,controls,
-            k_bcs,omega_bcs,200,tolerance,face_values_now(),sources_now(),
+            k_bcs,omega_bcs,controls.sst_frozen_blending_sweeps,tolerance,face_values_now(),sources_now(),
             &wall_distance);
         // Assemble a wall-consistent *raw Picard proposal* for Anderson and
         // line search. The old state remains untouched as the merit baseline.

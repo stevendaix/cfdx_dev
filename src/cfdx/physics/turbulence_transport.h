@@ -249,6 +249,8 @@ struct TurbulenceTransportControls {
     // wall-resolved meshes. Default 0.4 follows RANS best practice (nu_t is
     // under-relaxed more aggressively than k/omega). Set to 1.0 to disable.
     double sst_nu_t_relaxation = 0.4;
+    // Picard sweeps at fixed F1/F2 before recomputing SST blending.
+    std::size_t sst_frozen_blending_sweeps = 200;
 };
 
 struct TurbulenceBoundDiagnostics {
@@ -427,6 +429,8 @@ inline double turbulence_nu_t(
 
 inline void validate_turbulence_controls(const TurbulenceTransportControls& c)
 {
+    if (c.sst_frozen_blending_sweeps == 0 || c.sst_frozen_blending_sweeps > 200)
+        throw std::invalid_argument("SST frozen blending sweeps must be in [1, 200]");
     if (c.sst_gradient_dimension != 2 && c.sst_gradient_dimension != 3)
         throw std::invalid_argument("SST gradient dimension must be 2 or 3");
     if(!std::isfinite(c.density) || !std::isfinite(c.molecular_viscosity) ||

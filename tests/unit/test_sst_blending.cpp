@@ -147,6 +147,19 @@ static cfdx::core::Mesh make_sst_two_cell_pressure_face_mesh()
 
 int main()
 {
+    run_case("sst_frozen_blending_sweeps_preserve_default_and_check_limits", [] {
+        TurbulenceTransportControls controls;
+        controls.model = TurbulenceModel::SST;
+        EXPECT_TRUE(controls.sst_frozen_blending_sweeps == 200);
+        validate_turbulence_controls(controls);
+        controls.sst_frozen_blending_sweeps = 1;
+        validate_turbulence_controls(controls);
+        for (auto count : {0, 201}) {
+            controls.sst_frozen_blending_sweeps = count;
+            EXPECT_THROW(validate_turbulence_controls(controls), std::invalid_argument);
+        }
+    });
+
     run_case("v11_sst_post_damping_residual_is_reassembled_on_returned_fields", [] {
         using namespace cfdx::core;
         const auto mesh = make_sst_transaction_unit_cube();
@@ -166,15 +179,20 @@ int main()
             k_bcs[patch] = {ScalarBoundaryType::FIXED_VALUE, 0.01, 0.0};
             w_bcs[patch] = {ScalarBoundaryType::FIXED_VALUE, 2.0, 0.0};
         }
-        const auto r = solve_sst_transport_dynamic_blending(
-            mesh,geometry,flux,k,omega,strain,wall,controls,
-            k_bcs,w_bcs,1,1e-12);
-        const auto expected = sst_reassembled_returned_state_residual(
-            mesh,geometry,flux,k,omega,strain,wall,controls,k_bcs,w_bcs,nullptr);
-        EXPECT_TRUE(!r.converged);
-        EXPECT_NEAR(r.k_residual,expected.k_raw_inf,1e-12);
-        EXPECT_NEAR(r.second_residual,expected.omega_raw_inf,1e-12);
-        EXPECT_TRUE(std::isfinite(r.k_residual) && std::isfinite(r.second_residual));
+        for (auto sweeps : {200, 1}) {
+            controls.sst_frozen_blending_sweeps = sweeps;
+            k.fill(0.4);
+            omega.fill(8.0);
+            const auto r = solve_sst_transport_dynamic_blending(
+                mesh,geometry,flux,k,omega,strain,wall,controls,
+                k_bcs,w_bcs,1,1e-12);
+            const auto expected = sst_reassembled_returned_state_residual(
+                mesh,geometry,flux,k,omega,strain,wall,controls,k_bcs,w_bcs,nullptr);
+            EXPECT_TRUE(!r.converged);
+            EXPECT_NEAR(r.k_residual,expected.k_raw_inf,1e-12);
+            EXPECT_NEAR(r.second_residual,expected.omega_raw_inf,1e-12);
+            EXPECT_TRUE(std::isfinite(r.k_residual) && std::isfinite(r.second_residual));
+        }
     });
     run_case("v84_zero_wall_production_limiter_disables_local_override", [] {
         TurbulenceTransportControls controls;
