@@ -725,6 +725,8 @@ inline SSTWallOwnerSyncV21 sst_synchronize_wall_owner_v21(
 struct SSTCellSources {
     double sk=0.0, spk=0.0, sw=0.0, spw=0.0;
     double gamma_k=0.0, gamma_w=0.0, nut=0.0;
+    // Independent of the explicit/implicit split of the assembled k source.
+    double physical_k_production=0.0;
 };
 
 inline double sst_production_limiter_for_cell(
@@ -769,29 +771,24 @@ inline SSTCellSources sst_cell_sources(
     // enormous cell-center strain rate on coarse meshes from producing
     // unbounded k (observed k=150 at y+~625 with the global limiter=10).
     const double local_limiter = sst_production_limiter_for_cell(c,wall_distance);
-    const double Pk=std::min(c.density*production_per_mass,
-                             local_limiter*c.beta_star*c.density*ki*wi);
+    const double raw_production = c.density*production_per_mass;
+    const double limited_production = local_limiter*c.beta_star*c.density*ki*wi;
+    const double Pk=std::min(raw_production, limited_production);
+    s.physical_k_production=Pk;
     s.sk=Pk;
     s.spk=-c.density*c.beta_star*wi;
 
-    // Implicit production: linearize P_k = rho * nut * S^2 around the
-    // current state. nut = a1 * k / max(a1*omega, S*F2) is linear in k,
-    // so dP_k/dk = rho * a1 * S^2 / max(a1*omega, S*F2). Moving this
-    // derivative to the diagonal damps the k/omega -> nut -> momentum ->
-    // strain -> k/omega feedback loop that destabilizes wall-resolved
-    // meshes. When the limiter is active, P_k = limiter*beta_star*rho*k*omega
-    // and dP_k/dk = limiter*beta_star*rho*omega.
-    if (c.sst_implicit_production_experimental) {
-        const double un_limited = c.density * s.nut * S * S;
-        double dPk_dk;
-        if (Pk < un_limited) {
-            // Production limiter active: P_k = limiter*beta_star*rho*k*omega
-            dPk_dk = c.sst_production_limiter * c.beta_star * c.density * wi;
-        } else {
-            // Unlimited: P_k = rho * a1 * k * S^2 / max(a1*omega, S*F2)
-            const double denom = std::max(c.a1 * wi, S * f2);
-            dPk_dk = c.density * c.a1 * S * S / denom;
-        }
+    // Linearize the production branch actually assembled, holding omega,
+    // F2, strain and supplied wall production fixed for this scalar row.
+    // The wall override is independent of k here, but its local limiter
+    // remains proportional to k. At an exact tie use the right derivative
+    // of min(raw,limit), including for a state exactly at the k floor.
+    if (c.sst_implicit_production_experimental && k >= c.k_min) {
+        const double raw_tangent = wall_g_kinematic >= 0.0 ? 0.0 : raw_production/ki;
+        const double cap_tangent = limited_production/ki;
+        const double dPk_dk = raw_production < limited_production ? raw_tangent
+            : limited_production < raw_production ? cap_tangent
+            : std::min(raw_tangent,cap_tangent);
         if (std::isfinite(dPk_dk) && dPk_dk > 0.0) {
             // Keep the M-matrix diagonal negative: only move enough of the
             // production derivative to the diagonal to keep spk < 0. The
@@ -1904,10 +1901,10 @@ sst_reassembled_discrete_cell_budgets(
     const double volume=geometry.cell_volumes[row];
     const double blended_gamma=f1*controls.gamma1+(1.0-f1)*controls.gamma2;
     const double blended_beta=f1*controls.beta1+(1.0-f1)*controls.beta2;
-    const double omega_production=source.nut>0.0 ? source.sk/source.nut : 0.0;
+    const double omega_production=source.nut>0.0 ? source.physical_k_production/source.nut : 0.0;
     const double cross_source=2.0*(1.0-f1)*controls.density*controls.sst_sigma_w2/
                               omega(row)*cross[row];
-    k_budget.physical_production=-source.sk*volume;
+    k_budget.physical_production=-source.physical_k_production*volume;
     k_budget.physical_destruction=controls.density*controls.beta_star*
                                   omega(row)*k(row)*volume;
     k_budget.nonlinear_source_identity_error=
@@ -3243,8 +3240,8 @@ inline TurbulenceTransportResult solve_sst_transport_dynamic_blending(
                     const auto actual=sst_cell_sources(
                         k(row),omega(row),strain_rate(row),f1,f2,cross[row],
                         controls,wall_g,wall_distance(row));
-                    if(std::abs(actual.sk-branch.limited_production)>
-                            1e-11*std::max(1.,std::abs(actual.sk)))
+                    if(std::abs(actual.physical_k_production-branch.limited_production)>
+                            1e-11*std::max(1.,std::abs(actual.physical_k_production)))
                         throw std::runtime_error("V81 source audit mismatch");
                     for (const auto& item : {
                         std::pair<const char*,SSTCellDiscreteBudget>{"k",budgets.first},
@@ -3365,12 +3362,12 @@ inline TurbulenceTransportResult solve_sst_transport_dynamic_blending(
                     k(row),omega(row),strain_rate(row),f1,f2,
                     trace_cross[row],controls,wall_g,wall_distance(row));
                 const double source_gap=std::abs(
-                    production.sk-branches.limited_production);
+                    production.physical_k_production-branches.limited_production);
                 const double nut_gap=std::abs(
                     production.nut-branches.turbulent_viscosity);
                 // Independent algebraic check. Fail closed if the diagnostic
                 // ceases to represent the actual CFDX source equations.
-                if (source_gap > 1e-11*std::max(1.,std::abs(production.sk)) ||
+                if (source_gap > 1e-11*std::max(1.,std::abs(production.physical_k_production)) ||
                     nut_gap > 1e-11*std::max(1.,std::abs(production.nut)))
                     throw std::runtime_error(
                         "V33 SST trace: source audit differs from production");

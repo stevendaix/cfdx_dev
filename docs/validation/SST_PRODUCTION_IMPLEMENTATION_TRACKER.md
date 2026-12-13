@@ -20,6 +20,18 @@
 
 ## Latest implementation increment
 
+- [x] Make the experimental implicit k-production tangent follow the
+  branch used to assemble the source: the supplied wall production is
+  held fixed, and the active cap uses its local limiter. The compensated
+  split preserves the original source at the linearization point;
+  defaults, boundary conditions and acceptance gates are unchanged.
+  The V33/V81 audits and the two physical cell budgets now read the
+  full limited production, not the compensated explicit `Sk` term.
+  Regressions: `test_sst_closure_input_contract` covers the wall, capped
+  and unlimited slopes; `test_sst_wall_operator_v17` checks that the
+  implicit split preserves both physical budgets. This does not
+  qualify BFS/SST.
+
 - [x] Add `initialize_sst_production_state_from_mesh(...)`: production mesh geometry supplies exact BVH wall distance and boundary-aware strain rate to SST state initialization.
 - [x] Add a regression for computed positive wall distance, nonzero strain from fixed inlet data, initialized `k`/`omega`, derived `nu_t`, and invalid velocity-field shape.
 - [x] Production outer-loop ownership/advance is wired through opt-in SSTProductionRuntime (original implementation #1032, synchronized in PR #1047). Production E2E and application case/restart wiring remain open.
