@@ -47,6 +47,38 @@ int main(){
         auto c=compute_convection(phi,flux,m,InterpScheme::UPWIND);
         EXPECT_NEAR(c(0),0.0,1e-12);
     });
+    run_case("vector_convection_rejects_oversized_cell_field", []() {
+        const Mesh m = make_cube();
+        Field<double, Location::CELL> velocity(m.n_cells() + 1, "U", "m/s", 3);
+        Field<double, Location::FACE> flux(m.n_faces(), "flux", "m3/s", 1);
+        velocity.fill(1.0);
+        flux.fill(0.0);
+        // An oversized field must not be silently truncated to the mesh.
+        EXPECT_THROW((void)compute_vector_convection(velocity, flux, m),
+                     std::runtime_error);
+    });
+    run_case("vector_convection_rejects_undersized_cell_field", []() {
+        const Mesh m = make_two_tetra();
+        Field<double, Location::CELL> velocity(m.n_cells() - 1, "U", "m/s", 3);
+        Field<double, Location::FACE> flux(m.n_faces(), "flux", "m3/s", 1);
+        velocity.fill(1.0);
+        flux.fill(0.0);
+        // Reject before copying raw component pointers across cell indices.
+        EXPECT_THROW((void)compute_vector_convection(velocity, flux, m),
+                     std::runtime_error);
+    });
+    run_case("vector_convection_accepts_matching_cell_field", []() {
+        const Mesh m = make_cube();
+        Field<double, Location::CELL> velocity(m.n_cells(), "U", "m/s", 3);
+        Field<double, Location::FACE> flux(m.n_faces(), "flux", "m3/s", 1);
+        velocity.fill(1.0);
+        flux.fill(0.0);
+        const auto result = compute_vector_convection(velocity, flux, m);
+        EXPECT_TRUE(result.size() == m.n_cells());
+        EXPECT_TRUE(result.dimension() == 3);
+        for (std::size_t d = 0; d < 3; ++d)
+            EXPECT_NEAR(result(0, d), 0.0, 1e-12);
+    });
     run_case("uniform_velocity_continuity_is_zero",[](){
         Mesh m=make_cube();
         Field<double,Location::CELL> u(1,"U","m/s",3);
