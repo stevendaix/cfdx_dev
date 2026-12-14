@@ -142,9 +142,49 @@ def check_cartesian_psd() -> None:
     print(f"PASS: {count} Cartesian PSD principal-minor checks")
 
 
+def check_gradient_objectivity() -> None:
+    """Exact velocity-gradient rotation and rigid-spin invariance."""
+    q = ((F(3, 5), F(-4, 5), F(0)), (F(4, 5), F(3, 5), F(0)), (F(0), F(0), F(1)))
+
+    def rotate(a):
+        return tuple(
+            tuple(
+                sum(q[i][l] * a[l][m] * q[j][m] for l in range(3) for m in range(3))
+                for j in range(3)
+            )
+            for i in range(3)
+        )
+
+    def strain(g):
+        return tuple(
+            tuple(F(g[i][j] + g[j][i], 2) for j in range(3)) for i in range(3)
+        )
+
+    def energy(a):
+        return sum(v * v for row in a for v in row)
+
+    count = 0
+    for values in product(range(-1, 2), repeat=9):
+        g = tuple(values[3 * i : 3 * i + 3] for i in range(3))
+        s = strain(g)
+        rotated = strain(rotate(g))
+        assert rotated == rotate(s)
+        assert energy(rotated) == energy(s)
+        assert sum(rotated[i][i] for i in range(3)) == sum(s[i][i] for i in range(3))
+        spin = ((0, -2, 3), (2, 0, -1), (-3, 1, 0))
+        shifted = tuple(
+            tuple(g[i][j] + spin[i][j] for j in range(3)) for i in range(3)
+        )
+        assert strain(shifted) == s
+        count += 1
+    assert count == 3**9
+    print(f"PASS: {count} exact velocity-gradient objectivity checks")
+
+
 if __name__ == "__main__":
     run()
     check_deviatoric()
     check_cap_edges()
     check_nondiagonal_projection()
     check_cartesian_psd()
+    check_gradient_objectivity()
