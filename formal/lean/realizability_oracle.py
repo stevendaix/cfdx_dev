@@ -201,7 +201,6 @@ def check_divergence_counterexample() -> None:
     print(f"PASS: {count} discrete-divergence trace and production checks")
 
 
-
 def check_cartesian_sharpness() -> None:
     """Independent rational Lagrange certificate and sharp rank-one limit."""
     rng = Random(1248)
