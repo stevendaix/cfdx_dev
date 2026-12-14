@@ -156,4 +156,23 @@ theorem congruence_trace (r s t u v w a b c d e f : ℝ)
     _ = r*(u^2+v^2+w^2)+s*(a^2+b^2+c^2)+t*(d^2+e^2+f^2) := by ring
     _ = _ := by rw [h1, h2, h3]; ring
 
+/-- Direct Cartesian Frobenius decomposition for a symmetric tensor.
+Off-diagonal entries occur twice in the contraction. -/
+theorem symmetric_deviatoric_energy (a b c d e f : ℝ) :
+    (a-(a+b+c)/3)^2+(b-(a+b+c)/3)^2+(c-(a+b+c)/3)^2+
+      2*(d^2+e^2+f^2) =
+    a^2+b^2+c^2+2*(d^2+e^2+f^2)-(a+b+c)^2/3 := by
+  ring
+
+/-- The Cartesian deviatoric contraction is unchanged by an isotropic shift. -/
+theorem deviatoric_shift (a b c t : ℝ) :
+    (a+t)-(a+t+b+t+c+t)/3 = a-(a+b+c)/3 := by
+  ring
+
+/-- The sufficient cap is sharp on axisymmetric extension (2s,-s,-s).
+A viscosity above the cap gives a negative normal stress. -/
+theorem cap_sharp_axisymmetric (k nu s : ℝ)
+    (h : k < 6*nu*s) : 2*k/3-4*nu*s < 0 := by
+  linarith
+
 end CFDX.Turbulence
