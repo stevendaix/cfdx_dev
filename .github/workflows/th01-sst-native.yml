@@ -21,6 +21,7 @@ jobs:
     steps:
       - uses: actions/checkout@v7
       - name: Fetch original MKM profiles and retain raw checksums
+        id: fetch_dns
         run: |
           set -euo pipefail
           mkdir -p build/th01-dns
@@ -38,9 +39,10 @@ jobs:
                 exit 1
               fi
           done
-          sha256sum chan*.means chan*.reystress > SHA256SUMS
+          sha256sum "chan${re}.means" "chan${re}.reystress" > SHA256SUMS
+          sha256sum --check SHA256SUMS
       - uses: actions/upload-artifact@v7
-        if: always()
+        if: steps.fetch_dns.outcome == 'success'
         with:
           name: th01-mkm-original-profiles-re${{ matrix.re }}-${{ github.sha }}
           path: build/th01-dns/
