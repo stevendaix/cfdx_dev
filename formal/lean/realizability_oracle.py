@@ -156,9 +156,7 @@ def check_gradient_objectivity() -> None:
         )
 
     def strain(g):
-        return tuple(
-            tuple(F(g[i][j] + g[j][i], 2) for j in range(3)) for i in range(3)
-        )
+        return tuple(tuple(F(g[i][j] + g[j][i], 2) for j in range(3)) for i in range(3))
 
     def energy(a):
         return sum(v * v for row in a for v in row)
@@ -172,9 +170,7 @@ def check_gradient_objectivity() -> None:
         assert energy(rotated) == energy(s)
         assert sum(rotated[i][i] for i in range(3)) == sum(s[i][i] for i in range(3))
         spin = ((0, -2, 3), (2, 0, -1), (-3, 1, 0))
-        shifted = tuple(
-            tuple(g[i][j] + spin[i][j] for j in range(3)) for i in range(3)
-        )
+        shifted = tuple(tuple(g[i][j] + spin[i][j] for j in range(3)) for i in range(3))
         assert strain(shifted) == s
         count += 1
     assert count == 3**9
