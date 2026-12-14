@@ -97,7 +97,33 @@ def check_cap_edges() -> None:
     print(f"PASS: {count} exact limiter edge states")
 
 
+def check_nondiagonal_projection() -> None:
+    """Independent Cartesian contraction, including off-diagonal shear."""
+    count = 0
+    for a, b, c, d, e, f in product(range(-1, 2), repeat=6):
+        strain = ((a, d, e), (d, b, f), (e, f, c))
+        trace = a + b + c
+        dev = tuple(
+            tuple(F(strain[i][j]) - (F(trace, 3) if i == j else 0)
+                  for j in range(3))
+            for i in range(3)
+        )
+        energy = sum(s * s for row in strain for s in row)
+        dev_energy = sum(s * s for row in dev for s in row)
+        assert dev_energy == energy - F(trace * trace, 3)
+        assert sum(dev[i][i] for i in range(3)) == 0
+        for x in product(range(-1, 2), repeat=3):
+            norm2 = sum(t * t for t in x)
+            contraction = sum(
+                x[i] * dev[i][j] * x[j] for i in range(3) for j in range(3)
+            )
+            assert 3 * contraction**2 <= 2 * dev_energy * norm2**2
+            count += 1
+    print(f"PASS: {count} Cartesian deviatoric contractions")
+
+
 if __name__ == "__main__":
     run()
     check_deviatoric()
     check_cap_edges()
+    check_nondiagonal_projection()
