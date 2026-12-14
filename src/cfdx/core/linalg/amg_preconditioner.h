@@ -2832,6 +2832,25 @@ private:
             }
         }
 
+        if (constant_null_space_) {
+            double physical_scale = 0.0;
+            for (const double value : m) {
+                if (!std::isfinite(value)) return false;
+                physical_scale = std::max(physical_scale, std::abs(value));
+            }
+            if (!(physical_scale > 0.0)) return false;
+            const int exponent = -std::ilogb(physical_scale);
+            const auto scale_exactly = [exponent](double& value) {
+                const double scaled = std::scalbn(value, exponent);
+                if (!std::isfinite(scaled) ||
+                    std::scalbn(scaled, -exponent) != value) return false;
+                value = scaled;
+                return true;
+            };
+            for (auto& value : m) if (!scale_exactly(value)) return false;
+            for (auto& value : b) if (!scale_exactly(value)) return false;
+        }
+
         // A pure-Neumann coarse operator is singular. The symmetric saddle-
         // point augmentation enforces a zero-mean correction without pinning
         // an arbitrary coarse unknown.

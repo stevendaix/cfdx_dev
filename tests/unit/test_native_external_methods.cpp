@@ -1,3 +1,4 @@
+#include "cfdx/core/linalg/amg_preconditioner.h"
 #include "cfdx/core/linalg/cg_solver.h"
 #include "cfdx/core/linalg/gmres_solver.h"
 #include "cfdx/core/linalg/galerkin_csr_product.h"
@@ -806,6 +807,65 @@ int main() {
         EXPECT_THROW(select_linear_solver(
             LinearProblemKind::General, characteristics),
             std::invalid_argument);
+    });
+
+    run_case("projected_amg_neumann_coarse_pivot_is_scale_invariant", [] {
+        for (const int exponent : {-55, 0, 200, 500, 900}) {
+            const double scale = std::scalbn(1.0, exponent);
+            for (const std::size_t n : {8, 16, 64}) {
+                SparseMatrix matrix(n, n);
+                Vector reference(n), state(n), ax(n);
+                const double size = static_cast<double>(n);
+                for (std::size_t i = 0; i < n; ++i) {
+                    const bool left = i > 0;
+                    const bool right = i + 1 < n;
+                    matrix.push_back(i, i, (left + right) * scale);
+                    if (left) matrix.push_back(i, i - 1, -scale);
+                    if (right) matrix.push_back(i, i + 1, -scale);
+                    reference(i) = (static_cast<double>(i) - (size - 1.0) * 0.5) / size;
+                }
+                matrix.finalize();
+                const auto rhs = multiply(matrix, reference);
+                FunctionalLinearOperator op(n, [&](const Vector& x, Vector& y) {
+                    matrix.matvec_into(x, y);
+                });
+                MatrixFreeVcyclePreconditioner pc(
+                    op, 0.7, 1, 1, 0.25, 25, AMGInterpolationPolicy::DirectCF,
+                    true, true, AMGSmootherPolicy::DampedJacobi);
+                state.fill(0.0);
+                const auto solved = solve_cg(
+                    matrix, rhs, state, pc, NullSpaceProjector::constant(n), 70, 1e-12);
+                EXPECT_TRUE(solved.status == SolverStatus::CONVERGED);
+                if (n == 64) EXPECT_TRUE(pc.coarse_size() < n);
+                matrix.matvec_into(state, ax);
+                double residual = 0.0, rhs_norm = 0.0, mean = 0.0;
+                for (std::size_t i = 0; i < n; ++i) {
+                    residual = std::max(residual, std::abs((ax(i) - rhs(i)) / scale));
+                    rhs_norm = std::max(rhs_norm, std::abs(rhs(i) / scale));
+                    mean += state(i) / size;
+                }
+                EXPECT_TRUE(rhs_norm > 0.0 && residual / rhs_norm <= 1e-12);
+                EXPECT_NEAR(mean, 0.0, 1e-14);
+            }
+
+            // One global gauge cannot remove the two disconnected null modes.
+            SparseMatrix split(4, 4);
+            Vector rhs(4), state(4);
+            for (std::size_t i = 0; i < 4; ++i) {
+                split.push_back(i, i, scale);
+                split.push_back(i, i ^ 1, -scale);
+                rhs(i) = i % 2 == 0 ? scale : -scale;
+            }
+            split.finalize();
+            FunctionalLinearOperator op(4, [&](const Vector& x, Vector& y) {
+                split.matvec_into(x, y);
+            });
+            MatrixFreeVcyclePreconditioner pc(
+                op, 0.7, 1, 1, 0.25, 1, AMGInterpolationPolicy::DirectCF,
+                true, true, AMGSmootherPolicy::DampedJacobi);
+            EXPECT_TRUE(pc.setup(split));
+            EXPECT_TRUE(!pc.apply(rhs, state));
+        }
     });
 
     return run_all();
