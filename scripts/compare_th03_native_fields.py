@@ -13,25 +13,52 @@ from pathlib import Path
 
 import numpy as np
 
+_FOAM_NUMBER = re.compile(r"[+-]?(?:[0-9]+(?:\.[0-9]*)?|\.[0-9]+)(?:[eE][+-]?[0-9]+)?")
+
 
 def read_foam_field(path: Path, count: int, components: int) -> np.ndarray:
+    if components not in (1, 3) or count <= 0:
+        raise ValueError(f"Invalid expected OpenFOAM field shape: {path}")
     text = path.read_text(encoding="utf-8")
-    match = re.search(r"internalField\s+([^;]+);", text, re.DOTALL)
+    match = re.search(r"\binternalField\s+([^;]+);", text, re.DOTALL)
     if match is None:
         raise ValueError(f"Missing internalField: {path}")
     raw = match.group(1).strip()
-    if raw.startswith("uniform "):
-        values = np.fromstring(raw[8:].replace("(", "").replace(")", ""), sep=" ")
-        if values.size != components or not np.isfinite(values).all():
-            raise ValueError(f"Invalid uniform field: {path}")
-        return np.tile(values, (count, 1))
-    parsed = re.fullmatch(r"nonuniform\s+List<\w+>\s+(\d+)\s*\((.*)\)", raw, re.DOTALL)
-    if parsed is None or int(parsed.group(1)) != count:
-        raise ValueError(f"Invalid OpenFOAM field count: {path}")
-    values = np.fromstring(parsed.group(2).replace("(", " ").replace(")", " "), sep=" ")
-    if values.size != count * components or not np.isfinite(values).all():
+    uniform = re.fullmatch(r"uniform\s+(.+)", raw, re.DOTALL)
+    if uniform is not None:
+        payload = uniform.group(1)
+        rows = 1
+    else:
+        expected_kind = "scalar" if components == 1 else "vector"
+        parsed = re.fullmatch(
+            rf"nonuniform\s+List<{expected_kind}>\s+([0-9]+)\s*\((.*)\)",
+            raw,
+            re.DOTALL,
+        )
+        if parsed is None or int(parsed.group(1)) != count:
+            raise ValueError(f"Invalid OpenFOAM field type or count: {path}")
+        payload = parsed.group(2)
+        rows = count
+
+    tokens = re.findall(r"[()]|[^\s()]+", payload)
+    stride = 1 if components == 1 else 5
+    if len(tokens) != rows * stride:
+        raise ValueError(f"Invalid OpenFOAM field shape: {path}")
+    if components == 1:
+        numbers = tokens
+    else:
+        if any(
+            left != "(" or right != ")"
+            for left, right in zip(tokens[::5], tokens[4::5], strict=True)
+        ):
+            raise ValueError(f"Invalid OpenFOAM vector grouping: {path}")
+        numbers = [token for i, token in enumerate(tokens) if i % 5 in (1, 2, 3)]
+    if not all(_FOAM_NUMBER.fullmatch(token) for token in numbers):
         raise ValueError(f"Invalid OpenFOAM field values: {path}")
-    return values.reshape(count, components)
+    values = np.asarray(numbers, dtype=float).reshape(rows, components)
+    if not np.isfinite(values).all():
+        raise ValueError(f"Invalid OpenFOAM field values: {path}")
+    return np.repeat(values, count, axis=0) if uniform is not None else values
 
 
 def field_error(candidate: np.ndarray, reference: np.ndarray) -> dict:
