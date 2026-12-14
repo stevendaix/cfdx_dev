@@ -33,17 +33,41 @@ NU = U_TAU * H / RE_TAU
 FORCE = U_TAU**2 / H
 ITERATIONS = 3000
 MESHES = {192: 2, 384: 4, 768: 8}
+LENGTHS = (1, 4, 16)
 
 
-def write_case(path: Path, ny: int, algorithm: str = "simple") -> None:
+def write_case(
+    path: Path,
+    ny: int,
+    algorithm: str = "simple",
+    *,
+    length: int = 1,
+    pressure_mode: str = "standard",
+) -> None:
     if algorithm not in ("simple", "simplec"):
         raise ValueError("unsupported diagnostic algorithm")
-    channel.NX, channel.NY = MESHES[ny], ny
-    channel.DENSITY = RHO
-    channel.DYNAMIC_VISCOSITY = RHO * NU
-    channel.BODY_FORCE = (FORCE, 0.0, 0.0)
-    channel.MAX_ITERATIONS = ITERATIONS
-    channel._write_case(path)
+    if length not in LENGTHS:
+        raise ValueError("unsupported axial length")
+    if pressure_mode not in ("standard", "v18-v19", "high-low"):
+        raise ValueError("unsupported pressure mode")
+    if pressure_mode != "standard" and algorithm != "simple":
+        raise ValueError("experimental pressure modes require SIMPLE")
+    fixture_settings = {
+        "NX": length * MESHES[ny],
+        "NY": ny,
+        "DENSITY": RHO,
+        "DYNAMIC_VISCOSITY": RHO * NU,
+        "BODY_FORCE": (FORCE, 0.0, 0.0),
+        "MAX_ITERATIONS": ITERATIONS,
+    }
+    original = {key: getattr(channel, key) for key in fixture_settings}
+    try:
+        for key, value in fixture_settings.items():
+            setattr(channel, key, value)
+        channel._write_case(path, length=float(length))
+    finally:
+        for key, value in original.items():
+            setattr(channel, key, value)
     # Seed turbulence independently of DNS velocity data; no fitted profile.
     k, omega = 0.1, 10.0
     with h5py.File(path, "r+") as h5:
@@ -52,6 +76,12 @@ def write_case(path: Path, ny: int, algorithm: str = "simple") -> None:
         for entry in setup["numerics"]["selection"]["entries"]:
             if entry["family"] == "pressure_velocity":
                 entry["configuration_key"] = f"pressure_velocity.{algorithm}"
+        if pressure_mode != "standard":
+            settings = setup["numerics"].setdefault("raw_settings", {})
+            settings["v18_sparse_flux_pressure_jacobian"] = "true"
+            settings["v19_full_pressure_flux_step"] = "true"
+            if pressure_mode == "high-low":
+                settings["pressure_high_low_production"] = "true"
         setup["turbulence_model"] = "k_omega_sst"
         setup["materials"][0]["turbulence_model"] = "k_omega_sst"
         setup["initial_condition"]["scalar_fields"] = {"k": k, "omega": omega}
@@ -92,17 +122,17 @@ def read_rows(path: Path) -> list[dict]:
         return list(csv.DictReader(stream))
 
 
-def diagnostics(directory: Path, ny: int) -> dict:
+def diagnostics(directory: Path, ny: int, *, length: int = 1) -> dict:
     obs = directory / "benchmark_observables"
     cells = read_rows(obs / "cell_fields.csv")
     faces = read_rows(obs / "face_fluxes.csv")
-    if len(cells) != MESHES[ny] * ny:
+    if len(cells) != length * MESHES[ny] * ny:
         raise ValueError("unexpected cell count")
     ids = {int(r["cell_id"]) for r in cells}
     if ids != set(range(len(cells))):
         raise ValueError("duplicate or missing cell IDs")
     volume = [finite(r, "volume_m3") for r in cells]
-    if min(volume) <= 0 or not math.isclose(sum(volume), 1.0, rel_tol=1e-10):
+    if min(volume) <= 0 or not math.isclose(sum(volume), float(length), rel_tol=1e-10):
         raise ValueError("invalid cell volumes")
     u = [finite(r, "u_x_m_s") for r in cells]
     ub = sum(v * q for v, q in zip(volume, u, strict=True)) / sum(volume)
@@ -129,7 +159,7 @@ def diagnostics(directory: Path, ny: int) -> dict:
             patch_fluxes[patch] = patch_fluxes.get(patch, 0.0) + flux
             if row["patch"] in ("bottom", "top"):
                 walls.append(row)
-    if len(walls) != 2 * MESHES[ny] or not boundary:
+    if len(walls) != 2 * length * MESHES[ny] or not boundary:
         raise ValueError("missing wall/boundary evidence")
     throughflow = sum(abs(q) for q in boundary)
     if throughflow <= 0 or ub <= 0:
@@ -233,14 +263,35 @@ def main() -> int:
     parser.add_argument("--ny", required=True, type=int, choices=MESHES)
     parser.add_argument("--output", required=True, type=Path)
     parser.add_argument("--algorithm", choices=("simple", "simplec"), default="simple")
+    parser.add_argument(
+        "--length",
+        type=int,
+        choices=LENGTHS,
+        default=1,
+        help="Axial length in full gap heights; preserves dx at fixed ny",
+    )
+    parser.add_argument(
+        "--pressure-mode",
+        choices=("standard", "v18-v19", "high-low"),
+        default="standard",
+    )
     args = parser.parse_args()
+    if args.pressure_mode != "standard" and args.algorithm != "simple":
+        parser.error("experimental pressure modes require SIMPLE")
     args.output.mkdir(parents=True, exist_ok=False)
     report = {
         "case": "TH-01-open-channel-precursor",
         "physical_qualification": "NOT_QUALIFIED",
         "forcing": "constant body force; nonperiodic axial ends",
         "ny": args.ny,
-        "nx": MESHES[args.ny],
+        "nx": args.length * MESHES[args.ny],
+        "length_in_full_gap_heights": args.length,
+        "pressure_mode": args.pressure_mode,
+        "mkm_dns_comparison": {
+            "status": "NOT_COMPARABLE",
+            "reason": "OPEN_CHANNEL_LENGTH_INDEPENDENCE_NOT_ESTABLISHED",
+            "metrics_computed": False,
+        },
         "target_re_tau": RE_TAU,
         "algorithm": args.algorithm,
         "status": "FAILED",
@@ -249,7 +300,13 @@ def main() -> int:
     run = args.output / "native"
     start = time.monotonic()
     try:
-        write_case(case, args.ny, args.algorithm)
+        write_case(
+            case,
+            args.ny,
+            args.algorithm,
+            length=args.length,
+            pressure_mode=args.pressure_mode,
+        )
         report["case_sha256"] = hashlib.sha256(case.read_bytes()).hexdigest()
         report["solver_sha256"] = hashlib.sha256(args.solver.read_bytes()).hexdigest()
         command = [
@@ -279,7 +336,7 @@ def main() -> int:
         if (run / "execution.json").is_file() and (run / "convergence.json").is_file():
             report["native_convergence"] = convergence_evidence(run)
         if (run / "benchmark_observables/cell_fields.csv").is_file():
-            report["diagnostics"] = diagnostics(run, args.ny)
+            report["diagnostics"] = diagnostics(run, args.ny, length=args.length)
         if completed.returncode != 0:
             reason = report.get("native_convergence", {}).get("reason", "unknown")
             raise ValueError(f"native solver returned nonzero: {reason}")
