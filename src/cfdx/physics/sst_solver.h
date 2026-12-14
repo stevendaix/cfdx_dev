@@ -842,7 +842,8 @@ inline TurbulenceTransportResult solve_sst_transport(
     double tolerance = 1e-8,
     const ScalarBoundaryFaceValues* omega_face_values = nullptr,
     const SSTWallProductionV17* wall_production = nullptr,
-    const cfdx::core::Field<double,cfdx::core::Location::CELL>* wall_distance_ptr = nullptr)
+    const cfdx::core::Field<double,cfdx::core::Location::CELL>* wall_distance_ptr = nullptr,
+    const SSTWallRefreshV17* experimental_inner_wall_refresh = nullptr)
 {
     validate_turbulence_controls(controls);
     if (wall_production) wall_production->validate(mesh.n_cells());
@@ -867,6 +868,41 @@ inline TurbulenceTransportResult solve_sst_transport(
     double prev_dk = std::numeric_limits<double>::quiet_NaN();
     double prev_dw = std::numeric_limits<double>::quiet_NaN();
     std::size_t relax_reductions = 0, relax_increases = 0;
+    const bool consistent_inner=controls.sst_consistent_inner_picard_experimental;
+    if (consistent_inner &&
+        (!wall_distance_ptr || wall_distance_ptr->size()!=n ||
+         !experimental_inner_wall_refresh || !*experimental_inner_wall_refresh ||
+         !omega_face_values || !wall_production || wall_production->has_owner_omega_constraints()))
+        throw std::invalid_argument("consistent inner SST Picard requires the dynamic V17 face wall operator");
+    ScalarBoundaryFaceValues inner_face_values;
+    SSTWallProductionV17 inner_wall_production;
+    const auto refresh_inner_wall_at_current_state=[&]() {
+        ScalarBoundaryFaceValues candidate_faces;
+        SSTWallProductionV17 candidate_production;
+        (*experimental_inner_wall_refresh)(k,omega,candidate_faces,candidate_production);
+        candidate_production.validate(n);
+        if (candidate_production.has_owner_omega_constraints())
+            throw std::invalid_argument("inner SST wall trial cannot replace owner rows");
+        validate_transport_boundary_face_values(mesh,geometry,candidate_faces,true);
+        inner_face_values=std::move(candidate_faces);
+        inner_wall_production=std::move(candidate_production);
+        omega_face_values=&inner_face_values;
+        wall_production=&inner_wall_production;
+    };
+    std::vector<std::pair<double,double>> frozen_sweep_blend;
+    if (consistent_inner) frozen_sweep_blend.resize(n);
+    const auto production_blend=[&](std::size_t row,double dot) {
+        return compute_sst_blending(k(row),omega(row),(*wall_distance_ptr)(row),
+            controls.molecular_viscosity,controls.beta_star,dot,controls.density,
+            controls.sst_sigma_w2);
+    };
+    const auto predictor_blend1=[&](std::size_t i) {
+        return consistent_inner ? frozen_sweep_blend[i].first : F1(i);
+    };
+    const auto predictor_blend2=[&](std::size_t i) {
+        return consistent_inner ? frozen_sweep_blend[i].second : F2(i);
+    };
+
     for(std::size_t iter=1;iter<=max_iterations;++iter) {
         // Keep the cross-diffusion source and outer blending on the same
         // gradient scheme. Previously opt-in WLS only affected F1/F2 in the
@@ -874,13 +910,15 @@ inline TurbulenceTransportResult solve_sst_transport(
         const auto cross = sst_boundary_gradient_dot(
             k, omega, mesh, geometry, k_bcs, omega_bcs, omega_face_values,
             controls.sst_use_wls_boundary_gradients, controls.sst_gradient_dimension);
+        if (consistent_inner)
+            for (std::size_t i=0;i<n;++i) frozen_sweep_blend[i]=production_blend(i,cross[i]);
         auto oldk=k;
         auto oldw=omega;
         cfdx::core::Field<double,cfdx::core::Location::CELL> sk(n,"Sk","W/m3",1),sw(n,"Sw","W/m3",1);
         cfdx::core::Field<double,cfdx::core::Location::CELL> spk(n,"Spk","kg/m3/s",1),spw(n,"Spw","kg/m3/s",1);
         std::vector<double> gamma_k(n),gamma_w(n);
         for(std::size_t i=0;i<n;++i) {
-            const auto q=sst_cell_sources(k(i),omega(i),strain_rate(i),F1(i),F2(i),cross[i],controls,
+            const auto q=sst_cell_sources(k(i),omega(i),strain_rate(i),predictor_blend1(i),predictor_blend2(i),cross[i],controls,
                 wall_production ? wall_production->for_cell(i) : -1.0,
                 wall_distance_ptr ? (*wall_distance_ptr)(i) : -1.0);
             sk(i)=q.sk; spk(i)=q.spk; sw(i)=q.sw; spw(i)=q.spw;
@@ -988,7 +1026,7 @@ inline TurbulenceTransportResult solve_sst_transport(
                 const double wall_g = wall_production ? wall_production->for_cell(i) : -1.0;
 
                 const auto q00 = sst_cell_sources(
-                    ki, wi, strain_rate(i), F1(i), F2(i), cross[i], controls, wall_g,
+                    ki, wi, strain_rate(i), predictor_blend1(i), predictor_blend2(i), cross[i], controls, wall_g,
                     wall_distance_ptr ? (*wall_distance_ptr)(i) : -1.0);
                 const double Sk00 = q00.sk;
                 const double Sw00 = q00.sw;
@@ -997,14 +1035,14 @@ inline TurbulenceTransportResult solve_sst_transport(
                 // derivatives per unit omega and per unit k respectively.
                 const double wi_p = wi * (1.0 + eps_fd);
                 const auto q01 = sst_cell_sources(
-                    ki, wi_p, strain_rate(i), F1(i), F2(i), cross[i], controls, wall_g,
+                    ki, wi_p, strain_rate(i), predictor_blend1(i), predictor_blend2(i), cross[i], controls, wall_g,
                     wall_distance_ptr ? (*wall_distance_ptr)(i) : -1.0);
                 d_kw[i] = sst_negative_source_derivative_coefficient(
                     Sk00,q01.sk,eps_fd,wi,geometry.cell_volumes.at(i));
 
                 const double ki_p = ki * (1.0 + eps_fd);
                 const auto q10 = sst_cell_sources(
-                    ki_p, wi, strain_rate(i), F1(i), F2(i), cross[i], controls, wall_g,
+                    ki_p, wi, strain_rate(i), predictor_blend1(i), predictor_blend2(i), cross[i], controls, wall_g,
                     wall_distance_ptr ? (*wall_distance_ptr)(i) : -1.0);
                 d_wk[i] = sst_negative_source_derivative_coefficient(
                     Sw00,q10.sw,eps_fd,ki,geometry.cell_volumes.at(i));
@@ -1056,7 +1094,7 @@ inline TurbulenceTransportResult solve_sst_transport(
                 controls.sst_use_wls_boundary_gradients, controls.sst_gradient_dimension);
             for (std::size_t i=0;i<n;++i) {
                 const auto q=sst_cell_sources(k(i),omega(i),strain_rate(i),
-                    F1(i),F2(i),updated_cross[i],controls,
+                    predictor_blend1(i),predictor_blend2(i),updated_cross[i],controls,
                     wall_production ? wall_production->for_cell(i) : -1.0,
                     wall_distance_ptr ? (*wall_distance_ptr)(i) : -1.0);
                 sk(i)=q.sk;
@@ -1149,7 +1187,7 @@ inline TurbulenceTransportResult solve_sst_transport(
 
                     // Residuals at current state (source terms only)
                     const auto q00 = sst_cell_sources(
-                        ki, wi, strain_rate(i), F1(i), F2(i), cross[i], controls,
+                        ki, wi, strain_rate(i), predictor_blend1(i), predictor_blend2(i), cross[i], controls,
                         wall_g, wall_distance_ptr ? (*wall_distance_ptr)(i) : -1.0);
                     const double Fk00 = q00.sk + q00.spk * ki;
                     const double Fw00 = q00.sw + q00.spw * wi;
@@ -1164,7 +1202,7 @@ inline TurbulenceTransportResult solve_sst_transport(
                     // Perturb log k
                     const double ki_p = ki * (1.0 + eps);
                     const auto q10 = sst_cell_sources(
-                        ki_p, wi, strain_rate(i), F1(i), F2(i), cross[i], controls,
+                        ki_p, wi, strain_rate(i), predictor_blend1(i), predictor_blend2(i), cross[i], controls,
                         wall_g, wall_distance_ptr ? (*wall_distance_ptr)(i) : -1.0);
                     const double Fk10 = q10.sk + q10.spk * ki_p;
                     const double Fw10 = q10.sw + q10.spw * wi;
@@ -1172,7 +1210,7 @@ inline TurbulenceTransportResult solve_sst_transport(
                     // Perturb log omega
                     const double wi_p = wi * (1.0 + eps);
                     const auto q01 = sst_cell_sources(
-                        ki, wi_p, strain_rate(i), F1(i), F2(i), cross[i], controls,
+                        ki, wi_p, strain_rate(i), predictor_blend1(i), predictor_blend2(i), cross[i], controls,
                         wall_g, wall_distance_ptr ? (*wall_distance_ptr)(i) : -1.0);
                     const double Fk01 = q01.sk + q01.spk * ki;
                     const double Fw01 = q01.sw + q01.spw * wi_p;
@@ -1221,7 +1259,7 @@ inline TurbulenceTransportResult solve_sst_transport(
                         const double wt = wi * std::exp(alpha * delta_w_local[i]);
                         if (!(kt > 0.) || !(wt > 0.)) { trial_valid = false; break; }
                         const auto qt = sst_cell_sources(
-                            kt, wt, strain_rate(i), F1(i), F2(i), cross[i], controls,
+                            kt, wt, strain_rate(i), predictor_blend1(i), predictor_blend2(i), cross[i], controls,
                             wall_g, wall_distance_ptr ? (*wall_distance_ptr)(i) : -1.0);
                         const double Fk = qt.sk + qt.spk * kt;
                         const double Fw = qt.sw + qt.spw * wt;
@@ -1264,7 +1302,7 @@ inline TurbulenceTransportResult solve_sst_transport(
                     if (!(ki > 0.) || !(wi > 0.)) continue;
                     const double wall_g = wall_production ? wall_production->for_cell(i) : -1.0;
                     const auto q = sst_cell_sources(
-                        ki, wi, strain_rate(i), F1(i), F2(i), cross[i], controls,
+                        ki, wi, strain_rate(i), predictor_blend1(i), predictor_blend2(i), cross[i], controls,
                         wall_g, wall_distance_ptr ? (*wall_distance_ptr)(i) : -1.0);
                     const double Fk = q.sk - q.spk * ki;
                     const double Fw = q.sw - q.spw * wi;
@@ -1314,6 +1352,9 @@ inline TurbulenceTransportResult solve_sst_transport(
         // after the update certifies only that frozen linear subproblem, not
         // the nonlinear SST equations. Pseudo-time mass terms are deliberately
         // absent from this returned-state certificate.
+        // Recompute the wall closure at the returned state before the
+        // physical audit; reuse this same snapshot for the next predictor.
+        if (consistent_inner) refresh_inner_wall_at_current_state();
         const auto returned_cross = sst_boundary_gradient_dot(
             k,omega,mesh,geometry,k_bcs,omega_bcs,omega_face_values,
             controls.sst_use_wls_boundary_gradients,controls.sst_gradient_dimension);
@@ -1324,8 +1365,10 @@ inline TurbulenceTransportResult solve_sst_transport(
             returned_spw(n,"Spw_returned","kg/m3/s",1);
         std::vector<double> returned_gamma_k(n),returned_gamma_w(n);
         for(std::size_t i=0;i<n;++i) {
+            const auto returned_blend=consistent_inner ? production_blend(i,returned_cross[i])
+                : std::pair<double,double>{F1(i),F2(i)};
             const auto q=sst_cell_sources(
-                k(i),omega(i),strain_rate(i),F1(i),F2(i),returned_cross[i],controls,
+                k(i),omega(i),strain_rate(i),returned_blend.first,returned_blend.second,returned_cross[i],controls,
                 wall_production ? wall_production->for_cell(i) : -1.0,
                 wall_distance_ptr ? (*wall_distance_ptr)(i) : -1.0);
             returned_sk(i)=q.sk; returned_spk(i)=q.spk;
@@ -2061,7 +2104,7 @@ inline TurbulenceTransportResult solve_sst_transport_dynamic_blending(
         const auto inner=solve_sst_transport(
             mesh,geometry,mass_flux,k,omega,strain_rate,F1,F2,controls,
             k_bcs,omega_bcs,200,tolerance,face_values_now(),sources_now(),
-            &wall_distance);
+            &wall_distance, wall_refresh);
         // Assemble a wall-consistent *raw Picard proposal* for Anderson and
         // line search. The old state remains untouched as the merit baseline.
         // Re-evaluation later uses the same refreshed omega/G operator.

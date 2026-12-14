@@ -63,3 +63,20 @@ Sources externes utilisees comme references de contrat :
 - NASA/TMR, `2DBFS`: https://tmbwg.github.io/turbmodels/backstep_val.html
 - hypre, BoomerAMG: https://hypre.readthedocs.io/en/latest/solvers-boomeramg.html
 - PETSc, solveurs et AMG: https://petsc.org/main/manual/ksp/
+
+### 2026-12-14 — Profil expérimental SST cohérent
+
+Le pilote natif garde le profil amont par défaut. Pour préparer un contrôle
+second ordre (V7/V8) et exécuter la variante qui recalcule le mélange et la
+fermeture de paroi à chaque balayage Picard SST, choisir explicitement :
+
+```bash
+bash scripts/run_th03_native_matched.sh build/cfdx_production_solver evidence regraded consistent-sst-pair
+```
+
+Le contrôle est archivé mais n'est pas exécuté par ce pilote. Le rapport
+`sst-comparison-inputs.json` vérifie les tableaux HDF5 et les réglages sauf
+la bascule opt-in ; ce n'est pas une preuve de convergence. Les contrôles
+checkMesh, bilans et certificats existants restent obligatoires, et le témoin
+natif n'est pas remplacé. Le cas OpenFOAM nominal ne valide pas à lui seul
+l'essai à Reynolds 37 500. Aucun seuil ni certificat physique ne change.

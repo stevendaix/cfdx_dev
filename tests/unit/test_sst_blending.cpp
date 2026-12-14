@@ -145,8 +145,81 @@ static cfdx::core::Mesh make_sst_two_cell_pressure_face_mesh()
     return mesh;
 }
 
+namespace {
+using namespace cfdx::core;
+struct ConsistentInnerFixture {
+    Mesh mesh=make_sst_transaction_unit_cube();
+    FvGeometry g=build_fv_geometry(mesh);
+    Field<double,Location::FACE> flux{mesh.n_faces(),"mdot","kg/s",1};
+    ScalarCellField k{1,"k","m2/s2",1}, w{1,"omega","1/s",1},
+        strain{1,"strain","1/s",1}, wall{1,"distance","m",1},
+        f1{1,"F1","1",1}, f2{1,"F2","1",1};
+    TurbulenceTransportControls controls;
+    ScalarBoundaryConditions kb,wb;
+    ScalarBoundaryFaceValues faces;
+    SSTWallProductionV17 prod;
+    ConsistentInnerFixture(){
+        controls.model=TurbulenceModel::SST;
+        controls.sst_sequential_omega_first=true;
+        controls.sst_scale_aware_convergence=true;
+        flux.fill(0.); k.fill(.4); w.fill(8.); strain.fill(2.);wall.fill(.1);
+        f1.fill(.3);f2.fill(.5);
+        for (const char* patch : {"x0","x1","walls"}) {
+            kb[patch]={ScalarBoundaryType::FIXED_VALUE,.01,0.};
+            wb[patch]={ScalarBoundaryType::FIXED_VALUE,2.,0.};
+        }
+        faces.values["x0"]=std::vector<double>(mesh.n_faces(),2.);
+        prod.g_by_cell={0.};prod.has_wall_cell={1};
+    }
+    TurbulenceTransportResult solve(const SSTWallRefreshV17& refresh){
+        return solve_sst_transport(mesh,g,flux,k,w,strain,f1,f2,controls,
+            kb,wb,4,1e-12,&faces,&prod,&wall,&refresh);
+    }
+};
+
+} // namespace
+
 int main()
 {
+    run_case("inner wall refresh reproduces a constant closure and runs once per sweep", []{
+        ConsistentInnerFixture a,b;
+        std::size_t visits=0;
+        double last_k=-1.,last_w=-1.;
+        SSTWallRefreshV17 callback=[&](const auto& k,const auto& w,auto& faces,auto& prod) {
+            ++visits;last_k=k(0);last_w=w(0);faces=a.faces;prod=a.prod;
+        };
+        TurbulenceTransportResult ra;
+        ra=a.solve(callback);
+        EXPECT_TRUE(visits==0);
+        TurbulenceTransportResult rb;
+        b.controls.sst_consistent_inner_picard_experimental=true;
+        rb=b.solve(callback);
+        EXPECT_TRUE(rb.iterations==4 && visits==rb.iterations);
+        EXPECT_TRUE(!rb.converged && !ra.converged);
+        EXPECT_NEAR(b.k(0),last_k,0.);
+        EXPECT_NEAR(b.w(0),last_w,0.);
+        const auto certified=sst_reassembled_returned_state_residual(
+            b.mesh,b.g,b.flux,b.k,b.w,b.strain,b.wall,b.controls,b.kb,b.wb,&b.faces,&b.prod);
+        EXPECT_NEAR(certified.k_raw_inf,rb.k_residual,1e-12);
+        EXPECT_NEAR(certified.omega_raw_inf,rb.second_residual,1e-12);
+    });
+    run_case("inner wall refresh cannot replace owner rows", []{
+        ConsistentInnerFixture a;
+        SSTWallRefreshV17 callback=[&](const auto&,const auto&,auto& faces,auto& prod) {
+            faces=a.faces;prod=a.prod;prod.omega_owner_by_cell={3.};
+            prod.has_omega_owner_cell={1};
+        };
+        a.controls.sst_consistent_inner_picard_experimental=true;
+        EXPECT_THROW(a.solve(callback),std::invalid_argument);
+    });
+    run_case("inner wall refresh without callback is fail closed", []{
+        ConsistentInnerFixture a;
+        SSTWallRefreshV17 absent;
+        a.controls.sst_consistent_inner_picard_experimental=true;
+        EXPECT_THROW(a.solve(absent),std::invalid_argument);
+        EXPECT_NEAR(a.k(0),.4,0.);
+        EXPECT_NEAR(a.w(0),8.,0.);
+    });
     run_case("v11_sst_post_damping_residual_is_reassembled_on_returned_fields", [] {
         using namespace cfdx::core;
         const auto mesh = make_sst_transaction_unit_cube();

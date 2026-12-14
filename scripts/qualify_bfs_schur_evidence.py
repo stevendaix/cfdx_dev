@@ -142,7 +142,11 @@ def validate_bfs_evidence(
         summary = strict_load(execution_path)
         history = strict_load(convergence_path)
     except (OSError, ValueError) as exc:
-        return {**proof, "checks": [], "defects": [f"evidence_file_invalid:{exc}"]}
+        return {
+            **proof,
+            "checks": checks,
+            "defects": [*defects, f"evidence_file_invalid:{exc}"],
+        }
 
     if (
         summary.get("format") != "CFDX-EXECUTION"

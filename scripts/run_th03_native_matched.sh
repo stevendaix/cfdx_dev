@@ -10,7 +10,14 @@ case "$variant" in
   native|regraded) ;;
   *) echo "Unknown TH03 mesh variant: $variant" >&2; exit 2 ;;
 esac
+profile="${4:-legacy}"
+case "$profile" in
+  legacy|consistent-sst-pair) ;;
+  *) echo "Unknown TH03 CFDX profile: $profile" >&2; exit 2 ;;
+esac
+source scripts/th03_native_input_profile.sh
 printf '%s\n' "$variant" > "$out/mesh-variant.txt"
+printf '%s\n' "$profile" > "$out/cfdx-profile.txt"
 image=opencfd/openfoam-run:2606
 tutorial=tutorials/incompressible/simpleFoam/backwardFacingStep2D
 docker pull "$image"
@@ -88,14 +95,9 @@ find "$case_dir/constant/polyMesh" -maxdepth 1 -type f -print0 | sort -z | xargs
 # Import identical native topology; reject a surrogate or a different count.
 # Keep symmetric scaling and the original-system tolerance. Explicitly allow
 # guarded V26 correction passes in scaled coordinates on these meshes.
-python scripts/generate_th03_openfoam_blockmesh.py \
-  --openfoam-case "$case_dir" --native-reference-fields --output "$out/bfs.cfdx.h5" \
-  --max-iterations 1500 --pressure-krylov fgmres \
-  --pressure-preconditioner anisotropic_line_amg --pressure-linear-tolerance 1e-11 \
-  --pressure-linear-scaling symmetric_diagonal --pressure-refinement-steps 3 \
-  --sst-relative-gate --sst-compensated-gate \
-  --openfoam-kqr-wall-v16 --sst-molecular-wall-diffusion --v17-active-wall-operator \
-  | tee "$out/import.log"
+# The optional profile archives a same-mesh strict-SST control and the single
+# setting difference. Only the candidate is executed by this driver.
+th03_native_input_profile "$profile" "$case_dir" "$out" | tee "$out/import.log"
 python scripts/require_th03_native_geometry.py --case-h5 "$out/bfs.cfdx.h5" --output "$out/geometry.json"
 python - "$out/bfs.cfdx.h5" <<'PY'
 import sys
