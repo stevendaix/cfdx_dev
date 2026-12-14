@@ -181,6 +181,29 @@ def check_gradient_objectivity() -> None:
     print(f"PASS: {count} exact velocity-gradient objectivity checks")
 
 
+def check_divergence_counterexample() -> None:
+    """Full strain without deviatoric projection violates the trace contract."""
+    count = 0
+    for shift, scale, k in product(range(-3, 4), range(4), range(1, 5)):
+        dev = (2 * scale, -scale, -scale)
+        strain = tuple(s + shift for s in dev)
+        energy = sum(s * s for s in strain)
+        nu = F(k, 30)
+        assert 6 * nu * nu * energy <= k * k
+        raw = tuple(F(2 * k, 3) - 2 * nu * s for s in strain)
+        projected = tuple(F(2 * k, 3) - 2 * nu * s for s in dev)
+        assert sum(raw) == 2 * k - 6 * nu * shift
+        assert (sum(raw) == 2 * k) == (shift == 0)
+        assert sum(projected) == 2 * k
+        assert min(projected) >= 0
+        # The isotropic contribution to production is not dissipation.
+        production = sum(-r * s for r, s in zip(projected, strain, strict=True))
+        assert production == 2 * nu * sum(s * s for s in dev) - 2 * k * shift
+        count += 1
+    assert count == 112
+    print(f"PASS: {count} discrete-divergence trace and production checks")
+
+
 if __name__ == "__main__":
     run()
     check_deviatoric()
@@ -188,3 +211,4 @@ if __name__ == "__main__":
     check_nondiagonal_projection()
     check_cartesian_psd()
     check_gradient_objectivity()
+    check_divergence_counterexample()
