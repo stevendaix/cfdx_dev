@@ -134,4 +134,26 @@ theorem zero_k_cap (nu e : ℝ) (he : 0 < e)
   have hp : 0 < 6 * nu^2 * e := mul_pos (mul_pos (by norm_num) hs) he
   exact (not_lt_of_ge h) hp
 
+/-- Coordinate-free quadratic-form bridge for a stress represented as
+Q diag(r) Qᵀ. Positivity needs no orthogonality assumption on Q;
+orthogonality is needed separately to identify its eigenvalues. -/
+theorem congruence_psd (r s t x y z u v w a b c d e f : ℝ)
+    (hr : 0 ≤ r) (hs : 0 ≤ s) (ht : 0 ≤ t) :
+    0 ≤ r*(u*x+v*y+w*z)^2 + s*(a*x+b*y+c*z)^2 +
+      t*(d*x+e*y+f*z)^2 := by
+  exact add_nonneg
+    (add_nonneg (mul_nonneg hr (sq_nonneg _)) (mul_nonneg hs (sq_nonneg _)))
+    (mul_nonneg ht (sq_nonneg _))
+
+/-- The trace of Q diag(r) Qᵀ is invariant when the columns of Q
+have unit norm. Mutual orthogonality is not needed for this identity. -/
+theorem congruence_trace (r s t u v w a b c d e f : ℝ)
+    (h1 : u^2+v^2+w^2 = 1) (h2 : a^2+b^2+c^2 = 1)
+    (h3 : d^2+e^2+f^2 = 1) :
+    r*u^2+s*a^2+t*d^2 + (r*v^2+s*b^2+t*e^2) +
+      (r*w^2+s*c^2+t*f^2) = r+s+t := by
+  calc
+    _ = r*(u^2+v^2+w^2)+s*(a^2+b^2+c^2)+t*(d^2+e^2+f^2) := by ring
+    _ = _ := by rw [h1, h2, h3]; ring
+
 end CFDX.Turbulence
