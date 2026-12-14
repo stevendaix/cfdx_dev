@@ -212,6 +212,15 @@ public:
                     initial_residual, SolverPrecision::FP64, reduction);
                 const double tolerance_absolute =
                     tolerance * std::max(rhs_norm, 1e-300);
+                if (!std::isfinite(rhs_norm) || !std::isfinite(residual_norm) ||
+                    !std::isfinite(tolerance_absolute)) {
+                    SolverResult result;
+                    result.status = SolverStatus::DIVERGED;
+                    result.residual = residual_norm;
+                    result.residual_relative = std::numeric_limits<double>::infinity();
+                    state_.record_solve();
+                    return result;
+                }
                 if (residual_norm <= tolerance_absolute) {
                     SolverResult result;
                     result.status = SolverStatus::CONVERGED;
