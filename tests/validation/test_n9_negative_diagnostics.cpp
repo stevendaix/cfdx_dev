@@ -509,6 +509,70 @@ int main()
         std::cout << "N9_7_ITEM4 all pinned rejections thrown\n";
     });
 
+    run_case("n9_7_open_channel_source_vs_inlet_budget", [] {
+        constexpr std::size_t nx = 2, ny = 8;
+        constexpr double dy = 1.0 / ny;
+        const Mesh mesh = make_channel_mesh(nx, ny, 0.0);
+        const auto g = build_fv_geometry(mesh);
+        Field<double, Location::CELL> ux(mesh.n_cells(), "ux", "m/s", 1);
+        Field<double, Location::CELL> gradp(mesh.n_cells(), "gradp", "Pa/m", 1);
+        Field<double, Location::CELL> body(mesh.n_cells(), "body", "N/m3", 1);
+        Field<double, Location::FACE> flux(mesh.n_faces(), "mass", "kg/s", 1);
+        gradp.fill(0.0);
+        body.fill(2.0);
+        for (std::size_t c = 0; c < mesh.n_cells(); ++c) {
+            const double y = g.cell_centres[c].y;
+            // The dy²/4 correction gives exact wall derivatives for the
+            // FV one-sided two-point stencil; this is a discrete oracle.
+            ux(c) = y * (1.0 - y) + 0.25 * dy * dy;
+        }
+        for (std::size_t f = 0; f < mesh.n_faces(); ++f)
+            flux(f) = g.face_area_vectors[f].x * ux(mesh.ownership().owner(f));
+        const ScalarBoundaryConditions open{
+            {"inlet", {ScalarBoundaryType::ZERO_GRADIENT}},
+            {"outlet", {ScalarBoundaryType::ZERO_GRADIENT}},
+            {"bottom", {ScalarBoundaryType::FIXED_VALUE, 0.0}},
+            {"top", {ScalarBoundaryType::FIXED_VALUE, 0.0}}};
+        const std::vector<double> mu(mesh.n_cells(), 1.0);
+        auto evaluate = [&](const ScalarBoundaryConditions& bc) {
+            return diagnose_momentum_face_budget(
+                mesh, g, flux, ux, gradp, body, mu, bc,
+                ConvectionScheme::UPWIND, 1.0, false);
+        };
+        const auto reference = evaluate(open);
+        body.fill(0.0);
+        const auto source_removed = evaluate(open);
+        body.fill(2.0);
+        auto changed_inlet = open;
+        changed_inlet.at("inlet") = {ScalarBoundaryType::FIXED_VALUE, 0.0};
+        const auto inlet_changed = evaluate(changed_inlet);
+        // Analytic zeroes and signed changes on a binary Cartesian fixture;
+        // tolerance covers accumulated floating-point roundoff, not CFD error.
+        constexpr double roundoff = 1e-14;
+        for (std::size_t c = 0; c < mesh.n_cells(); ++c) {
+            const double source = 2.0 * g.cell_volumes[c];
+            const auto& a = reference.cells[c];
+            const auto& b = source_removed.cells[c];
+            const auto& d = inlet_changed.cells[c];
+            const bool touches_inlet = g.cell_centres[c].x < 0.5;
+            const double adv_delta = touches_inlet ? dy * ux(c) * ux(c) : 0.0;
+            const double diff_delta = touches_inlet ? dy * ux(c) / 0.25 : 0.0;
+            EXPECT_NEAR(a.viscous, source, roundoff);
+            EXPECT_NEAR(a.body_force, -source, roundoff);
+            EXPECT_NEAR(a.physical_residual, 0.0, roundoff);
+            EXPECT_NEAR(a.mass_divergence, 0.0, roundoff);
+            EXPECT_NEAR(b.body_force, 0.0, roundoff);
+            EXPECT_NEAR(b.convection, a.convection, roundoff);
+            EXPECT_NEAR(b.viscous, a.viscous, roundoff);
+            EXPECT_NEAR(b.physical_residual, source, roundoff);
+            EXPECT_NEAR(d.body_force, a.body_force, roundoff);
+            EXPECT_NEAR(d.mass_divergence, a.mass_divergence, roundoff);
+            EXPECT_NEAR(d.convection - a.convection, adv_delta, roundoff);
+            EXPECT_NEAR(d.viscous - a.viscous, diff_delta, roundoff);
+            EXPECT_NEAR(d.physical_residual, adv_delta + diff_delta, roundoff);
+        }
+    });
+
     // ------------------------------------------------------------------
     // Item 5 — face-flux antisymmetry: the authoritative converged flux is
     // balanced; a non-antisymmetric assembly or one flipped internal face

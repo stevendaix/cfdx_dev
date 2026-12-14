@@ -2045,6 +2045,7 @@ int main(int argc, char** argv)
                       &sst_controls.sst_two_cycle_rescue_v41_experimental},
                      {"sst_anderson_m2_v20_experimental", &sst_controls.sst_anderson_m2_v20},
                      {"sst_jfnk_v22_experimental", &sst_controls.sst_jfnk_v22_experimental},
+                     {"sst_consistent_inner_picard_experimental", &sst_controls.sst_consistent_inner_picard_experimental},
                      {"sst_implicit_spatial_rescue_v82_experimental",
                       &sst_controls.sst_implicit_spatial_rescue_v82_experimental},
                      {"sst_implicit_production_experimental",

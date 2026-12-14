@@ -319,3 +319,38 @@ def test_invalid_segregated_resolved_plan_is_fail_closed(tmp_path):
         tmp_path, 0, algorithm="simple", schur=None, preconditioner=None
     )
     assert not result["nonlinear_v8_proven"]
+
+
+def test_missing_execution_keeps_native_case_contract_defects(tmp_path):
+    from hashlib import sha256
+
+    case = tmp_path / "first_order.cfdx.h5"
+    write_case(case, algorithm="simple")
+    with h5py.File(case, "r+") as data:
+        setup = json.loads(data.attrs["case_setup_json"])
+        numerics = setup["numerics"]
+        for item in numerics["selection"]["entries"]:
+            if item["family"] == "convection":
+                item["configuration_key"] = "numerics.convection.upwind"
+        del numerics["raw_settings"]["v7_post_sst_momentum_gate"]
+        del numerics["raw_settings"]["v8_global_nonlinear_residual"]
+        del data.attrs["case_setup_json"]
+        data.attrs["case_setup_json"] = json.dumps(setup)
+
+    report = validate_bfs_evidence(
+        tmp_path,
+        137,
+        algorithm="simple",
+        schur=None,
+        preconditioner=None,
+        case_path=case,
+        case_sha256=sha256(case.read_bytes()).hexdigest(),
+    )
+    assert not report["execution_proven"]
+    assert not report["nonlinear_v8_proven"]
+    assert {
+        "case_second_order_convection_not_selected",
+        "case_v8_certificate_not_requested",
+        "case_post_sst_momentum_gate_not_requested",
+    } <= set(report["defects"])
+    assert any(item.startswith("evidence_file_invalid:") for item in report["defects"])

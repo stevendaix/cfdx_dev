@@ -524,6 +524,8 @@ def make_case_setup(
     v19_full_pressure_flux_step: bool = False,
     v21_adaptive_relaxation: bool = False,
     convection_scheme: str = "upwind",
+    certificate_ready: bool = False,
+    consistent_inner_sst: bool = False,
     pressure_refinement_steps: int = 0,
     initial_velocity: float = VELOCITY,
 ) -> CaseSetup:
@@ -534,6 +536,21 @@ def make_case_setup(
     }
     if convection_scheme not in convection_keys:
         raise ValueError("unsupported TH-03 convection scheme")
+    if certificate_ready and convection_scheme != "second_order_upwind":
+        raise ValueError(
+            "TH-03 certificate-ready mode requires explicit second_order_upwind"
+        )
+    if consistent_inner_sst and not (
+        certificate_ready
+        and sst_relative_gate
+        and sst_omega_first
+        and v17_active_wall_operator
+        and not v18_omega_owner_cells
+    ):
+        raise ValueError(
+            "consistent inner SST requires certificate-ready, scale-aware omega-first "
+            "and V17 face wall without V18 owner constraints"
+        )
     if not 1 <= pressure_restart <= 2048 or pressure_scaling not in (
         "none",
         "row_column",
@@ -784,6 +801,11 @@ def make_case_setup(
             pressure_refinement_steps
         )
     setup.numerics.raw_settings["pressure_face_interpolation"] = "arithmetic"
+    if consistent_inner_sst:
+        setup.numerics.raw_settings["sst_consistent_inner_picard_experimental"] = "true"
+    if certificate_ready:
+        setup.numerics.raw_settings["v7_post_sst_momentum_gate"] = "true"
+        setup.numerics.raw_settings["v8_global_nonlinear_residual"] = "true"
     setup.numerics.selection = NumericalSelectionConfig(
         entries=[
             NumericalSelection(
@@ -897,6 +919,8 @@ def write_case(
     v19_full_pressure_flux_step: bool = False,
     v21_adaptive_relaxation: bool = False,
     convection_scheme: str = "upwind",
+    certificate_ready: bool = False,
+    consistent_inner_sst: bool = False,
     pressure_refinement_steps: int = 0,
     native_fields: dict | None = None,
 ) -> dict:
@@ -949,6 +973,8 @@ def write_case(
         v19_full_pressure_flux_step=v19_full_pressure_flux_step,
         v21_adaptive_relaxation=v21_adaptive_relaxation,
         convection_scheme=convection_scheme,
+        certificate_ready=certificate_ready,
+        consistent_inner_sst=consistent_inner_sst,
         pressure_refinement_steps=pressure_refinement_steps,
         initial_velocity=(
             VELOCITY if native_fields is None else native_fields["initial_velocity"]
@@ -1075,6 +1101,16 @@ def main() -> int:
         choices=("upwind", "second_order_upwind", "tvd_minmod"),
         default="upwind",
         help="V22 opt-in bounded momentum convection; keep legacy upwind by default.",
+    )
+    parser.add_argument(
+        "--consistent-inner-sst",
+        action="store_true",
+        help="Experimental per-sweep SST closure refresh (not a certificate).",
+    )
+    parser.add_argument(
+        "--certificate-ready",
+        action="store_true",
+        help="Request CFDX V7/V8 checks; also set --convection-scheme second_order_upwind. Not a physical certificate.",
     )
     parser.add_argument(
         "--native-reference-fields",
@@ -1327,6 +1363,8 @@ def main() -> int:
             v19_full_pressure_flux_step=args.v19_full_pressure_flux_step,
             v21_adaptive_relaxation=args.v21_adaptive_relaxation,
             convection_scheme=args.convection_scheme,
+            certificate_ready=args.certificate_ready,
+            consistent_inner_sst=args.consistent_inner_sst,
             pressure_refinement_steps=args.pressure_refinement_steps,
         )
     except (OSError, ValueError, RuntimeError) as exc:

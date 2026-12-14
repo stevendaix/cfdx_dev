@@ -226,6 +226,7 @@ struct ScalarEquation {
     double max_internal_distance = 0.0;
     double min_face_area = std::numeric_limits<double>::infinity();
     double max_face_area = 0.0;
+    bool has_deferred_nonorthogonal_diffusion = false;
 };
 
 struct ScalarSolveControls {
@@ -1357,6 +1358,7 @@ inline ScalarEquation assemble_scalar_equation(
         eq.diagonal[c] = diag[c];
     }
     eq.matrix.finalize();
+    eq.has_deferred_nonorthogonal_diffusion = needs_nonorthogonal_gradient;
     eq.max_abs_face_flux = max_abs_face_flux;
     eq.min_internal_distance = min_internal_distance;
     eq.max_internal_distance = max_internal_distance;

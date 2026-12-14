@@ -125,6 +125,44 @@ int main() {
         EXPECT_NEAR(solution.norm2(), 0.0, 0.0);
     });
 
+
+    run_case("projected_cg_initial_certificate_uses_unprojected_residual", [] {
+        constexpr std::size_t n = 16;
+        const auto null_space = NullSpaceProjector::constant(n);
+        Vector exact(n);
+        for (std::size_t i = 0; i < n; ++i)
+            exact(i) = static_cast<double>(i) - 0.5 * (n - 1);
+
+        for (const int exponent : {-55, -70}) {
+            const double scale = std::ldexp(1.0, exponent);
+            const auto matrix = make_neumann_laplacian(n, scale);
+            const Vector compatible = multiply(matrix, exact);
+            for (const bool warm_start : {false, true}) {
+                Vector rhs = warm_start ? compatible : Vector(n, 0.0);
+                for (std::size_t i = 0; i < n; ++i) rhs(i) += scale;
+                // This component is tiny in absolute units, but it is
+                // significant relative to the original equation's RHS.
+                EXPECT_TRUE(null_space.is_compatible(rhs));
+                Vector solution = warm_start ? exact : Vector(n, 0.0);
+                const auto result = solve_cg(
+                    matrix, rhs, solution, null_space, 32, 1e-12);
+                const double residual =
+                    true_residual(matrix, solution, rhs) / rhs.norm2();
+                EXPECT_TRUE(result.status != SolverStatus::CONVERGED);
+                EXPECT_TRUE(residual > 0.1);
+                EXPECT_NEAR(result.residual_relative, residual, 1e-12);
+            }
+
+            Vector exact_start = exact;
+            const auto result = solve_cg(
+                matrix, compatible, exact_start, null_space, 32, 1e-12);
+            EXPECT_TRUE(result.status == SolverStatus::CONVERGED);
+            EXPECT_TRUE(result.iterations == 0);
+            EXPECT_NEAR(true_residual(matrix, exact_start, compatible),
+                        0.0, 0.0);
+        }
+    });
+
     // A11: for a pure-Neumann pressure Laplacian the discrete operator has a
     // constant null mode.  The operator, RHS and solver must all use the same
     // NullSpaceProjector::constant, the RHS (sum of boundary fluxes) must be

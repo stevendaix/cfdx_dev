@@ -110,6 +110,8 @@ struct TurbulenceTransportControls {
     // candidates are accepted only after full wall-projected SST reassembly.
     // The outer U/p/Rhie-Chow global transaction remains mandatory.
     bool sst_implicit_spatial_rescue_v82_experimental = false;
+    // Refresh blending and V17 face wall operator on each physical SST iterate.
+    bool sst_consistent_inner_picard_experimental = false;
     // V23: local 2x2 source-coupled RIGHT preconditioner for V22 JFNK.
     // Never changes SST equations or linear/nonlinear acceptance gates.
     bool sst_block_preconditioner_v23_experimental = false;
@@ -462,6 +464,10 @@ inline void validate_turbulence_controls(const TurbulenceTransportControls& c)
          c.sst_jfnk_v22_experimental || c.sst_coupled_ptc_v30_experimental ||
          c.sst_pseudo_transient_v29_experimental)) ||
        (c.sst_anderson_m2_v20 && (c.sst_picard_damping != 1.0 || c.sst_nonlinear_line_search)) ||
+       (c.sst_consistent_inner_picard_experimental &&
+        (c.model != TurbulenceModel::SST || !c.sst_scale_aware_convergence ||
+         !c.sst_sequential_omega_first || c.sst_coupled_2x2_komega ||
+         c.sst_owner_consistent_projection_v21 || c.sst_weighted_wall_matrix_v29_experimental)) ||
        (c.sst_implicit_spatial_rescue_v82_experimental &&
         (c.sst_jfnk_v22_experimental || c.sst_anderson_m2_v20 ||
          c.sst_nonlinear_line_search || c.sst_picard_damping != 1.0 ||
