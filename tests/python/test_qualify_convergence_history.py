@@ -7,6 +7,8 @@ import subprocess
 import sys
 from pathlib import Path
 
+import pytest
+
 ROOT = Path(__file__).resolve().parents[2]
 SCRIPT = ROOT / "tools/diagnostics/qualify_convergence_history.py"
 spec = importlib.util.spec_from_file_location("cfdx_history_audit", SCRIPT)
@@ -144,3 +146,24 @@ def test_cli_returns_failure_exit_code(tmp_path):
     rejected = subprocess.run(args, capture_output=True, text=True, check=False)
     assert rejected.returncode == 1
     assert not json.loads(rejected.stdout)["qualified"]
+
+
+@pytest.mark.parametrize(
+    ("field", "value"),
+    [
+        ("mass_nonfinite_faces", 1),
+        ("mass_nonfinite_faces", False),
+        ("mass_local_l2", None),
+    ],
+)
+def test_reported_invalid_mass_evidence_cannot_be_ignored(field, value):
+    evidence = valid_evidence()
+    evidence["history"][-1][field] = value
+    with pytest.raises(ValueError, match=field):
+        module.audit_history(evidence, LIMITS, 4)
+
+
+def test_finite_reported_mass_diagnostics_remain_eligible():
+    evidence = valid_evidence()
+    evidence["history"][-1].update(mass_nonfinite_faces=0, mass_local_l2=4e-9)
+    assert module.audit_history(evidence, LIMITS, 4)["qualified"]

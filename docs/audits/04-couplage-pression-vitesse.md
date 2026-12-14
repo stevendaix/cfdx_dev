@@ -54,3 +54,18 @@ Système discret cible (contrat N9.0) : $[M\\;G \\;;\\;D\\;C]$ — les opérat
 - 2026-10-12 — création ; intègre #821 (SIMPLEC), #851 (N9.7), leçons #419.
 - 2026-10-21 — étape 4 du plan #885 : canal cellwise `cell_body_force` ajouté au porteur (appliqué aux deux sites d'assemblage, validation fail-closed taille/exclusivité/finitude, pattern `cell_turbulent_viscosity`), consommé par la boucle externe flottabilité (fiche 10 §7) ; aucune tolérance/gate/oracle/budget de la fiche modifiée.
 - 2026-10-21 — correctif de la PR #1016 : convergence-at-entry consommée par la boucle externe flottabilité (fiche 10 §7) — le porteur warm classé `STAGNATED` au plancher machine est accepté à l'entrée, les champs U/p d'entrée sont restaurés et le porteur précédemment accepté est conservé (`carrier.authoritative_mass_flux`) ; aucune tolérance/gate/oracle/budget de la fiche modifiée.
+
+### Certificat de masse : échelle intégrée représentable
+
+Le diagnostic d’historique normalise le défaut L1 des cellules par
+`max(flux frontière absolu, défaut L1, 1)`. Si l’échelle ou le défaut
+est non fini, ou si un flux de face a été ignoré parce qu’il est non fini,
+l’historique émet une valeur impossible à certifier (JSON `null`), jamais
+un faux défaut nul. Les calculs nominaux et les seuils sont inchangés.
+
+Le cas natif `mass_normalization_never_certifies_an_overflowed_boundary_scale`
+oppose les flux de frontière `F, -F, F/2` : le défaut relatif analytique
+est 0,2, mais le dénominateur déborde pour `F=1e308`. Les tests Python
+refusent aussi un compteur de faces non finies non nul ou une norme L2
+explicitement invalide. Les anciens historiques qui omettent ces champs
+facultatifs conservent leur interprétation.

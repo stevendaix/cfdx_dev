@@ -223,6 +223,36 @@ int main()
         EXPECT_NEAR(d.global_cell_balance, 3.0, 1e-15);
     });
 
+    run_case("mass_normalization_never_certifies_an_overflowed_boundary_scale", [] {
+        const auto mesh = make_unit_cube();
+        Field<double,Location::FACE> flux(mesh.n_faces());
+        flux.fill(0.0);
+        // Same owner in face order: signed balance is F/2, L1 boundary
+        // is 5F/2, and the mathematical normalized defect is 1/5.
+        flux(0) = 1e100;
+        flux(1) = -1e100;
+        flux(2) = 5e99;
+        const auto ordinary = audit_face_flux_conservation(mesh, flux);
+        EXPECT_NEAR(normalized_mass_balance(ordinary), 0.2, 1e-15);
+
+        flux(0) = 1e308;
+        flux(1) = -1e308;
+        flux(2) = 5e307;
+        const auto overflowed = audit_face_flux_conservation(mesh, flux);
+        EXPECT_TRUE(overflowed.nonfinite_faces == 0);
+        EXPECT_TRUE(overflowed.l1_local_imbalance == 5e307);
+        EXPECT_TRUE(std::isinf(overflowed.global_abs_boundary_flux));
+        EXPECT_TRUE(std::isinf(normalized_mass_balance(overflowed)));
+
+        flux.fill(0.0);
+        flux(0) = std::numeric_limits<double>::quiet_NaN();
+        const auto missing = audit_face_flux_conservation(mesh, flux);
+        EXPECT_TRUE(missing.nonfinite_faces == 1);
+        EXPECT_TRUE(std::isinf(normalized_mass_balance(missing)));
+        flux(0) = 0.0;
+        EXPECT_TRUE(normalized_mass_balance(audit_face_flux_conservation(mesh, flux)) == 0.0);
+    });
+
     run_case("boundedness_detects_overshoot_without_tolerance_inflation", [] {
         const auto d = audit_boundedness({0.0, 0.25, 0.75, 1.0}, 0.0, 1.0);
         EXPECT_TRUE(d.bounded());
