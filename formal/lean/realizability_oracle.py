@@ -74,6 +74,30 @@ def check_deviatoric() -> None:
     print(f"PASS: {count} full-energy capped deviatoric states")
 
 
+def check_cap_edges() -> None:
+    """Exact squared cap boundary, inactive identity, and isotropic shift."""
+    count = 0
+    for scale, shift, k in product(range(5), range(-4, 5), range(5)):
+        # Principal values (2s,-s,-s) attain the trace-free bound.
+        dev = (2 * scale, -scale, -scale)
+        strain = tuple(s + shift for s in dev)
+        energy = sum(s * s for s in dev)
+        full_energy = sum(s * s for s in strain)
+        assert full_energy == energy + 3 * shift * shift
+        for nu in (F(0), F(1, 12), F(1), F(3)):
+            # On this family sqrt(6 E) = 6s exactly.
+            limited = min(nu, F(k, 6 * scale)) if scale else nu
+            assert 0 <= limited <= nu
+            assert 6 * limited * limited * energy <= k * k
+            assert (limited == nu) == (6 * nu * nu * energy <= k * k)
+            assert min(F(2 * k, 3) - 2 * limited * s for s in dev) >= 0
+            if scale and k and nu > F(k, 6 * scale):
+                assert F(2 * k, 3) - 4 * limited * scale == 0
+            count += 1
+    print(f"PASS: {count} exact limiter edge states")
+
+
 if __name__ == "__main__":
     run()
     check_deviatoric()
+    check_cap_edges()
