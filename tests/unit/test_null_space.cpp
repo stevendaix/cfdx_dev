@@ -6,6 +6,7 @@
 #include "common/test_harness.h"
 
 #include <cmath>
+#include <limits>
 #include <stdexcept>
 #include <vector>
 
@@ -74,6 +75,60 @@ int main() {
         Vector solution(4, 0.0);
         EXPECT_TRUE(solve_cg(identity, rhs, solution, constant).status ==
                     SolverStatus::NOT_APPLICABLE);
+    });
+
+    run_case("null_space_operator_certificate_is_scale_invariant", [] {
+        const auto constant = NullSpaceProjector::constant(2);
+        const double expected = 1.0 / std::sqrt(2.0);
+        for (const double scale : {1.0, 1e-200, 1e200,
+                                   0.8 * std::numeric_limits<double>::max(),
+                                   2048.0 * std::numeric_limits<double>::denorm_min()}) {
+            SparseMatrix identity(2, 2);
+            identity.push_back(0, 0, scale);
+            identity.push_back(1, 1, scale);
+            identity.finalize();
+            // ||A q|| / ||A||_F = 1/sqrt(2) for A=scale*I2, ||q||=1.
+            EXPECT_NEAR(constant.operator_residual(identity), expected, 1e-14);
+            EXPECT_TRUE(!constant.is_null_space(identity));
+            Vector rhs(2, 0.0), solution(2, 0.0);
+            EXPECT_TRUE(solve_cg(identity, rhs, solution, constant).status ==
+                        SolverStatus::NOT_APPLICABLE);
+
+            const auto laplacian = make_neumann_laplacian(2, scale);
+            EXPECT_TRUE(constant.is_null_space(laplacian));
+            EXPECT_NEAR(constant.operator_residual(laplacian), 0.0, 1e-14);
+        }
+        SparseMatrix zero(2, 2);
+        zero.finalize();
+        EXPECT_TRUE(constant.is_null_space(zero));
+        EXPECT_NEAR(constant.operator_residual(zero), 0.0, 0.0);
+    });
+
+    run_case("anchored_pressure_chain_null_certificate_is_scale_invariant", [] {
+        const auto constant = NullSpaceProjector::constant(3);
+        // A/s is the three-cell Laplacian with a unit anchor at either end.
+        // ||A q||^2 = s^2/3 and ||A||_F^2 = 13*s^2 for unit constant q.
+        const double expected = 1.0 / std::sqrt(39.0);
+        for (const double scale : {1.0, 1e-200, 1e200,
+                                   0.4 * std::numeric_limits<double>::max(),
+                                   2048.0 * std::numeric_limits<double>::denorm_min()}) {
+            for (const bool reverse : {false, true}) {
+                SparseMatrix matrix(3, 3);
+                matrix.push_back(0, 0, reverse ? scale : 2.0 * scale);
+                matrix.push_back(0, 1, -scale);
+                matrix.push_back(1, 0, -scale);
+                matrix.push_back(1, 1, 2.0 * scale);
+                matrix.push_back(1, 2, -scale);
+                matrix.push_back(2, 1, -scale);
+                matrix.push_back(2, 2, reverse ? 2.0 * scale : scale);
+                matrix.finalize();
+                EXPECT_NEAR(constant.operator_residual(matrix), expected, 1e-14);
+                EXPECT_TRUE(!constant.is_null_space(matrix));
+                Vector rhs(3, 0.0), solution(3, 0.0);
+                EXPECT_TRUE(solve_cg(matrix, rhs, solution, constant).status ==
+                            SolverStatus::NOT_APPLICABLE);
+            }
+        }
     });
 
     run_case("basis_is_orthonormalized_and_validated", [] {

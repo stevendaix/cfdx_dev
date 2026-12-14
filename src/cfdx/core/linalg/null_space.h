@@ -112,23 +112,35 @@ public:
         if (matrix.n_rows() != dimension_ || matrix.n_cols() != dimension_)
             throw std::invalid_argument("null space operator dimension mismatch");
 
-        double matrix_norm = 0.0;
+        // The relative certificate must be invariant under a common nonzero
+        // scaling of A, even when its unscaled Frobenius norm is not representable.
+        double scale = 0.0;
         for (std::size_t k = 0; k < matrix.nnz(); ++k) {
             const double value = matrix.values_data()[k];
             if (!std::isfinite(value))
                 throw std::invalid_argument("null space operator contains non-finite values");
-            matrix_norm = std::hypot(matrix_norm, value);
+            scale = std::max(scale, std::abs(value));
         }
+        if (scale == 0.0) return 0.0;
+        double matrix_norm = 0.0;
+        for (std::size_t k = 0; k < matrix.nnz(); ++k)
+            matrix_norm = std::hypot(matrix_norm, matrix.values_data()[k] / scale);
         double worst = 0.0;
+        const auto* row = matrix.row_offsets_data();
+        const auto* col = matrix.columns_data();
+        const auto* val = matrix.values_data();
         for (const auto& mode : basis_) {
-            const auto product = matrix.matvec(mode);
             double product_norm = 0.0;
-            for (const double value : product)
-                product_norm = std::hypot(product_norm, value);
-            worst = std::max(
-                worst,
-                product_norm / std::max(
-                    matrix_norm, std::numeric_limits<double>::min()));
+            for (std::size_t i = 0; i < dimension_; ++i) {
+                double product = 0.0;
+                for (std::size_t k = row[i]; k < row[i + 1]; ++k)
+                    product += (val[k] / scale) * mode(col[k]);
+                product_norm = std::hypot(product_norm, product);
+            }
+            const double relative = product_norm / matrix_norm;
+            if (!std::isfinite(relative))
+                return std::numeric_limits<double>::infinity();
+            worst = std::max(worst, relative);
         }
         return worst;
     }
