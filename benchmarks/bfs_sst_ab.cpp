@@ -174,6 +174,17 @@ int main(int argc,char** argv) try {
     }
     IncompressibleSolverControls c;
     c.algorithm=PressureVelocityAlgorithm::SIMPLE;
+    if (std::getenv("BFS_HIGH_LOW")) {
+        c.v18_sparse_flux_pressure_jacobian=true;
+        c.v19_full_pressure_flux_step=true;
+        c.pressure_high_low_production=true;
+        if (std::getenv("BFS_SHORT_PRESSURE")) c.pressure_linear_max_iterations=250;
+    }
+    c.pressure_compensated_assembly=std::getenv("BFS_COMPENSATED")!=nullptr;
+    if (std::getenv("BFS_SCALED")) {
+        c.pressure_linear_solver.scaling=LinearScalingModel::SymmetricDiagonal;
+        c.pressure_linear_solver.residual_refinement_steps=3;
+    }
     c.density=rho; c.kinematic_viscosity=nu;
     c.linear_max_iterations=3000; c.linear_tolerance=1e-10;
     c.convergence.max_iterations=std::stoi(argv[7]);

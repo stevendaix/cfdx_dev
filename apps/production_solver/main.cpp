@@ -2374,6 +2374,17 @@ int main(int argc, char** argv)
             } else {
                 experimental_sst_runtime.transport_tolerance = 1e-8;
             }
+            const auto post_cert = case_setup.numerics.raw_settings.find(
+                "sst_certification_use_post_momentum");
+            if (post_cert != case_setup.numerics.raw_settings.end()) {
+                if (post_cert->second != "true" && post_cert->second != "false")
+                    throw std::invalid_argument("sst_certification_use_post_momentum expects true or false");
+                experimental_sst_runtime.certification_use_post_sst_momentum =
+                    post_cert->second == "true";
+                if (experimental_sst_runtime.certification_use_post_sst_momentum &&
+                    !controls.require_post_sst_momentum_reassembly)
+                    throw std::invalid_argument("SST post-momentum certification requires v7_post_sst_momentum_gate");
+            }
             // Loose-coupling SST inner budget: after bootstrap, SST only
             // progresses at each outer step; full convergence is deferred to
             // certification. Default 20 iterations per outer step.
