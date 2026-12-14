@@ -1,5 +1,6 @@
 from pathlib import Path
 
+import h5py
 import pytest
 from cfdx.dat_io import (
     DatField,
@@ -8,6 +9,8 @@ from cfdx.dat_io import (
     remap_dat_restart,
     write_dat_hdf5,
 )
+
+from cfdx import CFDXSession, save_case_with_dat
 
 
 def test_read_dat_discovers_all_fields(tmp_path: Path) -> None:
@@ -343,3 +346,95 @@ def test_dat_checkpoint_rejects_duplicate_global_cell_ids(tmp_path: Path) -> Non
     )
     with pytest.raises(ValueError, match="duplicate cell ids"):
         write_dat_hdf5(tmp_path / "bad.h5", restart)
+
+
+def test_hdf5_dat_rejects_face_fields_with_wrong_face_count(tmp_path: Path) -> None:
+    path = tmp_path / "checkpoint.h5"
+    with h5py.File(path, "w") as h5:
+        h5.attrs.update(format="CFDX-DAT", version=5, cells=1, iteration=0, time=0.0)
+        h5.create_group("fields")["p"] = [1.0]
+        h5.create_dataset("mesh_identity", data=(8, 6, 1, 42), dtype="uint64")
+        h5.create_group("face_fields")["mdot"] = [1.0] * 5
+
+    with pytest.raises(ValueError, match="mdot.*invalid value count"):
+        read_dat_restart(path)
+
+
+def test_hdf5_dat_legacy_v5_without_optional_metadata_remains_readable(
+    tmp_path: Path,
+) -> None:
+    path = tmp_path / "legacy-v5.h5"
+    with h5py.File(path, "w") as h5:
+        h5.attrs.update(format="CFDX-DAT", version=5, cells=1, iteration=0, time=0.0)
+        h5.create_group("fields")["p"] = [1.0]
+
+    restart = read_dat_restart(path)
+    assert restart.mesh_identity is None
+    assert restart.face_fields is None
+    assert restart.fields["p"].values == [1.0]
+
+
+def test_save_case_with_native_v5_preserves_identity_and_face_mass_flux(
+    tmp_path: Path,
+) -> None:
+    source = tmp_path / "solver.dat"
+    source.write_text(
+        "CFDX-DAT 5\n"
+        "cells 2\n"
+        "iteration 24\n"
+        "time 4.75\n"
+        "identity 8 6 2 12345678901234567890\n"
+        "field U 3\n"
+        "0.25 -0.15 0.05 0.5 -0.3 0.1\n"
+        "field p 1\n"
+        "37.5 38.5\n"
+        "optional_fields\n"
+        "face_fields 6\n"
+        "field mdot 1\n"
+        "0.1 -0.2 0.3 -0.4 0.5 -0.6\n",
+        encoding="utf-8",
+    )
+    _, canonical = save_case_with_dat(
+        CFDXSession(), tmp_path / "channel.cfdx.h5", source
+    )
+
+    assert read_dat_restart(canonical) == read_dat_restart(source)
+
+
+@pytest.mark.parametrize(
+    "values",
+    [
+        [1.0 + 9.0j, 2.0 + 10.0j],
+        [1.0 + 0.0j, 2.0 + 0.0j],
+        [True, False],
+        [b"0.5", b"-0.25"],
+    ],
+)
+def test_hdf5_dat_rejects_nonreal_face_datasets(tmp_path: Path, values) -> None:
+    path = tmp_path / "checkpoint.h5"
+    with h5py.File(path, "w") as h5:
+        h5.attrs.update(format="CFDX-DAT", version=5, cells=1, iteration=0, time=0.0)
+        h5.create_group("fields")["p"] = [1.0]
+        h5.create_dataset("mesh_identity", data=(4, 2, 1, 42), dtype="uint64")
+        h5.create_group("face_fields")["mdot"] = values
+
+    with pytest.raises(ValueError, match="mdot.*real numeric dtype"):
+        read_dat_restart(path)
+
+
+def test_hdf5_dat_preserves_binary64_face_precision(tmp_path: Path) -> None:
+    path = tmp_path / "checkpoint.h5"
+    values = [float.fromhex("0x1.0000000000001p+0"), -0.0]
+    with h5py.File(path, "w") as h5:
+        h5.attrs.update(format="CFDX-DAT", version=5, cells=1, iteration=0, time=0.0)
+        h5.create_group("fields")["p"] = [1.0]
+        h5.create_dataset("mesh_identity", data=(4, 2, 1, 2**64 - 1), dtype="uint64")
+        h5.create_group("face_fields").create_dataset(
+            "mdot", data=values, dtype="float64"
+        )
+
+    result = read_dat_restart(path)
+    assert result.mesh_identity == (4, 2, 1, 2**64 - 1)
+    assert [v.hex() for v in result.face_fields["mdot"].values] == [
+        v.hex() for v in values
+    ]

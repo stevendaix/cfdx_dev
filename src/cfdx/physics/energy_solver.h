@@ -497,11 +497,9 @@ inline EnergySolveResult solve_energy(
             linear.residual_relative<=linear_tolerance &&
             linear_backward_error<=linear_tolerance;
 
-        // The energy equation assembled here is linear for a fixed source,
-        // conductivity and transient reference state. Therefore a fully
-        // converged linear solve is already the exact fixed point when
-        // relaxation=1. With under-relaxation, the accepted state is only a
-        // predictor and must also stop moving before we declare convergence.
+        // A unit-relaxation solve resolves the frozen matrix, not necessarily
+        // its lagged non-orthogonal correction. The independent physical gate
+        // below must still pass on the returned field.
         const bool accepted_state_converged =
             controls.relaxation >= 1.0 - 10.0*std::numeric_limits<double>::epsilon() ||
             relative_temperature_change <= temperature_tolerance;
@@ -573,37 +571,48 @@ inline EnergySolveResult solve_energy(
             result.converged=true;
             break;
         }
-        // The assembled energy operator is linear for the current frozen
-        // mass flux, conductivity, source and physical time level. If its
-        // linear solve failed, solve_scalar_equation deliberately preserves
-        // the last accepted state; retrying the identical system up to 500
-        // times cannot improve it. Preserve the failure diagnostics and fail
-        // fast instead of recording hundreds of duplicate nonlinear states.
+        // A failed predictor preserves the prior state. Retry only when an
+        // accurate predictor was returned and the physical gate can still
+        // improve through a new Picard state or a tighter linear solve.
         if (linear.status != cfdx::core::SolverStatus::CONVERGED)
             break;
-        if (!iteration_report.independent_conservation_accepted &&
-            accepted_state_converged &&
-            controls.relaxation >= 1.0 - 10.0*std::numeric_limits<double>::epsilon()) {
-            // Refining a mathematically exact Ax=b cannot repair a genuine
-            // nonconservative carrier mass flux (or an inconsistent face
-            // reconstruction). Reject that case instead of retrying the same
-            // matrix hundreds of times. Otherwise, ask Krylov for one extra
-            // digit; do not globally multiply its tolerance by 1e-3.
-            if ((linear.residual_relative == 0.0 &&
-                 linear_backward_error == 0.0) ||
-                requested_linear_tolerance <=
-                    64.0*std::numeric_limits<double>::epsilon())
+        // The independent physical audit can pass while the accepted
+        // temperature is immobile and its matrix backward error is still
+        // above tolerance. Tighten Krylov in that case as well; do not
+        // mistake an unchanged, insufficient predictor for convergence.
+        const bool stalled_backward_error =
+            temperature_change == 0.0 && std::isfinite(linear_backward_error) &&
+            linear_backward_error > linear_tolerance;
+        if (!iteration_report.independent_conservation_accepted || stalled_backward_error) {
+            const bool moving_predictor_state =
+                temperature_change > 0.0 &&
+                (eq.has_deferred_nonorthogonal_diffusion ||
+                 controls.relaxation < 1.0 - 10.0*std::numeric_limits<double>::epsilon());
+            if (independent_energy.nonfinite_faces != 0 ||
+                independent_energy.nonfinite_cells != 0 ||
+                !std::isfinite(independent_energy.normalized_residual) ||
+                !std::isfinite(independent_energy.max_cell_residual_normalized))
                 break;
-            requested_linear_tolerance = std::max(
-                64.0*std::numeric_limits<double>::epsilon(),
-                requested_linear_tolerance * 0.1);
+            // Keep the normal refinement floor unless Krylov has ceased to
+            // move an unconserved finite state. In that case give the
+            // independent physical gate one last round of linear accuracy.
+            const double refinement_floor =
+                (temperature_change == 0.0 ? 8.0 : 64.0) *
+                std::numeric_limits<double>::epsilon();
+            const bool refine =
+                requested_linear_tolerance > refinement_floor &&
+                (linear.residual_relative != 0.0 || linear_backward_error != 0.0);
+            if (accepted_state_converged || temperature_change == 0.0) {
+                if (refine) {
+                    requested_linear_tolerance = std::max(
+                        refinement_floor, requested_linear_tolerance * 0.1);
+                } else if (!moving_predictor_state) {
+                    // Exact or at the floor on an unchanged operator; do not
+                    // spend the remaining budget repeating that solve.
+                    break;
+                }
+            }
         }
-        // If Picard/under-relaxation no longer moves the state at machine
-        // precision, further identical solves cannot repair a genuine mass
-        // or energy mismatch. Return a failed physical verdict promptly.
-        if (!iteration_report.independent_conservation_accepted &&
-            temperature_change == 0.0)
-            break;
         // T_previous_time remains fixed for transient physics. T_iterate is
         // updated above and is the state used for nonlinear/Picard relaxation.
     }
