@@ -66,6 +66,14 @@ def audit_history(
     if last_iter != history["iterations"]:
         raise ValueError("last history iteration != reported iteration")
     final = entries[-1]
+    # Old schema-v1 files may omit these diagnostics, but a reported invalid
+    # quantity is not evidence of mass conservation.
+    if "mass_nonfinite_faces" in final:
+        count = final["mass_nonfinite_faces"]
+        if type(count) is not int or count != 0:
+            raise ValueError("mass_nonfinite_faces must be the integer zero")
+    if "mass_local_l2" in final:
+        finite_nonnegative(final, "mass_local_l2")
     metrics = {
         "momentum_relative": finite_nonnegative(
             final, "momentum_equation_residual_rhs_active_component_max"
