@@ -8,13 +8,18 @@ import subprocess
 import time
 
 
-def measure(binary, out, level, budget, damping, sweeps, limit=3000):
+def measure(binary, out, level, budget, damping, sweeps, limit=3000, post=False):
     tag = f"n{level}-b{budget}-d{damping}-s{sweeps}-i{limit}"
+    if post:
+        tag += "-post"
     path = out / (tag + ".log")
     cmd = [str(binary.resolve()), str(level), "tvd", "1", "0.2", "0.003", "10",
            str(limit), "0.15", str(damping), str(budget), str(sweeps)]
     env = dict(os.environ, CFDX_TIMING="summary")
-    env.pop("BFS_GRADED", None)
+    for key in ("BFS_GRADED", "BFS_FULL_MESH", "BFS_CERT_POST"):
+        env.pop(key, None)
+    if post:
+        env["BFS_CERT_POST"] = "1"
     with path.open("w") as log:
         start = time.perf_counter()
         try:
@@ -50,12 +55,18 @@ if __name__ == "__main__":
     parser.add_argument("binary", type=Path)
     parser.add_argument("--out", type=Path, default=Path("build/bfs_budget"))
     parser.add_argument("--level", type=int, default=4)
+    parser.add_argument("--certification", action="store_true",
+                        help="Compare certification triggers with a fixed SST budget")
     args = parser.parse_args()
     args.out.mkdir(parents=True, exist_ok=True)
     failed = False
     with (args.out / "results.csv").open("w", newline="") as stream:
-        for index, (budget, sweeps, limit) in enumerate(((20, 200, 1), (20, 1, 1), (20, 1, 3000), (2, 1, 3000))):
-            row = measure(args.binary, args.out, args.level, budget, 0.5, sweeps, limit)
+        cases = [(20, 200, 1, False), (20, 1, 1, False),
+                 (20, 1, 3000, False), (2, 1, 3000, False)]
+        if args.certification:
+            cases = [(2, 1, 3000, post) for post in (False, True)]
+        for index, (budget, sweeps, limit, post) in enumerate(cases):
+            row = measure(args.binary, args.out, args.level, budget, 0.5, sweeps, limit, post)
             if index == 0:
                 writer = csv.DictWriter(stream, fieldnames=row.keys())
                 writer.writeheader()

@@ -405,6 +405,8 @@ struct SSTProductionRuntime {
     // settings to obtain a non-provisional, transport-converged SST state
     // required by the final convergence gate. 0 means auto (2x inner budget).
     std::size_t certification_max_transport_iterations = 0;
+    // Delay certification until the refreshed momentum operator is also close.
+    bool certification_use_post_sst_momentum = false;
     double certification_transport_tolerance = 0.0;
     // V15 staged reference. Refuses incomplete per-face/cell values, promoted
     // only on a fully accepted carrier+SST outer transaction. NO physical
@@ -11475,6 +11477,9 @@ inline IncompressibleSolveResult solve_steady_incompressible(
                 const auto& prev = result.history.back();
                 const double cert_threshold = 100.0 * controls.convergence.relative_tolerance;
                 const bool carrier_approaching =
+                    (!controls.sst_runtime->certification_use_post_sst_momentum ||
+                     !controls.require_post_sst_momentum_reassembly ||
+                     prev.post_sst_momentum_rhs_relative <= cert_threshold) &&
                     prev.momentum_equation_residual_rhs_relative <= cert_threshold &&
                     prev.continuity_normalized <= cert_threshold &&
                     prev.velocity_change_inf <= 0.1 &&
