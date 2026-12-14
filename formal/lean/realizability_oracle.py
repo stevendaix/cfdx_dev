@@ -104,8 +104,7 @@ def check_nondiagonal_projection() -> None:
         strain = ((a, d, e), (d, b, f), (e, f, c))
         trace = a + b + c
         dev = tuple(
-            tuple(F(strain[i][j]) - (F(trace, 3) if i == j else 0)
-                  for j in range(3))
+            tuple(F(strain[i][j]) - (F(trace, 3) if i == j else 0) for j in range(3))
             for i in range(3)
         )
         energy = sum(s * s for row in strain for s in row)
