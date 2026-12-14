@@ -84,11 +84,34 @@ public:
             throw std::overflow_error("SparseMatrix: nnz exceeds CSR index range");
         }
         std::vector<std::size_t> order(count);
-        for (std::size_t k = 0; k < count; ++k) order[k] = k;
-        std::stable_sort(order.begin(), order.end(), [this](std::size_t a, std::size_t b) {
-            if (pending_rows_[a] != pending_rows_[b]) return pending_rows_[a] < pending_rows_[b];
+        // Stable row scatter followed by local column sorting. Equal keys
+        // retain their insertion order, including for cancellation-prone sums.
+        std::vector<Index> ends(n_rows_ + 1, 0);
+        for (const auto row : pending_rows_) ++ends[row + 1];
+        for (std::size_t i = 1; i <= n_rows_; ++i) ends[i] += ends[i-1];
+        for (std::size_t k = 0; k < count; ++k)
+            order[ends[pending_rows_[k]]++] = k;
+        const auto less_column = [this](std::size_t a, std::size_t b) {
             return pending_columns_[a] < pending_columns_[b];
-        });
+        };
+        std::size_t first = 0;
+        for (std::size_t row = 0; row < n_rows_; ++row) {
+            const std::size_t last = ends[row];
+            if (last - first > 32) {
+                std::stable_sort(order.begin() + first, order.begin() + last, less_column);
+            } else {
+                for (std::size_t i = first + 1; i < last; ++i) {
+                    const auto key = order[i];
+                    auto j = i;
+                    while (j > first && less_column(key, order[j-1])) {
+                        order[j] = order[j-1];
+                        --j;
+                    }
+                    order[j] = key;
+                }
+            }
+            first = last;
+        }
         std::vector<Value> new_values;
         std::vector<Index> new_columns;
         std::vector<Index> new_offsets(n_rows_ + 1, 0);

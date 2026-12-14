@@ -178,6 +178,7 @@ int main(int argc,char** argv) try {
         c.v18_sparse_flux_pressure_jacobian=true;
         c.v19_full_pressure_flux_step=true;
         c.pressure_high_low_production=true;
+        c.v18_bicgstab_pressure=std::getenv("BFS_BICG")!=nullptr;
         if (std::getenv("BFS_SHORT_PRESSURE")) c.pressure_linear_max_iterations=250;
     }
     c.pressure_compensated_assembly=std::getenv("BFS_COMPENSATED")!=nullptr;
@@ -249,6 +250,7 @@ int main(int argc,char** argv) try {
         mesh,geometry,runtime.wall_omega_sst_patches,runtime.transport);
     runtime.allow_bounded_provisional_transport=true;
     runtime.max_transport_iterations=10;
+    if (std::getenv("BFS_LIGHT")) runtime.bootstrap_transport_iterations=2;
     runtime.certification_use_post_sst_momentum=std::getenv("BFS_CERT_POST")!=nullptr;
     runtime.loose_transport_iterations=std::stoul(argv[10]);
     c.sst_runtime=&runtime;

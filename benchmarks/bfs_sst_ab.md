@@ -116,3 +116,58 @@ Les 10 étapes ont terminé en 96,731 s avec 10 contrôles de pression aux
 faces réussis. Continuité 2,77e-12, résidu relatif de quantité de mouvement
 après SST 0,778 et variation relative de viscosité turbulente 0,564.
 Le calcul est encore en démarrage. Il ne produit pas de recollement validé.
+
+## Coût du démarrage sur 20 540 cellules
+
+Les dix étapes précédentes occupaient 96,73 s, dont 55,91 s pour la
+pression et 33,65 s pour SST. Les 10 premières étapes font partie du
+démarrage, dont le budget SST était de 10 balayages sur 20 étapes externes.
+Le budget provisoire de 2 n'intervenait donc pas encore.
+
+La comparaison suivante utilise le même exécutable pour les quatre modes,
+la même grille reconstruite et les mêmes contrôles finaux. La pression
+utilise ILU0 et le contrôle haute/basse sur les faces, tolérance 1e-10,
+avec un plafond de 250 itérations linéaires. La discrétisation TVD est
+inchangée. Le mode fast active deux options expérimentales, accessibles
+aussi par les réglages bruts v18_bicgstab_pressure (true, nécessite la
+pression haute/basse) et sst_bootstrap_iterations (2, avec transport
+provisoire autorisé). Par défaut les réglages restent FGMRES et 10.
+
+| Mode | Pression | Budget SST initial | Durée des 3 étapes |
+|---|---|---:|---:|
+| short | FGMRES | 10 | 26,466 s |
+| light | FGMRES | 2 | 28,381 s |
+| bicg | BiCGStab | 10 | 15,034 s |
+| fast | BiCGStab | 2 | 9,559 s |
+
+Un lancement par mode, séquentiellement, sur machine partagée. Le temps
+inclut la lecture du maillage, hors compilation et génération. Le ratio
+de 2,77 porte sur le démarrage. Changer le nombre de mises à jour décale
+l'évolution de la viscosité turbulente et peut modifier le nombre de pas
+jusqu'à convergence. Aucune comparaison directe avec OpenFOAM n'a été
+réalisée. Le protocole natif du dépôt utilise un autre pilote.
+
+La finalisation des matrices creuses répartit les entrées par ligne
+avant de trier les colonnes. Les doublons sont additionnés dans l'ordre
+d'insertion comme auparavant. Les quatre modes utilisent ce changement.
+
+### Reproduction sur la même architecture
+
+    g++ -std=c++20 -O3 -march=native -DNDEBUG -ffp-contract=off -Isrc \
+      benchmarks/bfs_sst_ab.cpp src/cfdx/core/mesh/boundary.cpp \
+      src/cfdx/core/linalg/hypre_amg.cpp src/cfdx/runtime/gpu/gpu_kernels.cpp \
+      src/cfdx/core/memory/memory_planner.cpp -o /tmp/bfs_fast
+    for mode in short light bicg fast; do
+      bash scripts/run_bfs_full_startup.sh /tmp/bfs_fast "$mode"
+    done
+    BFS_OUT=build/bfs60 BFS_STEPS=60 BFS_TIMEOUT=300 \
+      bash scripts/run_bfs_full_startup.sh /tmp/bfs_fast fast
+
+Les 60 étapes du mode fast prennent 155,229 s au total, dont 85,36 s en
+pression et 35,13 s en SST. Les 10 premières étapes cumulent 28,05 s de
+temps interne, contre 96,54 s lors du précédent essai avec l'ancien
+binaire. Les 60 contrôles de pression aux faces passent sans rejet.
+La continuité atteint 5,30e-14. Le résidu relatif de quantité de mouvement
+après SST reste à 0,627 et la variation relative de viscosité turbulente à
+0,112. Le solveur sort avec le code 4. Il reste à démontrer la convergence
+globale et à mesurer la durée nécessaire pour l'atteindre.

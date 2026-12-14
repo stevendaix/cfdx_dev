@@ -181,6 +181,12 @@ struct ConsistentInnerFixture {
 
 int main()
 {
+    run_case("v18_bicgstab_needs_face_certificate", [] {
+        IncompressibleSolverControls controls;
+        EXPECT_TRUE(!controls.v18_bicgstab_pressure);
+        controls.v18_bicgstab_pressure = true;
+        EXPECT_THROW(validate_incompressible_controls(controls, 1), std::invalid_argument);
+    });
     run_case("sst_frozen_blending_sweeps_preserve_default_and_check_limits", [] {
         TurbulenceTransportControls controls;
         controls.model = TurbulenceModel::SST;

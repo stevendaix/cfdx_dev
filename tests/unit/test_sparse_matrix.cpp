@@ -10,6 +10,25 @@ using namespace cfdx::core;
 using namespace cfdx::testing;
 
 int main() {
+    run_case("stable_csr_empty_short_and_long_rows", [] {
+        SparseMatrix a(6, 48);
+        for (int j=39; j>=0; --j) {
+            a.push_back(4, j, j+1);
+            if (j==30 || j==10) a.push_back(1, 3, j==30 ? 1e30 : -1e30);
+            if (j==20) a.push_back(1, 0, 7.);
+        }
+        a.push_back(1, 3, 5.);
+        a.push_back(4, 17, -3.);
+        a.finalize();
+        const int offsets[] = {0, 0, 2, 2, 2, 42, 42};
+        for (int i=0; i<7; ++i) EXPECT_TRUE(a.row_offsets_data()[i]==offsets[i]);
+        EXPECT_TRUE(a.values_data()[0]==7. && a.values_data()[1]==5.);
+        for (int j=0; j<40; ++j) {
+            EXPECT_TRUE(a.columns_data()[j+2]==j);
+            EXPECT_TRUE(a.values_data()[j+2]==j+1-(j==17?3:0));
+        }
+    });
+
     run_case("sparse_matrix_default", []() {
         SparseMatrix A;
         EXPECT_TRUE(A.n_rows() == 0);

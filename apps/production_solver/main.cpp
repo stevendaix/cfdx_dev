@@ -1705,6 +1705,7 @@ int main(int argc, char** argv)
                 std::cout << "V6 full Rhie-Chow high/low pressure PRODUCTION: EXPERIMENTAL, not BFS-qualified\n";
             controls.v18_full_flux_pressure_oracle=flag("v18_full_flux_pressure_oracle");
             controls.v18_sparse_flux_pressure_jacobian=flag("v18_sparse_flux_pressure_jacobian");
+            controls.v18_bicgstab_pressure=flag("v18_bicgstab_pressure");
             controls.v19_full_pressure_flux_step=flag("v19_full_pressure_flux_step");
             // Experimental PCD research knobs are an explicit HDF5 contract.
             // Reject them on SIMPLE/SIMPLEC or another Schur instead of silently
@@ -2373,6 +2374,16 @@ int main(int argc, char** argv)
                         : 1e-4;
             } else {
                 experimental_sst_runtime.transport_tolerance = 1e-8;
+            }
+            const auto bootstrap = case_setup.numerics.raw_settings.find("sst_bootstrap_iterations");
+            if (bootstrap != case_setup.numerics.raw_settings.end()) {
+                const auto& value = bootstrap->second;
+                if (value.empty() || value.find_first_not_of("0123456789") != std::string::npos)
+                    throw std::invalid_argument("sst_bootstrap_iterations requires an integer in [1, 200]");
+                const auto count = std::stoul(value);
+                if (count < 1 || count > 200)
+                    throw std::invalid_argument("sst_bootstrap_iterations must be in [1, 200]");
+                experimental_sst_runtime.bootstrap_transport_iterations = count;
             }
             const auto post_cert = case_setup.numerics.raw_settings.find(
                 "sst_certification_use_post_momentum");

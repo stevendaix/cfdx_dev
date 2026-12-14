@@ -3,15 +3,18 @@
 set -eu
 binary=${1:?pass bfs_sst_ab executable}
 mode=${2:-normal}
-unset BFS_HIGH_LOW BFS_COMPENSATED BFS_SCALED BFS_SHORT_PRESSURE
+unset BFS_HIGH_LOW BFS_COMPENSATED BFS_SCALED BFS_SHORT_PRESSURE BFS_BICG BFS_LIGHT
 case "$mode" in
   normal) ;;
   compensated) export BFS_COMPENSATED=1 ;;
   high) export BFS_HIGH_LOW=1 ;;
   short) export BFS_HIGH_LOW=1 BFS_SHORT_PRESSURE=1 ;;
+  light) export BFS_HIGH_LOW=1 BFS_SHORT_PRESSURE=1 BFS_LIGHT=1 ;;
+  bicg) export BFS_HIGH_LOW=1 BFS_SHORT_PRESSURE=1 BFS_BICG=1 ;;
+  fast) export BFS_HIGH_LOW=1 BFS_SHORT_PRESSURE=1 BFS_LIGHT=1 BFS_BICG=1 ;;
   combined) export BFS_HIGH_LOW=1 BFS_SCALED=1 ;;
   scaled) export BFS_SCALED=1 ;;
-  *) echo "Use normal, compensated, high, short, combined or scaled" >&2; exit 2 ;;
+  *) echo "Use normal, compensated, high, short, light, bicg, fast, combined or scaled" >&2; exit 2 ;;
 esac
 out=${BFS_OUT:-build/bfs_full_startup/$mode}
 mkdir -p "$out"

@@ -696,6 +696,8 @@ struct IncompressibleSolverControls {
     // V18 scalable assembly of the same Jacobian from local Gauss stencils.
     // Still experimental; no automatic physical qualification.
     bool v18_sparse_flux_pressure_jacobian = false;
+    // Experimental short recurrence only with the independent face certificate.
+    bool v18_bicgstab_pressure = false;
     // V19 experimental SIMPLE flux policy: compute conservative phi using
     // the FULL pressure correction, while pressure used for velocity and
     // gradients remains under-relaxed. Mirrors the SIMPLE flux/pressure
@@ -1453,6 +1455,8 @@ inline void validate_incompressible_controls(
         throw std::invalid_argument(
             "V19 split pressure/flux requires SIMPLE, V18 full Jacobian, "
             "one pressure corrector and no pressure line-search");
+    if (c.v18_bicgstab_pressure && !c.pressure_high_low_production)
+        throw std::invalid_argument("V18 BiCGStab requires high/low face certification");
     if (c.pressure_high_low_production &&
         std::numeric_limits<long double>::digits <=
             std::numeric_limits<double>::digits)
@@ -8873,7 +8877,9 @@ inline IncompressibleSolveResult solve_steady_incompressible(
                     if (controls.v18_full_flux_pressure_oracle ||
                         controls.v18_sparse_flux_pressure_jacobian) {
                         auto request=controls.pressure_linear_solver;
-                        request.krylov=cfdx::core::KrylovModel::FGMRES;
+                        request.krylov=controls.v18_bicgstab_pressure
+                            ? cfdx::core::KrylovModel::BiCGStab
+                            : cfdx::core::KrylovModel::FGMRES;
                         if (request.preconditioner != cfdx::core::PreconditionerModel::AnisotropicLineAMG)
                             request.preconditioner=cfdx::core::PreconditionerModel::ILU0;
                         request.gmres_restart=std::min<int>(512,static_cast<int>(nc));
