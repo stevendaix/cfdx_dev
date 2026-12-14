@@ -1,0 +1,30 @@
+"""Check the launcher's defaults without building a CFD mesh or solver."""
+import os
+from pathlib import Path
+import subprocess
+
+
+def test_bfs_fast_default_and_normal_override(tmp_path):
+    root = Path(__file__).resolve().parents[2]
+    launcher = root / "scripts/run_bfs_full_startup.sh"
+    # Stand in for both invocations of Python (mesh export and inlet k).
+    python = tmp_path / "python3"
+    python.write_text("#!/bin/sh\necho 0.000001\n")
+    python.chmod(0o755)
+    solver = tmp_path / "solver"
+    solver.write_text(
+        '#!/bin/sh\necho "SST converged=0"\n'
+        'echo "$BFS_HIGH_LOW:$BFS_SHORT_PRESSURE:$BFS_LIGHT:$BFS_BICG:$BFS_CERT_POST"\n'
+        'echo "$@"\nexit 4\n'
+    )
+    solver.chmod(0o755)
+    env = dict(os.environ, PATH=f"{tmp_path}:{os.environ['PATH']}", BFS_BICG="1",
+               BFS_OUT=str(tmp_path), BFS_STEPS="3", BFS_TIMEOUT="10")
+
+    def launch(*args):
+        process = subprocess.run(["bash", launcher, solver, *args], env=env)
+        assert process.returncode == 4
+        return (tmp_path / "startup.log").read_text().splitlines()[1:]
+
+    assert launch() == launch("fast") == ["1:1:1:1:1", "4 tvd 1 0.2 0.000001 0.009 3 0.15 0.5 2 1"]
+    assert launch("normal")[0] == "::::1"

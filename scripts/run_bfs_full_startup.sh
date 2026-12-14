@@ -1,8 +1,8 @@
 #!/usr/bin/env bash
-# Run from repository root with the compiled bfs_sst_ab executable.
+# Run from the repository root. Omit the mode for fast or pass normal for the original baseline.
 set -eu
 binary=${1:?pass bfs_sst_ab executable}
-mode=${2:-normal}
+mode=${2:-fast}
 unset BFS_HIGH_LOW BFS_COMPENSATED BFS_SCALED BFS_SHORT_PRESSURE BFS_BICG BFS_LIGHT
 case "$mode" in
   normal) ;;

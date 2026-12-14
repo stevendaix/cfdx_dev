@@ -26,7 +26,8 @@ SparseMatrix make_non_symmetric(std::size_t n) {
 // apparently converged all-zero diagnostic.
 class RejectSecondAction final : public Preconditioner {
 public:
-    bool setup(const SparseMatrix&) override { return true; }
+    int setups = 0;
+    bool setup(const SparseMatrix&) override { ++setups; return true; }
     bool apply(const Vector& r, Vector& z) const override {
         ++calls;
         if (calls == 2) return false;
@@ -236,6 +237,7 @@ int main() {
         RejectSecondAction pc;
         const auto result = solve_bicgstab(A, b, x, 100, 1e-12, &pc);
         EXPECT_TRUE(pc.calls == 2);
+        EXPECT_TRUE(pc.setups == 1);
         EXPECT_TRUE(result.status == SolverStatus::NOT_APPLICABLE);
         EXPECT_TRUE(result.residual_relative > 0.0);
         const auto ax = A.matvec(x);

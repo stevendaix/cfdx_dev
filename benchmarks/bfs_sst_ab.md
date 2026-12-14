@@ -131,7 +131,10 @@ avec un plafond de 250 itérations linéaires. La discrétisation TVD est
 inchangée. Le mode fast active deux options expérimentales, accessibles
 aussi par les réglages bruts v18_bicgstab_pressure (true, nécessite la
 pression haute/basse) et sst_bootstrap_iterations (2, avec transport
-provisoire autorisé). Par défaut les réglages restent FGMRES et 10.
+provisoire autorisé). Le lanceur de la grille complète sélectionne désormais fast si le mode
+est omis. Les autres cas du solveur gardent leurs propres réglages.
+Le mode short reproduit la référence FGMRES à 10 mises à jour SST de ce
+tableau. Le mode normal désactive aussi la pression haute/basse.
 
 | Mode | Pression | Budget SST initial | Durée des 3 étapes |
 |---|---|---:|---:|
@@ -161,7 +164,7 @@ d'insertion comme auparavant. Les quatre modes utilisent ce changement.
       bash scripts/run_bfs_full_startup.sh /tmp/bfs_fast "$mode"
     done
     BFS_OUT=build/bfs60 BFS_STEPS=60 BFS_TIMEOUT=300 \
-      bash scripts/run_bfs_full_startup.sh /tmp/bfs_fast fast
+      bash scripts/run_bfs_full_startup.sh /tmp/bfs_fast
 
 Les 60 étapes du mode fast prennent 155,229 s au total, dont 85,36 s en
 pression et 35,13 s en SST. Les 10 premières étapes cumulent 28,05 s de
@@ -171,3 +174,39 @@ La continuité atteint 5,30e-14. Le résidu relatif de quantité de mouvement
 après SST reste à 0,627 et la variation relative de viscosité turbulente à
 0,112. Le solveur sort avec le code 4. Il reste à démontrer la convergence
 globale et à mesurer la durée nécessaire pour l'atteindre.
+
+## Mode par défaut et optimisation du solveur linéaire
+
+Depuis la racine, `bash scripts/run_bfs_full_startup.sh /tmp/bfs_fast`
+choisit fast et conserve le budget de démarrage de trois étapes. Le mode
+explicite normal reste disponible. Les autres applications CFDX ne changent
+pas de choix de solveur.
+
+BiCGStab ne prépare plus trois fois le même préconditionneur avant une
+résolution. Il réutilise la norme du résidu de référence de la récurrence
+jusqu'à son redémarrage et le tampon de produit matrice-vecteur pour
+recalculer le résidu réel en FP64. ILU0 réutilise le vecteur de sortie
+pour les substitutions triangulaires et les positions diagonales connues.
+
+Comparaison avec 52e861b, deux processus en parallèle sur la même machine,
+mêmes options de compilation et même maillage. La génération du maillage
+et la compilation sont exclues des chronométrages.
+
+| Mesure sur 60 étapes | Avant | Après |
+|---|---:|---:|
+| Durée murale (s) | 232,827 | 213,630 |
+| Pression (s) | 121,649 | 95,764 |
+| SST (s) | 55,876 | 59,315 |
+| Préparations de préconditionneur, toutes équations | 717 | 519 |
+| Contrôles de pression aux faces réussis | 60 | 60 |
+
+Les 188 lignes comparées sont identiques à la précision des journaux
+(pression haute/basse, fin du transport SST, quantité de mouvement après
+SST, historiques externes et bilan final). Aucun des deux essais ne
+converge en 60 étapes. Les durées de cette paire ne sont pas directement
+comparables au temps isolé de 155,229 s mesuré précédemment.
+
+En lançant séparément les deux binaires sur dix étapes, le temps passe
+de 31,897 à 26,168 s (−18,0 %). Une seule répétition par binaire.
+Les 132 tests C++ des quatre fichiers ciblés et le test Python du mode
+par défaut passent. La qualification physique reste ouverte.
