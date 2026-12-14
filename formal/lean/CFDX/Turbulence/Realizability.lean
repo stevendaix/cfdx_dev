@@ -102,4 +102,36 @@ theorem full_energy_cap_deviatoric_psd (k nu a b c x y z : ℝ)
   exact le_trans (mul_le_mul_of_nonneg_left (deviatoric_energy_le a b c)
     (by positivity)) hcap
 
+/-- Squared cap expressed using a nonnegative strain magnitude. -/
+theorem magnitude_cap_squared (k nu m : ℝ)
+    (hk : 0 ≤ k) (hnu : 0 ≤ nu) (hm : 0 ≤ m)
+    (h : nu * m ≤ k) : nu^2 * m^2 ≤ k^2 := by
+  have hp : 0 ≤ nu * m := mul_nonneg hnu hm
+  have hh := mul_le_mul h h hp hk
+  nlinarith only [hh]
+
+/-- The limiter is inactive exactly when the original viscosity is
+below the cap; no division is needed in this algebraic contract. -/
+theorem cap_inactive_iff (nu cap : ℝ) :
+    min nu cap = nu ↔ nu ≤ cap := by
+  constructor
+  · intro h
+    calc
+      nu = min nu cap := h.symm
+      _ ≤ cap := min_le_right _ _
+  · exact min_eq_left
+
+theorem cap_nonnegative (nu cap : ℝ)
+    (hnu : 0 ≤ nu) (hc : 0 ≤ cap) :
+    0 ≤ min nu cap := le_min hnu hc
+
+/-- Zero turbulent kinetic energy forces zero viscosity for
+strictly positive strain energy under the squared contract. -/
+theorem zero_k_cap (nu e : ℝ) (he : 0 < e)
+    (h : 6 * nu^2 * e ≤ 0) : nu = 0 := by
+  by_contra hn
+  have hs : 0 < nu^2 := sq_pos_of_ne_zero hn
+  have hp : 0 < 6 * nu^2 * e := mul_pos (mul_pos (by norm_num) hs) he
+  exact (not_lt_of_ge h) hp
+
 end CFDX.Turbulence
