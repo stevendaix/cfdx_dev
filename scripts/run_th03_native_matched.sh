@@ -180,6 +180,7 @@ then
   python scripts/audit_th03_wall_resolution.py \
     --face-csv "$out/cfdx/benchmark_observables/face_fluxes.csv" \
     --cell-csv "$out/cfdx/benchmark_observables/cell_fields.csv" \
+    --case-h5 "$out/bfs.cfdx.h5" \
     --patch lowerWall --patch upperWall --density 1.2 \
     --kinematic-viscosity 1.56e-5 --output "$out/wall-resolution.json" \
     || wall_rc=$?

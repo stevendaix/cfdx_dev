@@ -186,3 +186,33 @@ def test_resolved_solver_is_observed_independently_of_requested_controls():
         "actual_preconditioner": "pcd",
         "resolved_schur": "pcd",
     }
+
+
+@pytest.mark.parametrize(
+    "tau, location",
+    [
+        ([-2, 0, -1, -2, -1], None),  # a touch is not a transition
+        ([-2, -1, -1, -1, 0], None),  # terminal zero has no evidence after it
+        ([-2, 0, -1, 1, 2], 2.5),  # skip touch and retain genuine later crossing
+        ([-2, -1, 0, 1, 2], 2.0),
+        ([-2, -1, 0, 0, 1], None),  # interval, not a unique point
+    ],
+)
+def test_reattachment_requires_a_confirmed_sign_transition(tmp_path, tau, location):
+    faces = tmp_path / "faces.csv"
+    faces.write_text(
+        "patch,x_m,area_y_m2,area_m2,wall_shear_x_Pa,wall_shear_method\n"
+        + "".join(
+            f"lowerWall,{i},-1,1,{shear},first_order_one_sided_diagnostic\n"
+            for i, shear in enumerate(tau)
+        )
+    )
+    r = cf_and_reattachment(faces, rho=1.0, u_ref=1.0, step_height=1.0)
+    if location is None:
+        assert r["reattachment_x_over_h_diagnostic"] is None
+        assert r["reattachment_error_vs_driver_seegmiller"] is None
+    else:
+        assert r["reattachment_x_over_h_diagnostic"] == pytest.approx(location)
+    if tau == [-2, -1, 0, 0, 1]:
+        assert r["reattachment_x_over_h_bracket"] == [2.0, 3.0]
+    assert r["physical_certification"].startswith("NOT_QUALIFIED")
