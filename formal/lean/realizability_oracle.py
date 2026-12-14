@@ -121,8 +121,30 @@ def check_nondiagonal_projection() -> None:
     print(f"PASS: {count} Cartesian deviatoric contractions")
 
 
+def check_cartesian_psd() -> None:
+    """Check all principal minors, not just sampled quadratic forms."""
+    count = 0
+    for a, b, c, d, e, f in product(range(-1, 2), repeat=6):
+        mean = F(a + b + c, 3)
+        dev = (a - mean, b - mean, c - mean)
+        energy = sum(s * s for s in dev) + 2 * (d * d + e * e + f * f)
+        for k, nu in product(range(4), (F(0), F(1, 6), F(1, 2))):
+            if 6 * nu * nu * energy > k * k:
+                continue
+            r, s, t = (F(2 * k, 3) - 2 * nu * v for v in dev)
+            u, v, w = (-2 * nu * j for j in (d, e, f))
+            assert min(r, s, t) >= 0
+            assert min(r * s - u * u, r * t - v * v, s * t - w * w) >= 0
+            assert r * s * t + 2 * u * v * w - r * w * w - s * v * v - t * u * u >= 0
+            assert r + s + t == 2 * k
+            count += 1
+    assert count > 0
+    print(f"PASS: {count} Cartesian PSD principal-minor checks")
+
+
 if __name__ == "__main__":
     run()
     check_deviatoric()
     check_cap_edges()
     check_nondiagonal_projection()
+    check_cartesian_psd()
