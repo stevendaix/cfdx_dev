@@ -6,6 +6,9 @@
 #include "cfdx/core/linalg/preconditioner.h"
 #include "cfdx/core/linalg/sparse_matrix.h"
 #include <algorithm>
+#include <array>
+#include <cstdint>
+#include <cstring>
 #include <cmath>
 #include <cstddef>
 #include <limits>
@@ -1286,6 +1289,91 @@ private:
                           b.columns_data());
     }
 
+    // FP64 values are integers in units of 2^-1074. The largest term
+    // needs 2098 bits, a row of at most 2^64-1 terms adds 64 bits, and
+    // comparing the original 256*epsilon criterion requires 44 more.
+    struct ConstantModeInteger {
+        static constexpr std::size_t words = 35;
+        std::array<std::uint64_t, words> limbs{};
+
+        void add_word(std::size_t offset, std::uint64_t value)
+        {
+            while (value && offset < words) {
+                const auto old = limbs[offset];
+                limbs[offset] += value;
+                value = limbs[offset] < old;
+                ++offset;
+            }
+        }
+
+        void add_shifted(std::uint64_t value, unsigned shift)
+        {
+            const auto offset = shift / 64;
+            const auto bits = shift % 64;
+            add_word(offset, value << bits);
+            if (bits) add_word(offset + 1, value >> (64 - bits));
+        }
+
+        bool operator<(const ConstantModeInteger& other) const
+        {
+            for (std::size_t i = words; i-- != 0;) {
+                if (limbs[i] != other.limbs[i]) return limbs[i] < other.limbs[i];
+            }
+            return false;
+        }
+
+        // Precondition: lhs >= rhs.
+        ConstantModeInteger minus(const ConstantModeInteger& rhs) const
+        {
+            ConstantModeInteger difference;
+            std::uint64_t borrow = 0;
+            for (std::size_t i = 0; i < words; ++i) {
+                const auto limb = limbs[i] - rhs.limbs[i];
+                difference.limbs[i] = limb - borrow;
+                borrow = (limbs[i] < rhs.limbs[i]) || (limb < borrow);
+            }
+            return difference;
+        }
+
+        ConstantModeInteger shifted_44() const
+        {
+            ConstantModeInteger result;
+            for (unsigned i = 0; i < words; ++i) {
+                if (limbs[i]) result.add_shifted(limbs[i], 64 * i + 44);
+            }
+            return result;
+        }
+    };
+
+    static bool exact_constant_null_space(const SparseMatrix& A)
+    {
+        static_assert(std::numeric_limits<double>::is_iec559 &&
+                      std::numeric_limits<double>::digits == 53 &&
+                      std::numeric_limits<double>::max_exponent == 1024 &&
+                      std::numeric_limits<std::size_t>::digits <= 64);
+        const auto* row = A.row_offsets_data();
+        const auto* val = A.values_data();
+        ConstantModeInteger norm, defect;
+        for (std::size_t i = 0; i < A.n_rows(); ++i) {
+            ConstantModeInteger positive, negative, row_norm;
+            for (std::size_t k = row[i]; k < row[i + 1]; ++k) {
+                std::uint64_t bits = 0;
+                std::memcpy(&bits, &val[k], sizeof(bits));
+                const auto exp = static_cast<unsigned>((bits >> 52) & 2047);
+                const auto significand = (bits & ((std::uint64_t{1} << 52) - 1)) |
+                                         (exp ? std::uint64_t{1} << 52 : 0);
+                const auto offset = exp ? exp - 1 : 0;
+                (bits >> 63 ? negative : positive).add_shifted(significand, offset);
+                row_norm.add_shifted(significand, offset);
+            }
+            const auto row_defect = positive < negative ? negative.minus(positive)
+                                                        : positive.minus(negative);
+            if (defect < row_defect) defect = row_defect;
+            if (norm < row_norm) norm = row_norm;
+        }
+        return !(norm < defect.shifted_44());
+    }
+
     static bool has_constant_null_space(const SparseMatrix& A)
     {
         const auto* row = A.row_offsets_data();
@@ -1306,7 +1394,9 @@ private:
         const double factor = std::scalbn(1.0, shift);
         double matrix_scale = 0.0;
         double residual_scale = 0.0;
+        std::size_t max_row_width = 0;
         for (std::size_t i = 0; i < A.n_rows(); ++i) {
+            max_row_width = std::max(max_row_width, static_cast<std::size_t>(row[i + 1] - row[i]));
             double row_sum = 0.0;
             double row_norm = 0.0;
             for (std::size_t k = row[i]; k < row[i + 1]; ++k) {
@@ -1319,7 +1409,16 @@ private:
         }
         const double tolerance = 256.0 * std::numeric_limits<double>::epsilon() *
                                  matrix_scale;
-        return residual_scale <= tolerance;
+        // For no more than 16 terms per row even a directed rounding
+        // has an error below 4*n*epsilon*matrix_scale for each computed
+        // maximum. Discarded subnormal tails are below this bound after
+        // normalization (max_entry*factor >= 2^-52). Thus the margins
+        // below are decisive; all other cases use the exact comparison.
+        if (max_row_width <= 16) {
+            if (residual_scale <= 0.5 * tolerance) return true;
+            if (residual_scale >= 2.0 * tolerance) return false;
+        }
+        return exact_constant_null_space(A);
     }
 
     static void remove_constant(Vector& values)

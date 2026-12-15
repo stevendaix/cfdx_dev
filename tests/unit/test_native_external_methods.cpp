@@ -8,8 +8,10 @@
 #include "common/test_harness.h"
 
 #include <algorithm>
+#include <array>
 #include <cmath>
 #include <cstddef>
+#include <limits>
 #include <string>
 #include <vector>
 
@@ -53,6 +55,27 @@ SparseMatrix make_small_pressure_chain(double scale, double shift) {
     return result;
 }
 
+SparseMatrix make_threshold_pressure_chain(int exponent, int perturbation,
+                                          const std::array<std::size_t, 3>& p) {
+    const double scale = std::scalbn(1.0, exponent);
+    const double first = (1.0 - 0x1p-44 - 0x1p-53) * scale;
+    const double center = (1.0 + 0x1p-44) * scale;
+    double second = 0x1p-53;
+    if (perturbation < 0) second = std::nextafter(second, 0.0);
+    if (perturbation > 0) second = std::nextafter(second, 1.0);
+    second *= scale;
+    SparseMatrix m(3, 3);
+    m.push_back(p[0], p[0], first);
+    m.push_back(p[1], p[1], second);
+    m.push_back(p[2], p[2], center);
+    m.push_back(p[0], p[2], -first);
+    m.push_back(p[2], p[0], -first);
+    m.push_back(p[1], p[2], -second);
+    m.push_back(p[2], p[1], -second);
+    m.finalize();
+    return m;
+}
+
 SparseMatrix make_two_field_system() {
     SparseMatrix matrix(4, 4);
     matrix.push_back(0, 0, 4.0); matrix.push_back(0, 1, 1.0);
@@ -91,6 +114,59 @@ double relative_true_residual(const SparseMatrix& matrix,
 } // namespace
 
 int main() {
+    run_case("amg_constant_mode_boundary_is_independent_of_row_order", [] {
+        // For b=2^-53, the exact defect is 2^-43 and the exact norm is
+        // 2, before common scaling. Lowering b by one ULP makes the
+        // predicate false; raising b makes it true.
+        for (auto method : {NativeAMGMethod::BoomerStyle, NativeAMGMethod::SmoothedAggregation}) {
+            for (int exponent : {-43, 0, 50, 900, 1023}) {
+                std::array<std::size_t, 3> p{0, 1, 2};
+                do {
+                    NativeAMGPreconditioner warm(method, true);
+                    EXPECT_TRUE(warm.setup(make_threshold_pressure_chain(exponent, 0, p)));
+                    for (int change : {-1, 0, 1}) {
+                        const auto matrix = make_threshold_pressure_chain(exponent, change, p);
+                        const auto count = warm.numeric_updates();
+                        NativeAMGPreconditioner cold(method, true);
+                        EXPECT_TRUE(cold.setup(matrix) == (change >= 0));
+                        EXPECT_TRUE(warm.update_values(matrix) == (change >= 0));
+                        EXPECT_TRUE(warm.is_ready());
+                        EXPECT_TRUE(warm.numeric_updates() == count + (change >= 0 ? 1 : 0));
+                    }
+                } while (std::next_permutation(p.begin(), p.end()));
+            }
+        }
+    });
+
+    run_case("amg_constant_mode_retains_subnormal_tail_in_exact_check", [] {
+        const double scale = 0x1p1023;
+        const double diag = (1.0 - 0x1p-44) * scale;
+        const double edge = (0.5 + 0x1p-45) * scale;
+        const double other_edge = 0.25 * scale;
+        const double tiny = std::numeric_limits<double>::denorm_min();
+        for (auto method : {NativeAMGMethod::BoomerStyle, NativeAMGMethod::SmoothedAggregation}) {
+            for (double tail : {0.0, tiny, -tiny}) {
+                // With zero tail, ||A1||/||A|| is exactly 2^-44.
+                // Reusing the scaled FP64 values would lose both nonzero tails.
+                SparseMatrix matrix(4, 4);
+                matrix.push_back(0, 0, diag);
+                matrix.push_back(0, 1, -edge);
+                matrix.push_back(0, 2, -edge);
+                matrix.push_back(0, 3, -tail);
+                matrix.push_back(1, 0, -edge);
+                matrix.push_back(1, 1, edge);
+                matrix.push_back(2, 0, -edge);
+                matrix.push_back(2, 2, edge + other_edge);
+                matrix.push_back(2, 3, -other_edge);
+                matrix.push_back(3, 0, -tail);
+                matrix.push_back(3, 2, -other_edge);
+                matrix.push_back(3, 3, other_edge);
+                matrix.finalize();
+                NativeAMGPreconditioner amg(method, true);
+                EXPECT_TRUE(amg.setup(matrix) == (tail <= 0.0));
+            }
+        }
+    });
     for (const int exponent : {-43, 0, 1022}) {
         run_case("amg_constant_mode_uses_relative_row_defect_" + std::to_string(exponent),
                  [exponent] {
