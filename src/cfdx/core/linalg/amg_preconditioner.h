@@ -1347,7 +1347,8 @@ private:
 
     static bool exact_constant_null_space(const SparseMatrix& A)
     {
-        static_assert(std::numeric_limits<double>::is_iec559 &&
+        static_assert(sizeof(double) == sizeof(std::uint64_t) &&
+                      std::numeric_limits<double>::is_iec559 &&
                       std::numeric_limits<double>::digits == 53 &&
                       std::numeric_limits<double>::max_exponent == 1024 &&
                       std::numeric_limits<std::size_t>::digits <= 64);
@@ -1360,6 +1361,7 @@ private:
                 std::uint64_t bits = 0;
                 std::memcpy(&bits, &val[k], sizeof(bits));
                 const auto exp = static_cast<unsigned>((bits >> 52) & 2047);
+                if (exp == 2047) return false; // Reject NaNs and infinities by encoding.
                 const auto significand = (bits & ((std::uint64_t{1} << 52) - 1)) |
                                          (exp ? std::uint64_t{1} << 52 : 0);
                 const auto offset = exp ? exp - 1 : 0;
@@ -1371,26 +1373,36 @@ private:
             if (defect < row_defect) defect = row_defect;
             if (norm < row_norm) norm = row_norm;
         }
-        return !(norm < defect.shifted_44());
+        return ConstantModeInteger{} < norm && !(norm < defect.shifted_44());
     }
 
     static bool has_constant_null_space(const SparseMatrix& A)
     {
+#if defined(__FAST_MATH__) || (defined(__FINITE_MATH_ONLY__) && __FINITE_MATH_ONLY__ > 0) || defined(_M_FP_FAST)
+        // The floating-point error bound assumes strict arithmetic.
+        return exact_constant_null_space(A);
+#else
         const auto* row = A.row_offsets_data();
         const auto* val = A.values_data();
-        double max_entry = 0.0;
+        std::uint64_t max_bits = 0;
         for (std::size_t k = 0; k < A.nnz(); ++k) {
-            if (!std::isfinite(val[k])) return false;
-            max_entry = std::max(max_entry, std::abs(val[k]));
+            // DAZ can erase an input before scaling. Inspect stored magnitudes
+            // without floating-point operations or changing the caller's mode.
+            std::uint64_t bits = 0;
+            std::memcpy(&bits, &val[k], sizeof(bits));
+            bits &= ~(std::uint64_t{1} << 63);
+            if (bits && bits < (std::uint64_t{1} << 52)) return exact_constant_null_space(A);
+            max_bits = std::max(max_bits, bits);
         }
-        if (max_entry == 0.0) return false;
+        const int exponent = static_cast<int>(max_bits >> 52);
+        if (exponent == 0 || exponent == 2047) return false;
 
         // A * 1 = 0 is homogeneous. Rescale by one finite power of two
         // before accumulating to prevent overflow and avoid an absolute
         // unit floor accepting a materially anchored small matrix.
         constexpr int min_shift = std::numeric_limits<double>::min_exponent - 1;
-        constexpr int max_shift = std::numeric_limits<double>::max_exponent - 1;
-        const int shift = std::clamp(-std::ilogb(max_entry), min_shift, max_shift);
+        constexpr int bias = std::numeric_limits<double>::max_exponent - 1;
+        const int shift = std::max(bias - exponent, min_shift);
         const double factor = std::scalbn(1.0, shift);
         double matrix_scale = 0.0;
         double residual_scale = 0.0;
@@ -1411,14 +1423,15 @@ private:
                                  matrix_scale;
         // For no more than 16 terms per row even a directed rounding
         // has an error below 4*n*epsilon*matrix_scale for each computed
-        // maximum. Discarded subnormal tails are below this bound after
-        // normalization (max_entry*factor >= 2^-52). Thus the margins
+        // maximum. Tails flushed by FTZ during scaling are negligible
+        // after normalization (max_entry*factor >= 1). Thus the margins
         // below are decisive; all other cases use the exact comparison.
         if (max_row_width <= 16) {
             if (residual_scale <= 0.5 * tolerance) return true;
             if (residual_scale >= 2.0 * tolerance) return false;
         }
         return exact_constant_null_space(A);
+#endif
     }
 
     static void remove_constant(Vector& values)

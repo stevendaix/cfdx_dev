@@ -14,6 +14,9 @@
 #include <limits>
 #include <string>
 #include <vector>
+#if defined(__x86_64__) && defined(__SSE2__)
+#include <xmmintrin.h>
+#endif
 
 using namespace cfdx::core;
 using namespace cfdx::testing;
@@ -114,6 +117,56 @@ double relative_true_residual(const SparseMatrix& matrix,
 } // namespace
 
 int main() {
+    run_case("amg_constant_mode_rejects_nonfinite_and_zero_operators", [] {
+        NativeBoomerAMGPreconditioner amg(true);
+        auto matrix = make_small_pressure_chain(1.0, 0.0);
+        std::fill_n(matrix.values_data(), matrix.nnz(), -0.0);
+        for (double value : {0.0, std::numeric_limits<double>::infinity(),
+                             std::numeric_limits<double>::quiet_NaN()}) {
+            matrix.values_data()[0] = value;
+            matrix.values_data()[1] = -value;
+            EXPECT_TRUE(!amg.setup(matrix));
+            // Either CSR validation or the null-space gate must reject the
+            // input, not a later pivot or smoother check.
+            EXPECT_TRUE(amg.last_error().find("CSR") != std::string::npos);
+        }
+    });
+#if defined(__x86_64__) && defined(__SSE2__)
+    run_case("amg_constant_mode_preserves_stored_inputs_under_daz", [] {
+        struct RestoreMxcsr {
+            unsigned saved = _mm_getcsr();
+            ~RestoreMxcsr() { _mm_setcsr(saved); }
+        } restore;
+        constexpr unsigned daz = 1u << 6, ftz = 1u << 15;
+        const unsigned gradual = restore.saved & ~(daz | ftz);
+        _mm_setcsr(gradual);
+        const auto neumann = make_small_pressure_chain(0x1p-1074, 0.0);
+        // ||A||_inf = 4s, ||A 1||_inf = t > 2^-44 * 4s. DAZ can
+        // discard t before scaling. Load both matrices before changing modes.
+        const double s = 0x1p-1022, t = 0x1p-1063;
+        SparseMatrix anchored(3, 3);
+        anchored.push_back(0, 0, s);
+        anchored.push_back(0, 1, -s);
+        anchored.push_back(0, 2, t);
+        anchored.push_back(1, 0, -s);
+        anchored.push_back(1, 1, 2 * s);
+        anchored.push_back(1, 2, -s);
+        anchored.push_back(2, 0, t);
+        anchored.push_back(2, 1, -s);
+        anchored.push_back(2, 2, s);
+        anchored.finalize();
+        NativeBoomerAMGPreconditioner amg(true);
+        for (unsigned mode : {0u, daz, ftz, daz | ftz}) {
+            _mm_setcsr(gradual | mode);
+            EXPECT_TRUE(!amg.setup(anchored));
+            EXPECT_TRUE(amg.last_error().find("null-space contract") != std::string::npos);
+            // The exact Neumann matrix passes the null-space check, but the
+            // existing finest-level diagonal guard still rejects this scale.
+            EXPECT_TRUE(!amg.setup(neumann));
+            EXPECT_TRUE(amg.last_error().find("diagonal") != std::string::npos);
+        }
+    });
+#endif
     run_case("amg_constant_mode_boundary_is_independent_of_row_order", [] {
         // For b=2^-53, the exact defect is 2^-43 and the exact norm is
         // 2, before common scaling. Lowering b by one ULP makes the
