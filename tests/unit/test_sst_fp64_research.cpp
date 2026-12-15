@@ -128,8 +128,8 @@ struct Counts { unsigned finite = 0, overflow = 0; Wide worst = 0; };
 
 template<class Evaluate>
 void check_candidate(Evaluate evaluate, Wide ref, Counts& counts) {
-    // Overflow classification uses conversion under default round-to-nearest,
-    // not the stricter comparison ref > DBL_MAX.
+    // Values beyond DBL_MAX are outside the finite mathematical range.
+    // Permit rounding to DBL_MAX only in its immediate boundary neighborhood.
     const bool overflow = ref > static_cast<Wide>(largest);
     double actual = 0;
     bool threw = false;
@@ -163,6 +163,32 @@ unsigned diagnose(const char* label, Evaluate evaluate, Wide ref) {
                   << " reference " << ref << '\n';
     }
     return 1; // recorded counterexample, not a production acceptance gate
+}
+
+template<class Evaluate>
+void require_invalid(Evaluate evaluate) {
+    try { (void)evaluate(); }
+    catch (const std::invalid_argument&) { return; }
+    throw std::runtime_error("invalid input accepted");
+}
+
+void invalid_domain() {
+    Gradient g{};
+    for (double bad : {std::numeric_limits<double>::quiet_NaN(),
+                       std::numeric_limits<double>::infinity()}) {
+        g[4] = bad;
+        require_invalid([&]{return strain_scaled(g);});
+        require_invalid([&]{return cfdx::physics::sst_strain_rate_magnitude(g);});
+    }
+    const std::array<Inputs, 6> bad{{
+        {-1,1,1,0.31,1}, {1,0,1,0.31,1}, {1,1,-1,0.31,1},
+        {1,1,1,0,1}, {1,1,1,0.31,2}, {1,1,1,0.31,-1}
+    }};
+    for (const auto& p : bad) {
+        require_invalid([&]{return viscosity_scaled(p);});
+        require_invalid([&]{return viscosity_production(p);});
+    }
+    std::cout << "PASS 8 invalid input contracts (production and candidate)\n";
 }
 
 void normal_domain() {
@@ -257,6 +283,7 @@ int main() {
     try {
         require(std::numeric_limits<double>::has_denorm == std::denorm_present,
                 "subnormal support required");
+        invalid_domain();
         normal_domain();
         extreme_domain();
         return 0;
