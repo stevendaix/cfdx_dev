@@ -36,6 +36,11 @@ public:
     }
     virtual bool apply(const Vector& r, Vector& z) const = 0;
     virtual const char* name() const = 0;
+    // A numeric refresh may be certified only for a particular CG request.
+    // Other preconditioners depend solely on the matrix snapshot.
+    virtual bool can_reuse_unchanged(const ZeroStartCgRefreshBudget*) const noexcept {
+        return true;
+    }
 };
 
 class IdentityPreconditioner final : public Preconditioner {

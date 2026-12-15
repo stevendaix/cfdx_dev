@@ -64,6 +64,7 @@ public:
     bool update_values(const SparseMatrix& matrix) override;
     bool update_values_for_zero_start_cg(
         const SparseMatrix& matrix,const ZeroStartCgRefreshBudget& budget) override;
+    bool can_reuse_unchanged(const ZeroStartCgRefreshBudget* budget) const noexcept override;
     bool apply(const Vector& residual, Vector& correction) const override;
     const char* name() const override;
 

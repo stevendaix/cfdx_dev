@@ -8,6 +8,7 @@
 #include <limits>
 #include <stdexcept>
 #include <string>
+#include <utility>
 #include <vector>
 
 namespace cfdx::physics {
@@ -295,6 +296,20 @@ inline ChtSolveResult solve_two_region_cht(
     for (const auto& p : pairs)
         if (flux1(p.face1)!=0.0 || flux2(p.face2)!=0.0)
             throw std::invalid_argument("CHT conductive interface must be impermeable (zero mass flux)");
+    // Geometry matching allows small differences between the two areas.
+    // Balance integrated powers, not flux densities, using the conductances
+    // of the regional Dirichlet operators (the regional k is authoritative).
+    std::vector<std::pair<double,double>> conductance;
+    conductance.reserve(pairs.size());
+    for (const auto& p : pairs) {
+        const double h1=energy1.conductivity*g1.face_area_vectors[p.face1].mag()
+            /boundary_normal_distance(g1,p.face1,p.cell1);
+        const double h2=energy2.conductivity*g2.face_area_vectors[p.face2].mag()
+            /boundary_normal_distance(g2,p.face2,p.cell2);
+        if (!(h1>0.0) || !(h2>0.0) || !std::isfinite(h1+h2))
+            throw std::invalid_argument("CHT interface conductances must be finite and positive");
+        conductance.emplace_back(h1,h2);
+    }
     ChtSolveResult result;
     const auto T1_previous_time=T1;
     const auto T2_previous_time=T2;
@@ -305,17 +320,11 @@ inline ChtSolveResult solve_two_region_cht(
 
         // Method contract: docs/audits/10-thermique-cht.md. Use the same
         // boundary-normal distance convention as the energy operator.
-        // Compute the exact two-layer interface temperature for the current
-        // cell-centre values. This enforces equal normal heat flux on both
-        // sides in the fixed-point limit.
+        // A shared interface temperature balances the two regional
+        // conductive powers at the fixed point.
         for(std::size_t i=0;i<pairs.size();++i) {
             const auto& p=pairs[i];
-            const double d1=boundary_normal_distance(g1,p.face1,p.cell1);
-            const double d2=boundary_normal_distance(g2,p.face2,p.cell2);
-            if(!(d1>0.0) || !(d2>0.0) || !std::isfinite(d1) || !std::isfinite(d2))
-                throw std::runtime_error("CHT interface face-to-cell distance is invalid");
-            const double h1=controls.conductivity1/d1;
-            const double h2=controls.conductivity2/d2;
+            const auto [h1,h2]=conductance[i];
             const double Tint_new=(h1*T1(p.cell1)+h2*T2(p.cell2))/(h1+h2);
             double Tint=Tint_new;
             if(std::isfinite(previous_interface_temperature[i]))
@@ -337,16 +346,15 @@ inline ChtSolveResult solve_two_region_cht(
         double qimb=0.0, qscale=1e-30, dtint=0.0;
         for(std::size_t i=0;i<pairs.size();++i) {
             const auto& p=pairs[i];
-            const double d1=boundary_normal_distance(g1,p.face1,p.cell1);
-            const double d2=boundary_normal_distance(g2,p.face2,p.cell2);
+            const auto [h1,h2]=conductance[i];
             const double Tint=fv1.values.at(controls.region1_patch)[p.face1];
-            const double qflux1=controls.conductivity1*
-                (T1(p.cell1)-Tint)/d1;
-            const double qflux2=controls.conductivity2*
-                (Tint-T2(p.cell2))/d2;
-            qimb=std::max(qimb,std::abs(qflux1-qflux2));
-            qscale=std::max(qscale,std::abs(qflux1));
-            qscale=std::max(qscale,std::abs(qflux2));
+            const double q1=h1*(T1(p.cell1)-Tint);
+            const double q2=h2*(Tint-T2(p.cell2));
+            if (!std::isfinite(q1) || !std::isfinite(q2))
+                throw std::runtime_error("CHT interface power is non-finite");
+            qimb=std::max(qimb,std::abs(q1-q2));
+            qscale=std::max(qscale,std::abs(q1));
+            qscale=std::max(qscale,std::abs(q2));
             const double current_tint=fv1.values.at(controls.region1_patch)[p.face1];
             if(std::isfinite(previous_interface_temperature[i]))
                 dtint=std::max(dtint,std::abs(current_tint-previous_interface_temperature[i]));

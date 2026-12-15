@@ -1710,17 +1710,19 @@ inline TurbulenceTransportResult solve_sst_transport_dynamic_blending(
                         throw std::invalid_argument("V82 invalid FV row scaling");
                     rhs[i]=-base_full.values[i]/scales[i];
                 }
-                const auto local_blocks=sst_local_source_blocks_v23(
-                    mesh,geometry,k,omega,strain_rate,wall_distance,controls,
-                    k_bcs,omega_bcs,face_values_now(),sources_now(),
-                    base_full,scales,left);
-                const auto equations=sst_reassembled_equations_v22(
-                    mesh,geometry,mass_flux,k,omega,strain_rate,wall_distance,
-                    controls,k_bcs,omega_bcs,face_values_now(),sources_now());
-                const SSTSpatialBlockPreconditionerV24 block_action(
-                    equations.first.matrix,equations.second.matrix,
-                    physical,scales,left,local_blocks);
-                const auto spatial_direction=block_action.apply(rhs);
+                const auto build_spatial=[&]() {
+                    const auto local_blocks=sst_local_source_blocks_v23(
+                        mesh,geometry,k,omega,strain_rate,wall_distance,controls,
+                        k_bcs,omega_bcs,face_values_now(),sources_now(),
+                        base_full,scales,left);
+                    const auto equations=sst_reassembled_equations_v22(
+                        mesh,geometry,mass_flux,k,omega,strain_rate,wall_distance,
+                        controls,k_bcs,omega_bcs,face_values_now(),sources_now());
+                    const SSTSpatialBlockPreconditionerV24 block_action(
+                        equations.first.matrix,equations.second.matrix,
+                        physical,scales,left,local_blocks);
+                    return block_action.apply(rhs);
+                };
                 const SSTV82PhysicalTrial baseline{
                     physical,base_sample.k_local_relative,
                     base_sample.omega_local_relative,base_sample.k_row_scaled,
@@ -1762,8 +1764,8 @@ inline TurbulenceTransportResult solve_sst_transport_dynamic_blending(
                 for (std::size_t i=0;i<n;++i) {
                     raw_state[i]=raw_k(i);raw_state[n+i]=raw_w(i);
                 }
-                v82=sst_implicit_spatial_search_v82(
-                    baseline,spatial_direction,picard_direction,n,
+                v82=sst_implicit_spatial_search_with_floor_guard_v82(
+                    baseline,build_spatial,picard_direction,n,
                     controls.k_min,controls.omega_min,evaluator,raw_state);
             } catch (const std::exception& error) {
                 v82.reason=std::string("rejected:")+error.what();
@@ -1801,6 +1803,7 @@ inline TurbulenceTransportResult solve_sst_transport_dynamic_blending(
                           << " accepted=" << (v82.accepted?1:0)
                           << " alpha=" << v82.alpha
                           << " evaluations=" << v82.evaluations
+                          << " spatial_skipped_at_floor=" << v82.spatial_skipped_at_floor
                           << " legacy_picard_fallback=" << (v82_picard_fallback?1:0)
                           << " k_before=" << v82.k_before
                           << " k_after=" << v82.k_after

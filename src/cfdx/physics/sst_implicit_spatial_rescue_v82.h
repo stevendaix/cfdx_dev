@@ -36,6 +36,7 @@ struct SSTV82SearchResult {
     // Preserves legacy Picard as a PRIVATE continuation if a strict FV
     // descent does not exist. This is NOT a nonlinear acceptance certificate.
     bool legacy_fallback_available = false;
+    bool spatial_skipped_at_floor = false;
     std::vector<double> legacy_fallback_state;
     double legacy_fallback_merit = std::numeric_limits<double>::infinity();
     std::vector<double> state;
@@ -168,6 +169,32 @@ inline SSTV82SearchResult sst_implicit_spatial_search_v82(
     attempt(spatial_log_direction,"fv_spatial_2x2");
     if (!out.accepted) attempt(picard_log_direction,"picard_log");
     return out;
+}
+
+// Physical states at an exact positivity floor are admissible, but a
+// symmetric source perturbation at that floor is not. Keep the optional
+// spatial model off; the Picard path still uses the same FV reassembly.
+template<class BuildSpatial>
+inline SSTV82SearchResult sst_implicit_spatial_search_with_floor_guard_v82(
+    const SSTV82PhysicalTrial& baseline, BuildSpatial&& build_spatial,
+    const std::vector<double>& picard_log_direction, std::size_t n,
+    double k_floor, double omega_floor, const SSTV82Evaluator& evaluator,
+    const std::vector<double>& raw_picard_state)
+{
+    if (!n || !evaluator || !(k_floor>0.) || !(omega_floor>0.) ||
+        !std::isfinite(k_floor) || !std::isfinite(omega_floor) ||
+        !sst_v82_compatible_trial(baseline,n,k_floor,omega_floor))
+        throw std::invalid_argument("V82 SST: invalid physical baseline");
+    bool floor_active=false;
+    for (std::size_t i=0; i<n; ++i)
+        floor_active = floor_active || baseline.state[i]==k_floor ||
+            baseline.state[n+i]==omega_floor;
+    std::vector<double> spatial;
+    if (!floor_active) spatial=std::forward<BuildSpatial>(build_spatial)();
+    auto result=sst_implicit_spatial_search_v82(baseline,spatial,picard_log_direction,
+        n,k_floor,omega_floor,evaluator,raw_picard_state);
+    result.spatial_skipped_at_floor=floor_active;
+    return result;
 }
 
 } // namespace cfdx::physics

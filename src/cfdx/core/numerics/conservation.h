@@ -204,6 +204,19 @@ inline ConservationDiagnostics audit_face_flux_conservation(
     return out;
 }
 
+inline double normalized_mass_balance(const ConservationDiagnostics& audit)
+{
+    // A non-finite denominator would turn a real defect into zero.
+    // Infinity serializes as missing evidence, not a passed balance.
+    if (audit.nonfinite_faces != 0 ||
+        !std::isfinite(audit.global_abs_boundary_flux) ||
+        !std::isfinite(audit.l1_local_imbalance))
+        return std::numeric_limits<double>::infinity();
+    return audit.l1_local_imbalance /
+        std::max(audit.global_abs_boundary_flux,
+                 std::max(audit.l1_local_imbalance, 1.0));
+}
+
 inline BoundednessDiagnostics audit_boundedness(
     const std::vector<double>& values,
     double lower,

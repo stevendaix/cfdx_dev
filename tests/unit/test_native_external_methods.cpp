@@ -41,6 +41,21 @@ SparseMatrix make_scaled_poisson(std::size_t n, double scale) {
     return matrix;
 }
 
+SparseMatrix budget_diffusion(double vertical) {
+    constexpr std::size_t n=8;
+    SparseMatrix a(n*n,n*n);
+    for (std::size_t y=0;y<n;++y) for (std::size_t x=0;x<n;++x) {
+        const auto i=y*n+x;
+        if (x) a.push_back(i,i-1,-1.0);
+        if (x+1<n) a.push_back(i,i+1,-1.0);
+        if (y) a.push_back(i,i-n,-vertical);
+        if (y+1<n) a.push_back(i,i+n,-vertical);
+        a.push_back(i,i,2.25+2.0*vertical);
+    }
+    a.finalize();
+    return a;
+}
+
 SparseMatrix make_two_field_system() {
     SparseMatrix matrix(4, 4);
     matrix.push_back(0, 0, 4.0); matrix.push_back(0, 1, 1.0);
@@ -264,22 +279,8 @@ int main() {
     });
 
     run_case("native_boomer_refresh_certifies_actual_zero_start_cg_budget", [] {
-        const auto diffusion=[](double vertical) {
-            constexpr std::size_t n=8;
-            SparseMatrix a(n*n,n*n);
-            for (std::size_t y=0;y<n;++y) for (std::size_t x=0;x<n;++x) {
-                const auto i=y*n+x;
-                if (x) a.push_back(i,i-1,-1.0);
-                if (x+1<n) a.push_back(i,i+1,-1.0);
-                if (y) a.push_back(i,i-n,-vertical);
-                if (y+1<n) a.push_back(i,i+n,-vertical);
-                a.push_back(i,i,2.25+2.0*vertical);
-            }
-            a.finalize();
-            return a;
-        };
-        const auto initial=diffusion(0.25-0x1p-22);
-        const auto crossing=diffusion(0.25+0x1p-22);
+        const auto initial=budget_diffusion(0.25-0x1p-22);
+        const auto crossing=budget_diffusion(0.25+0x1p-22);
         NativeBoomerAMGPreconditioner pc(false,true);
         EXPECT_TRUE(pc.setup(initial));
         Vector rhs(initial.n_rows(),1.0),before,after;
@@ -295,6 +296,67 @@ int main() {
             crossing,rhs,solution,pc,2000,1e-12,PrecisionPolicy{},KrylovReductionPolicy{},nullptr);
         EXPECT_TRUE(result.status==SolverStatus::CONVERGED);
         EXPECT_TRUE(relative_true_residual(crossing,solution,rhs)<=1e-12);
+    });
+
+    for (const bool warm : {false, true}) {
+        run_case(warm ? "native_boomer_cached_budget_cannot_cover_a_warm_start"
+                      : "native_boomer_cached_budget_cannot_cover_a_tighter_solve", [warm] {
+            const auto initial = budget_diffusion(0.25 - 0x1p-22);
+            const auto crossing = budget_diffusion(0.5);
+            NativeBoomerAMGPreconditioner reused(false, true), cold(false, true);
+            ReusableCgContext context(reused), reference(cold);
+            Vector rhs(initial.n_rows(), 1.0), x(rhs.size(), 0.0);
+            EXPECT_TRUE(context.prepare(initial));
+            EXPECT_TRUE(context.solve(crossing, rhs, x, 2000, 1e-12).status ==
+                        SolverStatus::CONVERGED);
+            EXPECT_TRUE(reused.hierarchy_builds() == 1 && reused.numeric_updates() == 1);
+
+            // The identical zero-start request still needs no refresh.
+            x.fill(0.0);
+            EXPECT_TRUE(context.solve(crossing, rhs, x, 2000, 1e-12).status ==
+                        SolverStatus::CONVERGED);
+            EXPECT_TRUE(context.stats().unchanged_reuses == 1);
+
+            // Same CSR and coefficients, but this request is outside the proof.
+            x.fill(warm ? 0.25 : 0.0);
+            Vector y = x;
+            EXPECT_TRUE(reference.solve(crossing, rhs, y, 5, 1e-13).status ==
+                        SolverStatus::CONVERGED);
+            EXPECT_TRUE(context.solve(crossing, rhs, x, 5, 1e-13).status ==
+                        SolverStatus::CONVERGED);
+            EXPECT_TRUE(relative_true_residual(crossing, x, rhs) <= 1e-13);
+            EXPECT_TRUE((x - y).norm_inf() == 0.0);
+            EXPECT_TRUE(context.stats().unchanged_reuses == 1);
+            EXPECT_TRUE(reused.hierarchy_builds() == 2 && reused.numeric_updates() == 1);
+        });
+    }
+
+    run_case("native_boomer_budget_restriction_follows_the_active_hierarchy", [] {
+        const auto initial = budget_diffusion(0.25 - 0x1p-22);
+        const auto crossing = budget_diffusion(0.5);
+        NativeBoomerAMGPreconditioner pc(false, true);
+        ReusableCgContext context(pc);
+        Vector rhs(initial.n_rows(), 1.0), x(rhs.size(), 0.0);
+        EXPECT_TRUE(context.prepare(initial));
+        EXPECT_TRUE(context.solve(crossing, rhs, x, 2000, 1e-12).status ==
+                    SolverStatus::CONVERGED);
+        // Failed staging must not lift the restriction on the active transfer.
+        EXPECT_TRUE(!pc.update_values_for_zero_start_cg(crossing, {1, 1e-12}));
+        x.fill(0.0);
+        EXPECT_TRUE(context.solve(crossing, rhs, x, 3000, 1e-11).status ==
+                    SolverStatus::CONVERGED);
+        EXPECT_TRUE(context.stats().unchanged_reuses == 1 && pc.hierarchy_builds() == 1);
+
+        // Only the start changes here: no zero-start bound is applicable.
+        x.fill(0.25);
+        EXPECT_TRUE(context.solve(crossing, rhs, x, 2000, 1e-12).status ==
+                    SolverStatus::CONVERGED);
+        EXPECT_TRUE(pc.hierarchy_builds() == 2 && pc.numeric_updates() == 1);
+        // A full setup has no budget-dependent restriction.
+        x.fill(0.25);
+        EXPECT_TRUE(context.solve(crossing, rhs, x, 2000, 1e-12).status ==
+                    SolverStatus::CONVERGED);
+        EXPECT_TRUE(context.stats().unchanged_reuses == 2 && pc.hierarchy_builds() == 2);
     });
 
     run_case("native_boomer_rejects_rotated_strength_graph_and_rebuilds", [] {

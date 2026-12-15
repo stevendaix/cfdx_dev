@@ -40,7 +40,10 @@ public:
         if (!same_structure) {
             ready = preconditioner_.setup(matrix);
             if (ready) ++stats_.full_setups;
-        } else if (!same_values) {
+        } else if (!same_values || !preconditioner_.can_reuse_unchanged(budget)) {
+            // An unchanged matrix is not sufficient when the active transfer
+            // was retained only under a zero-start CG work bound. Revalidate
+            // under the new request or use the existing full-setup fallback.
             ready = budget ? preconditioner_.update_values_for_zero_start_cg(matrix,*budget)
                            : preconditioner_.update_values(matrix);
             if (ready) {
@@ -210,7 +213,7 @@ public:
                 Vector initial_residual(rhs.size());
                 mixed_precision_true_residual(
                     matrix, rhs, solution, initial_residual);
-                if (null_space) null_space->remove(initial_residual);
+                // Certify the original residual before the projected recurrence.
                 const double rhs_norm = krylov_norm2(
                     rhs, SolverPrecision::FP64, reduction);
                 const double residual_norm = krylov_norm2(
@@ -222,6 +225,15 @@ public:
                     max_iterations>0 && std::isfinite(tolerance) && tolerance>0.0;
                 const double tolerance_absolute =
                     tolerance * std::max(rhs_norm, 1e-300);
+                if (!std::isfinite(rhs_norm) || !std::isfinite(residual_norm) ||
+                    !std::isfinite(tolerance_absolute)) {
+                    SolverResult result;
+                    result.status = SolverStatus::DIVERGED;
+                    result.residual = residual_norm;
+                    result.residual_relative = std::numeric_limits<double>::infinity();
+                    state_.record_solve();
+                    return result;
+                }
                 if (residual_norm <= tolerance_absolute) {
                     SolverResult result;
                     result.status = SolverStatus::CONVERGED;

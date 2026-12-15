@@ -125,6 +125,44 @@ int main() {
         EXPECT_NEAR(solution.norm2(), 0.0, 0.0);
     });
 
+
+    run_case("projected_cg_initial_certificate_uses_unprojected_residual", [] {
+        constexpr std::size_t n = 16;
+        const auto null_space = NullSpaceProjector::constant(n);
+        Vector exact(n);
+        for (std::size_t i = 0; i < n; ++i)
+            exact(i) = static_cast<double>(i) - 0.5 * (n - 1);
+
+        for (const int exponent : {-55, -70}) {
+            const double scale = std::ldexp(1.0, exponent);
+            const auto matrix = make_neumann_laplacian(n, scale);
+            const Vector compatible = multiply(matrix, exact);
+            for (const bool warm_start : {false, true}) {
+                Vector rhs = warm_start ? compatible : Vector(n, 0.0);
+                for (std::size_t i = 0; i < n; ++i) rhs(i) += scale;
+                // This component is tiny in absolute units, but it is
+                // significant relative to the original equation's RHS.
+                EXPECT_TRUE(null_space.is_compatible(rhs));
+                Vector solution = warm_start ? exact : Vector(n, 0.0);
+                const auto result = solve_cg(
+                    matrix, rhs, solution, null_space, 32, 1e-12);
+                const double residual =
+                    true_residual(matrix, solution, rhs) / rhs.norm2();
+                EXPECT_TRUE(result.status != SolverStatus::CONVERGED);
+                EXPECT_TRUE(residual > 0.1);
+                EXPECT_NEAR(result.residual_relative, residual, 1e-12);
+            }
+
+            Vector exact_start = exact;
+            const auto result = solve_cg(
+                matrix, compatible, exact_start, null_space, 32, 1e-12);
+            EXPECT_TRUE(result.status == SolverStatus::CONVERGED);
+            EXPECT_TRUE(result.iterations == 0);
+            EXPECT_NEAR(true_residual(matrix, exact_start, compatible),
+                        0.0, 0.0);
+        }
+    });
+
     run_case("matrix_diagnostics_and_explicit_scaling", [] {
         SparseMatrix A(3, 3);
         A.push_back(0, 0, 1.0e-8);
@@ -331,5 +369,60 @@ int main() {
         }
     });
 
+    run_case("reusable_cg_certifies_original_warm_residual", [] {
+        constexpr double bridge = 0x1p-46;
+        constexpr double anchor = 0x1p-44;
+        constexpr double amplitude = 0x1p+45;
+        constexpr double tolerance = 1e-12;
+        const auto matrix_with_anchor = [](double shift) {
+            SparseMatrix matrix(4,4);
+            matrix.push_back(0,0,1.0+shift);
+            matrix.push_back(1,1,1.0+bridge+shift);
+            matrix.push_back(2,2,1.0+bridge);
+            matrix.push_back(3,3,1.0);
+            for (std::size_t row=0; row<3; ++row) {
+                const double coupling = row==1 ? bridge : 1.0;
+                matrix.push_back(row,row+1,-coupling);
+                matrix.push_back(row+1,row,-coupling);
+            }
+            matrix.finalize();
+            return matrix;
+        };
+        const auto projection = NullSpaceProjector::constant(4);
+        IdentityPreconditioner preconditioner;
+        ReusableCgContext context(preconditioner);
+        Vector x(4,-amplitude);
+        x(0)=x(1)=amplitude;
+
+        // Exact solution of the truly singular compatible system: no
+        // preconditioner initialization or Krylov iteration is necessary.
+        Vector compatible(4,0.0);
+        compatible(1)=1.0;
+        compatible(2)=-1.0;
+        const auto positive = context.solve(
+            matrix_with_anchor(0.0), compatible, x, 20, tolerance, {}, {}, &projection);
+        EXPECT_TRUE(positive.status == SolverStatus::CONVERGED);
+        EXPECT_TRUE(positive.iterations == 0);
+        EXPECT_TRUE(context.stats().full_setups == 0);
+
+        // The small anchor passes the approximate kernel guard, yet the
+        // true residual is exactly (1,1,1,1), which projection would erase.
+        const auto almost_singular = matrix_with_anchor(anchor);
+        Vector rhs(4,0.0);
+        rhs(0)=1.0; rhs(1)=2.0; rhs(2)=-2.0; rhs(3)=-1.0;
+        EXPECT_TRUE(projection.is_null_space(almost_singular));
+        EXPECT_TRUE(projection.is_compatible(rhs));
+        EXPECT_NEAR(true_residual(almost_singular,x,rhs),2.0,0.0);
+        const auto negative = context.solve(
+            almost_singular, rhs, x, 20, tolerance, {}, {}, &projection);
+        EXPECT_TRUE(negative.status != SolverStatus::CONVERGED);
+        EXPECT_NEAR(negative.residual_relative,2.0/std::sqrt(10.0),1e-14);
+
+        rhs(0)+=1.0;
+        EXPECT_TRUE(!projection.is_compatible(rhs));
+        const auto incompatible = context.solve(
+            almost_singular, rhs, x, 20, tolerance, {}, {}, &projection);
+        EXPECT_TRUE(incompatible.status == SolverStatus::NOT_APPLICABLE);
+    });
     return run_all();
 }

@@ -104,6 +104,7 @@ public:
         refresh_staging_resize_events_ = 0;
         refresh_staging_graph_copies_ = 0;
         cg_budget_proof_.reset();
+        active_cg_bound_.reset();
         cg_budget_prepare_attempted_=false;
         setup_strong_mask_.clear();
         setup_strong_count_ = 0;
@@ -313,6 +314,14 @@ public:
         return true;
     }
 
+    bool can_reuse_unchanged(const ZeroStartCgRefreshBudget* budget) const noexcept override {
+        if (!active_cg_bound_) return true;
+        return budget && budget->max_iterations >= active_cg_bound_->steps &&
+               budget->max_iterations <= 100000 &&
+               budget->rhs_relative_tolerance > 0.0 && budget->rhs_relative_tolerance < 1.0 &&
+               active_cg_bound_->residual_upper <= budget->rhs_relative_tolerance;
+    }
+
     bool update_values(const SparseMatrix& A) override {
         return update_with_budget(A,nullptr);
     }
@@ -495,12 +504,13 @@ private:
             last_setup_error_.clear();
         }
 
+        std::optional<detail::AMGReuseBudgetProof::Result> candidate_bound;
         if (verify_candidate_budget) {
             // Prove compatibility with the actual existing CG request.
             // No structural rejection is bypassed on unavailable proof.
-            const auto checked=cg_budget_proof_->check(refreshed,levels_,refreshed_omega,
+            candidate_bound=cg_budget_proof_->check(refreshed,levels_,refreshed_omega,
                 budget->max_iterations,budget->rhs_relative_tolerance);
-            if (!checked) {
+            if (!candidate_bound) {
                 last_setup_error_="fine strength graph changed; could not verify the retained hierarchy within CG budget";
                 return false;
             }
@@ -516,6 +526,9 @@ private:
             if (levels_[level].use_lines)
                 std::swap(levels_[level].line_pc, refreshed[level].line_pc);
         }
+        // Publish the bound only with its hierarchy. A failed refresh must
+        // not clear the prior restriction; an ordinary refresh removes it.
+        active_cg_bound_ = candidate_bound;
         numeric_line_fallbacks_ = refreshed_line_fallbacks;
         omega_ = refreshed_omega;
         last_footprint_.galerkin_dropped_entries += dropped_entries;
@@ -2930,6 +2943,7 @@ private:
     const std::size_t max_cf_interpolation_entries_;
     const double max_coarsening_fraction_;
     std::optional<detail::AMGReuseBudgetProof> cg_budget_proof_;
+    std::optional<detail::AMGReuseBudgetProof::Result> active_cg_bound_;
     bool has_mirrored_galerkin_=false;
     bool cg_budget_prepare_attempted_=false;
     const bool guard_fine_strength_reuse_;

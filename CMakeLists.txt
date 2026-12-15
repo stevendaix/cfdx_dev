@@ -2911,7 +2911,7 @@ if(CFDX_BUILD_TESTS AND Python3_Interpreter_FOUND)
 endif()
 
 # V82 opt-in SST spatial block trial, standalone fail-closed proof.
-if(BUILD_TESTING)
+if(CFDX_BUILD_TESTS)
     add_executable(test_sst_implicit_spatial_v82 tests/unit/test_sst_implicit_spatial_v82.cpp)
     target_include_directories(test_sst_implicit_spatial_v82 PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}/src")
     target_compile_features(test_sst_implicit_spatial_v82 PRIVATE cxx_std_17)

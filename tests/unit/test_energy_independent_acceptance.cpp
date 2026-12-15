@@ -133,5 +133,53 @@ int main() {
             EXPECT_NEAR(f.temperature(i), x*x, 0.00098);
         }
     });
+    run_case("small_active_underrelaxation_must_continue_until_energy_closes", [] {
+        EnergyFixture f(1);
+        // Orthogonal one-cell slab: T*=350 K and the exact sum of the
+        // conductive face powers is zero. Match the fixed old-time storage
+        // with a manufactured source without changing any acceptance test.
+        f.controls.conductivity=1.0;
+        f.controls.dt=0.1;
+        f.controls.relaxation=0.9;
+        f.controls.max_iterations=12;
+        f.controls.linear_tolerance=1e-14;
+        f.controls.temperature_tolerance=1e-12;
+        f.temperature(0)=350.0+3e-8;
+        f.source(0)=(350.0-f.temperature(0))/f.controls.dt;
+        f.bcs["outlet"]={ScalarBoundaryType::FIXED_VALUE,400.0,0.0};
+        const auto result=f.solve();
+        EXPECT_TRUE(result.converged);
+        EXPECT_TRUE(result.history.back().independent_conservation_accepted);
+        EXPECT_TRUE(result.history.back().independent_conservation_local_normalized<=1e-12);
+        EXPECT_NEAR(f.temperature(0),350.0,1e-11);
+    });
+    run_case("stalled_predictor_must_satisfy_matrix_backward_error", [] {
+        EnergyFixture f(2);
+        // Unequal row scales expose the difference between Krylov's norm and
+        // the accepted state's componentwise backward error. The exact affine
+        // solution has zero net conductive power; impose its transient
+        // storage through the source and near-solution initial temperature.
+        f.controls.conductivity=1.0;
+        f.controls.dt=0.003;
+        f.controls.relaxation=0.9;
+        f.controls.max_iterations=8;
+        f.controls.tolerance=1e-12;
+        f.controls.linear_tolerance=1e-14;
+        f.controls.temperature_tolerance=1e-12;
+        f.bcs["inlet"]={ScalarBoundaryType::FIXED_VALUE,10.0,0.0};
+        f.bcs["outlet"]={ScalarBoundaryType::FIXED_VALUE,110.0,0.0};
+        for (std::size_t i=0;i<f.temperature.size();++i) {
+            const double exact=10.0+100.0*f.geometry.cell_centres[i].x;
+            f.temperature(i)=exact+(i==0?8e-12:0.0);
+            f.source(i)=(exact-f.temperature(i))/f.controls.dt;
+        }
+        const auto result=f.solve();
+        EXPECT_TRUE(result.converged);
+        EXPECT_TRUE(result.iterations<f.controls.max_iterations);
+        EXPECT_TRUE(result.history.back().independent_conservation_accepted);
+        EXPECT_TRUE(result.history.back().backward_error<=f.controls.linear_tolerance);
+        EXPECT_NEAR(f.temperature(0),35.0,1e-11);
+        EXPECT_NEAR(f.temperature(1),85.0,1e-11);
+    });
     return run_all();
 }

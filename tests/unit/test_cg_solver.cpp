@@ -117,6 +117,28 @@ void check_preconditioner_failure_residual(FailurePoint point) {
 } // namespace
 
 int main() {
+    run_case("cg_rejects_nonrepresentable_initial_norm", [] {
+        SparseMatrix A(2, 2);
+        A.push_back(0, 0, 1.0);
+        A.push_back(1, 1, 1.0);
+        A.finalize();
+        const double magnitude = 0.8 * std::numeric_limits<double>::max();
+        Vector b(2, magnitude), x(2, 0.0);
+        const auto result = solve_cg(A, b, x, 10, 1e-12);
+        EXPECT_TRUE(result.status == SolverStatus::DIVERGED);
+        EXPECT_TRUE(result.iterations == 0);
+        EXPECT_TRUE(!std::isfinite(result.residual_relative));
+        EXPECT_NEAR(x(0), 0.0, 0.0);
+        EXPECT_NEAR(x(1), 0.0, 0.0);
+        FailingPreconditioner pc(FailurePoint::Setup);
+        ReusableCgContext context(pc);
+        const auto reused = context.solve(A, b, x, 10, 1e-12);
+        EXPECT_TRUE(reused.status == SolverStatus::DIVERGED);
+        EXPECT_TRUE(reused.iterations == 0);
+        EXPECT_TRUE(!std::isfinite(reused.residual_relative));
+        EXPECT_TRUE(pc.setups == 0);
+        EXPECT_TRUE(pc.applications == 0);
+    });
     run_case("cg_zero_rhs_nonzero_initial_uses_true_initial_residual_scale", [] {
         SparseMatrix A(5,5);
         for (std::size_t i=0; i<5; ++i) {

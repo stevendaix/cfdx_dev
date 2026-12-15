@@ -238,6 +238,11 @@ bool NativeAMGPreconditioner::setup(const SparseMatrix& matrix) {
     return true;
 }
 
+bool NativeAMGPreconditioner::can_reuse_unchanged(
+    const ZeroStartCgRefreshBudget* budget) const noexcept {
+    return impl_->amg && impl_->amg->can_reuse_unchanged(budget);
+}
+
 bool NativeAMGPreconditioner::update_values(const SparseMatrix& matrix) {
     return refresh_impl(matrix,nullptr);
 }

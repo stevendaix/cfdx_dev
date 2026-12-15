@@ -1,3 +1,4 @@
+import subprocess
 import sys
 import tempfile
 import unittest
@@ -30,6 +31,55 @@ class CoupledCaptureExportTests(unittest.TestCase):
                 stream.write(f"{len(value)} 1\n")
                 stream.writelines(f"{entry:.17g}\n" for entry in value)
         return prefix
+
+    def _run_cli(self, prefix: Path, output: Path):
+        return subprocess.run(
+            [
+                sys.executable,
+                str(ROOT / "scripts" / "export_coupled_capture_to_al_json.py"),
+                str(prefix),
+                "--nx",
+                "1",
+                "--ny",
+                "1",
+                "--output",
+                str(output),
+            ],
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+
+    def test_cli_rejects_out_of_range_matrix_coordinates(self):
+        for row, col in ((0, 1), (1, 0), (-1, 1), (1, -1), (5, 1), (1, 5)):
+            with self.subTest(row=row, col=col), tempfile.TemporaryDirectory() as temp:
+                directory = Path(temp)
+                prefix = self._capture(directory, np.eye(4), np.ones(4))
+                path = Path(f"{prefix}_A.mtx")
+                path.write_text(
+                    "%%MatrixMarket matrix coordinate real general\n"
+                    f"4 4 1\n{row} {col} 99\n",
+                    encoding="ascii",
+                )
+                output = directory / "out.json"
+                result = self._run_cli(prefix, output)
+                self.assertNotEqual(result.returncode, 0, result.stdout)
+                self.assertIn(f"coordinate ({row}, {col}) out of bounds", result.stderr)
+                self.assertFalse(output.exists())
+
+    def test_cli_rejects_negative_matrix_entry_count(self):
+        with tempfile.TemporaryDirectory() as temp:
+            directory = Path(temp)
+            prefix = self._capture(directory, np.eye(4), np.ones(4))
+            Path(f"{prefix}_A.mtx").write_text(
+                "%%MatrixMarket matrix coordinate real general\n4 4 -1\n",
+                encoding="ascii",
+            )
+            output = directory / "out.json"
+            result = self._run_cli(prefix, output)
+            self.assertNotEqual(result.returncode, 0, result.stdout)
+            self.assertIn("entry count must be non-negative", result.stderr)
+            self.assertFalse(output.exists())
 
     def test_splits_gauged_system_in_documented_velocity_pressure_order(self):
         matrix = np.arange(1.0, 17.0).reshape(4, 4)

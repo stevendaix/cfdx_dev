@@ -2203,7 +2203,8 @@ inline std::vector<double> advection_diffusion_distance(const WallSurface& s,con
                                                         double* residual_out=nullptr,
                                                         std::size_t* active_nodes_out=nullptr,
                                                         std::size_t* seed_count_out=nullptr,
-                                                        WallDistanceAdvectionDiffusionDiagnostics* diagnostics_out=nullptr) {
+                                                        WallDistanceAdvectionDiffusionDiagnostics* diagnostics_out=nullptr,
+                                                        bool* converged_out=nullptr) {
     if(diagnostics_out) diagnostics_out->history.clear();
     // NASA/Tucker transport form: U·∇d = 1 + Gamma ∇²d, with U derived
     // from the current distance field. Advection is first-order upwind and
@@ -2243,7 +2244,29 @@ inline std::vector<double> advection_diffusion_distance(const WallSurface& s,con
         }
     }
     std::size_t used=max_iter;
+    bool converged=false;
+    const auto measure_residual=[&](std::size_t state_iteration, double max_change,
+                                    std::size_t max_change_cell) {
+        WallDistanceAdvectionDiffusionResidualBreakdown breakdown;
+        const double residual=wall_distance_pde_residual_inf(
+            WallDistanceMethod::ADVECTION_DIFFUSION,d,g,&fixed,gamma,&bvh,0.25,
+            diagnostics_out ? &breakdown : nullptr);
+        if(diagnostics_out) {
+            breakdown.fixed_wall_seed_samples=seeds.size();
+            breakdown.fixed_outer_boundary_samples=fixed_outer_boundary_samples;
+            breakdown.active_wall_adjacent_samples=active_wall_adjacent_samples;
+            diagnostics_out->history.push_back(
+                {state_iteration,max_change,max_change_cell,residual,breakdown});
+        }
+        return residual;
+    };
     double final_residual=std::numeric_limits<double>::infinity();
+    if(max_iter==0) {
+        // The returned Eikonal initialization is a well-defined field, but
+        // there was no transport update to satisfy the dual gate.
+        final_residual=measure_residual(0,std::numeric_limits<double>::infinity(),
+            std::numeric_limits<std::size_t>::max());
+    }
     for(std::size_t it=0;it<max_iter;++it) {
         double max_change=0.0;
         std::size_t max_change_cell=std::numeric_limits<std::size_t>::max();
@@ -2310,26 +2333,20 @@ inline std::vector<double> advection_diffusion_distance(const WallSurface& s,con
             }
         }
         for(auto id:seeds) d[id]=bvh.nearest_distance(g.points[id]);
-        if((it&3u)==3u || max_change<1e-10*h) {
-            WallDistanceAdvectionDiffusionResidualBreakdown breakdown;
-            final_residual=wall_distance_pde_residual_inf(
-                WallDistanceMethod::ADVECTION_DIFFUSION,d,g,&fixed,gamma,&bvh,0.25,
-                diagnostics_out ? &breakdown : nullptr);
-            if(diagnostics_out) {
-                breakdown.fixed_wall_seed_samples=seeds.size();
-                breakdown.fixed_outer_boundary_samples=fixed_outer_boundary_samples;
-                breakdown.active_wall_adjacent_samples=active_wall_adjacent_samples;
-                diagnostics_out->history.push_back(
-                    {it+1,max_change,max_change_cell,final_residual,breakdown});
-            }
+        // A budget can end between periodic residual checks. Certify the
+        // returned field, even when the final sweep exhausts that budget.
+        if((it&3u)==3u || max_change<1e-10*h || it+1==max_iter) {
+            final_residual=measure_residual(it+1,max_change,max_change_cell);
             if(final_residual<wall_distance_transport_residual_tolerance && max_change<1e-8*h) {
                 used=it+1;
+                converged=true;
                 break;
             }
         }
     }
     if(used_iter) *used_iter=used;
     if(residual_out) *residual_out=final_residual;
+    if(converged_out) *converged_out=converged;
     return d;
 }
 
@@ -2999,9 +3016,8 @@ inline WallDistanceResult compute_wall_distance(WallDistanceMethod method,const 
         }
         case WallDistanceMethod::ADVECTION_DIFFUSION: {
             r.distance=advection_diffusion_distance(s,g,iterations,wall_distance_refinement_diffusivity(g),&r.iterations,&r.residual_inf,
-                &r.active_pde_samples,&r.exact_wall_seed_samples,advection_diffusion_diagnostics);
-            r.converged = std::isfinite(r.residual_inf) &&
-                r.residual_inf < wall_distance_transport_residual_tolerance;
+                &r.active_pde_samples,&r.exact_wall_seed_samples,
+                advection_diffusion_diagnostics,&r.converged);
             r.convergence_status = r.converged ? WallDistanceConvergenceStatus::CONVERGED :
                                    (r.iterations >= iterations ? WallDistanceConvergenceStatus::MAX_ITER : WallDistanceConvergenceStatus::RESIDUAL_TOO_HIGH);
             r.stopping_reason = r.converged ? "converged" :
