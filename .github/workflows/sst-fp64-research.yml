@@ -4,7 +4,16 @@ on:
   pull_request:
     paths:
       - "tests/unit/test_sst_fp64_research.cpp"
-      - "src/cfdx/**"
+      - "src/cfdx/physics/sst_strain_rate.h"
+      - "src/cfdx/physics/turbulence_models.h"
+      - "CMakeLists.txt"
+      - ".github/workflows/sst-fp64-research.yml"
+  push:
+    branches: [master]
+    paths:
+      - "tests/unit/test_sst_fp64_research.cpp"
+      - "src/cfdx/physics/sst_strain_rate.h"
+      - "src/cfdx/physics/turbulence_models.h"
       - "CMakeLists.txt"
       - ".github/workflows/sst-fp64-research.yml"
   workflow_dispatch:
