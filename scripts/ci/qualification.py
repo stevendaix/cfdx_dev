@@ -361,6 +361,11 @@ def cli() -> int:
                 "--manifest is for offline planning only, not execution"
             )
         junit = out / "ctest.xml"
+        timing = out / "timings.json"
+        # This invocation owns these generated outputs. An interrupted or
+        # empty rerun must not inherit successful evidence from a prior run.
+        junit.unlink(missing_ok=True)
+        timing.unlink(missing_ok=True)
         command = [
             "ctest",
             "--test-dir",
@@ -386,7 +391,7 @@ def cli() -> int:
                 "--require-names-file",
                 str(out / "tests.txt"),
                 "--output",
-                str(out / "timings.json"),
+                str(timing),
             ]
         )
         if status != 0 or coverage != 0:
