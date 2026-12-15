@@ -6,6 +6,7 @@
 #include "cfdx/io/cfdx_io/case_schema.h"
 #include <array>
 #include "common/test_harness.h"
+#include <cfenv>
 #include <cmath>
 #include <filesystem>
 #include <algorithm>
@@ -734,6 +735,28 @@ int main()
         grad[1] = std::numeric_limits<double>::max();
         grad[3] = std::numeric_limits<double>::denorm_min();
         EXPECT_THROW(sst_strain_rate_magnitude(grad), std::invalid_argument);
+    });
+    run_case("sst_strain_rate_does_not_use_a_saturated_square_in_directed_modes", [] {
+        std::fenv_t original;
+        EXPECT_TRUE(std::fegetenv(&original) == 0);
+        const struct RestoreFloatingPointEnvironment {
+            const std::fenv_t& saved;
+            ~RestoreFloatingPointEnvironment() { std::fesetenv(&saved); }
+        } restore{original};
+        // Read runtime operands after the mode switch, not folded constants.
+        volatile double large_shear = 0x1p513;
+        volatile double cap = std::numeric_limits<double>::max();
+        volatile double just_above_zero = std::numeric_limits<double>::denorm_min();
+        for (const int mode : {FE_DOWNWARD, FE_TOWARDZERO}) {
+            EXPECT_TRUE(std::fesetround(mode) == 0);
+            std::array<double, 9> grad{};
+            grad[1] = large_shear;
+            EXPECT_TRUE(sst_strain_rate_magnitude(grad) == large_shear);
+            grad[1] = cap;
+            EXPECT_TRUE(sst_strain_rate_magnitude(grad) == cap);
+            grad[3] = just_above_zero;
+            EXPECT_THROW(sst_strain_rate_magnitude(grad), std::invalid_argument);
+        }
     });
     run_case("sst_strain_rate_magnitude_rejects_nonfinite_gradient", [] {
         const std::array<double, 9> grad{

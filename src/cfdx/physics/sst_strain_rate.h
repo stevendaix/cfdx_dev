@@ -4,6 +4,7 @@
 #include "cfdx/physics/finite_volume_transport.h"
 #include <algorithm>
 #include <array>
+#include <cfenv>
 #include <cmath>
 #include <cstdint>
 #include <limits>
@@ -82,7 +83,13 @@ inline double sst_strain_rate_magnitude(const std::array<double, 9>& grad_u)
     const double norm_squared = 2.0 * (
         sxx * sxx + syy * syy + szz * szz +
         2.0 * (sxy * sxy + sxz * sxz + syz * syz));
-    if (std::isnormal(norm_squared))
+    constexpr double cap = std::numeric_limits<double>::max();
+    // In a directed mode, overflow of an intermediate positive square
+    // can saturate at max(); that is not a valid square for sqrt().
+    // Keep the historical fast path for normal values in the default mode.
+    if (norm_squared >= std::numeric_limits<double>::min() && norm_squared < cap)
+        return std::sqrt(norm_squared);
+    if (norm_squared == cap && std::fegetround() == FE_TONEAREST)
         return std::sqrt(norm_squared);
 
     // Scaling preserves a representable magnitude when its square overflows
@@ -104,8 +111,9 @@ inline double sst_strain_rate_magnitude(const std::array<double, 9>& grad_u)
         scaled_square += (i < 3 ? 2.0 : 1.0) * ratio * ratio;
     }
     const double magnitude = scale * std::sqrt(scaled_square);
-    if (scale >= 0x1p1022) {
-        constexpr double cap = std::numeric_limits<double>::max();
+    // Resolve the high-end boundary from the original gradient, including
+    // residual shear cancellation that was rounded in the scaled seed.
+    if (scale >= 0x1p1021) {
         const int cmp = sst_strain_detail::compare_strain_square(grad_u, cap);
         if (cmp > 0)
             throw std::invalid_argument("sst_strain_rate_magnitude: strain-rate magnitude overflow");
