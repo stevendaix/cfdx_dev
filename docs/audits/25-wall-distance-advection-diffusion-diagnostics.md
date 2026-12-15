@@ -102,3 +102,7 @@ The historical signed-normal transport can cancel opposite upwind slopes at medi
 ### Warm-started Newton and public residual integration
 
 The scalar row Newton solver now uses the prior cell value inside the unchanged nonnegative bracket. The old diffusion-only upper bound remains available for an unseeded solve. The generic PDE residual dispatch recognizes the new method, including geometry-aware cut offsets; manufactured ridge and fractional-cut rows certify the same equation, and corrupt fixed data are rejected. The historical AD-specific breakdown is not populated for the alternative method. No new convergence or timing claim until exact-head regression and refinement results.
+
+### Late-cycle sampling
+
+The optional benchmark trace now measures every one of the final 24 budgeted sweeps and records the raw signed gradient, its norm and the normalized transport direction at the current worst residual row. Extra samples never participate in convergence acceptance; the original residual cadence and stopping gate remain unchanged. The unit test compares dense and ordinary tracing on the same initial state and checks ridge/cut gradient provenance. This is diagnostic only: a moving worst row is not a fixed spatial probe, and no global Jacobian or N128 repair is claimed.
