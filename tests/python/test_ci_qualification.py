@@ -70,6 +70,33 @@ class ProfileTests(unittest.TestCase):
         with self.assertRaisesRegex(Q.QualificationError, "does not select mandatory"):
             Q.plan_profile(selected, "n9", "extended", CATALOG)
 
+    def test_linalg_requires_direct_solver_certificates(self):
+        certificates = {
+            "test_cg_solver",
+            "test_null_space",
+            "test_native_external_methods",
+        }
+        profile = CATALOG["linalg"]
+        fake = [
+            make_test_case(n)
+            for n in set(profile["quick"])
+            | set(profile["required_extended"])
+            | certificates
+        ]
+        plan = Q.plan_profile(fake, "linalg", "extended", CATALOG)
+        self.assertTrue(certificates.issubset(plan["selected_tests"]))
+        for certificate in certificates:
+            with (
+                self.subTest(missing=certificate),
+                self.assertRaisesRegex(Q.QualificationError, certificate),
+            ):
+                Q.plan_profile(
+                    [test for test in fake if test["name"] != certificate],
+                    "linalg",
+                    "extended",
+                    CATALOG,
+                )
+
     def test_mandatory_long_not_selected_by_quick(self):
         fake = [make_test_case(n) for n in CATALOG["ghia"]["quick"]]
         fake[0]["properties"].append({"name": "LABELS", "value": ["long"]})
@@ -161,6 +188,41 @@ class ProfileTests(unittest.TestCase):
             self.assertNotEqual(
                 subprocess.run(cmd, check=False, capture_output=True).returncode, 0
             )
+
+    def test_junit_nonpassing_status_is_not_coverage(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp)
+            junit = path / "results.xml"
+            names = path / "tests.txt"
+            names.write_text("a\n")
+            output = path / "timings.json"
+            cmd = [
+                sys.executable,
+                str(ROOT / "scripts/ci/ctest_timings.py"),
+                str(junit),
+                "--output",
+                str(output),
+            ]
+            for raw, expected in (
+                ("run", "PASS"),
+                ("notrun", "SKIPPED"),
+                ("skipped", "SKIPPED"),
+                ("fail", "FAILURE"),
+                ("unknown", "UNKNOWN"),
+            ):
+                with self.subTest(status=raw):
+                    junit.write_text(
+                        f'<testsuite><testcase name="a" status="{raw}"/></testsuite>'
+                    )
+                    guarded = subprocess.run(
+                        [*cmd, "--require-names-file", str(names)],
+                        check=False,
+                        capture_output=True,
+                    )
+                    self.assertEqual(guarded.returncode, 0 if expected == "PASS" else 2)
+                    subprocess.run(cmd, check=True, capture_output=True)
+                    report = json.loads(output.read_text())
+                    self.assertEqual(report["slowest"][0]["status"], expected)
 
 
 class TriggerTests(unittest.TestCase):

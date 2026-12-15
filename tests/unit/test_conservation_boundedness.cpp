@@ -125,6 +125,36 @@ int main()
         EXPECT_NEAR(b.physical_residual, 2.75, 1e-12);
         EXPECT_NEAR(b.bounded_operator_residual, 0.75, 1e-12);
     });
+    for (const bool source_overflows : {true,false}) {
+        run_case(source_overflows ? "momentum_face_budget_rejects_integrated_source_overflow"
+                                 : "momentum_face_budget_rejects_scatter_overflow",
+                 [source_overflows] {
+            auto m = make_unit_cube();
+            if (source_overflows) {
+                for (std::size_t i = 0; i < m.n_points(); ++i)
+                    m.points().set(i, 2.0*m.points().x(i), m.points().y(i), m.points().z(i));
+            }
+            const auto g = cfdx::physics::build_fv_geometry(m);
+            Field<double,Location::FACE> mass(m.n_faces(), "mass", "kg/s", 1);
+            Field<double,Location::CELL> u(m.n_cells(), "u", "m/s", 1);
+            Field<double,Location::CELL> gradp(m.n_cells(), "gradp", "N/m3", 1);
+            Field<double,Location::CELL> body(m.n_cells(), "body", "N/m3", 1);
+            constexpr double large = std::numeric_limits<double>::max();
+            mass.fill(0.0);
+            u.fill(0.0);
+            gradp.fill(source_overflows ? large : 0.0);
+            body.fill(source_overflows ? large : 0.0);
+            if (!source_overflows) {
+                // Both inputs are finite and U=0, but the accumulated cell
+                // mass divergence is unrepresentable even with bounding off.
+                mass(0) = mass(1) = 0.75*large;
+            }
+            EXPECT_THROW_WITH(cfdx::physics::diagnose_momentum_face_budget(
+                m, g, mass, u, gradp, body, {0.0}, {},
+                cfdx::physics::ConvectionScheme::UPWIND, 1.0, false),
+                std::invalid_argument, "nonfinite integrated");
+        });
+    }
     run_case("momentum_face_budget_two_cell_internal_flux_is_antisymmetric", [] {
         const Mesh m = make_two_cell_chain();
         // This minimal topology fixture has deliberately degenerate vertex
@@ -191,6 +221,36 @@ int main()
         const auto d = audit_face_flux_conservation(m, phi);
         EXPECT_NEAR(d.global_boundary_flux, 3.0, 1e-15);
         EXPECT_NEAR(d.global_cell_balance, 3.0, 1e-15);
+    });
+
+    run_case("mass_normalization_never_certifies_an_overflowed_boundary_scale", [] {
+        const auto mesh = make_unit_cube();
+        Field<double,Location::FACE> flux(mesh.n_faces());
+        flux.fill(0.0);
+        // Same owner in face order: signed balance is F/2, L1 boundary
+        // is 5F/2, and the mathematical normalized defect is 1/5.
+        flux(0) = 1e100;
+        flux(1) = -1e100;
+        flux(2) = 5e99;
+        const auto ordinary = audit_face_flux_conservation(mesh, flux);
+        EXPECT_NEAR(normalized_mass_balance(ordinary), 0.2, 1e-15);
+
+        flux(0) = 1e308;
+        flux(1) = -1e308;
+        flux(2) = 5e307;
+        const auto overflowed = audit_face_flux_conservation(mesh, flux);
+        EXPECT_TRUE(overflowed.nonfinite_faces == 0);
+        EXPECT_TRUE(overflowed.l1_local_imbalance == 5e307);
+        EXPECT_TRUE(std::isinf(overflowed.global_abs_boundary_flux));
+        EXPECT_TRUE(std::isinf(normalized_mass_balance(overflowed)));
+
+        flux.fill(0.0);
+        flux(0) = std::numeric_limits<double>::quiet_NaN();
+        const auto missing = audit_face_flux_conservation(mesh, flux);
+        EXPECT_TRUE(missing.nonfinite_faces == 1);
+        EXPECT_TRUE(std::isinf(normalized_mass_balance(missing)));
+        flux(0) = 0.0;
+        EXPECT_TRUE(normalized_mass_balance(audit_face_flux_conservation(mesh, flux)) == 0.0);
     });
 
     run_case("boundedness_detects_overshoot_without_tolerance_inflation", [] {

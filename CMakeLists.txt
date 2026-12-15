@@ -2163,6 +2163,16 @@ add_cfdx_test(test_n11_fw2_positivity_clamp_counter tests/unit/test_n11_fw2_posi
     add_cfdx_test(test_transport_field_contract tests/unit/test_transport_field_contract.cpp)
     add_cfdx_test(test_equation_of_state_consistency tests/unit/test_equation_of_state_consistency.cpp)
     add_cfdx_test(test_sst_blending tests/unit/test_sst_blending.cpp)
+    # Research-only scalar bridge: requires a wide long double oracle.
+    option(CFDX_ENABLE_SST_FP64_RESEARCH "Enable independent SST FP64 research tests" OFF)
+    if(CFDX_ENABLE_SST_FP64_RESEARCH)
+        add_executable(test_sst_fp64_research tests/unit/test_sst_fp64_research.cpp)
+        target_include_directories(test_sst_fp64_research PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/src)
+        target_compile_features(test_sst_fp64_research PRIVATE cxx_std_17)
+        add_test(NAME test_sst_fp64_research COMMAND test_sst_fp64_research)
+        set_tests_properties(test_sst_fp64_research PROPERTIES
+            LABELS "sst;lean;research;fp64;production-bridge" TIMEOUT 30)
+    endif()
     add_cfdx_test(test_th03_sst_scale_diagnostic_v10 tests/unit/test_th03_sst_scale_diagnostic_v10.cpp)
     add_cfdx_test(test_thermo_transport_contracts tests/unit/test_thermo_transport_contracts.cpp)
     add_cfdx_test(test_thermophysical_models tests/unit/test_thermophysical_models.cpp)
@@ -2908,7 +2918,7 @@ if(CFDX_BUILD_TESTS AND Python3_Interpreter_FOUND)
 endif()
 
 # V82 opt-in SST spatial block trial, standalone fail-closed proof.
-if(BUILD_TESTING)
+if(CFDX_BUILD_TESTS)
     add_executable(test_sst_implicit_spatial_v82 tests/unit/test_sst_implicit_spatial_v82.cpp)
     target_include_directories(test_sst_implicit_spatial_v82 PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}/src")
     target_compile_features(test_sst_implicit_spatial_v82 PRIVATE cxx_std_17)

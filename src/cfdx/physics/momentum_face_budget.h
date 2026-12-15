@@ -137,6 +137,9 @@ inline MomentumFaceBudget diagnose_momentum_face_budget(
             throw std::invalid_argument("momentum face budget: invalid cell state");
         out.cells[cell].pressure = pressure_gradient(cell) * volume;
         out.cells[cell].body_force = -body_force(cell) * volume;
+        if (!std::isfinite(out.cells[cell].pressure) ||
+            !std::isfinite(out.cells[cell].body_force))
+            throw std::invalid_argument("momentum face budget: nonfinite integrated cell force");
         if (capture_raw_forces) {
             out.raw_pressure_cell_force[cell] = out.cells[cell].pressure;
             out.raw_body_force_cell_force[cell] = out.cells[cell].body_force;
@@ -193,6 +196,13 @@ inline MomentumFaceBudget diagnose_momentum_face_budget(
         b.physical_residual = b.convection + b.viscous + b.transpose_viscous +
                               b.pressure + b.body_force + b.temporal;
         b.bounded_operator_residual = b.physical_residual + b.bounded_divergence;
+        // Finite face terms can overflow while scattering into a cell. In
+        // particular a NaN must never leave the maximum residual at zero.
+        if (!std::isfinite(b.mass_divergence) ||
+            !std::isfinite(b.collocated_difference) ||
+            !std::isfinite(b.physical_residual) ||
+            !std::isfinite(b.bounded_operator_residual))
+            throw std::invalid_argument("momentum face budget: nonfinite integrated cell balance");
         const double magnitude = std::abs(b.physical_residual);
         if (magnitude > out.worst_absolute_residual) {
             out.worst_absolute_residual = magnitude;

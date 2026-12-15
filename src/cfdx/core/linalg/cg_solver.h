@@ -146,8 +146,10 @@ inline SolverResult solve_cg_impl(
     // is zero or because an unused preconditioner cannot be initialized.
     std::vector<double> r(n);
     Vector rv(n); mixed_precision_true_residual(A,b,x,rv);
-    if (null_space) null_space->remove(rv);
     for (std::size_t i=0;i<n;++i) r[i]=rv(i);
+    // Projection belongs to the Krylov recurrence, not the physical
+    // residual certificate. Keep rv unprojected for the initial test.
+    if (null_space) null_space->remove(r);
 
     const double b_norm = krylov_norm2(b, SolverPrecision::FP64, reduction);
     const double initial_true_residual =
@@ -158,6 +160,13 @@ inline SolverResult solve_cg_impl(
     homogeneous_initial_norm = b_norm == 0.0 ? initial_true_residual : 0.0;
     const double reference_norm = b_norm > 0.0 ? b_norm : initial_true_residual;
     const double tol_abs = tolerance * reference_norm;
+    if (!std::isfinite(b_norm) || !std::isfinite(initial_true_residual) ||
+        !std::isfinite(tol_abs)) {
+        result.status = SolverStatus::DIVERGED;
+        result.residual = initial_true_residual;
+        result.residual_relative = std::numeric_limits<double>::infinity();
+        return result;
+    }
     if (initial_true_residual <= tol_abs) {
         result.status = SolverStatus::CONVERGED;
         result.iterations = 0;

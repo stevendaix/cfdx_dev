@@ -93,6 +93,48 @@ int main() {
         auto bad_direction=sst_implicit_spatial_search_v82(baseline,
              {std::numeric_limits<double>::quiet_NaN(),0.,0.,0.},{},2,1e-8,1e-8,eval);
         require(!bad_direction.accepted,"bad direction fail closed");
+        constexpr double floor=1e-8;
+        unsigned calls=0;
+        const auto builder=[&] {
+            ++calls;
+            return std::vector<double>{-0.3,-0.3,-0.3,-0.3};
+        };
+        for (const auto& at_floor : {eval({floor,1.5,3.,3.}), eval({1.5,1.5,floor,3.})}) {
+            const auto retry=sst_implicit_spatial_search_with_floor_guard_v82(
+                at_floor,builder,{},2,floor,floor,eval,{1.,1.,2.,2.});
+            require(retry.spatial_skipped_at_floor && calls==0,"no symmetric derivative at floor");
+            require(retry.accepted && retry.selected=="picard_full" && retry.merit_after==0.,
+                    "independently reassembled Picard can recover from floor");
+            const auto invalid_retry=sst_implicit_spatial_search_with_floor_guard_v82(
+                at_floor,builder,{},2,floor,floor,eval,{floor/2.,1.,2.,2.});
+            require(!invalid_retry.accepted && !invalid_retry.legacy_fallback_available && calls==0,
+                    "the floor policy must not accept inadmissible Picard");
+            const auto ascent_retry=sst_implicit_spatial_search_with_floor_guard_v82(
+                at_floor,builder,{},2,floor,floor,eval,{10.,10.,10.,10.});
+            require(!ascent_retry.accepted && ascent_retry.legacy_fallback_available && calls==0,
+                    "a valid ascent is only an uncertified private continuation");
+        }
+        // An admissible exact floor elsewhere must never mask invalid
+        // physical metadata before the non-linear trial is constructed.
+        auto invalid_mixed=eval({floor,1.5,floor/2.,3.});
+        auto invalid_defect=eval({floor,1.5,3.,3.});
+        invalid_defect.omega_local=std::numeric_limits<double>::quiet_NaN();
+        auto nonfinite_field=eval({floor,1.5,3.,3.});
+        nonfinite_field.state[1]=std::numeric_limits<double>::infinity();
+        for (const auto& invalid_base : {invalid_mixed, invalid_defect, nonfinite_field}) {
+            bool raised=false;
+            try {
+                (void)sst_implicit_spatial_search_with_floor_guard_v82(
+                    invalid_base,builder,{},2,floor,floor,eval,{1.,1.,2.,2.});
+            } catch (const std::invalid_argument&) {
+                raised=true;
+            }
+            require(raised && calls==0,"reject bad baseline even alongside exact floor");
+        }
+        const auto regular=sst_implicit_spatial_search_with_floor_guard_v82(
+            baseline,builder,{},2,floor,floor,eval,{});
+        require(calls==1 && !regular.spatial_skipped_at_floor &&
+                regular.accepted && regular.state==r.state,"unchanged interior spatial path");
         std::cout<<"test_sst_implicit_spatial_v82 PASS\n";
         return EXIT_SUCCESS;
     } catch(const std::exception& e) {
