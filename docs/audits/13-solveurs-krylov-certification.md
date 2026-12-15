@@ -39,6 +39,7 @@ Les conditions aux limites physiques sont incorporées lors de l'assemblage FV d
 - CG : (sqrt{r^T M^{-1}r}) n'est pas (|r|_2) ; un seuil de convergence doit rester invariant sous la multiplication commune de (A) et (b).
 - CG avec noyau constant (Neumann) : projeter le résidu sert à construire la récurrence. Le certificat initial (zéro itération) emploie le résidu FP64 non projeté du système d’origine. Un second membre presque compatible en valeur absolue peut garder une composante du noyau importante relativement à sa norme ; la projection ne doit pas masquer ce défaut.
 - BiCGStab : les seuils absolus appliqués aux produits scalaires dépendent des unités et de l'échelle ; les ruptures doivent être évaluées relativement aux normes des vecteurs concernés.
+- BiCGStab : un état initial admissible ne prépare pas le préconditionneur. Sinon, un unique appel prépare le système ; un refus rapporte le résidu vrai initial sans modifier l'itéré.
 - GMRES/FGMRES : si (b=0) et (x_0\ne0), le solveur doit essayer de réduire (Ax_0), pas déclarer immédiatement une divergence. Si (b\ne0), la référence reste (||b||₂), même lorsque (||r₀||₂) est très supérieur ; employer le résidu initial dans ce cas relâcherait silencieusement la tolérance.
 - Précision mixte : calculer une norme FP64 d'un résidu obtenu avec un matvec FP32 ne restaure pas les bits perdus ; le résidu vrai doit utiliser l'opérateur FP64 d'origine.
 - Arnoldi : projections et réorthogonalisation doivent partager la même politique owned/MPI que les normes.
