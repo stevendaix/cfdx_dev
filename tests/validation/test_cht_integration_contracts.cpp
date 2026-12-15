@@ -256,11 +256,11 @@ int main()
         EXPECT_THROW_WITH(f.solve(),std::invalid_argument,"boundary faces");
         f.unchanged();
     });
-    run_case("cht_skew_transient_interface_preserves_heterogeneous_affine_power", [] {
+    const auto check_skew_transient = [](double k2, bool reverse_regions) {
         auto a=make_cht_transient_tile(false),b=make_cht_transient_tile(true);
         const auto ga=build_fv_geometry(a),gb=build_fv_geometry(b);
-        constexpr double k2=4.0,advance=2.5,dt=0.1;
-        const auto exact = [](const Vec3& p) {
+        constexpr double advance=2.5,dt=0.1;
+        const auto exact = [k2](const Vec3& p) {
             return 300.0+100.0*std::min(p.x,1.0)+100.0/k2*std::max(p.x-1.0,0.0)+30.0*p.y-20.0*p.z;
         };
         const auto exterior = [&](const Mesh& mesh, const FvGeometry& geometry) {
@@ -290,7 +290,11 @@ int main()
         for (std::size_t i=0;i<ta.size();++i) ta(i)=exact(ga.cell_centres[i])-advance;
         for (std::size_t i=0;i<tb.size();++i) tb(i)=exact(gb.cell_centres[i])-advance;
         const auto olda=ta,oldb=tb;
-        const auto result=solve_two_region_cht(a,ga,b,gb,fa,fb,ta,tb,sa,sb,ea,eb,c,ba,bb);
+        auto reversed=c;
+        std::swap(reversed.conductivity1,reversed.conductivity2);
+        const auto result=reverse_regions
+            ? solve_two_region_cht(b,gb,a,ga,fb,fa,tb,ta,sb,sa,eb,ea,reversed,bb,ba)
+            : solve_two_region_cht(a,ga,b,gb,fa,fb,ta,tb,sa,sb,ea,eb,c,ba,bb);
         EXPECT_TRUE(result.converged);
         const auto check_storage = [&](const auto& temperature,const auto& prior,
                                       const FvGeometry& geometry,const EnergySolverControls& e) {
@@ -324,6 +328,12 @@ int main()
             EXPECT_NEAR(qa(p.face1),-watts,1e-9);
             EXPECT_NEAR(qb(p.face2),watts,1e-9);
         }
+    };
+    run_case("cht_skew_transient_interface_preserves_heterogeneous_affine_power", [&] {
+        check_skew_transient(4.0,false);
+    });
+    run_case("cht_skew_transient_reversed_regions_conductivity_ratio_16", [&] {
+        check_skew_transient(16.0,true);
     });
     return run_all();
 }
