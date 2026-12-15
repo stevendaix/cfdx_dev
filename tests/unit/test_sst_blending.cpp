@@ -687,6 +687,29 @@ int main()
         EXPECT_NEAR(sst_strain_rate_magnitude(grad), 2.0 * a, 1e-14);
     });
 
+    run_case("sst_strain_rate_preserves_representable_extreme_shear", [] {
+        for (const int exponent : {-1074, -800, -518, 511, 800, 1023}) {
+            const double shear = std::scalbn(1.0, exponent);
+            std::array<double, 9> grad{};
+            grad[1] = -shear;
+            EXPECT_TRUE(sst_strain_rate_magnitude(grad) == shear);
+            grad[3] = shear;
+            EXPECT_TRUE(sst_strain_rate_magnitude(grad) == 0.0);
+        }
+    });
+    run_case("sst_strain_rate_preserves_representable_extreme_extension", [] {
+        for (const int exponent : {-1074, -800, 800}) {
+            const double extension = std::scalbn(1.0, exponent);
+            std::array<double, 9> grad{};
+            grad[0] = extension;
+            grad[4] = -extension;
+            EXPECT_TRUE(sst_strain_rate_magnitude(grad) == 2.0 * extension);
+        }
+        std::array<double, 9> grad{};
+        grad[1] = std::numeric_limits<double>::max();
+        grad[3] = grad[1];
+        EXPECT_THROW(sst_strain_rate_magnitude(grad), std::invalid_argument);
+    });
     run_case("sst_strain_rate_magnitude_rejects_nonfinite_gradient", [] {
         const std::array<double, 9> grad{
             0.0, 0.0, 0.0,

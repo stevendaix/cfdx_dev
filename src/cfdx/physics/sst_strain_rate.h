@@ -2,6 +2,7 @@
 
 #include "cfdx/core/numerics/gradient.h"
 #include "cfdx/physics/finite_volume_transport.h"
+#include <algorithm>
 #include <array>
 #include <cmath>
 #include <map>
@@ -28,7 +29,28 @@ inline double sst_strain_rate_magnitude(const std::array<double, 9>& grad_u)
     const double norm_squared = 2.0 * (
         sxx * sxx + syy * syy + szz * szz +
         2.0 * (sxy * sxy + sxz * sxz + syz * syz));
-    const double magnitude = std::sqrt(norm_squared);
+    if (std::isnormal(norm_squared))
+        return std::sqrt(norm_squared);
+
+    // Scaling preserves a representable magnitude when its square overflows
+    // or underflows. Use the paired shear sums directly: halving a tiny
+    // shear before scaling can round it away even when |S| is nonzero.
+    const std::array<double, 6> terms{
+        sxx, syy, szz, grad_u[1] + grad_u[3],
+        grad_u[2] + grad_u[6], grad_u[5] + grad_u[7]};
+    double scale = 0.0;
+    for (const double value : terms)
+        scale = std::max(scale, std::abs(value));
+    if (scale == 0.0)
+        return 0.0;
+    if (!std::isfinite(scale))
+        throw std::invalid_argument("sst_strain_rate_magnitude: strain-rate magnitude overflow");
+    double scaled_square = 0.0;
+    for (std::size_t i = 0; i < terms.size(); ++i) {
+        const double ratio = terms[i] / scale;
+        scaled_square += (i < 3 ? 2.0 : 1.0) * ratio * ratio;
+    }
+    const double magnitude = scale * std::sqrt(scaled_square);
     if (!std::isfinite(magnitude))
         throw std::invalid_argument("sst_strain_rate_magnitude: strain-rate magnitude overflow");
     return magnitude;

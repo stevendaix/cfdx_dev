@@ -65,6 +65,8 @@ $$a_P\phi_P=\sum_{nb}a_{nb}\phi_{nb}+b,\qquad a_P=\sum_{nb}a_{nb}+\frac{\rho V_P
 - Régime tampon ($5<y^+<30$) : ni paroi résolue ni log-law valide — politique explicite par cas (rejeter ou déclarer), pas de zone grise silencieuse.
 - Négativité post-solve de k/epsilon/omega : correction bornée **télémetrée** ou rejet fort ; jamais de clipping silencieux (Règle d'Or 3).
 
+- Le taux de déformation SST conserve le calcul FP64 usuel lorsque son carré est normal. Aux extrêmes, une norme mise à l’échelle évite de perdre un taux représentable en calculant d’abord son carré ; les entrées non finies et les taux non représentables restent rejetés. Ce contrôle numérique ne qualifie pas le cas turbulent.
+
 ## 6. Ordre de précision attendu et validation exigée
 - Ordre attendu : $O(h)$ UPWIND, $O(h^2)$ centré/correction différée pour k, epsilon, omega, nu-tilde ; temps : ordre du schéma temporel déclaré. À valider par MMS sur au moins 3 niveaux de maillage (pente log-log).
 - GCI (Roache, DOI : 10.1115/1.2910291 ; Celik, DOI : 10.1115/1.2960953) sur les QoI : $u_\tau$, $C_f$, profils $u^+$.
