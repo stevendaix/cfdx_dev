@@ -7,6 +7,7 @@
 #include <cfenv>
 #include <cmath>
 #include <cstdint>
+#include <cstring>
 #include <limits>
 #include <map>
 #include <stdexcept>
@@ -22,19 +23,29 @@ inline int compare_strain_square(const std::array<double, 9>& g, double p, doubl
                   std::numeric_limits<double>::digits == 53 &&
                   std::numeric_limits<double>::max_exponent == 1024 &&
                   std::numeric_limits<double>::min_exponent == -1021);
-    // Signed base-2^16 digits in units of 2^-2252. The smallest frexp
-    // exponent is -1073. Keeping its full 53-bit significand costs 52
-    // trailing zeroes but avoids any special case for subnormals.
+    // Signed base-2^16 digits in units of 2^-2252. Decode stored
+    // coefficients as integers so DAZ cannot discard their subnormal bits.
     using I = std::int64_t;
     constexpr I radix = 65536;
+    constexpr std::uint64_t fraction_mask = (std::uint64_t{1} << 52) - 1;
     std::array<I, 270> bins{};
+    const auto encoding = [](double x) {
+        std::uint64_t bits;
+        static_assert(sizeof bits == sizeof x);
+        std::memcpy(&bits, &x, sizeof bits);
+        return bits;
+    };
     const auto product = [&](double x, double y, I weight) {
-        if (x == 0.0 || y == 0.0) return;
-        int ex, ey;
-        const I a = static_cast<I>(std::ldexp(std::frexp(std::abs(x), &ex), 53));
-        const I b = static_cast<I>(std::ldexp(std::frexp(std::abs(y), &ey), 53));
+        const auto xb = encoding(x), yb = encoding(y);
+        const auto xe = static_cast<int>((xb >> 52) & 2047);
+        const auto ye = static_cast<int>((yb >> 52) & 2047);
+        const I a = static_cast<I>((xb & fraction_mask) + (xe ? (std::uint64_t{1} << 52) : 0));
+        const I b = static_cast<I>((yb & fraction_mask) + (ye ? (std::uint64_t{1} << 52) : 0));
+        if (a == 0 || b == 0) return;
+        const int ex = xe ? xe - 1022 : -1021;
+        const int ey = ye ? ye - 1022 : -1021;
         const unsigned shift = static_cast<unsigned>(ex + ey + 2146);
-        if (std::signbit(x) != std::signbit(y)) weight = -weight;
+        if ((xb ^ yb) >> 63) weight = -weight;
         const I unit = weight * (I{1} << (shift % 16));
         for (unsigned i = 0; i < 4; ++i)
             for (unsigned j = 0; j < 4; ++j)
@@ -120,10 +131,21 @@ inline double sst_strain_rate_magnitude(const std::array<double, 9>& grad_u)
         if (cmp == 0) return cap;
         // A rounded product at infinity is a seed, not proof of overflow.
         double x = std::isfinite(magnitude) ? magnitude : cap;
+        const int rounding = std::fegetround();
+        const bool downward = rounding == FE_DOWNWARD || rounding == FE_TOWARDZERO;
+        const bool upward = rounding == FE_UPWARD;
         for (;;) {
             const int side = sst_strain_detail::compare_strain_square(grad_u, x);
             if (side == 0) return x;
             const double y = std::nextafter(x, side < 0 ? 0.0 : cap);
+            if (downward || upward) {
+                const int next_side = sst_strain_detail::compare_strain_square(grad_u, y);
+                if (next_side == 0) return y;
+                if (next_side != side)
+                    return upward ? (side < 0 ? x : y) : (side < 0 ? y : x);
+                x = y;
+                continue;
+            }
             const int mid = sst_strain_detail::compare_strain_square(grad_u, x, (y - x) / 2.0);
             if (mid == 0)
                 return std::fmod(x / std::abs(y - x), 2.0) == 0.0 ? x : y;

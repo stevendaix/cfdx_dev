@@ -7,6 +7,11 @@
 #include <array>
 #include "common/test_harness.h"
 #include <cfenv>
+#include <cstdint>
+#include <cstring>
+#if defined(__x86_64__) && (defined(__GNUC__) || defined(__clang__))
+#include <xmmintrin.h>
+#endif
 #include <cmath>
 #include <filesystem>
 #include <algorithm>
@@ -758,6 +763,50 @@ int main()
             EXPECT_THROW(sst_strain_rate_magnitude(grad), std::invalid_argument);
         }
     });
+    run_case("sst_strain_rate_certifies_cap_neighbors_across_rounding_modes", [] {
+        std::fenv_t original;
+        EXPECT_TRUE(std::fegetenv(&original) == 0);
+        const struct RestoreFloatingPointEnvironment {
+            const std::fenv_t& saved;
+            ~RestoreFloatingPointEnvironment() { std::fesetenv(&saved); }
+        } restore{original};
+        unsigned mxcsr_variants[4] = {0, 0, 0, 0};
+        unsigned variant_count = 1;
+#if defined(__x86_64__) && (defined(__GNUC__) || defined(__clang__))
+        // Probe the supported bits, rather than assuming optional DAZ exists.
+        struct alignas(16) FxState { unsigned char bytes[512]; } state{};
+        asm volatile("fxsave %0" : "=m"(state));
+        unsigned mask = 0;
+        std::memcpy(&mask, state.bytes + 28, sizeof mask);
+        for (const unsigned variant : {0x40u, 0x8000u, 0x8040u})
+            if ((mask & variant) == variant) mxcsr_variants[variant_count++] = variant;
+        const unsigned csr = _mm_getcsr() & ~0x8040u;
+#endif
+        constexpr double cap = std::numeric_limits<double>::max();
+        const double lower = std::nextafter(cap, 0.0);
+        for (unsigned i = 0; i < variant_count; ++i) {
+#if defined(__x86_64__) && (defined(__GNUC__) || defined(__clang__))
+            _mm_setcsr(csr | mxcsr_variants[i]);
+#endif
+            for (const int mode : {FE_TONEAREST, FE_UPWARD, FE_DOWNWARD, FE_TOWARDZERO}) {
+                EXPECT_TRUE(std::fesetround(mode) == 0);
+                std::array<double, 9> grad{};
+                volatile double at_cap = cap;
+                grad[1] = at_cap;
+                EXPECT_TRUE(sst_strain_rate_magnitude(grad) == cap);
+                std::uint64_t tiny_bits = 1;
+                std::memcpy(&grad[3], &tiny_bits, sizeof tiny_bits);
+                EXPECT_THROW(sst_strain_rate_magnitude(grad), std::invalid_argument);
+                tiny_bits |= std::uint64_t{1} << 63;
+                std::memcpy(&grad[3], &tiny_bits, sizeof tiny_bits);
+                const double expected = (mode == FE_DOWNWARD || mode == FE_TOWARDZERO)
+                    ? lower : cap;
+                EXPECT_TRUE(sst_strain_rate_magnitude(grad) == expected);
+            }
+        }
+        (void)mxcsr_variants;
+    });
+
     run_case("sst_strain_rate_magnitude_rejects_nonfinite_gradient", [] {
         const std::array<double, 9> grad{
             0.0, 0.0, 0.0,
