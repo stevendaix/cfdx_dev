@@ -50,13 +50,15 @@ def audit_history(
         iteration = sample.get("iteration")
         if type(iteration) is not int or iteration <= last_iter:
             raise ValueError("non-monotone or invalid iteration numbers")
+        contiguous = iteration == last_iter + 1
         last_iter = iteration
         fraction = finite_nonnegative(sample, "high_order_fraction")
         if fraction > 1:
             raise ValueError("high-order fraction exceeds one")
         full_order = fraction == 1.0
         if full_order:
-            full_order_tail += 1
+            # A missing iteration cannot establish uninterrupted full order.
+            full_order_tail = full_order_tail + 1 if contiguous else 1
         else:
             full_order_tail = 0
         if type(sample.get("full_order_eligible")) is not bool:

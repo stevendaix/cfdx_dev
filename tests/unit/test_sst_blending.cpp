@@ -710,6 +710,31 @@ int main()
         grad[3] = grad[1];
         EXPECT_THROW(sst_strain_rate_magnitude(grad), std::invalid_argument);
     });
+    run_case("sst_strain_rate_preserves_finite_rounding_near_limit", [] {
+        std::array<double, 9> grad{};
+        grad[0] = 0x1.0009f6298eb24p1022;
+        grad[4] = 0x1.52a618a303048p1023;
+        EXPECT_TRUE(sst_strain_rate_magnitude(grad) == std::numeric_limits<double>::max());
+    });
+    run_case("sst_strain_rate_rounds_exact_upper_midpoint_and_perturbed_neighbor", [] {
+        constexpr double cap = std::numeric_limits<double>::max();
+        std::array<double, 9> grad{};
+        grad[1] = cap;
+        grad[3] = -0x1p970;
+        EXPECT_TRUE(sst_strain_rate_magnitude(grad) == std::nextafter(cap, 0.0));
+        grad[2] = std::numeric_limits<double>::denorm_min();
+        EXPECT_TRUE(sst_strain_rate_magnitude(grad) == cap);
+    });
+    run_case("sst_strain_rate_rejects_strict_overflow_near_limit", [] {
+        std::array<double, 9> grad{};
+        grad[0] = 0x1.0009f6298eb20p1022;
+        grad[4] = 0x1.52a618a303049p1023;
+        EXPECT_THROW(sst_strain_rate_magnitude(grad), std::invalid_argument);
+        grad = {};
+        grad[1] = std::numeric_limits<double>::max();
+        grad[3] = std::numeric_limits<double>::denorm_min();
+        EXPECT_THROW(sst_strain_rate_magnitude(grad), std::invalid_argument);
+    });
     run_case("sst_strain_rate_magnitude_rejects_nonfinite_gradient", [] {
         const std::array<double, 9> grad{
             0.0, 0.0, 0.0,
@@ -1445,6 +1470,24 @@ int main()
         EXPECT_TRUE(!step.committed);
         EXPECT_TRUE(!step.transport.converged);
         EXPECT_TRUE(step.transport.iterations == 1);
+        // The rejected metrics must remain round-trippable in the diagnostic.
+        // Six decimal places can print nonzero residuals as zero.
+        const auto reported_residual = [&](const std::string& tag) {
+            const auto key = step.reason.find(tag);
+            if (key == std::string::npos)
+                throw std::runtime_error("missing rejected SST residual: " + tag);
+            const auto first = key + tag.size();
+            const auto last = step.reason.find(',', first);
+            const auto field = step.reason.substr(first, last - first);
+            std::size_t parsed = 0;
+            const auto value = std::stod(field, &parsed);
+            EXPECT_TRUE(parsed == field.size());
+            return value;
+        };
+        EXPECT_TRUE(std::isfinite(step.transport.k_residual));
+        EXPECT_TRUE(std::isfinite(step.transport.second_residual));
+        EXPECT_TRUE(reported_residual("k_residual=") == step.transport.k_residual);
+        EXPECT_TRUE(reported_residual("omega_residual=") == step.transport.second_residual);
         EXPECT_NEAR(k(0), 0.4, 0.0);
         EXPECT_NEAR(omega(0), 8.0, 0.0);
         EXPECT_NEAR(nu_t(0), 0.02, 0.0);

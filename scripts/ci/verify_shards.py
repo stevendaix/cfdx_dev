@@ -74,6 +74,13 @@ def verify(root: Path, label: str, lanes: int) -> dict:
                     raise ValueError(
                         f"non-passing test: {name} on shard {index}: {result}"
                     )
+            # CTest uses "run" for an executed passing case. Keep accepting
+            # minimal JUnit, but never treat an explicit non-run state as PASS.
+            status = case.get("status")
+            if status not in (None, "run"):
+                raise ValueError(
+                    f"non-passing test: {name} on shard {index}: status={status!r}"
+                )
             duration = float(case.get("time", "0"))
             if not math.isfinite(duration) or duration < 0:
                 raise ValueError(f"invalid elapsed time for {name}: {duration}")

@@ -5,11 +5,64 @@
 #include <algorithm>
 #include <array>
 #include <cmath>
+#include <cstdint>
+#include <limits>
 #include <map>
 #include <stdexcept>
 #include <vector>
 
 namespace cfdx::physics {
+
+namespace sst_strain_detail {
+// Compare exact |S|^2 against (p+q)^2 with no rounding of shear sums.
+inline int compare_strain_square(const std::array<double, 9>& g, double p, double q = 0.0)
+{
+    static_assert(std::numeric_limits<double>::is_iec559 &&
+                  std::numeric_limits<double>::digits == 53 &&
+                  std::numeric_limits<double>::max_exponent == 1024 &&
+                  std::numeric_limits<double>::min_exponent == -1021);
+    // Signed base-2^16 digits in units of 2^-2252. The smallest frexp
+    // exponent is -1073. Keeping its full 53-bit significand costs 52
+    // trailing zeroes but avoids any special case for subnormals.
+    using I = std::int64_t;
+    constexpr I radix = 65536;
+    std::array<I, 270> bins{};
+    const auto product = [&](double x, double y, I weight) {
+        if (x == 0.0 || y == 0.0) return;
+        int ex, ey;
+        const I a = static_cast<I>(std::ldexp(std::frexp(std::abs(x), &ex), 53));
+        const I b = static_cast<I>(std::ldexp(std::frexp(std::abs(y), &ey), 53));
+        const unsigned shift = static_cast<unsigned>(ex + ey + 2146);
+        if (std::signbit(x) != std::signbit(y)) weight = -weight;
+        const I unit = weight * (I{1} << (shift % 16));
+        for (unsigned i = 0; i < 4; ++i)
+            for (unsigned j = 0; j < 4; ++j)
+                bins[shift / 16 + i + j] +=
+                    unit * ((a >> (16 * i)) & 65535) * ((b >> (16 * j)) & 65535);
+    };
+    const auto pair = [&](double x, double y, I sign) {
+        product(x, x, sign);
+        product(y, y, sign);
+        product(x, y, 2 * sign);
+    };
+    for (unsigned i : {0u, 4u, 8u}) product(g[i], g[i], 2);
+    pair(g[1], g[3], 1);
+    pair(g[2], g[6], 1);
+    pair(g[5], g[7], 1);
+    pair(p, q, -1);
+
+    // Low to high, using mathematical floor even for negative values.
+    I carry = 0;
+    bool nonzero = false;
+    for (const I bin : bins) {
+        const I v = bin + carry;
+        nonzero |= (v % radix != 0);
+        carry = v / radix - (v % radix < 0);
+    }
+    return carry < 0 ? -1 : (carry > 0 || nonzero ? 1 : 0);
+}
+} // namespace sst_strain_detail
+
 
 // Return the SST strain-rate magnitude |S| = sqrt(2 S_ij S_ij) from the
 // nine components of grad(U), ordered as du_i/dx_j with j varying fastest.
@@ -51,6 +104,25 @@ inline double sst_strain_rate_magnitude(const std::array<double, 9>& grad_u)
         scaled_square += (i < 3 ? 2.0 : 1.0) * ratio * ratio;
     }
     const double magnitude = scale * std::sqrt(scaled_square);
+    if (scale >= 0x1p1022) {
+        constexpr double cap = std::numeric_limits<double>::max();
+        const int cmp = sst_strain_detail::compare_strain_square(grad_u, cap);
+        if (cmp > 0)
+            throw std::invalid_argument("sst_strain_rate_magnitude: strain-rate magnitude overflow");
+        if (cmp == 0) return cap;
+        // A rounded product at infinity is a seed, not proof of overflow.
+        double x = std::isfinite(magnitude) ? magnitude : cap;
+        for (;;) {
+            const int side = sst_strain_detail::compare_strain_square(grad_u, x);
+            if (side == 0) return x;
+            const double y = std::nextafter(x, side < 0 ? 0.0 : cap);
+            const int mid = sst_strain_detail::compare_strain_square(grad_u, x, (y - x) / 2.0);
+            if (mid == 0)
+                return std::fmod(x / std::abs(y - x), 2.0) == 0.0 ? x : y;
+            if (mid != side) return x;
+            x = y;
+        }
+    }
     if (!std::isfinite(magnitude))
         throw std::invalid_argument("sst_strain_rate_magnitude: strain-rate magnitude overflow");
     return magnitude;
