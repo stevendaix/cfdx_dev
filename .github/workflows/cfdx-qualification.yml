@@ -130,7 +130,7 @@ jobs:
         run: |
           python3 -m venv "$VENV_DIR"
           "$VENV_DIR/bin/python" -m pip install --upgrade pip
-          "$VENV_DIR/bin/python" -m pip install h5py meshio pytest numpy matplotlib pydantic gmsh pyyaml scipy
+          "$VENV_DIR/bin/python" -m pip install h5py meshio pytest numpy matplotlib pydantic gmsh pyyaml "scipy>=1.11"
           "$VENV_DIR/bin/python" -m pip install -e .
       - name: Configure qualification CMake (same physics configuration as total)
         run: |
