@@ -16,7 +16,7 @@ flag is not a confidentiality filter. Each ingestion appends a run, including
 failed searches; repeat runs are intentionally preserved as observations.
 The DOI is normalized and indexed, but results are not merged or promoted to
 scientific evidence. A Hugging Face row number is a locator in the observed
-split, not a stable paper identifier. Searches are literal case-insensitive
-substring matches over query, title and DOI, newest first; not BM25 or vector
+split, not a stable paper identifier. Searches are literal Unicode case-insensitive
+substring matches (equivalent Unicode spellings match; accents are retained) over query, title and DOI, newest first; not BM25 or vector
 retrieval. Full-text rights, retrieval ranking, cache eviction, shared storage,
 and durable reviewed solution dossiers remain separate work.

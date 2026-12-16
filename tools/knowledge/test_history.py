@@ -76,6 +76,44 @@ class HistoryTests(unittest.TestCase):
                 self.assertEqual(len(history(db)), 1)
                 self.assertEqual(len(lookup(db)), 1)
 
+    def test_unicode_case_insensitive_search_preserves_metadata(self):
+        with closing(sqlite3.connect(":memory:")) as db:
+            report = fixture()
+            report["query"] = "ÉCOULEMENT en canal"
+            report["records"][0]["title"] = "Café et Straße, alpha Σ"
+            ingest(db, report)
+            for term in (
+                "écoulement",
+                "E\u0301COULEMENT",
+                "CAFE\u0301",
+                "STRASSE",
+                "ς",
+            ):
+                with self.subTest(term=term):
+                    rows = lookup(db, term)
+                    self.assertEqual(len(rows), 1)
+                    self.assertEqual(rows[0]["query"], report["query"])
+                    self.assertEqual(
+                        rows[0]["metadata"]["title"], report["records"][0]["title"]
+                    )
+            self.assertEqual(lookup(db, "ecoulement"), [])
+
+    def test_literal_fold_in_utf8_and_utf16_database(self):
+        for encoding in ("UTF-8", "UTF-16le", "UTF-16be"):
+            with (
+                self.subTest(encoding=encoding),
+                closing(sqlite3.connect(":memory:")) as db,
+            ):
+                db.execute(f"PRAGMA encoding = '{encoding}'")
+                report = fixture()
+                report["query"] = "ASCII\x00and Unicode"
+                report["records"][0]["title"] = "ÉTuDe %_"
+                ingest(db, report)
+                self.assertEqual(len(lookup(db, "ascii")), 1)
+                self.assertEqual(len(lookup(db, "éTude %_")), 1)
+                self.assertEqual(len(lookup(db, "i\x00and")), 1)
+                self.assertEqual(lookup(db, "etude %_"), [])
+
     def test_literal_search_and_schema(self):
         with closing(sqlite3.connect(":memory:")) as db:
             ingest(db, fixture())

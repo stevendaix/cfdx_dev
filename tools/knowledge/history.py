@@ -3,6 +3,7 @@
 import argparse
 import json
 import sqlite3
+import unicodedata
 from contextlib import closing
 from datetime import datetime, timezone
 from pathlib import Path
@@ -143,20 +144,36 @@ def ingest(db, report):
     return {"run_id": run_id, "candidates": len(candidates)}
 
 
+def search_fold(text):
+    """Fold Unicode case and canonical equivalents; do not strip accents."""
+    if text is None:
+        return None
+    if text.isascii():
+        return text.lower()
+    return unicodedata.normalize("NFC", unicodedata.normalize("NFC", text).casefold())
+
+
 def lookup(db, term="", limit=20):
     """Literal substring lookup, newest first; not a relevance or quality score."""
     if not isinstance(term, str) or len(term) > 300 or not 1 <= limit <= 100:
         raise ValueError("invalid lookup")
+    db.create_function("knowledge_fold", 1, search_fold, deterministic=True)
+    needle = search_fold(term)
+    # In UTF-8, equal character and byte counts mean ASCII. In UTF-16
+    # nonempty input takes the Unicode path. The folded needle is the same.
     rows = db.execute(
         """
         SELECT r.id,r.observed_at,r.query,c.doi,c.metadata_json
         FROM candidate c JOIN research_run r ON r.id=c.run_id
-        WHERE instr(lower(r.query),lower(?))>0
-           OR instr(lower(coalesce(c.title,'')),lower(?))>0
-           OR instr(lower(coalesce(c.doi,'')),lower(?))>0
+        WHERE instr(CASE WHEN length(CAST(r.query AS BLOB))=length(r.query)
+                       THEN lower(r.query) ELSE knowledge_fold(r.query) END,?)>0
+           OR instr(CASE WHEN length(CAST(c.title AS BLOB))=length(c.title)
+                       THEN lower(c.title) ELSE knowledge_fold(c.title) END,?)>0
+           OR instr(CASE WHEN length(CAST(c.doi AS BLOB))=length(c.doi)
+                       THEN lower(c.doi) ELSE knowledge_fold(c.doi) END,?)>0
         ORDER BY r.id DESC,c.ordinal ASC LIMIT ?
         """,
-        (term, term, term, limit),
+        (needle, needle, needle, limit),
     )
     return [
         {
