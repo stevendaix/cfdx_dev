@@ -7,7 +7,7 @@ import tempfile
 import unittest
 from pathlib import Path
 
-from local_ci import execute, plan
+from local_ci import execute, native_evidence, plan
 
 SCRIPT = Path(__file__).with_name("local_ci.py")
 
@@ -58,6 +58,32 @@ class LocalCITests(unittest.TestCase):
         self.git("add", ".")
         self.git("commit", "-qm", "test fixture")
 
+    def test_native_evidence_counts_only_executed_passes(self):
+        path = self.work / "ctest.xml"
+        self.assertIn("error", native_evidence(path))
+        self.work.mkdir()
+        path.write_text("<broken")
+        self.assertIn("error", native_evidence(path))
+        skipped = (
+            '<testcase name="a" status="notrun"><skipped/></testcase>'
+            '<testcase name="b" status="disabled"/>'
+        )
+        path.write_text(f"<testsuite>{skipped}</testsuite>")
+        self.assertEqual(
+            native_evidence(path), {"passed": 0, "skipped": 2, "invalid": 0}
+        )
+        status = (
+            '<testcase name="c" status="run"/>'
+            '<testcase name="d" status="run"><failure/></testcase>'
+            '<testcase name="e" status="unknown"/>'
+        )
+        path.write_text(
+            f"<testsuites><testsuite>{skipped}{status}</testsuite></testsuites>"
+        )
+        self.assertEqual(
+            native_evidence(path), {"passed": 1, "skipped": 2, "invalid": 2}
+        )
+
     def test_plan_is_not_evidence(self):
         self.add_test(True)
         result = self.run_ci("--plan")
@@ -93,7 +119,7 @@ class LocalCITests(unittest.TestCase):
         self.assertEqual(results[0]["exit_code"], 124)
 
     def test_native_selection_matches_ci(self):
-        commands = plan(self.root, self.work, "sanitizers", 2, [])
+        commands = plan(self.root, self.work, "sanitizers", 2, [], evidence=self.work)
         self.assertIn("-DCMAKE_BUILD_TYPE=DebugSanitizers", commands[0])
         self.assertIn("long|benchmark|campaign|sanitizer-slow", commands[-1])
         self.assertIn("--no-tests=error", commands[-1])

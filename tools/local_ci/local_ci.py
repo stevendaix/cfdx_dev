@@ -13,6 +13,7 @@ import signal
 import subprocess
 import sys
 import time
+import xml.etree.ElementTree as ET
 from pathlib import Path
 
 PROFILES = ("knowledge", "policy", "release", "sanitizers", "targeted")
@@ -84,7 +85,7 @@ def plan(root, build, profile, jobs, changed, args=None, evidence=None):
                     "--parallel",
                     str(jobs),
                     "--output-junit",
-                    str(build / "local-ci.xml"),
+                    str(evidence / "ctest.xml"),
                 ],
             ]
         )
@@ -231,6 +232,28 @@ def execute(root, commands, timeout):
     return results
 
 
+def native_evidence(path):
+    """Distinguish a real native pass from CTest accepting all skips."""
+    try:
+        cases = ET.parse(path).findall(".//testcase")
+    except (OSError, ET.ParseError) as exc:
+        return {"error": str(exc)}
+    counts = {"passed": 0, "skipped": 0, "invalid": 0}
+    for case in cases:
+        state = case.get("status")
+        if not case.get("name") or any(
+            case.find(tag) is not None for tag in ("failure", "error")
+        ):
+            counts["invalid"] += 1
+        elif state in ("notrun", "disabled") or case.find("skipped") is not None:
+            counts["skipped"] += 1
+        elif state == "run":
+            counts["passed"] += 1
+        else:
+            counts["invalid"] += 1
+    return counts
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("profile", choices=PROFILES)
@@ -323,6 +346,10 @@ def main():
             and len(results) == len(commands)
             and all(r["exit_code"] == 0 for r in results)
         )
+        native = None
+        if args.profile in ("release", "sanitizers"):
+            native = native_evidence(artifact_dir / "ctest.xml")
+            passed = passed and native.get("passed", 0) > 0 and not native["invalid"]
         evidence = {
             "schema": 1,
             "kind": "local_preflight_only",
@@ -337,6 +364,7 @@ def main():
             "artifacts": str(artifact_dir),
             "status": "PASS" if passed else "FAIL",
             "source_unchanged": unchanged,
+            "native_evidence": native,
             "steps": results,
             "expected_steps": len(commands),
         }

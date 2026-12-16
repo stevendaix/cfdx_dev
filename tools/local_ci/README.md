@@ -41,7 +41,9 @@ a uniquely named JSON file. A clean checkout is required before and after;
 missing suites, nonzero exit, timeout or source drift cannot be a PASS.
 Timeout kills the POSIX process group. A local report is not signed or
 independently attested and must never be published as a protected GitHub
-check. Native CTest produces a JUnit file in the build directory (last run).
+check. Native CTest writes fresh JUnit evidence per run. Release and sanitizer
+runs report passing and skipped counts and require at least one test to
+actually pass; an all-skipped run cannot be a PASS.
 
 ## Agent workflow
 
