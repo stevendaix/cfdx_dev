@@ -2,7 +2,7 @@
 import unittest
 import urllib.error
 
-from search import BASE, HF_DATASETS, search
+from search import BASE, HF_DATASETS, arxiv, doi_groups, search
 
 
 class KnowledgeTests(unittest.TestCase):
@@ -18,7 +18,11 @@ class KnowledgeTests(unittest.TestCase):
             if url.endswith("/splits"):
                 return {"splits": [{"config": "default", "split": "train"}]}
             if url.endswith("/search"):
-                return {"rows": [{"row_idx": 7, "row": {"text": "test"}}]}
+                return {
+                    "rows": [{"row_idx": 7, "row": {"text": "test"}}],
+                    "partial": True,
+                    "num_rows_total": 100,
+                }
             self.fail("unexpected URL")
 
         result = search("finite volume pressure coupling", 2, [HF_DATASETS[0]], fetch)
@@ -28,6 +32,8 @@ class KnowledgeTests(unittest.TestCase):
         self.assertEqual(result["records"][1]["evidence_kind"], "dataset_row_unverified")
         self.assertEqual(result["status"], "unverified_candidates")
         self.assertEqual(calls[-1][1]["length"], 2)
+        self.assertTrue(result["sources"][2]["partial"])
+        self.assertEqual(result["sources"][2]["reported_matches"], 100)
 
     def test_invalid_queries_and_sources_do_not_contact_network(self):
         def fetch(*args):
@@ -63,6 +69,34 @@ class KnowledgeTests(unittest.TestCase):
         self.assertEqual(result["records"][0]["doi"], "10.0000/example")
         self.assertEqual(result["records"][0]["evidence_kind"], "abstract_and_metadata")
         self.assertEqual(result["status"], "unverified_candidates")
+
+    def test_arxiv_atom_and_provenance(self):
+        def fetch(url, params):
+            self.assertEqual(url, BASE["arxiv"])
+            self.assertEqual(params["max_results"], 2)
+            return b"""<feed xmlns="http://www.w3.org/2005/Atom"
+                xmlns:a="http://arxiv.org/schemas/atom">
+                <entry><id>https://arxiv.org/abs/2501.12345</id>
+                <title>Finite volume method</title>
+                <published>2025-01-01</published><summary>Test</summary>
+                <a:doi>10.1234/example</a:doi></entry></feed>"""
+
+        records = arxiv("finite volume", 2, fetch)
+        self.assertEqual(records[0]["evidence_kind"], "preprint_abstract")
+        self.assertEqual(records[0]["doi"], "10.1234/example")
+
+    def test_arxiv_rejects_doctype(self):
+        with self.assertRaises(ValueError):
+            arxiv("CFD", 1, lambda *args: b"<!DOCTYPE feed><feed/>")
+
+    def test_doi_group_retains_provenance(self):
+        records = [
+            {"source": "a", "doi": "https://doi.org/10.1234/Example"},
+            {"source": "b", "doi": "10.1234/example"},
+            {"source": "c", "doi": None},
+        ]
+        self.assertEqual(doi_groups(records), {"10.1234/example": [0, 1]})
+        self.assertEqual(len(records), 3)
 
     def test_all_sources_fail(self):
         def fetch(*args):
