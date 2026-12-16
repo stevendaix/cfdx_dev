@@ -233,9 +233,13 @@ def execute(root, commands, timeout):
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("profile", choices=PROFILES)
-    parser.add_argument("--root", type=Path, default=Path(__file__).resolve().parents[2])
+    parser.add_argument(
+        "--root", type=Path, default=Path(__file__).resolve().parents[2]
+    )
     parser.add_argument("--base", required=True, help="local baseline commit/ref")
-    parser.add_argument("--work-dir", required=True, type=Path, help="external workspace")
+    parser.add_argument(
+        "--work-dir", required=True, type=Path, help="external workspace"
+    )
     parser.add_argument("--jobs", type=int, default=2)
     parser.add_argument("--timeout", type=int, default=1800, help="per command seconds")
     parser.add_argument("--plan", action="store_true", help="print commands only")
@@ -290,7 +294,9 @@ def main():
     run_id = f"{head}-{args.profile}-{time.time_ns()}"
     artifact_dir = work / run_id
     build = work / (
-        f"targeted-mpi-{args.mpi.lower()}" if args.profile == "targeted" else args.profile
+        f"targeted-mpi-{args.mpi.lower()}"
+        if args.profile == "targeted"
+        else args.profile
     )
     commands = plan(root, build, args.profile, args.jobs, changed, args, artifact_dir)
     if args.plan:

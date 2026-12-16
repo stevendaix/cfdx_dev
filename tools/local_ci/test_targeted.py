@@ -28,9 +28,7 @@ class TargetedCITests(unittest.TestCase):
             "cmake_minimum_required(VERSION 3.20)\nproject(probe LANGUAGES CXX)\n"
             "enable_testing()\nadd_executable(probe probe.cpp)\n"
             "add_test(NAME pass.test COMMAND probe 0)\n"
-            "add_test(NAME fail.test COMMAND probe 1)\n"
-            "add_test(NAME skip.test COMMAND probe 77)\n"
-            "set_tests_properties(skip.test PROPERTIES SKIP_RETURN_CODE 77)\n",
+            "add_test(NAME fail.test COMMAND probe 1)\n",
             encoding="utf-8",
         )
         (self.root / "probe.cpp").write_text(
@@ -92,8 +90,8 @@ class TargetedCITests(unittest.TestCase):
         self.assertNotEqual(reports[0]["artifacts"], reports[1]["artifacts"])
         self.assertTrue((self.work / "targeted-mpi-off/CMakeCache.txt").is_file())
 
-    def test_failed_or_skipped_or_missing_test(self):
-        for name in ("fail.test", "skip.test", "missing.test"):
+    def test_failed_or_missing_native_test(self):
+        for name in ("fail.test", "missing.test"):
             with self.subTest(name=name):
                 result = self.run_ci("--target", "probe", "--test", name)
                 self.assertEqual(result.returncode, 1, result.stdout + result.stderr)
@@ -103,6 +101,33 @@ class TargetedCITests(unittest.TestCase):
         )
         self.assertEqual(result.returncode, 1, result.stdout + result.stderr)
         self.assertEqual(self.report(result)["steps"][-1]["exit_code"], 2)
+
+    def test_skipped_junit_evidence_is_rejected(self):
+        # Exercise the evidence boundary without disabling any native tests.
+        names = self.root / "required.txt"
+        names.write_text("skip.test\n", encoding="utf-8")
+        junit = self.root / "ctest.xml"
+        junit.write_text(
+            '<testsuite><testcase name="skip.test" status="notrun" time="0">'
+            '<skipped message="fixture"/></testcase></testsuite>',
+            encoding="utf-8",
+        )
+        result = subprocess.run(
+            [
+                sys.executable,
+                str(TIMINGS),
+                str(junit),
+                "--require-names-file",
+                str(names),
+                "--output",
+                str(self.root / "timings.json"),
+            ],
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        self.assertEqual(result.returncode, 2, result.stdout + result.stderr)
+        self.assertIn("failing/skipped=['skip.test']", result.stdout + result.stderr)
 
     def test_domain_plan_and_invalid_options(self):
         result = self.run_ci("--domain", "linalg", "--plan")
