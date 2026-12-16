@@ -210,3 +210,61 @@ En lançant séparément les deux binaires sur dix étapes, le temps passe
 de 31,897 à 26,168 s (−18,0 %). Une seule répétition par binaire.
 Les 132 tests C++ des quatre fichiers ciblés et le test Python du mode
 par défaut passent. La qualification physique reste ouverte.
+
+## Option de pression directe sur le maillage à 20 540 cellules
+
+Le mode `fast` (BiCGStab) reste le défaut du lanceur. Le mode `direct`
+requiert les en-têtes et la bibliothèque partagée UMFPACK de SuiteSparse
+(par exemple `libsuitesparse-dev` sous Debian). La dépendance est facultative.
+Vérifier les conditions de licence d’UMFPACK avant redistribution.
+
+```bash
+cmake -S . -B build/direct -DCMAKE_BUILD_TYPE=Release -DCFDX_WITH_UMFPACK=ON
+cmake --build build/direct --target cfdx_bfs_sst_ab test_umfpack_pressure
+for mode in direct fast; do
+    status=0
+    BFS_STEPS=60 BFS_TIMEOUT=400 bash scripts/run_bfs_full_startup.sh \
+        build/direct/cfdx_bfs_sst_ab "$mode" || status=$?
+    if [ "$status" != 0 ] && [ "$status" != 4 ]; then exit "$status"; fi
+    tail -1 "build/bfs_full_startup/$mode/startup.log"
+done
+```
+
+Le code 4 indique un calcul non convergé. Vérifier le nombre d’étapes
+effectivement terminées et les contrôles de pression dans chaque journal.
+Dans le solveur de production, `v18_umfpack_pressure` nécessite la chaîne
+SIMPLE V18/V19 avec pression haute/basse et exclut `v18_bicgstab_pressure`.
+Le contexte appartient au calcul en cours. Il réutilise l’analyse symbolique
+si les indices CSR restent identiques et la factorisation numérique si les
+coefficients restent eux aussi identiques. La correction est toujours
+contrôlée avec le flux réel aux faces, y compris après raffinement.
+
+### Mesures à réglages identiques
+
+Deux exécutions successives sur CPU partagé, une par mode, même exécutable
+GCC C++20 (`-O3 -march=native -ffp-contract=off -DNDEBUG`), même maillage
+déjà exporté, entrée uniforme, Re_h ≈ 35 983, TVD, αU = 0,2, αp = 0,15.
+Les durées excluent la compilation et la génération du maillage.
+
+| Mesure sur 60 étapes | fast | direct |
+|---|---:|---:|
+| Durée murale (s) | 142,046 | 106,879 |
+| Pression (s) | 69,184 | 22,240 |
+| Dont résolution linéaire (s) | 63,286 | 15,443 |
+| Transport SST (s) | 36,452 | 41,486 |
+| Contrôles de pression aux faces à 10⁻¹⁰ | 60/60 | 60/60 |
+| Continuité finale | 5,30 × 10⁻¹⁴ | 3,14 × 10⁻¹⁴ |
+| Résidu de quantité de mouvement après SST | 0,626655 | 0,626655 |
+
+Le gain observé est de 24,8 % en durée totale et de 67,9 % sur la pression.
+La charge variable du CPU limite la précision de la comparaison. L’écart
+absolu maximal entre les deux historiques de résidu de quantité de mouvement
+après SST est de 1,17 × 10⁻¹⁰. Aucun calcul ne converge en 60 étapes.
+Le résidu final de ω vaut encore 2,98. Cette comparaison ne mesure donc
+ni le temps jusqu’à convergence ni la longueur de recollement.
+
+Ces mesures précèdent la synchronisation avec 3f07d78 (base PR 58ddd03).
+Un essai complémentaire avec `BFS_ALPHA_U=0.5 BFS_ALPHA_P=0.3` en mode
+direct réduit les résidus de quantité de mouvement et de ω à 0,273 et 0,936
+après 60 étapes. Les 60 contrôles de pression passent. La convergence
+globale reste ouverte et les valeurs par défaut demeurent 0,2 et 0,15.

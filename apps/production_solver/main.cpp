@@ -1706,6 +1706,7 @@ int main(int argc, char** argv)
             controls.v18_full_flux_pressure_oracle=flag("v18_full_flux_pressure_oracle");
             controls.v18_sparse_flux_pressure_jacobian=flag("v18_sparse_flux_pressure_jacobian");
             controls.v18_bicgstab_pressure=flag("v18_bicgstab_pressure");
+            controls.v18_umfpack_pressure=flag("v18_umfpack_pressure");
             controls.v19_full_pressure_flux_step=flag("v19_full_pressure_flux_step");
             // Experimental PCD research knobs are an explicit HDF5 contract.
             // Reject them on SIMPLE/SIMPLEC or another Schur instead of silently

@@ -14,17 +14,23 @@ def test_bfs_fast_default_and_normal_override(tmp_path):
     solver = tmp_path / "solver"
     solver.write_text(
         '#!/bin/sh\necho "SST converged=0"\n'
-        'echo "$BFS_HIGH_LOW:$BFS_SHORT_PRESSURE:$BFS_LIGHT:$BFS_BICG:$BFS_CERT_POST"\n'
+        'echo "$BFS_HIGH_LOW:$BFS_SHORT_PRESSURE:$BFS_LIGHT:$BFS_BICG:$BFS_DIRECT:$BFS_CERT_POST"\n'
         'echo "$@"\nexit 4\n'
     )
     solver.chmod(0o755)
-    env = dict(os.environ, PATH=f"{tmp_path}:{os.environ['PATH']}", BFS_BICG="1",
+    env = dict(os.environ, PATH=f"{tmp_path}:{os.environ['PATH']}", BFS_BICG="1", BFS_DIRECT="1",
                BFS_OUT=str(tmp_path), BFS_STEPS="3", BFS_TIMEOUT="10")
+
+    env.pop("BFS_ALPHA_U", None)
+    env.pop("BFS_ALPHA_P", None)
 
     def launch(*args):
         process = subprocess.run(["bash", launcher, solver, *args], env=env)
         assert process.returncode == 4
         return (tmp_path / "startup.log").read_text().splitlines()[1:]
 
-    assert launch() == launch("fast") == ["1:1:1:1:1", "4 tvd 1 0.2 0.000001 0.009 3 0.15 0.5 2 1"]
-    assert launch("normal")[0] == "::::1"
+    assert launch() == launch("fast") == ["1:1:1:1::1", "4 tvd 1 0.2 0.000001 0.009 3 0.15 0.5 2 1"]
+    assert launch("normal")[0] == ":::::1"
+    assert launch("direct")[0] == "1:1:1::1:1"
+    env.update(BFS_ALPHA_U="0.5", BFS_ALPHA_P="0.3")
+    assert launch("direct")[1] == "4 tvd 1 0.5 0.000001 0.009 3 0.3 0.5 2 1"

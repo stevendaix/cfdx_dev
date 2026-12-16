@@ -181,6 +181,24 @@ struct ConsistentInnerFixture {
 
 int main()
 {
+    run_case("v18_umfpack_needs_face_certificate_and_build_support", [] {
+        IncompressibleSolverControls controls;
+        EXPECT_TRUE(!controls.v18_umfpack_pressure);
+        controls.v18_umfpack_pressure = true;
+        EXPECT_THROW(validate_incompressible_controls(controls, 1), std::invalid_argument);
+        controls.algorithm = PressureVelocityAlgorithm::SIMPLE;
+        controls.v18_sparse_flux_pressure_jacobian = true;
+        controls.v19_full_pressure_flux_step = true;
+        controls.pressure_high_low_production = true;
+#ifndef CFDX_WITH_UMFPACK
+        EXPECT_THROW(validate_incompressible_controls(controls, 1), std::invalid_argument);
+#else
+        if (std::numeric_limits<long double>::digits > std::numeric_limits<double>::digits)
+            validate_incompressible_controls(controls, 1);
+#endif
+        controls.v18_bicgstab_pressure = true;
+        EXPECT_THROW(validate_incompressible_controls(controls, 1), std::invalid_argument);
+    });
     run_case("v18_bicgstab_needs_face_certificate", [] {
         IncompressibleSolverControls controls;
         EXPECT_TRUE(!controls.v18_bicgstab_pressure);

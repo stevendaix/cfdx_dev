@@ -3,7 +3,7 @@
 set -eu
 binary=${1:?pass bfs_sst_ab executable}
 mode=${2:-fast}
-unset BFS_HIGH_LOW BFS_COMPENSATED BFS_SCALED BFS_SHORT_PRESSURE BFS_BICG BFS_LIGHT
+unset BFS_HIGH_LOW BFS_COMPENSATED BFS_SCALED BFS_SHORT_PRESSURE BFS_BICG BFS_LIGHT BFS_DIRECT
 case "$mode" in
   normal) ;;
   compensated) export BFS_COMPENSATED=1 ;;
@@ -12,9 +12,10 @@ case "$mode" in
   light) export BFS_HIGH_LOW=1 BFS_SHORT_PRESSURE=1 BFS_LIGHT=1 ;;
   bicg) export BFS_HIGH_LOW=1 BFS_SHORT_PRESSURE=1 BFS_BICG=1 ;;
   fast) export BFS_HIGH_LOW=1 BFS_SHORT_PRESSURE=1 BFS_LIGHT=1 BFS_BICG=1 ;;
+  direct) export BFS_HIGH_LOW=1 BFS_SHORT_PRESSURE=1 BFS_LIGHT=1 BFS_DIRECT=1 ;;
   combined) export BFS_HIGH_LOW=1 BFS_SCALED=1 ;;
   scaled) export BFS_SCALED=1 ;;
-  *) echo "Use normal, compensated, high, short, light, bicg, fast, combined or scaled" >&2; exit 2 ;;
+  *) echo "Use normal, compensated, high, short, light, bicg, fast, direct, combined or scaled" >&2; exit 2 ;;
 esac
 out=${BFS_OUT:-build/bfs_full_startup/$mode}
 mkdir -p "$out"
@@ -25,7 +26,7 @@ unset BFS_GRADED
 k=$(python3 -c 'from sys import path; path.insert(0,"scripts"); from generate_th03_openfoam_blockmesh import K_IN, VELOCITY; print(K_IN/VELOCITY**2)')
 # First three arguments retain reduced driver syntax. Mesh dimensions come from full.dat.
 status=0
-{ time timeout "${BFS_TIMEOUT:-150}" "$binary" 4 tvd 1 0.2 "$k" 0.009 "${BFS_STEPS:-3}" 0.15 0.5 2 1 > "$out/startup.log" 2>&1; } 2>"$out/time.txt" || status=$?
+{ time timeout "${BFS_TIMEOUT:-150}" "$binary" 4 tvd 1 "${BFS_ALPHA_U:-0.2}" "$k" 0.009 "${BFS_STEPS:-3}" "${BFS_ALPHA_P:-0.15}" 0.5 2 1 > "$out/startup.log" 2>&1; } 2>"$out/time.txt" || status=$?
 echo "$status" > "$out/status.txt"
 grep -E 'PRESSURE_LINEAR_END|rejected|SST converged|did not converge' "$out/startup.log" | tail -5
 exit "$status"

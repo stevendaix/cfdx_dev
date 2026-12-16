@@ -179,6 +179,7 @@ int main(int argc,char** argv) try {
         c.v19_full_pressure_flux_step=true;
         c.pressure_high_low_production=true;
         c.v18_bicgstab_pressure=std::getenv("BFS_BICG")!=nullptr;
+        c.v18_umfpack_pressure=std::getenv("BFS_DIRECT")!=nullptr;
         if (std::getenv("BFS_SHORT_PRESSURE")) c.pressure_linear_max_iterations=250;
     }
     c.pressure_compensated_assembly=std::getenv("BFS_COMPENSATED")!=nullptr;
