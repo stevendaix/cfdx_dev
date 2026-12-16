@@ -1,6 +1,7 @@
 """Exercise targeted preflight with real Git, CMake, Ninja and CTest."""
 
 import json
+import os
 import shutil
 import subprocess
 import sys
@@ -88,7 +89,37 @@ class TargetedCITests(unittest.TestCase):
             self.assertTrue((Path(report["artifacts"]) / "timings.json").is_file())
             self.assertEqual(report["tests"], ["pass.test"])
         self.assertNotEqual(reports[0]["artifacts"], reports[1]["artifacts"])
-        self.assertTrue((self.work / "targeted-mpi-off/CMakeCache.txt").is_file())
+        build_dirs = sorted(
+            self.work.glob("builds/*/*/targeted-mpi-off/CMakeCache.txt")
+        )
+        self.assertEqual(len(build_dirs), 1)
+        self.assertEqual(build_dirs[0].parents[1].name, reports[0]["head"])
+
+    def test_build_cache_cannot_reuse_objects_from_another_commit(self):
+        args = ("--target", "probe", "--test", "pass.test")
+        first = self.run_ci(*args)
+        self.assertEqual(first.returncode, 0, first.stdout + first.stderr)
+        source = self.root / "probe.cpp"
+        stat = source.stat()
+        code = source.read_text(encoding="utf-8")
+        source.write_text(code.replace("std::atoi(argv[1])", "1"), encoding="utf-8")
+        os.utime(source, ns=(stat.st_atime_ns, stat.st_mtime_ns))
+        self.git("add", "probe.cpp")
+        self.git(
+            "-c",
+            "user.name=Test",
+            "-c",
+            "user.email=test@example.invalid",
+            "commit",
+            "-qm",
+            "change native result without refreshing source mtime",
+        )
+        result = self.run_ci(*args)
+        self.assertEqual(result.returncode, 1, result.stdout + result.stderr)
+        report = self.report(result)
+        self.assertEqual(report["status"], "FAIL")
+        self.assertTrue(report["source_unchanged"])
+        self.assertNotEqual(report["head"], self.report(first)["head"])
 
     def test_failed_or_missing_native_test(self):
         for name in ("fail.test", "missing.test"):

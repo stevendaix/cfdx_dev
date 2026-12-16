@@ -85,7 +85,10 @@ Quick builds only the catalog's listed targets; extended builds all targets
 as required by the canonical helper. Total is deliberately rejected. The
 default MPI/HDF5 configuration matches the hosted targeted profile; --mpi
 OFF is a separate local serial configuration, not equivalent MPI evidence.
-Optional ccache is detected locally. Build caches are separate by MPI mode,
-and every execution has a distinct artifact directory named in its JSON
-report. The clean-checkout, lock, timeout and local-only evidence rules
+Optional ccache is detected locally. Build trees are keyed by checkout path,
+exact commit and profile (including MPI mode). This prevents old binaries from validating a different commit
+when restored sources have unchanged timestamps. Use ccache for reuse across
+commits. Old build trees can be removed under the work directory when no CI
+command is running. Use a fresh work directory after a toolchain change.
+Every execution has a distinct artifact directory named in its JSON report. The clean-checkout, lock, timeout and local-only evidence rules
 remain in force. No new Actions workflow or remote trigger is introduced.

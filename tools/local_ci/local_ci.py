@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import argparse
 import fcntl
+import hashlib
 import json
 import os
 import re
@@ -293,11 +294,13 @@ def main():
     ).split("\0")
     run_id = f"{head}-{args.profile}-{time.time_ns()}"
     artifact_dir = work / run_id
-    build = work / (
-        f"targeted-mpi-{args.mpi.lower()}"
-        if args.profile == "targeted"
-        else args.profile
-    )
+    # Ninja can reuse stale objects if restored source mtimes are unchanged.
+    # Bind compiled build trees to the checkout path and exact source commit.
+    checkout_key = hashlib.sha256(os.fsencode(root)).hexdigest()[:16]
+    profile_key = args.profile
+    if profile_key == "targeted":
+        profile_key = f"targeted-mpi-{args.mpi.lower()}"
+    build = work / "builds" / checkout_key / head / profile_key
     commands = plan(root, build, args.profile, args.jobs, changed, args, artifact_dir)
     if args.plan:
         print(json.dumps({"status": "PLAN_ONLY", "commands": commands}, indent=2))
