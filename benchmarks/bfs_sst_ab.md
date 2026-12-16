@@ -313,3 +313,105 @@ sont identiques avant et après fusion à la précision des journaux.
 Le résidu de k augmente encore en fin de fenêtre dans les deux essais.
 Aucun ne converge et le recollement reste indéterminé. Les coefficients
 augmentés restent expérimentaux.
+
+## Entrée expérimentale et convergence du cas CMP32
+
+La référence de recollement vaut **6,26 ± 0,10 h** pour le toit horizontal
+(tableau 1). C’est une mesure expérimentale. Le profil d’entrée et les
+paramètres du solveur sont déterminés indépendamment de cette longueur.
+
+### Données
+
+- Driver et Seegmiller (1985), *Features of a Reattaching Turbulent Shear
+  Layer in Divergent Channel Flow*, AIAA Journal 23, 163–171.
+- Driver, Seegmiller et Marvin (1987), *Time-Dependent Behavior of a
+  Reattaching Shear Layer*, AIAA Journal 25, 914–919.
+- [AGARD CMP32, données originales](https://torroja.dmt.upm.es/turbdata/agard/chapter8/CMP32/cmp32d01.dat)
+  (SHA-256 `9166f0faf7f31ac88af890bfa137f20f8843f123eff94f5883ec8ff64e16a90e`).
+
+Le lanceur accepte trois géométries ou entrées, avec les mêmes contrôles
+de pression et de convergence finale.
+
+| BFS_CASE | Re_h | Entrée |
+|---|---:|---|
+| full (défaut) | 35 983 | Tutoriel à six blocs, uniforme à −130 h |
+| cmp32 | 37 500 | Profil symétrique ajusté aux deux épaisseurs intégrales à −4 h |
+| cmp32-pitot | 37 500 | Profils distincts mesurés sur chaque paroi à −4 h |
+
+Les variantes CMP32 utilisent le canal droit 8 h puis 9 h, une sortie à
+20 h et une seule couche en envergure. Les valeurs par défaut de
+`BFS_LEVEL=18` et `BFS_REFINE=2` donnent 18 468 cellules avec une première
+épaisseur de 0,001 h aux parois horizontales. La variante symétrique ajuste
+sur les faces le déplacement (2,7 mm) et la quantité de mouvement (1,9 mm)
+pour une couche limite de 19 mm, selon TH-03.json.
+
+La variante Pitot interpole linéairement les mesures adimensionnées U/Ue du
+tableau 4a à Z=0, angle nul. La distance à chaque paroi est en mm. Les zéros
+de remplissage et le doublon à 29,85 mm sont supprimés. On impose U=0 à la
+paroi et on prolonge la dernière valeur U/Ue=1 jusqu’au centre. On normalise
+les deux formes avec Ue/Uref=1, comme à la station laser R.ST0 numéro 1.
+Les vitesses de bord dimensionnelles des deux relevés Pitot sont distinctes.
+Le profil transverse est nul. Les entrées k et ω restent celles du tutoriel
+adimensionné, avec k/Uref² = 0,00109/44,2² et νt/ν = 0,009. Elles ne sont
+pas déduites des contraintes de Reynolds mesurées.
+
+Sur les 17 mesures laser U/Ur à x/h = −4, réservées au contrôle, la racine
+de l’erreur quadratique moyenne du profil continu passe de 0,02693
+(ancienne loi en puissance du canal réduit) à 0,01035. Après interpolation
+des vitesses des centres de faces du niveau 18 vers ces mêmes points,
+l’erreur passe de 0,02695 à 0,00977. Ces valeurs caractérisent la condition
+d’entrée. L’évaluation en aval exige encore une solution convergée,
+l’examen du cisaillement, des pressions et des profils, et une étude de
+sensibilité au maillage et à la position de sortie.
+
+### Reproduction
+
+```bash
+BFS_CASE=cmp32-pitot BFS_LEVEL=8 BFS_ALPHA_U=0.5 BFS_ALPHA_P=0.3 \
+    BFS_STEPS=60 BFS_TIMEOUT=450 BFS_OUT=build/pitot-reference \
+    bash scripts/run_bfs_full_startup.sh build/direct/cfdx_bfs_sst_ab direct
+BFS_CASE=cmp32-pitot BFS_LEVEL=8 BFS_ALPHA_U=0.5 BFS_ALPHA_P=0.3 \
+    BFS_STEPS=60 BFS_TIMEOUT=450 BFS_OUT=build/pitot-essai \
+    BFS_SST_INNER=1 BFS_PICARD=0.85 \
+    bash scripts/run_bfs_full_startup.sh build/direct/cfdx_bfs_sst_ab direct
+```
+
+Le mode direct maintient deux itérations SST pendant les vingt premières
+étapes. `BFS_SST_INNER` règle le budget provisoire suivant (défaut 2).
+`BFS_PICARD` règle l’amortissement SST dès le début (défaut 0,5).
+La certification finale reste obligatoire. Le code de sortie 4 signale
+une absence de convergence, même si les contrôles de pression passent.
+
+### Résultats de la campagne
+
+À αU = 0,75 et αp = 0,3 sur 20 540 cellules, le résidu de quantité de
+mouvement après SST remonte à 4,90 (une itération, Picard 0,95) et 2,30
+(deux itérations, Picard 0,5) à l’étape 100. Les 200 contrôles de pression
+passent. Cette relaxation de vitesse est écartée pour les essais suivants.
+
+À αU = 0,5 et αp = 0,3 sur la même grille, les 60 étapes des deux variantes
+passent les contrôles de pression. Moyennes sur les étapes 51 à 60
+après ajustement simultané du budget provisoire et de Picard.
+
+| Mesure | Deux itérations, Picard 0,5 | Une itération, Picard 0,85 |
+|---|---:|---:|
+| Quantité de mouvement après SST | 0,32312 | 0,32199 |
+| Résidu k | 5,238 × 10⁻⁵ | 2,866 × 10⁻⁵ |
+| Résidu ω | 1,054 | 0,713 |
+| Variation relative de νt | 0,0978 | 0,0895 |
+| Durée murale (s) | 165,34 | 186,34 |
+
+Ces deux essais simultanés sur CPU partagé ne permettent pas de conclure
+à une accélération sur 20 540 cellules. Le résidu de quantité de mouvement
+évolue peu entre les deux variantes. Le profil Pitot et la reconstruction
+intégrale ont également chacun terminé cinq étapes à Re_h = 37 500 sur
+18 468 cellules. Aucune longueur de recollement n’est publiée à ce stade.
+
+Sur le canal CMP32 à profil Pitot de 3 648 cellules, deux essais successifs
+de 60 étapes donnent 17,042 s puis 14,354 s (−15,8 %). Le temps SST passe
+de 6,808 à 4,437 s. Les 120 contrôles de pression passent. Sur les dix
+dernières étapes, les résidus moyens de k et ω passent respectivement de
+6,61 × 10⁻⁶ à 3,45 × 10⁻⁶ et de 0,0302 à 0,0178. Le résidu moyen de
+quantité de mouvement reste à 0,190. Une seule paire de mesures est
+disponible. Le gain concerne le coût des étapes, la convergence complète
+reste à démontrer. Les réglages par défaut sont conservés.

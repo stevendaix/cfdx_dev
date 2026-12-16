@@ -1,3 +1,5 @@
+#include "bfs_pitot.h"
+#include "bfs_cmp32.h"
 #include "bfs_reattachment.h"
 #include <utility>
 #include "cfdx/physics/steady_incompressible_solver.h"
@@ -142,6 +144,10 @@ int main(int argc,char** argv) try {
     int refine=std::stoi(argv[3]);
     if(level%2 || refine<1 || refine>4) return 2;
     const char* full=std::getenv("BFS_FULL_MESH");
+    const bool pitot=std::getenv("BFS_PITOT")!=nullptr;
+    const bool cmp32=pitot || std::getenv("BFS_CMP32")!=nullptr;
+    if (cmp32 && (full || !std::getenv("BFS_GRADED") || level<8))
+        throw std::invalid_argument("CMP32 requires a graded step mesh of level >= 8");
     Mesh mesh=full?full_mesh(full):step_mesh(level,refine);
     if(!mesh.topo_validate().ok) return 3;
 
@@ -232,13 +238,28 @@ int main(int argc,char** argv) try {
     runtime.omega_boundary_conditions.erase("wall");
     runtime.omega_boundary_conditions["inlet"]={ScalarBoundaryType::FIXED_VALUE,omega,0};
     if(!full) {
+        bfs::InletProfile profile{0.254,0.1708532,0,0};
+        if (pitot) {
+            std::cerr<<"CMP32_PITOT station=-4 alpha=0 turbulence_measured=0 qualified=0\n";
+        } else if (cmp32) {
+            std::vector<bfs::Strip> half;
+            for (const auto& patch:mesh.boundary().patches()) {
+                if (patch.type!=PatchType::INLET) continue;
+                const auto f=patch.face_ids.front();
+                const double y=geometry.face_centres[f].y;
+                if (y<5) half.push_back({(y-1)*12.7,std::abs(geometry.face_area_vectors[f].x)*12.7});
+            }
+            profile=bfs::fit_cmp32(half);
+            std::cerr<<"CMP32_RECONSTRUCTION delta_star_mm="<<profile.displacement
+                     <<" theta_mm="<<profile.momentum<<" exponent="<<profile.exponent
+                     <<" correction="<<profile.correction<<" measured=0 qualified=0\n";
+        }
         // Approximate CMP32 displacement and momentum thickness at -4h.
         // Mirror at the upper wall. Turbulence inputs remain a sensitivity study.
         for(const auto& patch:mesh.boundary().patches()) {
             if(patch.type!=PatchType::INLET) continue;
             const double y=geometry.face_centres[patch.face_ids.front()].y;
-            const double t=std::min(1.0,std::min(y-1,9-y)*12.7/19.0);
-            const double u=std::pow(t,0.254)*(1+0.1708532*(1-t));
+            const double u=pitot ? bfs::pitot_velocity(y) : profile.velocity(std::min(y-1,9-y)*12.7);
             ubc[patch.name]={VelocityBoundaryCondition::Type::FIXED_VALUE,{u,0,0}};
             pbc[patch.name]=pbc.at("inlet");
             runtime.k_boundary_conditions[patch.name]=runtime.k_boundary_conditions.at("inlet");
