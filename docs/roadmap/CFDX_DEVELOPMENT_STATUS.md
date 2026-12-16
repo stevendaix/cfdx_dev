@@ -75,3 +75,10 @@ Chaque fiche garde hypothèses, équations continues et discrètes, chemins C++,
 - Recherche : Lean et RAG produisent hypothèses, références vérifiées, démonstrations et tests de conformité C++. Ne pas introduire de modèle non qualifié par substitution de critère.
 
 **Cadence de travail indicative, à réviser selon les résultats :** semaines 1–3 stabilisation et témoins ; 4–6 audit et solveurs ; 7–9 campagnes physiques appariées ; 10–12 requalification et mesure des optimisations. Chaque session doit livrer code, test réellement exécuté, fusion vérifiée, résultat reproductible ou preuve nouvelle ; une simple consultation de GitHub ne compte pas.
+
+## Checkpoint 12 h UTC — 16 décembre 2026
+
+- **File :** 12 PR dont cinq brouillons, aucun changement de master ; aucune case de fusion cochée.
+- **Vague 1 :** #1273 (HEAD `9249c689`) et #1274 (`e3bd046e`) ont Release et DebugSanitizers verts ; #1274 reste en brouillon. #1273 attend la revue propriétaire du workflow et la validation totale, ignorée sur le run observé. Sur #1275 (`ef64fb79`), pré-commit et Release verts après activation du cache sur tous les profils natifs ; DebugSanitizers en cours.
+- **Paroi :** #1267 a un correctif diagnostic local (30 erreurs de provenance corrigées, 4 096 rejeux numériques inchangés) ; validation du garde complet avant publication. Le défaut d’oscillation signé reste ouvert et n’est pas assimilé à cette correction.
+- **SST/BFS :** [témoin des deux faces internes et défaut de bilan local](https://github.com/stevendaix/cfdx_dev/pull/1194#issuecomment-7769703615) ajouté à #1194. Sept tests d’export, aucun calcul TH03 relancé. La qualification physique n’est pas acquise.
