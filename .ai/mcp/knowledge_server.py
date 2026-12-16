@@ -11,7 +11,7 @@ from mcp.types import ToolAnnotations
 sys.path.insert(
     0, str(pathlib.Path(__file__).resolve().parents[2] / "tools" / "knowledge")
 )
-from search import HF_DATASETS, hf_search, search  # noqa: E402
+from search import HF_DATASETS, hf_search, search
 
 
 def create_server(allow_remote=None, search_fn=search, archive_fn=hf_search):
@@ -30,7 +30,7 @@ def create_server(allow_remote=None, search_fn=search, archive_fn=hf_search):
         name="knowledge.sources",
         annotations=ToolAnnotations(read_only_hint=True, open_world_hint=False),
     )
-    def sources() -> dict:
+    def sources() -> dict[str, object]:
         """List registered providers and the remote-search permission."""
         return {
             "remote_enabled": allow_remote,
@@ -44,7 +44,7 @@ def create_server(allow_remote=None, search_fn=search, archive_fn=hf_search):
     )
     def scientific_search(
         query: str, public_query: bool = False, limit: int = 3
-    ) -> dict:
+    ) -> dict[str, object]:
         """Search public scientific keywords only; verify original sources."""
         if not allow_remote or not public_query:
             return {"ok": False, "error": "public remote search not authorized"}
@@ -65,7 +65,7 @@ def create_server(allow_remote=None, search_fn=search, archive_fn=hf_search):
     )
     def search_archive(
         query: str, dataset: str, public_query: bool = False, limit: int = 2
-    ) -> dict:
+    ) -> dict[str, object]:
         """Probe one registered HF archive; return bounded unverified evidence."""
         if not allow_remote or not public_query:
             return {"ok": False, "error": "public remote search not authorized"}
