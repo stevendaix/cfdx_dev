@@ -39,9 +39,11 @@ class KnowledgeTests(unittest.TestCase):
             ("CFD", 11, []),
             ("CFD", 5, ["unknown/dataset"]),
         ]:
-            with self.subTest(query=query, limit=limit, datasets=datasets):
-                with self.assertRaises(ValueError):
-                    search(query, limit, datasets, fetch)
+            with (
+                self.subTest(query=query, limit=limit, datasets=datasets),
+                self.assertRaises(ValueError),
+            ):
+                search(query, limit, datasets, fetch)
 
     def test_bibliographic_metadata_is_not_a_qualified_solution(self):
         def fetch(url, params, headers=None):
