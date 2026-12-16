@@ -1,3 +1,5 @@
+#include "bfs_reattachment.h"
+#include <utility>
 #include "cfdx/physics/steady_incompressible_solver.h"
 #include <algorithm>
 #include <cmath>
@@ -71,7 +73,7 @@ static Mesh step_mesh(int n, int refine) {
     }
     for(auto& [name,p]:patches) {
         p.name=name;
-        p.type=name=="wall"?PatchType::WALL:name.starts_with("inlet")?PatchType::INLET:
+        p.type=name=="wall"?PatchType::WALL:name.rfind("inlet",0)==0?PatchType::INLET:
                name=="outlet"?PatchType::OUTLET:PatchType::EMPTY;
         m.boundary().add_patch(p);
     }
@@ -280,8 +282,7 @@ int main(int argc,char** argv) try {
     const auto gux=gauss_gradient_with_boundary(ux,mesh,geometry,grad_bc);
     const auto guy=gauss_gradient_with_boundary(uy,mesh,geometry,grad_bc);
 
-    struct Tau { double x; double tau; };
-    std::vector<Tau> tau;
+    std::vector<bfs::WallSample> tau;
     const auto& patch=mesh.boundary().patch(mesh.boundary().find("wall"));
     for(const auto f:patch.face_ids) {
         const auto fc=geometry.face_centres[f];
@@ -290,19 +291,15 @@ int main(int argc,char** argv) try {
                                  guy.component_data(0)[mesh.ownership().owner(f)]);
         tau.push_back({fc.x,txy});
     }
-    std::sort(tau.begin(),tau.end(),[](const Tau&a,const Tau&b){return a.x<b.x;});
-    if(tau.size()<2) throw std::runtime_error("BFS wall-shear extraction returned too few downstream faces");
-
-    double lr=std::numeric_limits<double>::quiet_NaN();
-    for(std::size_t i=1;i<tau.size();++i) {
-        if(tau[i-1].tau<=0.0 && tau[i].tau>0.0) {
-            const double a=tau[i-1].tau, b=tau[i].tau;
-            const double w=(-a)/(b-a);
-            lr=tau[i-1].x+w*(tau[i].x-tau[i-1].x);
-            break;
-        }
+    const auto crossing = bfs::reattachment(std::move(tau));
+    if (!crossing) {
+        std::cerr << "No negative-to-positive wall shear crossing\n";
+        return 5;
     }
-    if(!std::isfinite(lr)) return 5;
+    std::cout << "BFS_WALL_DIAGNOSTIC left=" << crossing->left
+              << " right=" << crossing->right << " qualified=0\n";
+    if (!crossing->point) return 5;
+    const double lr = *crossing->point;
 
     const auto& last=solve.history.back();
     std::cout<<"BFS_SST level="<<level

@@ -28,5 +28,9 @@ k=$(python3 -c 'from sys import path; path.insert(0,"scripts"); from generate_th
 status=0
 { time timeout "${BFS_TIMEOUT:-150}" "$binary" 4 tvd 1 "${BFS_ALPHA_U:-0.2}" "$k" 0.009 "${BFS_STEPS:-3}" "${BFS_ALPHA_P:-0.15}" 0.5 2 1 > "$out/startup.log" 2>&1; } 2>"$out/time.txt" || status=$?
 echo "$status" > "$out/status.txt"
+if [ "$status" != 0 ] && [ "$status" != 4 ]; then
+    tail -5 "$out/startup.log" >&2
+    exit "$status"
+fi
 grep -E 'PRESSURE_LINEAR_END|rejected|SST converged|did not converge' "$out/startup.log" | tail -5
 exit "$status"

@@ -34,3 +34,9 @@ def test_bfs_fast_default_and_normal_override(tmp_path):
     assert launch("direct")[0] == "1:1:1::1:1"
     env.update(BFS_ALPHA_U="0.5", BFS_ALPHA_P="0.3")
     assert launch("direct")[1] == "4 tvd 1 0.5 0.000001 0.009 3 0.3 0.5 2 1"
+
+    solver.write_text("#!/bin/sh\necho 'UMFPACK unavailable' >&2\nexit 1\n")
+    failure = subprocess.run(["bash", launcher, solver, "direct"], env=env,
+                             capture_output=True, text=True)
+    assert failure.returncode == 1
+    assert "UMFPACK unavailable" in failure.stderr

@@ -268,3 +268,32 @@ Un essai complémentaire avec `BFS_ALPHA_U=0.5 BFS_ALPHA_P=0.3` en mode
 direct réduit les résidus de quantité de mouvement et de ω à 0,273 et 0,936
 après 60 étapes. Les 60 contrôles de pression passent. La convergence
 globale reste ouverte et les valeurs par défaut demeurent 0,2 et 0,15.
+
+## Synchronisation avec la PR 1194 à 3f07d78
+
+Le pilote C++17 applique la convention de signe du diagnostic TH-03.
+Il vérifie au moins quatre abscisses distinctes en aval et exige une
+transition du cisaillement négatif au positif après convergence. Une
+valeur nulle isolée entre ces signes localise le recollement. Plusieurs
+zéros consécutifs donnent seulement un intervalle et le code 5, sans
+longueur unique. Un profil sans changement de signe donne aussi le code 5.
+Le diagnostic demeure non qualifié pour la comparaison expérimentale.
+
+Pour reproduire la variante de relaxation avec le même exécutable,
+utiliser un répertoire distinct afin de conserver les journaux précédents.
+
+```bash
+BFS_OUT=build/bfs_full_startup/relax BFS_ALPHA_U=0.5 BFS_ALPHA_P=0.3 \
+    BFS_STEPS=60 BFS_TIMEOUT=400 bash scripts/run_bfs_full_startup.sh \
+    build/direct/cfdx_bfs_sst_ab direct
+```
+
+Après fusion, deux essais successifs de dix itérations sur le maillage
+à 20 540 cellules ont donné 28,928 s avec `fast` et 15,448 s avec
+`direct` (respectivement 15,692 et 3,475 s pour la pression). Chaque
+essai passe les dix contrôles aux faces. L’écart maximal entre les deux
+historiques de quantité de mouvement après SST est inférieur à 5 × 10⁻¹².
+Le binaire chronométré correspond à 938ee34, avant les modifications
+du diagnostic post-convergence et de la construction du maillage réduit.
+Ces deux chemins sont inactifs dans les essais chronométrés.
+Un démarrage C++17 sans UMFPACK a aussi été vérifié sur le pilote corrigé.

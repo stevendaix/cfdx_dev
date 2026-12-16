@@ -2177,6 +2177,7 @@ add_cfdx_test(test_n11_fw2_positivity_clamp_counter tests/unit/test_n11_fw2_posi
     add_cfdx_test(test_transport_field_contract tests/unit/test_transport_field_contract.cpp)
     add_cfdx_test(test_equation_of_state_consistency tests/unit/test_equation_of_state_consistency.cpp)
     add_cfdx_test(test_sst_blending tests/unit/test_sst_blending.cpp)
+    add_cfdx_test(test_bfs_reattachment tests/unit/test_bfs_reattachment.cpp)
     if(CFDX_WITH_UMFPACK)
         add_cfdx_test(test_umfpack_pressure tests/unit/test_umfpack_pressure.cpp)
     endif()
