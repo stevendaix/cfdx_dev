@@ -9,7 +9,7 @@ download whole corpora, or claim scientific qualification.
 From the repository root, with Python 3.10+ and network access:
 
     python tools/knowledge/search.py --public-query "Rhie Chow momentum interpolation non orthogonal finite volume" --limit 5 --output /tmp/rhie-chow.json
-    python tools/knowledge/search.py --public-query "pressure velocity coupling" --hf ConMoo/ChatCFD_dataset --limit 3
+    python tools/knowledge/search.py --public-query "pressure velocity coupling" --arxiv --hf ConMoo/ChatCFD_dataset --limit 3
     python -m unittest discover -s tools/knowledge -p 'test_*.py' -v
 
 Optional environment variables: OPENALEX_API_KEY, SEMANTIC_SCHOLAR_API_KEY.
@@ -31,7 +31,8 @@ Keep raw output local; do not commit corpus extracts or confidential material.
 | S2ORC Full/arXiv | optional HF search probe | Partial index may miss papers |
 | peS2o / Scientific Papers | optional HF search probe | Check document rights, duplicates and schema |
 | ChatCFD | optional HF search probe | CFD cases; verify against primary publications |
-| arXiv / Kaggle arXiv | planned | Metadata/abstract search |
+| arXiv | optional Atom API | First-page preprint metadata and abstracts |
+| Kaggle arXiv | planned | Metadata/abstract archive |
 | NASA TMR / JHTDB | planned | Scientific reference cases; distinguish experiment/DNS/LES/RANS |
 | Kaggle curated turbulence / AirfRANS / CFDBench / AhmedML | planned | Reference fidelity, units and licenses must be verified |
 | TurtLES / FlowBench / PDEBench / DeepCFD / The Well / BLASTNet | planned | Selective fields/benchmarks only |
@@ -39,8 +40,13 @@ Keep raw output local; do not commit corpus extracts or confidential material.
 API references: https://help.openalex.org/api/ ; https://api.semanticscholar.org/api-docs/ ;
 https://huggingface.co/docs/dataset-viewer/en/search .
 HF searches may be unavailable, incomplete or index only a subset. A zero-hit
-response is not evidence that a paper does not exist. No live provider test
-has been recorded in this increment.
+response is not evidence that a paper does not exist. JSON source status includes
+config, split, partial (null if absent) and reported_matches when available.
+The DOI groups map canonical DOI keys to record indexes; provenance is retained.
+The dedicated CI public-api-smoke job probes all registered HF archives and the
+three bibliographic APIs without credentials, using a fixed public query.
+It logs coverage and status only; a passing aggregate job does not certify
+individual providers. Read each provider status before relying on its results.
 
 ## Agent handoff
 
