@@ -1,4 +1,5 @@
 """Offline contract tests for the public scientific search."""
+
 import unittest
 import urllib.error
 
@@ -26,10 +27,14 @@ class KnowledgeTests(unittest.TestCase):
             self.fail("unexpected URL")
 
         result = search("finite volume pressure coupling", 2, [HF_DATASETS[0]], fetch)
-        self.assertEqual([s["status"] for s in result["sources"]], ["ok", "error", "ok"])
+        self.assertEqual(
+            [s["status"] for s in result["sources"]], ["ok", "error", "ok"]
+        )
         self.assertEqual(result["sources"][1]["http_status"], 429)
         self.assertEqual(result["records"][1]["id"], "7")
-        self.assertEqual(result["records"][1]["evidence_kind"], "dataset_row_unverified")
+        self.assertEqual(
+            result["records"][1]["evidence_kind"], "dataset_row_unverified"
+        )
         self.assertEqual(result["status"], "unverified_candidates")
         self.assertEqual(calls[-1][1]["length"], 2)
         self.assertTrue(result["sources"][2]["partial"])
