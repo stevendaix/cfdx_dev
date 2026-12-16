@@ -17,3 +17,28 @@ jobs:
         with:
           python-version: '3.10'
       - run: python -m unittest discover -s tools/knowledge -p 'test_*.py' -v
+  public-api-smoke:
+    runs-on: ubuntu-latest
+    timeout-minutes: 8
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.10'
+      - name: Probe public scientific sources without credentials
+        working-directory: tools/knowledge
+        run: |
+          python - <<'PY'
+          import json
+          from search import HF_DATASETS, search
+
+          result = search(
+              "finite volume", limit=1, datasets=HF_DATASETS,
+              include_arxiv=True,
+          )
+          # Log only source status/coverage, never the retrieved corpus.
+          print(json.dumps(result["sources"], indent=2))
+          print("Candidate count:", len(result["records"]))
+          if not result["records"]:
+              raise SystemExit("No scientific candidates retrieved")
+          PY
