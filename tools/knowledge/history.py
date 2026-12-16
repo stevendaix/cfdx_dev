@@ -52,7 +52,7 @@ CREATE INDEX IF NOT EXISTS candidate_doi ON candidate(doi);
 
 def scalar_metadata(item, fields):
     if not isinstance(item, dict):
-        raise ValueError("metadata must be an object")
+        raise TypeError("metadata must be an object")
     result = {}
     for key in fields:
         value = item.get(key)

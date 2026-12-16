@@ -65,6 +65,17 @@ class HistoryTests(unittest.TestCase):
             self.assertEqual(len(history(db)), 1)
             self.assertEqual(len(lookup(db)), 1)
 
+    def test_wrong_metadata_type_does_not_append_partial_run(self):
+        for key in ("records", "sources"):
+            with self.subTest(key=key), closing(sqlite3.connect(":memory:")) as db:
+                ingest(db, fixture())
+                report = fixture()
+                report[key].append("not a JSON object")
+                with self.assertRaisesRegex(TypeError, "metadata must be an object"):
+                    ingest(db, report)
+                self.assertEqual(len(history(db)), 1)
+                self.assertEqual(len(lookup(db)), 1)
+
     def test_literal_search_and_schema(self):
         with closing(sqlite3.connect(":memory:")) as db:
             ingest(db, fixture())
