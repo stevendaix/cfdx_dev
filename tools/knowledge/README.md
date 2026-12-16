@@ -71,8 +71,11 @@ Start the stdio process with `python .ai/mcp/knowledge_server.py`.
 The trusted host must set CFDX_KNOWLEDGE_ALLOW_REMOTE=1 to enable public network
 requests. The caller must additionally set public_query=true after manually
 removing private information. This flag is not an automatic confidentiality filter.
-Knowledge MCP exposes knowledge.sources and knowledge.search (OpenAlex,
-Semantic Scholar, arXiv; at most five results per provider). HF remains
-available through the CLI; the MCP never returns bulk dataset rows.
+Knowledge MCP exposes knowledge.sources, knowledge.search (OpenAlex,
+Semantic Scholar, arXiv; at most five results per provider), and
+knowledge.search_archive (one registered Hugging Face archive, at most three
+rows, bounded textual excerpts). The CLI can probe multiple archives.
+MCP archive results preserve dataset/row provenance and coverage but never
+return bulk rows or numeric fields.
 No automatic application of research results or code changes.
 MCP transport and permission contracts are tested in the dedicated CI.
