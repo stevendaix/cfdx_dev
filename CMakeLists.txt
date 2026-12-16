@@ -179,6 +179,7 @@ set(CFDX_PHYSICS_SOURCES
     src/cfdx/physics/boussinesq.h
     src/cfdx/physics/spalart_allmaras.h
     src/cfdx/physics/wall_distance.h
+    src/cfdx/physics/wall_distance_eikonal_multistencil.h
     src/cfdx/physics/wall_distance_turbulence.h
     src/cfdx/physics/radiation_streaming.h
     src/cfdx/thermodynamics/thermo_state.h
@@ -978,6 +979,9 @@ set_tests_properties(test_phase12_radiation_vv PROPERTIES LABELS "phase12;valida
     set_tests_properties(test_wall_distance_full_method_audit PROPERTIES LABELS "wall-distance;analytical;regression" TIMEOUT 90)
     add_cfdx_test(test_wall_distance_curved_qualification tests/benchmarks/wall_distance_curved_raw.cpp)
     set_tests_properties(test_wall_distance_curved_qualification PROPERTIES LABELS "wall-distance;analytical;curved" TIMEOUT 120)
+    add_cfdx_test(test_wall_distance_eikonal_multistencil tests/unit/test_wall_distance_eikonal_multistencil.cpp)
+    set_tests_properties(test_wall_distance_eikonal_multistencil PROPERTIES
+        LABELS "wall-distance;analytical;eikonal" TIMEOUT 90)
     add_cfdx_test(test_wall_distance_precision tests/unit/test_wall_distance_precision.cpp)
     set_tests_properties(test_wall_distance_precision PROPERTIES LABELS "wall-distance;precision;regression" TIMEOUT 90)
     add_cfdx_test(test_wall_distance_service tests/unit/test_wall_distance_service.cpp)
