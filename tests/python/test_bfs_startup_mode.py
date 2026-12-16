@@ -22,7 +22,7 @@ def test_bfs_fast_default_and_normal_override(tmp_path):
                BFS_OUT=str(tmp_path), BFS_STEPS="3", BFS_TIMEOUT="10")
 
     for key in ("BFS_ALPHA_U", "BFS_ALPHA_P", "BFS_CASE", "BFS_LEVEL", "BFS_REFINE",
-                "BFS_PICARD", "BFS_SST_INNER"):
+                "BFS_LIMITER", "BFS_PICARD", "BFS_SST_INNER"):
         env.pop(key, None)
 
     def launch(*args):
@@ -43,6 +43,10 @@ def test_bfs_fast_default_and_normal_override(tmp_path):
     assert launch("direct")[1:] == ["1:1::", "18 tvd 2 0.5 0.000001 0.009 3 0.3 0.95 1 1"]
     env.update(BFS_CASE="cmp32-pitot")
     assert launch("direct")[1] == "1:1:1:"
+    for limiter in ("vanleer", "vanalbada"):
+        env.update(BFS_LIMITER=limiter)
+        assert launch("direct")[2].split()[1] == limiter
+    env.pop("BFS_LIMITER")
     env.update(BFS_CASE="full", BFS_PITOT="1", BFS_CMP32="1", BFS_GRADED="1")
     assert launch()[1] == f":::{tmp_path}/full.dat"
 

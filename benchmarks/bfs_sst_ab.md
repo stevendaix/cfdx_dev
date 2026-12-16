@@ -415,3 +415,94 @@ dernières étapes, les résidus moyens de k et ω passent respectivement de
 quantité de mouvement reste à 0,190. Une seule paire de mesures est
 disponible. Le gain concerne le coût des étapes, la convergence complète
 reste à démontrer. Les réglages par défaut sont conservés.
+
+## Stabilité au-delà de 60 itérations et diagnostic des profils en aval
+
+Le lanceur accepte `BFS_LIMITER=tvd` (Minmod, défaut), `vanleer` ou
+`vanalbada` pour la convection de la quantité de mouvement. Les trois
+utilisent les reconstructions TVD du solveur. Les contrôles de convergence
+et le modèle SST sont communs. Les options de mémoire de défaut et de
+sécante TVD, incompatibles avec SST, restent désactivées.
+
+Pour le cas `cmp32-pitot`, le lanceur demande un instantané des vitesses
+aux centres des cellules en aval. Exemple pour le maillage de 3 648 cellules
+à Re_h = 37 500, avec une seule itération SST provisoire après démarrage.
+
+```bash
+out=build/cmp32-minmod
+status=0
+BFS_CASE=cmp32-pitot BFS_LEVEL=8 BFS_ALPHA_U=0.5 BFS_ALPHA_P=0.3 \
+    BFS_STEPS=400 BFS_TIMEOUT=550 BFS_OUT="$out" BFS_LIMITER=tvd \
+    BFS_SST_INNER=1 BFS_PICARD=0.5 \
+    bash scripts/run_bfs_full_startup.sh build/direct/cfdx_bfs_sst_ab direct || status=$?
+if [ "$status" = 0 ] || [ "$status" = 4 ]; then
+    python3 scripts/compare_bfs_cmp32.py "$out/profile.csv"
+fi
+```
+
+Le code 4 reste un échec de convergence. Le diagnostic utilise les champs
+au dernier état et conserve le statut du calcul. Il ne valide ni le modèle
+ni le recollement. Utiliser des répertoires distincts pour les essais.
+
+### Mesures indépendantes en aval
+
+`benchmarks/cmp32_ldv.csv` reprend les colonnes Y/H, U/Ur et V/Ur du
+fichier AGARD cité plus haut (Driver et Seegmiller 1985, Driver, Seegmiller
+et Marvin 1987). Les quatre stations R.ST0, paroi parallèle, x/h = 1, 4,
+6 et 10 correspondent aux essais 53, 48, 45 et 41. Chaque station fournit
+28 points. Les 112 mesures sont réservées au diagnostic et n’interviennent
+ni dans les conditions aux limites ni dans les tests de convergence.
+Le script interpole les deux composantes sur le maillage cartésien par
+interpolation bilinéaire sans extrapolation. Il calcule la racine de la
+moyenne des carrés des écarts, pour chaque composante en unités de Uref.
+La moyenne globale donne le même poids à chaque mesure. Les données laser
+sont déjà normalisées par Ur. Aucun facteur de vitesse de bord local n’est
+appliqué.
+
+### Instabilité observée sur les essais prolongés
+
+Avec αU = 0,5, une seule itération SST provisoire et deux au démarrage,
+les essais présentent une forte remontée des résidus. Pour dater cette
+remontée, on relève le premier dépassement de 0,25 de la variation relative
+de νt et le premier retour au-dessus de 1 du résidu de quantité de mouvement
+après l’étape 150. Ces repères descriptifs ne changent aucun seuil du solveur.
+
+| Limiteur | αp | Picard | Variation de νt > 0,25 | Résidu > 1 après 150 |
+|---|---:|---:|---:|---:|
+| Minmod | 0,30 | 0,85 | 216 | 222 |
+| Minmod | 0,60 | 0,85 | 225 | 231 |
+| van Albada | 0,30 | 0,85 | 218 | 223 |
+| van Leer | 0,30 | 0,85 | 221 | 226 |
+| Minmod | 0,30 | 0,50 | 281 | 286 |
+
+La hausse de variation de viscosité turbulente précède le pic dans chaque
+essai. Cette chronologie motive l’examen du couplage SST et vitesse. Elle
+ne suffit pas à établir une cause. Comparer les résidus à 60 étapes ne
+permettait pas de détecter cette instabilité. Les deux premiers essais
+ont terminé les 400 étapes du solveur avec convergence fausse. Leur
+lanceur, modifié pendant le calcul, a échoué ensuite à l’enregistrement
+du statut. Les journaux du solveur contiennent les historiques complets.
+
+En réduisant conjointement αU à 0,25 et αp à 0,15 avec Minmod et Picard
+0,50, les mêmes repères sont atteints aux étapes 284 et 285. Le résidu
+moyen de ω sur les vingt dernières étapes atteint 57,09. Ce réglage est
+écarté. Les 2 800 contrôles de pression aux faces des huit essais passent
+à 10⁻¹⁰. Aucun essai ne converge. Les temps ne sont pas directement
+comparables car plusieurs calculs ont partagé les processeurs.
+
+### Erreur sur les 112 points laser en cours de calcul
+
+Avec αU = 0,5 et αp = 0,3, pour les instantanés à l’étape 300, les erreurs
+quadratiques moyennes exprimées en fraction de Uref sont les suivantes.
+
+| Limiteur | Picard | RMSE de U | RMSE de V |
+|---|---:|---:|---:|
+| Minmod | 0,85 | 0,2482 | 0,3156 |
+| van Albada | 0,85 | 0,3890 | 0,1442 |
+| van Leer | 0,85 | 0,3094 | 0,2999 |
+| Minmod | 0,50 | 0,1182 | 0,1390 |
+
+À l’étape 400, Minmod et Picard 0,50 donnent 0,2045 et 0,1392.
+La dégradation de U entre les deux instantanés exclut de choisir
+l’étape 300 comme solution stationnaire. Les réglages par défaut restent
+inchangés. La comparaison de la longueur de recollement demeure ouverte.
