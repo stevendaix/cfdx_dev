@@ -35,6 +35,13 @@ def suite(root, directory, pattern):
     ]
 
 
+def compiler_cache_flags():
+    launcher = shutil.which("ccache") or ""
+    return [
+        f"-DCMAKE_{language}_COMPILER_LAUNCHER={launcher}" for language in ("C", "CXX")
+    ]
+
+
 def plan(root, build, profile, jobs, changed, args=None, evidence=None):
     py = [p for p in changed if p.endswith(".py") and (root / p).is_file()]
     commands = []
@@ -72,6 +79,7 @@ def plan(root, build, profile, jobs, changed, args=None, evidence=None):
                     "-DCFDX_BUILD_TESTS=ON",
                     "-DCFDX_ENABLE_LONG_VALIDATION=OFF",
                     f"-DCMAKE_UNITY_BUILD={'ON' if profile == 'sanitizers' else 'OFF'}",
+                    *compiler_cache_flags(),
                 ],
                 ["cmake", "--build", str(build), "--parallel", str(jobs)],
                 [
@@ -117,11 +125,8 @@ def targeted_plan(root, build, evidence, args):
         "-DCMAKE_EXPORT_COMPILE_COMMANDS=ON",
         "-DCMAKE_UNITY_BUILD=OFF",
         f"-DPython3_EXECUTABLE={sys.executable}",
+        *compiler_cache_flags(),
     ]
-    for language in ("C", "CXX"):
-        configure.append(
-            f"-DCMAKE_{language}_COMPILER_LAUNCHER={shutil.which('ccache') or ''}"
-        )
     commands = [configure]
     if args.domain:
         for step in ("plan", "build", "run"):

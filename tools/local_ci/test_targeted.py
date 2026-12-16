@@ -95,6 +95,58 @@ class TargetedCITests(unittest.TestCase):
         self.assertEqual(len(build_dirs), 1)
         self.assertEqual(build_dirs[0].parents[1].name, reports[0]["head"])
 
+    def test_release_wires_optional_compiler_cache(self):
+        # A transparent compiler launcher proves the wiring, not a cache hit.
+        bin_dir = self.work.parent / "bin"
+        bin_dir.mkdir()
+        launcher = bin_dir / "ccache"
+        log = bin_dir / "launcher.log"
+        launcher.write_text(
+            '#!/bin/sh\nprintf "%s\\n" "$@" >> "$CFDX_TEST_LAUNCH_LOG"\nexec "$@"\n',
+            encoding="utf-8",
+        )
+        launcher.chmod(0o755)
+        env = dict(
+            os.environ,
+            PATH=f"{bin_dir}{os.pathsep}{os.environ['PATH']}",
+            CFDX_TEST_LAUNCH_LOG=str(log),
+        )
+        cmd = [
+            sys.executable,
+            str(SCRIPT),
+            "release",
+            "--root",
+            str(self.root),
+            "--base",
+            "HEAD",
+            "--work-dir",
+            str(self.work),
+        ]
+        # The standard release profile should use the launcher even though
+        # only a target-specific run had ccache wiring before this regression.
+        (self.root / "CMakeLists.txt").write_text(
+            (self.root / "CMakeLists.txt")
+            .read_text(encoding="utf-8")
+            .replace("add_test(NAME fail.test COMMAND probe 1)\n", ""),
+            encoding="utf-8",
+        )
+        self.git("add", "CMakeLists.txt")
+        self.git(
+            "-c",
+            "user.name=Test",
+            "-c",
+            "user.email=test@example.invalid",
+            "commit",
+            "-qm",
+            "single passing test fixture",
+        )
+        result = subprocess.run(
+            cmd, capture_output=True, text=True, env=env, check=False
+        )
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        self.assertTrue(log.exists(), result.stdout)
+        self.assertIn("probe.cpp", log.read_text(encoding="utf-8"))
+
     def test_build_cache_cannot_reuse_objects_from_another_commit(self):
         args = ("--target", "probe", "--test", "pass.test")
         first = self.run_ci(*args)

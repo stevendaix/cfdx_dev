@@ -87,7 +87,8 @@ Quick builds only the catalog's listed targets; extended builds all targets
 as required by the canonical helper. Total is deliberately rejected. The
 default MPI/HDF5 configuration matches the hosted targeted profile; --mpi
 OFF is a separate local serial configuration, not equivalent MPI evidence.
-Optional ccache is detected locally. Build trees are keyed by checkout path,
+Optional ccache is detected locally for all native profiles (release,
+sanitizers and targeted). Build trees are keyed by checkout path,
 exact commit and profile (including MPI mode). This prevents old binaries from validating a different commit
 when restored sources have unchanged timestamps. Use ccache for reuse across
 commits. Old build trees can be removed under the work directory when no CI
