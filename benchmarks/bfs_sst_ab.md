@@ -297,3 +297,19 @@ Le binaire chronométré correspond à 938ee34, avant les modifications
 du diagnostic post-convergence et de la construction du maillage réduit.
 Ces deux chemins sont inactifs dans les essais chronométrés.
 Un démarrage C++17 sans UMFPACK a aussi été vérifié sur le pilote corrigé.
+
+Les deux essais UMFPACK de 60 itérations après fusion ont tourné en parallèle.
+Les 120 contrôles de pression passent. Pour chacun des réglages, les historiques
+de quantité de mouvement, k, ω et variation relative de viscosité turbulente
+sont identiques avant et après fusion à la précision des journaux.
+
+| Moyenne des étapes 51 à 60 | αU = 0,2 et αp = 0,15 | αU = 0,5 et αp = 0,3 |
+|---|---:|---:|
+| Quantité de mouvement après SST | 0,710 | 0,323 |
+| Résidu k | 1,383 × 10⁻⁴ | 5,238 × 10⁻⁵ |
+| Résidu ω | 3,725 | 1,054 |
+| Variation relative de viscosité turbulente | 0,114 | 0,098 |
+
+Le résidu de k augmente encore en fin de fenêtre dans les deux essais.
+Aucun ne converge et le recollement reste indéterminé. Les coefficients
+augmentés restent expérimentaux.
