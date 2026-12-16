@@ -1,0 +1,103 @@
+"""Local preflight contract tests, without the CFDX native build."""
+
+import json
+import subprocess
+import sys
+import tempfile
+import unittest
+from pathlib import Path
+
+from local_ci import execute, plan
+
+SCRIPT = Path(__file__).with_name("local_ci.py")
+
+
+class LocalCITests(unittest.TestCase):
+    def setUp(self):
+        self.temp = tempfile.TemporaryDirectory()
+        self.addCleanup(self.temp.cleanup)
+        self.root = Path(self.temp.name) / "repo"
+        self.root.mkdir()
+        self.work = Path(self.temp.name) / "work"
+        self.git("init", "-q")
+        self.git("config", "user.name", "CI test")
+        self.git("config", "user.email", "ci@example.invalid")
+        (self.root / ".gitignore").write_text("__pycache__/\n")
+        self.git("add", ".")
+        self.git("commit", "-qm", "fixture")
+
+    def git(self, *args):
+        subprocess.run(["git", "-C", str(self.root), *args], check=True)
+
+    def run_ci(self, *args):
+        return subprocess.run(
+            [
+                sys.executable,
+                str(SCRIPT),
+                "knowledge",
+                "--root",
+                str(self.root),
+                "--base",
+                "HEAD",
+                "--work-dir",
+                str(self.work),
+                *args,
+            ],
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+
+    def add_test(self, passes):
+        path = self.root / "tools/knowledge/test_sample.py"
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_text(
+            "import unittest\nclass Test(unittest.TestCase):\n"
+            f"    def test_one(self): self.assertTrue({passes})\n"
+        )
+        self.git("add", ".")
+        self.git("commit", "-qm", "test fixture")
+
+    def test_plan_is_not_evidence(self):
+        self.add_test(True)
+        result = self.run_ci("--plan")
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(json.loads(result.stdout)["status"], "PLAN_ONLY")
+        self.assertFalse(self.work.exists())
+
+    def test_real_test_pass_and_fail(self):
+        for passes in (True, False):
+            with self.subTest(passes=passes):
+                self.add_test(passes)
+                result = self.run_ci()
+                self.assertEqual(result.returncode, 0 if passes else 1, result.stderr)
+                report = json.loads(Path(result.stdout.splitlines()[-1]).read_text())
+                self.assertEqual(report["status"], "PASS" if passes else "FAIL")
+                self.assertEqual(report["kind"], "local_preflight_only")
+                self.assertTrue(report["source_unchanged"])
+
+    def test_missing_suite_and_dirty_tree(self):
+        self.assertNotEqual(self.run_ci().returncode, 0)
+        self.add_test(True)
+        (self.root / "untracked").touch()
+        self.assertNotEqual(self.run_ci().returncode, 0)
+        self.assertFalse(self.work.exists())
+
+    def test_timeout_and_fail_fast(self):
+        commands = [
+            [sys.executable, "-c", "import time; time.sleep(5)"],
+            [sys.executable, "-c", "raise SystemExit(0)"],
+        ]
+        results = execute(self.root, commands, 1)
+        self.assertEqual(len(results), 1)
+        self.assertEqual(results[0]["exit_code"], 124)
+
+    def test_native_selection_matches_ci(self):
+        commands = plan(self.root, self.work, "sanitizers", 2, [])
+        self.assertIn("-DCMAKE_BUILD_TYPE=DebugSanitizers", commands[0])
+        self.assertIn("long|benchmark|campaign|sanitizer-slow", commands[-1])
+        self.assertIn("--no-tests=error", commands[-1])
+
+
+if __name__ == "__main__":
+    unittest.main()
