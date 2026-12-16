@@ -205,13 +205,22 @@ public:
                 Vector initial_residual(rhs.size());
                 mixed_precision_true_residual(
                     matrix, rhs, solution, initial_residual);
-                if (null_space) null_space->remove(initial_residual);
+                // Certify the original residual before the projected recurrence.
                 const double rhs_norm = krylov_norm2(
                     rhs, SolverPrecision::FP64, reduction);
                 const double residual_norm = krylov_norm2(
                     initial_residual, SolverPrecision::FP64, reduction);
                 const double tolerance_absolute =
                     tolerance * std::max(rhs_norm, 1e-300);
+                if (!std::isfinite(rhs_norm) || !std::isfinite(residual_norm) ||
+                    !std::isfinite(tolerance_absolute)) {
+                    SolverResult result;
+                    result.status = SolverStatus::DIVERGED;
+                    result.residual = residual_norm;
+                    result.residual_relative = std::numeric_limits<double>::infinity();
+                    state_.record_solve();
+                    return result;
+                }
                 if (residual_norm <= tolerance_absolute) {
                     SolverResult result;
                     result.status = SolverStatus::CONVERGED;

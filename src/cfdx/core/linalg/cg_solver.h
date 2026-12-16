@@ -160,6 +160,13 @@ inline SolverResult solve_cg_impl(
     homogeneous_initial_norm = b_norm == 0.0 ? initial_true_residual : 0.0;
     const double reference_norm = b_norm > 0.0 ? b_norm : initial_true_residual;
     const double tol_abs = tolerance * reference_norm;
+    if (!std::isfinite(b_norm) || !std::isfinite(initial_true_residual) ||
+        !std::isfinite(tol_abs)) {
+        result.status = SolverStatus::DIVERGED;
+        result.residual = initial_true_residual;
+        result.residual_relative = std::numeric_limits<double>::infinity();
+        return result;
+    }
     if (initial_true_residual <= tol_abs) {
         result.status = SolverStatus::CONVERGED;
         result.iterations = 0;

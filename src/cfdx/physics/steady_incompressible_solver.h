@@ -15962,16 +15962,13 @@ inline IncompressibleSolveResult solve_steady_incompressible(
         {
             const auto conservation =
                 cfdx::core::audit_face_flux_conservation(mesh, mass_flux);
-            const double scale =
-                std::max(conservation.global_abs_boundary_flux,
-                         std::max(conservation.l1_local_imbalance, 1.0));
             h.mass_boundary_flux = conservation.global_boundary_flux;
             h.mass_global_cell_balance = conservation.global_cell_balance;
             h.mass_local_l1 = conservation.l1_local_imbalance;
             h.mass_local_linf = conservation.max_local_imbalance;
             h.mass_local_l2 = conservation.l2_local_imbalance;
             h.mass_normalized_imbalance =
-                conservation.l1_local_imbalance / scale;
+                cfdx::core::normalized_mass_balance(conservation);
             h.mass_worst_cell = conservation.worst_cell;
             h.mass_nonfinite_faces = conservation.nonfinite_faces;
             if (controls.diagnostics.flux_patch_audit) {
