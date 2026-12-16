@@ -112,9 +112,10 @@ def arxiv(query, limit, fetch=get_bytes):
         BASE["arxiv"],
         {"search_query": f'all:"{terms}"', "start": 0, "max_results": limit},
     )
-    if b"<!DOCTYPE" in body.upper() or b"<!ENTITY" in body.upper():
+    text = body.decode("utf-8-sig")
+    if "<!DOCTYPE" in text.upper() or "<!ENTITY" in text.upper():
         raise ValueError("unexpected XML declaration")
-    root = ET.fromstring(body)
+    root = ET.fromstring(text)
     atom = "{http://www.w3.org/2005/Atom}"
     arxiv_ns = "{http://arxiv.org/schemas/atom}"
     if root.tag != atom + "feed":
