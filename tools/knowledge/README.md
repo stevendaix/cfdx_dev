@@ -59,5 +59,20 @@ must validate the equations and test plan, then qualify the actual CFDX change
 at the exact commit. No relaxation of existing tolerances. If retrieval fails,
 record the provider failure and continue the independent development work.
 
-Do not claim the MCP, persistent RAG, full text extraction, pagination or
+Do not claim the persistent RAG, full text extraction, pagination or
 validation-data adapters are implemented yet. Track remaining work in #1272.
+
+## MCP integration (separate server)
+
+The experimental scientific server does not alter Development or Runtime MCP.
+Install the existing pinned dependencies with
+`python -m pip install -r .ai/mcp/requirements.txt`.
+Start the stdio process with `python .ai/mcp/knowledge_server.py`.
+The trusted host must set CFDX_KNOWLEDGE_ALLOW_REMOTE=1 to enable public network
+requests. The caller must additionally set public_query=true after manually
+removing private information. This flag is not an automatic confidentiality filter.
+Knowledge MCP exposes knowledge.sources and knowledge.search (OpenAlex,
+Semantic Scholar, arXiv; at most five results per provider). HF remains
+available through the CLI; the MCP never returns bulk dataset rows.
+No automatic application of research results or code changes.
+MCP transport and permission contracts are tested in the dedicated CI.
