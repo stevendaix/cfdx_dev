@@ -6,6 +6,8 @@
 #include <algorithm>
 #include <cmath>
 #include <cstddef>
+#include <cstdint>
+#include <cstring>
 #include <limits>
 #include <stdexcept>
 #include <utility>
@@ -114,35 +116,67 @@ public:
 
         // The relative certificate must be invariant under a common nonzero
         // scaling of A, even when its unscaled Frobenius norm is not representable.
+        static_assert(std::numeric_limits<double>::is_iec559 && sizeof(double)==8,
+                      "null space certificate requires IEEE binary64");
+        constexpr std::uint64_t magnitude = UINT64_C(0x7fffffffffffffff);
+        constexpr std::uint64_t implicit = UINT64_C(0x0010000000000000);
+        const auto bits = [](double x) {
+            std::uint64_t u;
+            std::memcpy(&u, &x, sizeof(u));
+            return u;
+        };
+        std::uint64_t max_bits = 0;
+        bool has_subnormal = false;
         double scale = 0.0;
         for (std::size_t k = 0; k < matrix.nnz(); ++k) {
             const double value = matrix.values_data()[k];
             if (!std::isfinite(value))
                 throw std::invalid_argument("null space operator contains non-finite values");
-            scale = std::max(scale, std::abs(value));
+            const auto abs_bits = bits(value) & magnitude;
+            max_bits = std::max(max_bits, abs_bits);
+            has_subnormal |= abs_bits - std::uint64_t{1} < implicit - std::uint64_t{1};
         }
-        if (scale == 0.0) return 0.0;
-        double matrix_norm = 0.0;
-        for (std::size_t k = 0; k < matrix.nnz(); ++k)
-            matrix_norm = std::hypot(matrix_norm, matrix.values_data()[k] / scale);
-        double worst = 0.0;
-        const auto* row = matrix.row_offsets_data();
-        const auto* col = matrix.columns_data();
-        const auto* val = matrix.values_data();
-        for (const auto& mode : basis_) {
-            double product_norm = 0.0;
-            for (std::size_t i = 0; i < dimension_; ++i) {
-                double product = 0.0;
-                for (std::size_t k = row[i]; k < row[i + 1]; ++k)
-                    product += (val[k] / scale) * mode(col[k]);
-                product_norm = std::hypot(product_norm, product);
+        if (max_bits == 0) return 0.0;
+        std::memcpy(&scale, &max_bits, sizeof(scale));
+        const auto evaluate = [&](const auto& ratio) {
+            double matrix_norm = 0.0;
+            for (std::size_t k = 0; k < matrix.nnz(); ++k)
+                matrix_norm = std::hypot(matrix_norm, ratio(matrix.values_data()[k]));
+            double worst = 0.0;
+            const auto* row = matrix.row_offsets_data();
+            const auto* col = matrix.columns_data();
+            const auto* val = matrix.values_data();
+            for (const auto& mode : basis_) {
+                double product_norm = 0.0;
+                for (std::size_t i = 0; i < dimension_; ++i) {
+                    double product = 0.0;
+                    for (std::size_t k = row[i]; k < row[i + 1]; ++k)
+                        product += ratio(val[k]) * mode(col[k]);
+                    product_norm = std::hypot(product_norm, product);
+                }
+                const double relative = product_norm / matrix_norm;
+                if (!std::isfinite(relative))
+                    return std::numeric_limits<double>::infinity();
+                worst = std::max(worst, relative);
             }
-            const double relative = product_norm / matrix_norm;
-            if (!std::isfinite(relative))
-                return std::numeric_limits<double>::infinity();
-            worst = std::max(worst, relative);
-        }
-        return worst;
+            return worst;
+        };
+        if (!has_subnormal)
+            return evaluate([scale](double value) { return value / scale; });
+        int normal_exponent = 0;
+        const double normal_fraction = max_bits >= implicit
+            ? std::frexp(scale, &normal_exponent) : 1.0;
+        const auto normalized = [&](double value) {
+            const auto repr = bits(value);
+            const auto mag = repr & magnitude;
+            if (mag >= implicit) return value / scale;
+            const auto integer = static_cast<double>(mag);
+            const auto abs_ratio = max_bits < implicit
+                ? integer / static_cast<double>(max_bits)
+                : std::ldexp(integer / normal_fraction, -1074 - normal_exponent);
+            return repr != mag ? -abs_ratio : abs_ratio;
+        };
+        return evaluate(normalized);
     }
 
     bool is_null_space(const SparseMatrix& matrix,

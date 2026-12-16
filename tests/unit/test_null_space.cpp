@@ -5,6 +5,10 @@
 #include "cfdx/core/linalg/matrix_diagnostics.h"
 #include "common/test_harness.h"
 
+#if defined(__SSE2__) && defined(__x86_64__)
+#include <xmmintrin.h>
+#endif
+
 #include <cmath>
 #include <limits>
 #include <stdexcept>
@@ -130,6 +134,44 @@ int main() {
             }
         }
     });
+
+#if defined(__SSE2__) && defined(__x86_64__)
+    run_case("null_space_operator_certificate_preserves_subnormals_with_daz", [] {
+        constexpr unsigned denormals_are_zero = 1u << 6;
+        constexpr unsigned flush_to_zero = 1u << 15;
+        struct ScopedMxcsr {
+            unsigned original = _mm_getcsr();
+            ~ScopedMxcsr() { _mm_setcsr(original); }
+        } restore;
+        _mm_setcsr(restore.original & ~(denormals_are_zero | flush_to_zero));
+        const auto mode = NullSpaceProjector::constant(2);
+        const double normal = std::numeric_limits<double>::min();
+        const double subnormal = normal / 4.0;
+        SparseMatrix full_rank(2, 2), mixed(2, 2), genuine_kernel(2, 2);
+        for (std::size_t i = 0; i < 2; ++i) {
+            full_rank.push_back(i, i, subnormal);
+            genuine_kernel.push_back(i, i, subnormal);
+            genuine_kernel.push_back(i, 1 - i, -subnormal);
+        }
+        mixed.push_back(0, 0, normal);
+        mixed.push_back(0, 1, -normal);
+        mixed.push_back(1, 0, subnormal);
+        full_rank.finalize();
+        genuine_kernel.finalize();
+        mixed.finalize();
+        const double expected_full = 1.0 / std::sqrt(2.0);
+        const double expected_mixed = 1.0 / std::sqrt(66.0);
+        for (const unsigned flags : {0u, denormals_are_zero, flush_to_zero,
+                                     denormals_are_zero | flush_to_zero}) {
+            _mm_setcsr((restore.original & ~(denormals_are_zero | flush_to_zero)) | flags);
+            EXPECT_NEAR(mode.operator_residual(full_rank), expected_full, 1e-14);
+            EXPECT_NEAR(mode.operator_residual(mixed), expected_mixed, 1e-14);
+            EXPECT_TRUE(!mode.is_null_space(full_rank));
+            EXPECT_TRUE(!mode.is_null_space(mixed));
+            EXPECT_TRUE(mode.is_null_space(genuine_kernel));
+        }
+    });
+#endif
 
     run_case("basis_is_orthonormalized_and_validated", [] {
         Vector constant(4, 1.0);
