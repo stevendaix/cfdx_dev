@@ -7,12 +7,14 @@ import sys
 import urllib.error
 import urllib.parse
 import urllib.request
+import xml.etree.ElementTree as ET
 from pathlib import Path
 
 BASE = {
     "openalex": "https://api.openalex.org/works",
     "semantic_scholar": "https://api.semanticscholar.org/graph/v1/paper/search",
     "hf": "https://datasets-server.huggingface.co",
+    "arxiv": "https://export.arxiv.org/api/query",
 }
 HF_DATASETS = (
     "OpenSciLM/OpenScholar-DataStore-V2",
@@ -31,7 +33,7 @@ class NoRedirect(urllib.request.HTTPRedirectHandler):
         return None
 
 
-def get_json(url, params, headers=None):
+def get_bytes(url, params, headers=None):
     """Fixed provider URLs only; do not follow redirects with credentials."""
     req = urllib.request.Request(
         url + "?" + urllib.parse.urlencode(params),
@@ -42,7 +44,11 @@ def get_json(url, params, headers=None):
         body = response.read(MAX_BYTES + 1)
     if len(body) > MAX_BYTES:
         raise ValueError("provider response exceeds size limit")
-    return json.loads(body)
+    return body
+
+
+def get_json(url, params, headers=None):
+    return json.loads(get_bytes(url, params, headers))
 
 
 def openalex(query, limit, fetch=get_json):
@@ -99,6 +105,58 @@ def semantic_scholar(query, limit, fetch=get_json):
     ]
 
 
+def arxiv(query, limit, fetch=get_bytes):
+    # Quote a generic query as a phrase; never submit arbitrary API syntax.
+    terms = query.replace('"', " ").strip()
+    body = fetch(
+        BASE["arxiv"],
+        {"search_query": f'all:"{terms}"', "start": 0, "max_results": limit},
+    )
+    if b"<!DOCTYPE" in body.upper() or b"<!ENTITY" in body.upper():
+        raise ValueError("unexpected XML declaration")
+    root = ET.fromstring(body)
+    atom = "{http://www.w3.org/2005/Atom}"
+    arxiv_ns = "{http://arxiv.org/schemas/atom}"
+    if root.tag != atom + "feed":
+        raise ValueError("expected Atom feed")
+    records = []
+    for entry in root.findall(atom + "entry"):
+        identifier = entry.findtext(atom + "id")
+        title = entry.findtext(atom + "title", "")
+        if not identifier or not identifier.startswith(
+            ("https://arxiv.org/abs/", "http://arxiv.org/abs/")
+        ):
+            raise ValueError("unexpected arXiv identifier")
+        records.append(
+            {
+                "source": "arxiv",
+                "id": identifier,
+                "doi": entry.findtext(arxiv_ns + "doi"),
+                "title": " ".join(title.split()),
+                "year": entry.findtext(atom + "published", "")[:4],
+                "url": identifier,
+                "abstract": entry.findtext(atom + "summary"),
+                "evidence_kind": "preprint_abstract",
+            }
+        )
+    return records
+
+
+def doi_groups(records):
+    """Group matching DOI records without discarding source provenance."""
+    groups = {}
+    for index, record in enumerate(records):
+        doi = record.get("doi")
+        if not isinstance(doi, str):
+            continue
+        key = doi.strip().lower()
+        for prefix in ("https://doi.org/", "http://doi.org/", "doi:"):
+            key = key.removeprefix(prefix)
+        if key.startswith("10.") and "/" in key:
+            groups.setdefault(key, []).append(index)
+    return groups
+
+
 def hf_search(query, limit, dataset, fetch=get_json):
     if dataset not in HF_DATASETS:
         raise ValueError("dataset not registered")
@@ -117,7 +175,7 @@ def hf_search(query, limit, dataset, fetch=get_json):
         "length": limit,
     }
     data = fetch(BASE["hf"] + "/search", params)
-    return [
+    records = [
         {
             "source": dataset,
             "id": str(row["row_idx"]),
@@ -129,9 +187,16 @@ def hf_search(query, limit, dataset, fetch=get_json):
         }
         for row in data["rows"]
     ]
+    return records, {
+        "config": split["config"],
+        "split": split["split"],
+        "partial": data.get("partial"),
+        "reported_matches": data.get("num_rows_total"),
+        "scope": "first_listed_split_first_page",
+    }
 
 
-def search(query, limit=5, datasets=(), fetch=get_json):
+def search(query, limit=5, datasets=(), fetch=get_json, *, include_arxiv=False):
     if not query.strip() or len(query) > 300 or not 1 <= limit <= 10:
         raise ValueError(
             "use a public scientific query of 1–300 characters and limit 1–10"
@@ -140,6 +205,8 @@ def search(query, limit=5, datasets=(), fetch=get_json):
         ("openalex", lambda: openalex(query, limit, fetch)),
         ("semantic_scholar", lambda: semantic_scholar(query, limit, fetch)),
     ]
+    if include_arxiv:
+        jobs.append(("arxiv", lambda: arxiv(query, limit)))
     for dataset in dict.fromkeys(datasets):
         if dataset not in HF_DATASETS:
             raise ValueError("dataset not registered")
@@ -154,19 +221,23 @@ def search(query, limit=5, datasets=(), fetch=get_json):
     for name, run in jobs:
         try:
             records = run()
+            coverage = {}
+            if isinstance(records, tuple):
+                records, coverage = records
             result["sources"].append(
-                {"name": name, "status": "ok", "count": len(records)}
+                {"name": name, "status": "ok", "count": len(records), **coverage}
             )
             result["records"].extend(records)
         except urllib.error.HTTPError as error:
             result["sources"].append(
                 {"name": name, "status": "error", "http_status": error.code}
             )
-        except (OSError, ValueError, KeyError, TypeError) as error:
+        except (OSError, ValueError, KeyError, TypeError, ET.ParseError) as error:
             # Do not log request URLs, keys, or provider response bodies.
             result["sources"].append(
                 {"name": name, "status": "error", "error_type": type(error).__name__}
             )
+    result["doi_groups"] = doi_groups(result["records"])
     return result
 
 
@@ -181,9 +252,10 @@ def main():
     )
     parser.add_argument("--limit", type=int, default=5)
     parser.add_argument("--hf", action="append", choices=HF_DATASETS, default=[])
+    parser.add_argument("--arxiv", action="store_true")
     parser.add_argument("--output", type=Path)
     args = parser.parse_args()
-    result = search(args.query, args.limit, args.hf)
+    result = search(args.query, args.limit, args.hf, include_arxiv=args.arxiv)
     output = json.dumps(result, ensure_ascii=False, indent=2)
     if args.output:
         with args.output.open("x", encoding="utf-8") as file:
