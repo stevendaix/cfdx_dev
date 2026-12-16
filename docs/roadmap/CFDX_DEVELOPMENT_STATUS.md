@@ -1,0 +1,77 @@
+# CFDX — Développement, corrections et qualification
+
+État de départ vérifié le 16 décembre 2026 à 11 h 50 UTC, sur `c8a9ec27cbff3b94423b3a314bf6ad199c9a935b`.
+**[Consolidation #1271](https://github.com/stevendaix/cfdx_dev/issues/1271) · [Audit des équations #1269](https://github.com/stevendaix/cfdx_dev/issues/1269) · [Registre des preuves #1207](https://github.com/stevendaix/cfdx_dev/issues/1207)**
+
+Ce fichier donne la photographie et l’ordre de travail, pas un deuxième backlog. Les décisions et reprises opérationnelles restent dans les issues permanentes. Un statut est attaché aux SHA et aux preuves utilisés ; « CI réussie » n’est pas « physiquement qualifié ».
+
+## Situation et critères de sortie
+
+| Indicateur | Situation observée | Cible |
+|---|---|---|
+| PR / issues ouvertes | 12 PR dont 5 brouillons ; 73 issues | Moins de 5 PR hors recherches longues ; issues triées |
+| CI master | [CI standard verte](https://github.com/stevendaix/cfdx_dev/actions/runs/49696564878) au SHA ci-dessus | Standard et validation totale verts |
+| Distance à la paroi | [8/9 méthodes N128 passent sur l’intégration #1194](https://github.com/stevendaix/cfdx_dev/actions/runs/49735728638) ; AD signé bloqué | Origine corrigée ; N64/N128/N256 selon le protocole et les seuils existants |
+| Audit des équations | Couverture globale non consolidée | 22/22 lots avec statut, preuves et anomalies tracées |
+| BFS / canal turbulent SST | Non qualifiés | Bilans, résidus et références physiques comparables |
+| CI interne | Préflight sur #1275 ; persistance et équivalence de couverture non démontrées | Niveaux 0–3 reproductibles sur environnement interne |
+| Performance | Pas de baseline commune validée | ×2 puis ×5, ×10 exploratoire ; précision physique et maillage constants |
+
+## Priorités et file
+
+**P0 :** stabiliser master, traiter l’AD signé et auditer systématiquement les opérateurs. **P1 en parallèle :** solveurs, SST/physique et performance. **P2 :** Lean, RAG, modèles, ergonomie et industrialisation. Pas de nouvelle file ni d’attente séquentielle entre les phases, mais les fusions, elles, se font une par une.
+
+| Vague | PR et prochain point de décision |
+|---|---|
+| 1 — Infrastructure | [#1275](https://github.com/stevendaix/cfdx_dev/pull/1275) CI interne : vérifier le dernier HEAD et la qualification locale des profils, puis sortir du brouillon ; [#1273](https://github.com/stevendaix/cfdx_dev/pull/1273) recherche fédérée : contrôles courants verts au HEAD testé, revue propriétaire du workflow et validation totale non acquises ; [#1274](https://github.com/stevendaix/cfdx_dev/pull/1274) historique : pré-commit, History et Release verts au HEAD testé, DebugSanitizers à vérifier, revue workflow et brouillon |
+| 2 — Corrections | [#1261](https://github.com/stevendaix/cfdx_dev/pull/1261) certification du noyau ; [#1251](https://github.com/stevendaix/cfdx_dev/pull/1251) échelle AMG ; [#1258](https://github.com/stevendaix/cfdx_dev/pull/1258) conservation CHT ; [#1270](https://github.com/stevendaix/cfdx_dev/pull/1270) robustesse SST. Réutiliser les oracles courts et isoler la panne partagée N128 sans la déclarer exempte de qualification |
+| 3 — Déblocage | [#1267](https://github.com/stevendaix/cfdx_dev/pull/1267) trace AD dense ; [#1236](https://github.com/stevendaix/cfdx_dev/pull/1236) CSR / requalification ; [#1233](https://github.com/stevendaix/cfdx_dev/pull/1233) AMG et preuves. Les diagnostics peuvent avancer avant la fusion de corrections indépendantes |
+| 4 — Physique | [#1240](https://github.com/stevendaix/cfdx_dev/pull/1240) canal turbulent ; [#1194](https://github.com/stevendaix/cfdx_dev/pull/1194) BFS. Ne pas promouvoir SST avant comparaison valide et bilans physiques |
+
+Cocher dans #1271 seulement après correction, qualification, revue et fusion. Reprendre le master et les deux SHA après chaque fusion. Ne pas affaiblir un contrôle, contourner les règles de revue ou considérer un job ignoré comme vert.
+
+## Cinq chantiers à reprendre dès maintenant
+
+1. **AD signé (#946 / #1267 / #1236).** Sur la trace dense N128, le résidu alterne entre 0,58268014 et 1,02412278 ; le lieu du pire point revient sur six échantillons, sans preuve de cycle du champ complet. Les pires lignes ne sont pas coupées et leur gradient reste loin du garde de normalisation. Prochain livrable : témoin natif court à indices fixes, jacobienne locale de l’itération sur les deux phases, analyse de stabilité, puis petit cas manufacturé orthogonal et coupé. Audit continu/discret et comparaison Eikonal/Godunov ; garder les formulations et critères distincts. Aucune augmentation de budget ou sous-relaxation ne remplace la preuve.
+2. **Corrections #1261, #1251, #1258, #1270.** Préparer des validations de tête exactes et des contre-exemples minimaux en parallèle. Concentrer les campagnes longues sur des hypothèses différentes, pas des duplications. Passer par la consolidation pour les fusions.
+3. **CI interne #1275.** Lier l’évidence au commit/compilateur et refuser le tout-ignoré ; mesurer hits, coûts à froid/à chaud, temps de queue et coût d’une qualification équivalente. Niveaux 0 format/analyse, 1 unitaires, 2 compilation et régressions, 3 Release/sanitizers/ciblé ; physique complète et HPC à la demande ou planifiés. Garder les workflows obligatoires en place.
+4. **Audit mathématique #1269.** Garder une micro-PR audit à la fois, sans dupliquer les branches propriétaires. Livrer un témoin RED/GREEN réellement exécuté (ou une réfutation reproductible), un correctif de production si démontré et le lien de la preuve dans #1207. Séparer preuve formelle, test numérique et qualification.
+5. **SST #1240 / #1194.** D’abord le contrat expérimental et les bilans natifs. Pour BFS, la parité CFDX/OpenFOAM exige maillage, Re_h, frontières, critères et métriques identiques ; le cas nominal ≈36 000 n’est pas l’essai à 37 500. Sur les petites reprises, le bilan global ne remplace pas le maximum local. Pour le canal, distinguer écoulement ouvert en développement et DNS pleinement établi. Comparer profils, frottement, y+, Reτ/recollement et flux signés ; trois maillages quand une étude de convergence l’exige.
+
+## Couverture de l’audit
+
+| Lot | Opérateur | Priorité |
+|---|---|---|
+| A01 | Géométrie, volumes et surfaces | P0 |
+| A02 | Gradients Green–Gauss / LSQ | P0 |
+| A03 | Interpolation et champ aux faces | P0 |
+| A04 | Diffusion orthogonale / non orthogonale | P0 |
+| A05 | Convection et limiteurs | P0 |
+| A06 | Conservation de la masse | P0 |
+| A07 | Quantité de mouvement | P0 |
+| A08 | Viscosité variable et tenseur visqueux | P0 |
+| A09 | Pression et Rhie–Chow | P0 |
+| A10 | Conditions aux limites | P0 |
+| A11 | Intégration temporelle | P1 |
+| A12 | Énergie et conduction | P1 |
+| A13 | Couplage CHT | P1 |
+| A14 | Rayonnement | P1 |
+| A15 | Flottabilité / Boussinesq | P1 |
+| A16 | Distance à la paroi | P0 |
+| A17 | RANS | P1 |
+| A18 | LES / hybrides | P2 |
+| A19 | Algèbre linéaire et préconditionnement | P0 |
+| A20 | Convergence non linéaire | P0 |
+| A21 | Restart et conservation des états | P1 |
+| A22 | Conservation aux interfaces MPI | P1 |
+
+Chaque fiche garde hypothèses, équations continues et discrètes, chemins C++, oracles, cas limites et statut. Le tableau n’attribue aucun PASS sans fiche et preuve au SHA évalué.
+
+## Qualification et performance : contrat commun
+
+- Solveurs : CG, GMRES/FGMRES, BiCGStab, AMG, Line-AMG, MGR, PCD, LSC/BFBT, Braess–Sarazin, Vanka, AL et FieldSplit. Tester sur SPD, non symétriques, singuliers, mal conditionnés, anisotropes et matrices CFDX réelles. Rapporter résidu vrai, setup, temps solveur, total et mémoire.
+- Physique : Poiseuille, Couette, Taylor–Green, Ghia, BFS, canal turbulent, plaque plane, NACA laminaire/turbulent, convection naturelle, canal chauffé, CHT, rayonnement. Fixer les critères et les références avant calcul ; ne pas assimiler un build ou un calcul terminé à une validation.
+- Performance : CSR symbolique/numérique, structures et AMG réutilisés, solves internes Schur/PCD, métriques/gradients, allocations et mémoire, SIMD/OpenMP/MPI. Précision mixte et GPU sont des pistes à certifier, pas des gains mesurés. Comparer coût total à précision et configuration identiques.
+- Recherche : Lean et RAG produisent hypothèses, références vérifiées, démonstrations et tests de conformité C++. Ne pas introduire de modèle non qualifié par substitution de critère.
+
+**Cadence de travail indicative, à réviser selon les résultats :** semaines 1–3 stabilisation et témoins ; 4–6 audit et solveurs ; 7–9 campagnes physiques appariées ; 10–12 requalification et mesure des optimisations. Chaque session doit livrer code, test réellement exécuté, fusion vérifiée, résultat reproductible ou preuve nouvelle ; une simple consultation de GitHub ne compte pas.
