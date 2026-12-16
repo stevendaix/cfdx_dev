@@ -1,9 +1,11 @@
 """Offline contract tests for the public scientific search."""
 
+import http.client
 import unittest
 import urllib.error
+from unittest.mock import patch
 
-from search import BASE, HF_DATASETS, arxiv, doi_groups, search
+from search import BASE, HF_DATASETS, arxiv, doi_groups, get_bytes, search
 
 
 class KnowledgeTests(unittest.TestCase):
@@ -39,6 +41,63 @@ class KnowledgeTests(unittest.TestCase):
         self.assertEqual(calls[-1][1]["length"], 2)
         self.assertTrue(result["sources"][2]["partial"])
         self.assertEqual(result["sources"][2]["reported_matches"], 100)
+
+    def test_provider_schema_drift_preserves_other_sources(self):
+        for bad_provider in ("openalex", "semantic_scholar", HF_DATASETS[0]):
+            with self.subTest(provider=bad_provider):
+
+                def fetch(url, params, headers=None, *, bad_provider=bad_provider):
+                    if url == BASE["openalex"]:
+                        row = {"id": "https://openalex.org/W1"}
+                        if bad_provider == "openalex":
+                            row["best_oa_location"] = ["unexpected value"]
+                        return {"results": [row]}
+                    if url == BASE["semantic_scholar"]:
+                        row = {"paperId": "p1"}
+                        if bad_provider == "semantic_scholar":
+                            row["externalIds"] = "unexpected value"
+                        return {"data": [row]}
+                    if url.endswith("/splits"):
+                        return {"splits": [{"config": "default", "split": "train"}]}
+                    return {
+                        "rows": [
+                            {
+                                "row_idx": 7,
+                                "row": []
+                                if bad_provider == HF_DATASETS[0]
+                                else {"text": "valid"},
+                            }
+                        ],
+                    }
+
+                result = search("finite volume", 2, [HF_DATASETS[0]], fetch)
+                failures = [s for s in result["sources"] if s["status"] == "error"]
+                self.assertEqual(
+                    failures,
+                    [
+                        {
+                            "name": bad_provider,
+                            "status": "error",
+                            "error_type": "TypeError",
+                        }
+                    ],
+                )
+                self.assertEqual(len(result["records"]), 2)
+
+    def test_truncated_response_is_a_provider_failure(self):
+        def fetch(url, params, headers=None):
+            if url == BASE["openalex"]:
+                return get_bytes(url, params, headers)
+            return {"data": [{"paperId": "p1"}]}
+
+        with patch("search.urllib.request.build_opener") as opener:
+            response = opener.return_value.open.return_value.__enter__.return_value
+            response.read.side_effect = http.client.IncompleteRead(b"partial", 8)
+            result = search("finite volume", fetch=fetch)
+        self.assertEqual(
+            [source["status"] for source in result["sources"]], ["error", "ok"]
+        )
+        self.assertEqual([row["id"] for row in result["records"]], ["p1"])
 
     def test_invalid_queries_and_sources_do_not_contact_network(self):
         def fetch(*args):

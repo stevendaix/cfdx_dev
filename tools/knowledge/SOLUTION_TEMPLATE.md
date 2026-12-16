@@ -1,1 +1,18 @@
-# Scientific solution dossier\n\n- Problem / issue / baseline SHA:\n- Status: proposed (not qualified)\n- Public search terms and provider status:\n- Primary sources: DOI, URL, section, equation, license, access date:\n- Competing approaches and negative findings:\n- Continuous formulation and assumptions:\n- Finite-volume discrete formulation and boundary conditions:\n- Conservation, consistency, stability, units, limiting cases:\n- Applicability to CFDX and exact source paths/symbols:\n- Proposed minimal implementation:\n- Independent analytical/MMS oracle and reference data:\n- Acceptance thresholds fixed before tests (no relaxation):\n- Performance comparison at identical accuracy:\n- Counterexamples, risks and rejected alternatives:\n- Implementation PR / exact HEAD / test and CI evidence:\n- Independent review and decision:\n
+# Scientific solution dossier
+
+- Problem / issue / baseline SHA:
+- Status: proposed (not qualified)
+- Public search terms and provider status:
+- Primary sources: DOI, URL, section, equation, license, access date:
+- Competing approaches and negative findings:
+- Continuous formulation and assumptions:
+- Finite-volume discrete formulation and boundary conditions:
+- Conservation, consistency, stability, units, limiting cases:
+- Applicability to CFDX and exact source paths/symbols:
+- Proposed minimal implementation:
+- Independent analytical/MMS oracle and reference data:
+- Acceptance thresholds fixed before tests (no relaxation):
+- Performance comparison at identical accuracy:
+- Counterexamples, risks and rejected alternatives:
+- Implementation PR / exact HEAD / test and CI evidence:
+- Independent review and decision:

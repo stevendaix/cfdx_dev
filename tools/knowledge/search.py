@@ -1,6 +1,7 @@
 """Bounded public scientific search. No solver code is sent to providers."""
 
 import argparse
+import http.client
 import json
 import os
 import sys
@@ -40,8 +41,13 @@ def get_bytes(url, params, headers=None):
         headers={"User-Agent": "CFDX-Knowledge/0.1", **(headers or {})},
     )
     opener = urllib.request.build_opener(NoRedirect())
-    with opener.open(req, timeout=20) as response:
-        body = response.read(MAX_BYTES + 1)
+    try:
+        with opener.open(req, timeout=20) as response:
+            body = response.read(MAX_BYTES + 1)
+    except http.client.HTTPException as error:
+        raise OSError(
+            "provider returned an incomplete or invalid HTTP response"
+        ) from error
     if len(body) > MAX_BYTES:
         raise ValueError("provider response exceeds size limit")
     return body
@@ -49,6 +55,15 @@ def get_bytes(url, params, headers=None):
 
 def get_json(url, params, headers=None):
     return json.loads(get_bytes(url, params, headers))
+
+
+def json_object(value, *, optional=False):
+    """Treat a provider shape change as a source error, not a local failure."""
+    if value is None and optional:
+        return {}
+    if not isinstance(value, dict):
+        raise TypeError("expected provider JSON object")
+    return value
 
 
 def openalex(query, limit, fetch=get_json):
@@ -70,7 +85,10 @@ def openalex(query, limit, fetch=get_json):
             "doi": w.get("doi"),
             "title": w.get("title"),
             "year": w.get("publication_year"),
-            "url": (w.get("best_oa_location") or {}).get("landing_page_url") or w["id"],
+            "url": json_object(w.get("best_oa_location"), optional=True).get(
+                "landing_page_url"
+            )
+            or w["id"],
             "evidence_kind": "bibliographic_metadata",
         }
         for w in data["results"]
@@ -93,11 +111,11 @@ def semantic_scholar(query, limit, fetch=get_json):
         {
             "source": "semantic_scholar",
             "id": w["paperId"],
-            "doi": (w.get("externalIds") or {}).get("DOI"),
+            "doi": json_object(w.get("externalIds"), optional=True).get("DOI"),
             "title": w.get("title"),
             "year": w.get("year"),
             "url": w.get("url"),
-            "open_pdf": (w.get("openAccessPdf") or {}).get("url"),
+            "open_pdf": json_object(w.get("openAccessPdf"), optional=True).get("url"),
             "abstract": w.get("abstract"),
             "evidence_kind": "abstract_and_metadata",
         }
@@ -184,7 +202,7 @@ def hf_search(query, limit, dataset, fetch=get_json):
             "config": split["config"],
             "split": split["split"],
             "evidence_kind": "dataset_row_unverified",
-            "row": row["row"],
+            "row": json_object(row["row"]),
         }
         for row in data["rows"]
     ]
