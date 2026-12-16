@@ -41,10 +41,12 @@ public:
         const auto* value = A.values_data();
         std::vector<double> max_negative(n, 0.0);
         std::vector<double> min_negative(n, std::numeric_limits<double>::infinity());
+        long double total_negative=0.0L;
         for (std::size_t i = 0; i < n; ++i) {
             for (std::size_t k = row[i]; k < row[i + 1]; ++k) {
                 if (col[k] != i && value[k] < 0.0) {
                     const double v = -value[k];
+                    total_negative += static_cast<long double>(v);
                     max_negative[i] = std::max(max_negative[i], v);
                     min_negative[i] = std::min(min_negative[i], v);
                 }
@@ -123,25 +125,10 @@ public:
         }
         if (candidate.empty()) return false;
         if (!factor_lines(A, candidate)) return false;
-        // An algebraic path may capture only one of two equally strong
-        // directions (e.g. four strong diagonal neighbours in a rotated
-        // diffusion stencil). Line-GS is unsuitable unless the selected
-        // tridiagonal blocks contain most of the negative coupling mass.
-        long double total_negative = 0.0L, on_line_negative = 0.0L;
-        if (multiplicative_) {
-            for (std::size_t i = 0; i < n; ++i)
-                for (std::size_t k = row[i]; k < row[i+1]; ++k)
-                    if (col[k] != i && value[k] < 0.0)
-                        total_negative += -static_cast<long double>(value[k]);
-            for (const auto& line : candidate)
-                for (std::size_t k = 1; k < line.indices.size(); ++k) {
-                    const auto i = line.indices[k-1], j = line.indices[k];
-                    on_line_negative -= static_cast<long double>(entry(A, i, j));
-                    on_line_negative -= static_cast<long double>(entry(A, j, i));
-                }
-        }
-        const double coupling_share = total_negative > 0.0L
-            ? static_cast<double>(on_line_negative / total_negative) : 0.0;
+        // A well-covered algebraic path can capture only one of two
+        // equally strong directions. Measure retained negative mass for
+        // either line mode; only multiplicative AMG uses it for admission.
+        const double coupling_share=negative_line_fraction(A,candidate,total_negative);
         // A long line can contain a weaker connection when the strength
         // graph branches. Record each row's *original* best on-line/overall
         // strength ratio to certify later numeric-only matrix updates.
@@ -200,9 +187,11 @@ public:
         const auto* val = A.values_data();
         std::vector<double> strongest(n, 0.0);
         std::vector<double> weakest(n, std::numeric_limits<double>::infinity());
+        long double total_negative=0.0L;
         for (std::size_t i = 0; i < n; ++i)
             for (std::size_t k = row[i]; k < row[i + 1]; ++k)
                 if (col[k] != i && val[k] < 0.0) {
+                    total_negative -= static_cast<long double>(val[k]);
                     strongest[i] = std::max(strongest[i], -val[k]);
                     weakest[i] = std::min(weakest[i], -val[k]);
                 }
@@ -240,24 +229,9 @@ public:
                 }
             }
         }
-        double refreshed_coupling_share = coupling_share_;
-        if (multiplicative_) {
-            long double total_negative = 0.0L, on_line_negative = 0.0L;
-            for (std::size_t i = 0; i < n; ++i)
-                for (std::size_t p = row[i]; p < row[i+1]; ++p)
-                    if (col[p] != i && val[p] < 0.0)
-                        total_negative -= static_cast<long double>(val[p]);
-            for (const auto& line : lines_)
-                for (std::size_t k = 1; k < line.indices.size(); ++k) {
-                    const auto i = line.indices[k-1], j = line.indices[k];
-                    on_line_negative -= static_cast<long double>(entry(A, i, j));
-                    on_line_negative -= static_cast<long double>(entry(A, j, i));
-                }
-            const double share = total_negative > 0.0L
-                ? static_cast<double>(on_line_negative / total_negative) : 0.0;
-            if (!(share >= 0.85)) return false;
-            refreshed_coupling_share = share;
-        }
+        const double refreshed_coupling_share=
+            negative_line_fraction(A,lines_,total_negative);
+        if (multiplicative_ && !(refreshed_coupling_share >= 0.85)) return false;
         auto refreshed = lines_;
         if (!factor_lines(A, refreshed)) return false;
         // Transactionally refresh coefficients of all non-tridiagonal
@@ -336,6 +310,7 @@ public:
     const std::vector<std::size_t>& row_line_ids() const noexcept {
         return row_line_ids_;
     }
+    // Fraction of negative off-diagonal mass retained by current factors.
     double coupling_share() const noexcept { return coupling_share_; }
     const char* name() const override { return multiplicative_ ? "CFDXAlgebraicLineGaussSeidel" : "CFDXAlgebraicLineBlockJacobi"; }
     std::size_t line_count() const noexcept { return lines_.size(); }
@@ -349,6 +324,20 @@ private:
         std::vector<double> upper;
         std::vector<double> inverse_pivot;
     };
+
+    static double negative_line_fraction(const SparseMatrix& A,
+                                         const std::vector<Line>& lines,
+                                         long double total_negative) {
+        long double on_line_negative=0.0L;
+        for (const auto& line : lines)
+            for (std::size_t k=1; k<line.indices.size(); ++k) {
+                const auto i=line.indices[k-1], j=line.indices[k];
+                on_line_negative -= static_cast<long double>(entry(A,i,j));
+                on_line_negative -= static_cast<long double>(entry(A,j,i));
+            }
+        return total_negative > 0.0L
+            ? static_cast<double>(on_line_negative / total_negative) : 0.0;
+    }
 
     static void build_off_block(
         const SparseMatrix& A, const std::vector<Line>& lines,

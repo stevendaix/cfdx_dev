@@ -69,19 +69,28 @@ def cf_and_reattachment(
         raise ValueError("insufficient distinct downstream wall faces for Cf")
     if any(x2 <= x1 for (x1, _), (x2, _) in itertools.pairwise(rows)):
         raise ValueError("nonmonotone downstream wall geometry")
-    zero_crossings = []
-    for (x0, y0), (x1, y1) in itertools.pairwise(rows):
-        if y0 < 0.0 <= y1:
-            crossing = x1 if y1 == 0.0 else x0 - y0 * (x1 - x0) / (y1 - y0)
-            zero_crossings.append(crossing)
-    if not zero_crossings:
-        xr = None
-    else:
-        xr = zero_crossings[0]
+    # A sampled zero is not itself a crossing: require nonzero shear with
+    # opposite signs on either side. Multiple consecutive zeros localize only
+    # a diagnostic interval, not a unique point.
+    xr = None
+    bracket = None
+    nonzero = ((i, x, cf) for i, (x, cf) in enumerate(rows) if cf != 0.0)
+    for (i0, x0, cf0), (i1, x1, cf1) in itertools.pairwise(nonzero):
+        if not cf0 < 0.0 < cf1:
+            continue
+        if i1 == i0 + 1:
+            bracket = [x0, x1]
+            xr = x0 - cf0 * (x1 - x0) / (cf1 - cf0)
+        else:
+            bracket = [rows[i0 + 1][0], rows[i1 - 1][0]]
+            if i1 == i0 + 2:
+                xr = bracket[0]
+        break
     return {
         "cf_series": [{"x_over_h": x, "cf_diagnostic": y} for x, y in rows],
         "wall_shear_methods": sorted(methods),
         "reattachment_x_over_h_diagnostic": xr,
+        "reattachment_x_over_h_bracket": bracket,
         "reattachment_error_vs_driver_seegmiller": (
             xr - EXPERIMENTAL_XR_H if xr is not None else None
         ),

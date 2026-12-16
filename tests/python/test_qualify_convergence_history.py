@@ -7,6 +7,8 @@ import subprocess
 import sys
 from pathlib import Path
 
+import pytest
+
 ROOT = Path(__file__).resolve().parents[2]
 SCRIPT = ROOT / "tools/diagnostics/qualify_convergence_history.py"
 spec = importlib.util.spec_from_file_location("cfdx_history_audit", SCRIPT)
@@ -144,3 +146,65 @@ def test_cli_returns_failure_exit_code(tmp_path):
     rejected = subprocess.run(args, capture_output=True, text=True, check=False)
     assert rejected.returncode == 1
     assert not json.loads(rejected.stdout)["qualified"]
+
+
+@pytest.mark.parametrize(
+    ("field", "value"),
+    [
+        ("mass_nonfinite_faces", 1),
+        ("mass_nonfinite_faces", False),
+        ("mass_local_l2", None),
+    ],
+)
+def test_reported_invalid_mass_evidence_cannot_be_ignored(field, value):
+    evidence = valid_evidence()
+    evidence["history"][-1][field] = value
+    with pytest.raises(ValueError, match=field):
+        module.audit_history(evidence, LIMITS, 4)
+
+
+def test_finite_reported_mass_diagnostics_remain_eligible():
+    evidence = valid_evidence()
+    evidence["history"][-1].update(mass_nonfinite_faces=0, mass_local_l2=4e-9)
+    assert module.audit_history(evidence, LIMITS, 4)["qualified"]
+
+
+def test_gap_breaks_full_order_tail():
+    evidence = valid_evidence()
+    evidence["history"][-1]["iteration"] = 7
+    evidence["iterations"] = 7
+
+    report = module.audit_history(evidence, LIMITS, 4)
+
+    assert not report["qualified"]
+    assert report["full_order_tail"] == 1
+    assert "full_order_hold_insufficient" in report["failures"]
+
+
+def test_gap_before_documented_hold_does_not_prevent_qualification():
+    evidence = valid_evidence()
+    for entry in evidence["history"][2:]:
+        entry["iteration"] += 8
+    evidence["iterations"] += 8
+
+    report = module.audit_history(evidence, LIMITS, 4)
+
+    assert report["qualified"]
+    assert report["full_order_tail"] == 4
+
+
+def test_cli_rejects_gapped_full_order_tail(tmp_path):
+    evidence = valid_evidence()
+    evidence["history"][-1]["iteration"] = 7
+    evidence["iterations"] = 7
+    path = tmp_path / "history.json"
+    path.write_text(json.dumps(evidence), encoding="utf-8")
+    args = [sys.executable, str(SCRIPT), str(path)]
+    for name, value in LIMITS.items():
+        args.extend([f"--{name.replace('_', '-')}", str(value)])
+
+    result = subprocess.run(args, capture_output=True, text=True, check=False)
+
+    assert result.returncode == 1, result.stdout + result.stderr
+    report = json.loads(result.stdout)
+    assert report["failures"] == ["full_order_hold_insufficient"]

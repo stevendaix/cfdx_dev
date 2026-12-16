@@ -60,3 +60,37 @@ def test_paired_profiles_on_skewed_mesh_exclude_extrapolation():
         paired_velocity_profiles(
             xy, reference, candidate, step_height=1.0, stations=(40.0,)
         )
+
+
+@pytest.mark.parametrize(
+    ("declaration", "count", "components"),
+    [
+        ("uniform (1 2 3) garbage", 2, 3),
+        ("uniform (1 2 3e)", 2, 3),
+        ("uniform (1) (2 3)", 2, 3),
+        ("nonuniform List<scalar> 2 ((1 2 3)(4 5 6))", 2, 3),
+        ("nonuniform List<vector> 2 ((1 2)(3 4 5 6))", 2, 3),
+        ("nonuniform List<vector> 2 ((1 2 3)(4 5 6) garbage)", 2, 3),
+        ("nonuniform List<scalar> 2 ((1) (2))", 2, 1),
+    ],
+)
+def test_native_field_rejects_partially_parsed_or_wrong_shape_input(
+    tmp_path, declaration, count, components
+):
+    field = tmp_path / "field"
+    field.write_text(f"internalField {declaration};")
+    with pytest.raises(ValueError):
+        read_foam_field(field, count, components)
+
+
+def test_native_field_preserves_typed_scientific_notation(tmp_path):
+    field = tmp_path / "field"
+    field.write_text("internalField uniform\t-0.0;")
+    values = read_foam_field(field, 3, 1)
+    assert np.signbit(values).all()
+    field.write_text(
+        "internalField nonuniform List<vector>\n2\n((+1e0 -2. .3)(4E-1 5 6));"
+    )
+    np.testing.assert_array_equal(
+        read_foam_field(field, 2, 3), [[1, -2, 0.3], [0.4, 5, 6]]
+    )
