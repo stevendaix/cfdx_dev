@@ -7,13 +7,14 @@ import fcntl
 import json
 import os
 import re
+import shutil
 import signal
 import subprocess
 import sys
 import time
 from pathlib import Path
 
-PROFILES = ("knowledge", "policy", "release", "sanitizers")
+PROFILES = ("knowledge", "policy", "release", "sanitizers", "targeted")
 
 
 def suite(root, directory, pattern):
@@ -32,7 +33,7 @@ def suite(root, directory, pattern):
     ]
 
 
-def plan(root, build, profile, jobs, changed):
+def plan(root, build, profile, jobs, changed, args=None, evidence=None):
     py = [p for p in changed if p.endswith(".py") and (root / p).is_file()]
     commands = []
     if py:
@@ -86,8 +87,97 @@ def plan(root, build, profile, jobs, changed):
                 ],
             ]
         )
+    elif profile == "targeted":
+        commands.extend(targeted_plan(root, build, evidence, args))
     else:
         raise ValueError("unknown profile")
+    return commands
+
+
+def targeted_plan(root, build, evidence, args):
+    """Use the existing domain catalog or explicit targets and CTest names."""
+    mpi = args.mpi
+    configure = [
+        "cmake",
+        "-S",
+        str(root),
+        "-B",
+        str(build),
+        "-G",
+        "Ninja",
+        "-DCMAKE_BUILD_TYPE=Release",
+        "-DCFDX_BUILD_TESTS=ON",
+        "-DCFDX_ENABLE_LONG_VALIDATION=ON",
+        "-DCFDX_BUILD_PYTHON=OFF",
+        f"-DCFDX_ENABLE_MPI={mpi}",
+        f"-DCFDX_ENABLE_PARALLEL_HDF5={mpi}",
+        f"-DCFDX_USE_HDF5_SERIAL={'OFF' if mpi == 'ON' else 'ON'}",
+        "-DCMAKE_EXPORT_COMPILE_COMMANDS=ON",
+        "-DCMAKE_UNITY_BUILD=OFF",
+        f"-DPython3_EXECUTABLE={sys.executable}",
+    ]
+    for language in ("C", "CXX"):
+        configure.append(
+            f"-DCMAKE_{language}_COMPILER_LAUNCHER={shutil.which('ccache') or ''}"
+        )
+    commands = [configure]
+    if args.domain:
+        for step in ("plan", "build", "run"):
+            commands.append(
+                [
+                    sys.executable,
+                    "scripts/ci/qualification.py",
+                    step,
+                    "--profile",
+                    args.domain,
+                    "--scope",
+                    args.scope,
+                    "--build-dir",
+                    str(build),
+                    "--output-dir",
+                    str(evidence),
+                    "--parallel",
+                    str(args.jobs),
+                ]
+            )
+        return commands
+    regex = "^(" + "|".join(map(re.escape, args.test)) + ")$"
+    junit = evidence / "ctest.xml"
+    commands.extend(
+        [
+            [
+                "cmake",
+                "--build",
+                str(build),
+                "--parallel",
+                str(args.jobs),
+                "--target",
+                *args.target,
+            ],
+            [
+                "ctest",
+                "--test-dir",
+                str(build),
+                "-R",
+                regex,
+                "--no-tests=error",
+                "--output-on-failure",
+                "--parallel",
+                str(args.jobs),
+                "--output-junit",
+                str(junit),
+            ],
+            [
+                sys.executable,
+                "scripts/ci/ctest_timings.py",
+                str(junit),
+                "--require-names-file",
+                str(evidence / "tests.txt"),
+                "--output",
+                str(evidence / "timings.json"),
+            ],
+        ]
+    )
     return commands
 
 
@@ -149,7 +239,35 @@ def main():
     parser.add_argument("--jobs", type=int, default=2)
     parser.add_argument("--timeout", type=int, default=1800, help="per command seconds")
     parser.add_argument("--plan", action="store_true", help="print commands only")
+    parser.add_argument("--domain", help="existing CFDX qualification profile")
+    parser.add_argument("--scope", choices=("quick", "extended"), default="quick")
+    parser.add_argument("--target", action="append")
+    parser.add_argument("--test", action="append")
+    parser.add_argument("--mpi", choices=("ON", "OFF"), default="ON")
     args = parser.parse_args()
+    if args.profile == "targeted":
+        if args.domain == "total":
+            parser.error("total remains the canonical validation workflow")
+        if args.domain:
+            if args.target or args.test:
+                parser.error("choose a domain OR explicit targets and test names")
+        elif not args.target or not args.test or args.scope != "quick":
+            parser.error(
+                "targeted requires a domain or targets plus tests in quick scope"
+            )
+        for names in (args.target or [], args.test or []):
+            if len(set(names)) != len(names) or any(
+                not re.fullmatch(r"[A-Za-z0-9_][A-Za-z0-9_.+-]*", n) for n in names
+            ):
+                parser.error("duplicate or invalid target/test name")
+    elif (
+        args.domain
+        or args.target
+        or args.test
+        or args.scope != "quick"
+        or args.mpi != "ON"
+    ):
+        parser.error("domain/target/test/scope/mpi options require targeted profile")
     root = args.root.resolve()
     work = args.work_dir.resolve()
     if not 1 <= args.jobs <= 16 or not 1 <= args.timeout <= 14400:
@@ -169,7 +287,12 @@ def main():
     changed = git(
         root, "diff", "--name-only", "--no-renames", "-z", base + "..." + head, "--"
     ).split("\0")
-    commands = plan(root, work / args.profile, args.profile, args.jobs, changed)
+    run_id = f"{head}-{args.profile}-{time.time_ns()}"
+    artifact_dir = work / run_id
+    build = work / (
+        f"targeted-mpi-{args.mpi.lower()}" if args.profile == "targeted" else args.profile
+    )
+    commands = plan(root, build, args.profile, args.jobs, changed, args, artifact_dir)
     if args.plan:
         print(json.dumps({"status": "PLAN_ONLY", "commands": commands}, indent=2))
         return 0
@@ -178,7 +301,12 @@ def main():
         fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
         if snapshot(root) != (head, ""):
             parser.error("checkout changed while preparing run")
-        report = work / f"{head}-{args.profile}-{time.time_ns()}.json"
+        artifact_dir.mkdir()
+        if args.test:
+            (artifact_dir / "tests.txt").write_text(
+                "\n".join(args.test) + "\n", encoding="utf-8"
+            )
+        report = work / (run_id + ".json")
         results = execute(root, commands, args.timeout)
         unchanged = snapshot(root) == (head, "")
         passed = (
@@ -192,6 +320,12 @@ def main():
             "head": head,
             "base": base,
             "profile": args.profile,
+            "domain": args.domain,
+            "scope": args.scope,
+            "targets": args.target,
+            "tests": args.test,
+            "mpi": args.mpi if args.profile == "targeted" else None,
+            "artifacts": str(artifact_dir),
             "status": "PASS" if passed else "FAIL",
             "source_unchanged": unchanged,
             "steps": results,

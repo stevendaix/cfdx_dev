@@ -61,3 +61,31 @@ provisioned. A future step is to measure GitHub job minutes and queue time,
 share the native command definitions with hosted CI, add targeted profile
 execution and persistent isolated workers, then reduce redundant remote
 campaigns only after checking branch protection and equivalent coverage.
+
+## Targeted numerical preflight
+
+For a small equation audit, compile only the explicit native test targets
+and require every named CTest result in a fresh JUnit artifact:
+
+    python tools/local_ci/local_ci.py targeted --target test_null_space --test test_null_space --base origin/master --work-dir /tmp/cfdx-ci
+
+Repeat --target and --test when the regression needs multiple executables,
+including any required fixture targets. The CTest regex is anchored and
+escaped. The existing ctest_timings.py validator rejects missing, duplicate,
+failed or skipped selected tests. A partial selection is never a full
+qualification.
+
+For a domain, reuse the existing qualification.py catalog (no duplicate
+test mapping):
+
+    python tools/local_ci/local_ci.py targeted --domain linalg --scope quick --base origin/master --work-dir /tmp/cfdx-ci
+    python tools/local_ci/local_ci.py targeted --domain momentum --scope extended --base origin/master --work-dir /tmp/cfdx-ci
+
+Quick builds only the catalog's listed targets; extended builds all targets
+as required by the canonical helper. Total is deliberately rejected. The
+default MPI/HDF5 configuration matches the hosted targeted profile; --mpi
+OFF is a separate local serial configuration, not equivalent MPI evidence.
+Optional ccache is detected locally. Build caches are separate by MPI mode,
+and every execution has a distinct artifact directory named in its JSON
+report. The clean-checkout, lock, timeout and local-only evidence rules
+remain in force. No new Actions workflow or remote trigger is introduced.

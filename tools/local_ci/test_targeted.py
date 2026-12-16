@@ -1,0 +1,126 @@
+"""Exercise targeted preflight with real Git, CMake, Ninja and CTest."""
+
+import json
+import shutil
+import subprocess
+import sys
+import tempfile
+import unittest
+from pathlib import Path
+
+SCRIPT = Path(__file__).with_name("local_ci.py")
+TIMINGS = SCRIPT.parents[2] / "scripts/ci/ctest_timings.py"
+
+
+@unittest.skipUnless(
+    all(shutil.which(x) for x in ("git", "cmake", "ninja", "c++")),
+    "requires local C++ toolchain",
+)
+class TargetedCITests(unittest.TestCase):
+    def setUp(self):
+        temp = tempfile.TemporaryDirectory()
+        self.addCleanup(temp.cleanup)
+        self.root = Path(temp.name) / "repo"
+        self.work = Path(temp.name) / "work"
+        (self.root / "scripts/ci").mkdir(parents=True)
+        shutil.copyfile(TIMINGS, self.root / "scripts/ci/ctest_timings.py")
+        (self.root / "CMakeLists.txt").write_text(
+            "cmake_minimum_required(VERSION 3.20)\nproject(probe LANGUAGES CXX)\n"
+            "enable_testing()\nadd_executable(probe probe.cpp)\n"
+            "add_test(NAME pass.test COMMAND probe 0)\n"
+            "add_test(NAME fail.test COMMAND probe 1)\n"
+            "add_test(NAME skip.test COMMAND probe 77)\n"
+            "set_tests_properties(skip.test PROPERTIES SKIP_RETURN_CODE 77)\n",
+            encoding="utf-8",
+        )
+        (self.root / "probe.cpp").write_text(
+            "#include <cstdlib>\n"
+            "int main(int argc,char**argv){return argc>1?std::atoi(argv[1]):1;}\n",
+            encoding="utf-8",
+        )
+        self.git("init", "-q")
+        self.git("add", ".")
+        self.git(
+            "-c",
+            "user.name=Test",
+            "-c",
+            "user.email=test@example.invalid",
+            "commit",
+            "-qm",
+            "fixture",
+        )
+
+    def git(self, *args):
+        subprocess.run(["git", *args], cwd=self.root, check=True, capture_output=True)
+
+    def run_ci(self, *args):
+        return subprocess.run(
+            [
+                sys.executable,
+                str(SCRIPT),
+                "targeted",
+                "--root",
+                str(self.root),
+                "--base",
+                "HEAD",
+                "--work-dir",
+                str(self.work),
+                "--mpi",
+                "OFF",
+                *args,
+            ],
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+
+    def report(self, result):
+        return json.loads(Path(result.stdout.splitlines()[-1]).read_text())
+
+    def test_exact_target_and_fresh_evidence(self):
+        reports = []
+        for _ in range(2):
+            result = self.run_ci("--target", "probe", "--test", "pass.test")
+            self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+            report = self.report(result)
+            reports.append(report)
+            self.assertEqual(report["status"], "PASS")
+            self.assertEqual(report["kind"], "local_preflight_only")
+            self.assertTrue(report["source_unchanged"])
+            self.assertTrue((Path(report["artifacts"]) / "timings.json").is_file())
+            self.assertEqual(report["tests"], ["pass.test"])
+        self.assertNotEqual(reports[0]["artifacts"], reports[1]["artifacts"])
+        self.assertTrue((self.work / "targeted-mpi-off/CMakeCache.txt").is_file())
+
+    def test_failed_or_skipped_or_missing_test(self):
+        for name in ("fail.test", "skip.test", "missing.test"):
+            with self.subTest(name=name):
+                result = self.run_ci("--target", "probe", "--test", name)
+                self.assertEqual(result.returncode, 1, result.stdout + result.stderr)
+                self.assertEqual(self.report(result)["status"], "FAIL")
+        result = self.run_ci(
+            "--target", "probe", "--test", "pass.test", "--test", "missing.test"
+        )
+        self.assertEqual(result.returncode, 1, result.stdout + result.stderr)
+        self.assertEqual(self.report(result)["steps"][-1]["exit_code"], 2)
+
+    def test_domain_plan_and_invalid_options(self):
+        result = self.run_ci("--domain", "linalg", "--plan")
+        self.assertEqual(result.returncode, 0, result.stderr)
+        plan = json.loads(result.stdout)
+        self.assertEqual(plan["status"], "PLAN_ONLY")
+        self.assertEqual(
+            [cmd[2] for cmd in plan["commands"][1:]], ["plan", "build", "run"]
+        )
+        self.assertFalse(self.work.exists())
+        for args in (
+            ("--domain", "total"),
+            ("--target", "probe"),
+            ("--target", "probe", "--test", "pass.test", "--test", "pass.test"),
+        ):
+            self.assertEqual(self.run_ci(*args).returncode, 2)
+        self.assertFalse(self.work.exists())
+
+
+if __name__ == "__main__":
+    unittest.main()
