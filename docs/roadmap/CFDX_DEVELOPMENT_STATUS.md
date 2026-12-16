@@ -113,3 +113,9 @@ Pour chaque optimisation, garder **témoin + SHA → résultat de départ → ch
 - **Stabilité locale :** 1 208 dérivées libres confrontées à des différences finies sur ces mêmes visites. Normes maximales de ligne 0,9394 (N12) et 0,9719 (N16) : aucune amplification locale observée sur ces petits témoins. Les six cellules à relever dans le cas N128 ne forment que trois paires adjacentes : une capture permettra de contrôler leur cycle local, pas de conclure sur le spectre du domaine entier. Pas de relance N128 avant revalidation de l’instrumentation et choix explicite du témoin.
 - **BFS #1194 :** à la sortie, l’oracle qui confond pression statique et pression modifiée SST signalait 48 signes incompatibles sur 2 832 observations ; la représentation native, au bon stade de calcul, les ramène à zéro. C’est une correction de diagnostic, pas un nouveau résultat physique. Au ressaut, mesurer séparément vitesse interpolée et correction de pression plutôt que retirer cette dernière.
 - **File :** master inchangé, 12 PR dont cinq brouillons. Aucun changement de seuil, fusion ou nouvelle campagne.
+
+## Checkpoint 14 h UTC — 16 décembre 2026
+
+- **#1267 :** l’arbre combiné `3f5f4788` passe aussi le pré-commit, les quatre tests rapides et le test ciblé de distance avec MPI et HDF5 activés. Les six fichiers de trace N6/N12/N16 restent identiques octet pour octet. Ce n’est ni un test MPI multi-rang ni une validation N128.
+- **#1194 :** la sonde bornée avant SST sépare les contributions au flux. Sur six états archivés et deux géométries, les **9 576 valeurs de flux** sont identiques bit à bit entre le code non instrumenté et la sonde activée ou désactivée. Le coefficient de réponse a été construit pour le test : la prochaine comparaison doit employer celui d’un vrai pas du solveur. Pas de conclusion physique.
+- **File :** master inchangé, 12 PR dont cinq brouillons. Aucune fusion, aucun seuil changé, aucune nouvelle campagne lourde.
