@@ -3,6 +3,7 @@
 import os
 import pathlib
 import sys
+import urllib.error
 
 from mcp.server import MCPServer
 from mcp.types import ToolAnnotations
@@ -10,10 +11,10 @@ from mcp.types import ToolAnnotations
 sys.path.insert(
     0, str(pathlib.Path(__file__).resolve().parents[2] / "tools" / "knowledge")
 )
-from search import HF_DATASETS, search  # noqa: E402
+from search import HF_DATASETS, hf_search, search  # noqa: E402
 
 
-def create_server(allow_remote=None, search_fn=search):
+def create_server(allow_remote=None, search_fn=search, archive_fn=hf_search):
     if allow_remote is None:
         allow_remote = os.environ.get("CFDX_KNOWLEDGE_ALLOW_REMOTE") == "1"
     server = MCPServer(
@@ -56,6 +57,57 @@ def create_server(allow_remote=None, search_fn=search):
         return {
             "ok": any(s["status"] == "ok" for s in result["sources"]),
             **result,
+        }
+
+    @server.tool(
+        name="knowledge.search_archive",
+        annotations=ToolAnnotations(read_only_hint=True, open_world_hint=True),
+    )
+    def search_archive(
+        query: str, dataset: str, public_query: bool = False, limit: int = 2
+    ) -> dict:
+        """Probe one registered HF archive; return bounded unverified evidence."""
+        if not allow_remote or not public_query:
+            return {"ok": False, "error": "public remote search not authorized"}
+        if (
+            dataset not in HF_DATASETS
+            or not query.strip()
+            or len(query) > 300
+            or not 1 <= limit <= 3
+        ):
+            return {"ok": False, "error": "invalid dataset, query or limit"}
+        try:
+            records, coverage = archive_fn(query, limit, dataset)
+        except urllib.error.HTTPError as error:
+            return {"ok": False, "http_status": error.code, "source": dataset}
+        except (OSError, ValueError, KeyError, TypeError) as error:
+            return {
+                "ok": False,
+                "error_type": type(error).__name__,
+                "source": dataset,
+            }
+        excerpts = []
+        for record in records[:limit]:
+            item = {key: value for key, value in record.items() if key != "row"}
+            # Keep only bounded top-level textual snippets, not arrays or binary data.
+            budget = 6000
+            fields = {}
+            for key, value in record["row"].items():
+                if isinstance(value, str) and budget > 0:
+                    excerpt = value[: min(2000, budget)]
+                    fields[key[:100]] = excerpt
+                    budget -= len(excerpt)
+                    if len(fields) >= 20:
+                        break
+            item["excerpts"] = fields
+            item["excerpts_are_partial"] = True
+            excerpts.append(item)
+        return {
+            "ok": True,
+            "status": "unverified_candidates",
+            "source": dataset,
+            "coverage": coverage,
+            "records": excerpts,
         }
 
     return server
