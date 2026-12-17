@@ -1,0 +1,392 @@
+"""Local CFDX preflight; never a substitute for protected merge checks."""
+
+from __future__ import annotations
+
+import argparse
+import fcntl
+import hashlib
+import json
+import os
+import re
+import shutil
+import signal
+import subprocess
+import sys
+import tempfile
+import time
+import xml.etree.ElementTree as ET
+from pathlib import Path
+
+PROFILES = ("knowledge", "policy", "release", "sanitizers", "targeted")
+
+
+def suite(root, directory, pattern):
+    if not any((root / directory).glob(pattern)):
+        raise ValueError(f"missing test suite: {directory}/{pattern}")
+    return [
+        sys.executable,
+        "-m",
+        "unittest",
+        "discover",
+        "-s",
+        directory,
+        "-p",
+        pattern,
+        "-v",
+    ]
+
+
+def compiler_cache_flags():
+    launcher = shutil.which("ccache") or ""
+    return [
+        f"-DCMAKE_{language}_COMPILER_LAUNCHER={launcher}" for language in ("C", "CXX")
+    ]
+
+
+def plan(root, build, profile, jobs, changed, args=None, evidence=None):
+    py = [p for p in changed if p.endswith(".py") and (root / p).is_file()]
+    commands = []
+    if py:
+        commands.extend(
+            [
+                ["ruff", "check", "--", *py],
+                ["ruff", "format", "--check", "--", *py],
+            ]
+        )
+    if profile == "knowledge":
+        commands.append(suite(root, "tools/knowledge", "test_*.py"))
+        if (root / ".ai/mcp/test_knowledge_server.py").is_file():
+            commands.append([sys.executable, ".ai/mcp/test_knowledge_server.py"])
+    elif profile == "policy":
+        commands.append([sys.executable, "scripts/ci/ci_policy.py"])
+        for pattern in ("test_ctest_*.py", "test_ci_*.py"):
+            commands.append(suite(root, "tests/python", pattern))
+    elif profile in ("release", "sanitizers"):
+        kind = "Release" if profile == "release" else "DebugSanitizers"
+        excluded = (
+            "long" if profile == "release" else "long|benchmark|campaign|sanitizer-slow"
+        )
+        commands.extend(
+            [
+                [
+                    "cmake",
+                    "-S",
+                    str(root),
+                    "-B",
+                    str(build),
+                    "-G",
+                    "Ninja",
+                    f"-DCMAKE_BUILD_TYPE={kind}",
+                    "-DCFDX_BUILD_TESTS=ON",
+                    "-DCFDX_ENABLE_LONG_VALIDATION=OFF",
+                    f"-DCMAKE_UNITY_BUILD={'ON' if profile == 'sanitizers' else 'OFF'}",
+                    *compiler_cache_flags(),
+                ],
+                ["cmake", "--build", str(build), "--parallel", str(jobs)],
+                [
+                    "ctest",
+                    "--test-dir",
+                    str(build),
+                    "-LE",
+                    excluded,
+                    "--output-on-failure",
+                    "--no-tests=error",
+                    "--parallel",
+                    str(jobs),
+                    "--output-junit",
+                    str(evidence / "ctest.xml"),
+                ],
+            ]
+        )
+    elif profile == "targeted":
+        commands.extend(targeted_plan(root, build, evidence, args))
+    else:
+        raise ValueError("unknown profile")
+    return commands
+
+
+def targeted_plan(root, build, evidence, args):
+    """Use the existing domain catalog or explicit targets and CTest names."""
+    mpi = args.mpi
+    configure = [
+        "cmake",
+        "-S",
+        str(root),
+        "-B",
+        str(build),
+        "-G",
+        "Ninja",
+        "-DCMAKE_BUILD_TYPE=Release",
+        "-DCFDX_BUILD_TESTS=ON",
+        "-DCFDX_ENABLE_LONG_VALIDATION=ON",
+        "-DCFDX_BUILD_PYTHON=OFF",
+        f"-DCFDX_ENABLE_MPI={mpi}",
+        f"-DCFDX_ENABLE_PARALLEL_HDF5={mpi}",
+        f"-DCFDX_USE_HDF5_SERIAL={'OFF' if mpi == 'ON' else 'ON'}",
+        "-DCMAKE_EXPORT_COMPILE_COMMANDS=ON",
+        "-DCMAKE_UNITY_BUILD=OFF",
+        f"-DPython3_EXECUTABLE={sys.executable}",
+        *compiler_cache_flags(),
+    ]
+    commands = [configure]
+    if args.domain:
+        for step in ("plan", "build", "run"):
+            commands.append(
+                [
+                    sys.executable,
+                    "scripts/ci/qualification.py",
+                    step,
+                    "--profile",
+                    args.domain,
+                    "--scope",
+                    args.scope,
+                    "--build-dir",
+                    str(build),
+                    "--output-dir",
+                    str(evidence),
+                    "--parallel",
+                    str(args.jobs),
+                ]
+            )
+        return commands
+    regex = "^(" + "|".join(map(re.escape, args.test)) + ")$"
+    junit = evidence / "ctest.xml"
+    commands.extend(
+        [
+            [
+                "cmake",
+                "--build",
+                str(build),
+                "--parallel",
+                str(args.jobs),
+                "--target",
+                *args.target,
+            ],
+            [
+                "ctest",
+                "--test-dir",
+                str(build),
+                "-R",
+                regex,
+                "--no-tests=error",
+                "--output-on-failure",
+                "--parallel",
+                str(args.jobs),
+                "--output-junit",
+                str(junit),
+            ],
+            [
+                sys.executable,
+                "scripts/ci/ctest_timings.py",
+                str(junit),
+                "--require-names-file",
+                str(evidence / "tests.txt"),
+                "--output",
+                str(evidence / "timings.json"),
+            ],
+        ]
+    )
+    return commands
+
+
+def git(root, *args):
+    return subprocess.check_output(["git", "-C", str(root), *args], text=True)
+
+
+def snapshot(root):
+    return (
+        git(root, "rev-parse", "HEAD").strip(),
+        git(root, "status", "--porcelain", "--untracked-files=all"),
+    )
+
+
+def execute(root, commands, timeout):
+    # CPython can reuse ignored bytecode across clean commits with identical
+    # source size and mtime. A per-run prefix isolates reads as well as writes.
+    with tempfile.TemporaryDirectory(prefix="cfdx-local-ci-") as pycache:
+        return _execute(root, commands, timeout, pycache)
+
+
+def _execute(root, commands, timeout, pycache):
+    results = []
+    env = dict(
+        os.environ,
+        PYTHONPYCACHEPREFIX=pycache,
+        ASAN_OPTIONS="detect_leaks=1:halt_on_error=1",
+        UBSAN_OPTIONS="halt_on_error=1",
+    )
+    for cmd in commands:
+        started = time.monotonic()
+        print("+", repr(cmd), flush=True)
+        try:
+            with subprocess.Popen(
+                cmd, cwd=root, env=env, start_new_session=True
+            ) as proc:
+                try:
+                    code = proc.wait(timeout=timeout)
+                except subprocess.TimeoutExpired:
+                    os.killpg(proc.pid, signal.SIGKILL)
+                    proc.wait()
+                    code = 124
+                except KeyboardInterrupt:
+                    os.killpg(proc.pid, signal.SIGKILL)
+                    proc.wait()
+                    raise
+        except OSError:
+            code = 127
+        results.append(
+            {
+                "command": cmd,
+                "exit_code": code,
+                "seconds": round(time.monotonic() - started, 3),
+            }
+        )
+        if code:
+            break
+    return results
+
+
+def native_evidence(path):
+    """Distinguish a real native pass from CTest accepting all skips."""
+    try:
+        cases = ET.parse(path).findall(".//testcase")
+    except (OSError, ET.ParseError) as exc:
+        return {"error": str(exc)}
+    counts = {"passed": 0, "skipped": 0, "invalid": 0}
+    for case in cases:
+        state = case.get("status")
+        if not case.get("name") or any(
+            case.find(tag) is not None for tag in ("failure", "error")
+        ):
+            counts["invalid"] += 1
+        elif state in ("notrun", "disabled") or case.find("skipped") is not None:
+            counts["skipped"] += 1
+        elif state == "run":
+            counts["passed"] += 1
+        else:
+            counts["invalid"] += 1
+    return counts
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("profile", choices=PROFILES)
+    parser.add_argument(
+        "--root", type=Path, default=Path(__file__).resolve().parents[2]
+    )
+    parser.add_argument("--base", required=True, help="local baseline commit/ref")
+    parser.add_argument(
+        "--work-dir", required=True, type=Path, help="external workspace"
+    )
+    parser.add_argument("--jobs", type=int, default=2)
+    parser.add_argument("--timeout", type=int, default=1800, help="per command seconds")
+    parser.add_argument("--plan", action="store_true", help="print commands only")
+    parser.add_argument("--domain", help="existing CFDX qualification profile")
+    parser.add_argument("--scope", choices=("quick", "extended"), default="quick")
+    parser.add_argument("--target", action="append")
+    parser.add_argument("--test", action="append")
+    parser.add_argument("--mpi", choices=("ON", "OFF"), default="ON")
+    args = parser.parse_args()
+    if args.profile == "targeted":
+        if args.domain == "total":
+            parser.error("total remains the canonical validation workflow")
+        if args.domain:
+            if args.target or args.test:
+                parser.error("choose a domain OR explicit targets and test names")
+        elif not args.target or not args.test or args.scope != "quick":
+            parser.error(
+                "targeted requires a domain or targets plus tests in quick scope"
+            )
+        for names in (args.target or [], args.test or []):
+            if len(set(names)) != len(names) or any(
+                not re.fullmatch(r"[A-Za-z0-9_][A-Za-z0-9_.+-]*", n) for n in names
+            ):
+                parser.error("duplicate or invalid target/test name")
+    elif (
+        args.domain
+        or args.target
+        or args.test
+        or args.scope != "quick"
+        or args.mpi != "ON"
+    ):
+        parser.error("domain/target/test/scope/mpi options require targeted profile")
+    root = args.root.resolve()
+    work = args.work_dir.resolve()
+    if not 1 <= args.jobs <= 16 or not 1 <= args.timeout <= 14400:
+        parser.error("invalid jobs/timeout")
+    if work == root or root in work.parents:
+        parser.error("work directory must be outside repository")
+    if args.base.startswith("-"):
+        parser.error("invalid baseline ref")
+    if Path(git(root, "rev-parse", "--show-toplevel").strip()).resolve() != root:
+        parser.error("root must be the repository root")
+    head, dirty = snapshot(root)
+    if dirty:
+        parser.error("commit changes locally before generating SHA-bound evidence")
+    base = git(root, "rev-parse", "--verify", args.base + "^{commit}").strip()
+    if not re.fullmatch(r"[0-9a-f]{40,64}", base):
+        parser.error("invalid baseline SHA")
+    changed = git(
+        root, "diff", "--name-only", "--no-renames", "-z", base + "..." + head, "--"
+    ).split("\0")
+    run_id = f"{head}-{args.profile}-{time.time_ns()}"
+    artifact_dir = work / run_id
+    # Ninja can reuse stale objects if restored source mtimes are unchanged.
+    # Bind compiled build trees to the checkout path and exact source commit.
+    checkout_key = hashlib.sha256(os.fsencode(root)).hexdigest()[:16]
+    profile_key = args.profile
+    if profile_key == "targeted":
+        profile_key = f"targeted-mpi-{args.mpi.lower()}"
+    build = work / "builds" / checkout_key / head / profile_key
+    commands = plan(root, build, args.profile, args.jobs, changed, args, artifact_dir)
+    if args.plan:
+        print(json.dumps({"status": "PLAN_ONLY", "commands": commands}, indent=2))
+        return 0
+    work.mkdir(parents=True, exist_ok=True)
+    with (work / ".local-ci.lock").open("a") as lock:
+        fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        if snapshot(root) != (head, ""):
+            parser.error("checkout changed while preparing run")
+        artifact_dir.mkdir()
+        if args.test:
+            (artifact_dir / "tests.txt").write_text(
+                "\n".join(args.test) + "\n", encoding="utf-8"
+            )
+        report = work / (run_id + ".json")
+        results = execute(root, commands, args.timeout)
+        unchanged = snapshot(root) == (head, "")
+        passed = (
+            unchanged
+            and len(results) == len(commands)
+            and all(r["exit_code"] == 0 for r in results)
+        )
+        native = None
+        if args.profile in ("release", "sanitizers"):
+            native = native_evidence(artifact_dir / "ctest.xml")
+            passed = passed and native.get("passed", 0) > 0 and not native["invalid"]
+        evidence = {
+            "schema": 1,
+            "kind": "local_preflight_only",
+            "head": head,
+            "base": base,
+            "profile": args.profile,
+            "domain": args.domain,
+            "scope": args.scope,
+            "targets": args.target,
+            "tests": args.test,
+            "mpi": args.mpi if args.profile == "targeted" else None,
+            "artifacts": str(artifact_dir),
+            "status": "PASS" if passed else "FAIL",
+            "source_unchanged": unchanged,
+            "native_evidence": native,
+            "steps": results,
+            "expected_steps": len(commands),
+        }
+        with report.open("x", encoding="utf-8") as file:
+            json.dump(evidence, file, indent=2)
+        print(report)
+    return 0 if passed else 1
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())
