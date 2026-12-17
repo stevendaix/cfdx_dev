@@ -1,7 +1,12 @@
 #!/usr/bin/env python3
 """Run and summarize the complete CFDX thermal/radiation regression campaign."""
+
 from __future__ import annotations
-import argparse, json, re, subprocess
+
+import argparse
+import json
+import re
+import subprocess
 from pathlib import Path
 
 SUITES = [
@@ -13,7 +18,9 @@ SUITES = [
     ("regression_core", "test_thermal_radiation_regression"),
     ("thermal_challenge", "test_thermal_challenge_vv"),
 ]
-RESULT_RE = re.compile(r"Results:\s+(\d+) passed, (\d+) failed")
+RESULT_RE = re.compile(
+    r"^[ \t]*Results:[ \t]+([0-9]+) passed, ([0-9]+) failed[ \t]*$", re.MULTILINE
+)
 PASS_RE = re.compile(r"^\s*PASS:\s+(.+)$", re.MULTILINE)
 FAIL_RE = re.compile(r"^\s*FAIL:\s+(.+)$", re.MULTILINE)
 MARKER_RE = re.compile(
@@ -40,24 +47,51 @@ REQUIRED = {
     ),
 }
 
+
 def run_suite(build_dir, name, executable, log_dir):
     exe = build_dir / executable
     log = log_dir / (name + ".log")
     if not exe.exists():
         log.write_text("ERROR: missing executable " + str(exe) + "\n", encoding="utf-8")
-        return {"suite": name, "returncode": 127, "passed": 0, "failed": 1,
-                "markers": [], "log": str(log), "error": "missing executable"}
-    p = subprocess.run([str(exe)], cwd=build_dir.parent, text=True,
-                       stdout=subprocess.PIPE, stderr=subprocess.STDOUT, check=False)
+        return {
+            "suite": name,
+            "returncode": 127,
+            "passed": 0,
+            "failed": 1,
+            "markers": [],
+            "log": str(log),
+            "error": "missing executable",
+        }
+    p = subprocess.run(
+        [str(exe)],
+        cwd=build_dir.parent,
+        text=True,
+        stdout=subprocess.PIPE,
+        stderr=subprocess.STDOUT,
+        check=False,
+    )
     log.write_text(p.stdout, encoding="utf-8")
-    m = RESULT_RE.search(p.stdout)
-    passed = int(m.group(1)) if m else 0
-    failed = int(m.group(2)) if m else (1 if p.returncode else 0)
-    return {"suite": name, "returncode": p.returncode, "passed": passed,
-            "failed": failed, "cases": PASS_RE.findall(p.stdout) +
-            ["FAIL: " + x for x in FAIL_RE.findall(p.stdout)],
-            "markers": MARKER_RE.findall(p.stdout) + REG_RE.findall(p.stdout),
-            "log": str(log)}
+    summaries = RESULT_RE.findall(p.stdout)
+    pass_cases = PASS_RE.findall(p.stdout)
+    fail_cases = FAIL_RE.findall(p.stdout)
+    passed = len(pass_cases)
+    failed = len(fail_cases)
+    summary_verified = (
+        len(summaries) == 1
+        and passed > 0
+        and tuple(map(int, summaries[0])) == (passed, failed)
+    )
+    return {
+        "suite": name,
+        "returncode": p.returncode,
+        "passed": passed,
+        "failed": failed,
+        "summary_verified": summary_verified,
+        "cases": pass_cases + ["FAIL: " + x for x in fail_cases],
+        "markers": MARKER_RE.findall(p.stdout) + REG_RE.findall(p.stdout),
+        "log": str(log),
+    }
+
 
 def main():
     ap = argparse.ArgumentParser()
@@ -68,29 +102,60 @@ def main():
     results = [run_suite(a.build_dir, n, e, a.output_dir) for n, e in SUITES]
     for r in results:
         required = REQUIRED[r["suite"]]
-        r["missing_markers"] = [x for x in required if not any(m.startswith(x) for m in r["markers"])]
-        r["status"] = "PASS" if r["returncode"] == 0 and r["failed"] == 0 and not r["missing_markers"] else "FAIL"
+        r["missing_markers"] = [
+            x for x in required if not any(m.startswith(x) for m in r["markers"])
+        ]
+        r["status"] = (
+            "PASS"
+            if r["returncode"] == 0
+            and r["failed"] == 0
+            and r.get("summary_verified", False)
+            and not r["missing_markers"]
+            else "FAIL"
+        )
     status = "PASS" if all(r["status"] == "PASS" for r in results) else "FAIL"
-    summary = {"status": status, "suite_count": len(results),
-               "total_passed": sum(r["passed"] for r in results),
-               "total_failed": sum(r["failed"] for r in results), "suites": results,
-               "policy": {"analytical_oracles_are_executable_gates": True,
-                          "solver_returncode_must_be_zero": True,
-                          "required_diagnostics_must_be_present": True,
-                          "historical_baseline_not_assumed": True}}
+    summary = {
+        "status": status,
+        "suite_count": len(results),
+        "total_passed": sum(r["passed"] for r in results),
+        "total_failed": sum(r["failed"] for r in results),
+        "suites": results,
+        "policy": {
+            "analytical_oracles_are_executable_gates": True,
+            "solver_returncode_must_be_zero": True,
+            "required_diagnostics_must_be_present": True,
+            "native_summary_must_match_case_records": True,
+            "historical_baseline_not_assumed": True,
+        },
+    }
     (a.output_dir / "thermal-radiation-regression.json").write_text(
-        json.dumps(summary, indent=2) + "\n", encoding="utf-8")
-    lines = ["# CFDX Thermal/Radiation Regression Report", "",
-             "**Status:** " + status,
-             "**Suites:** " + str(len(results)),
-             "**Cases passed:** " + str(summary["total_passed"]),
-             "**Cases failed:** " + str(summary["total_failed"]), "",
-             "| Suite | Status | Passed | Failed | Missing diagnostics |",
-             "|---|---|---:|---:|---|"]
+        json.dumps(summary, indent=2) + "\n", encoding="utf-8"
+    )
+    lines = [
+        "# CFDX Thermal/Radiation Regression Report",
+        "",
+        "**Status:** " + status,
+        "**Suites:** " + str(len(results)),
+        "**Cases passed:** " + str(summary["total_passed"]),
+        "**Cases failed:** " + str(summary["total_failed"]),
+        "",
+        "| Suite | Status | Passed | Failed | Missing diagnostics |",
+        "|---|---|---:|---:|---|",
+    ]
     for r in results:
-        lines.append("| " + r["suite"] + " | " + r["status"] + " | " +
-                     str(r["passed"]) + " | " + str(r["failed"]) + " | " +
-                     (", ".join(r["missing_markers"]) or "none") + " |")
+        lines.append(
+            "| "
+            + r["suite"]
+            + " | "
+            + r["status"]
+            + " | "
+            + str(r["passed"])
+            + " | "
+            + str(r["failed"])
+            + " | "
+            + (", ".join(r["missing_markers"]) or "none")
+            + " |"
+        )
     lines += ["", "## Residual / balance diagnostics", ""]
     for r in results:
         lines.append("### " + r["suite"])
@@ -98,19 +163,39 @@ def main():
             lines.extend("- " + m for m in r["markers"])
         else:
             lines.append("- none")
-    lines += ["", "## Gate", "",
-              "FAIL = non-zero executable, failed test case, or missing required diagnostics.",
-              "Analytical expectations remain inside the executable tests; no historical numerical baseline is assumed."]
-    (a.output_dir / "thermal-radiation-regression.md").write_text("\n".join(lines) + "\n", encoding="utf-8")
-    print("THERMAL_RADIATION_REGRESSION: status=" + status +
-          " suites=" + str(len(results)) +
-          " passed=" + str(summary["total_passed"]) +
-          " failed=" + str(summary["total_failed"]))
+    lines += [
+        "",
+        "## Gate",
+        "",
+        "FAIL = non-zero executable, failed test case, incomplete summary, or missing diagnostics.",
+        "Analytical expectations remain inside the executable tests; no historical numerical baseline is assumed.",
+    ]
+    (a.output_dir / "thermal-radiation-regression.md").write_text(
+        "\n".join(lines) + "\n", encoding="utf-8"
+    )
+    print(
+        "THERMAL_RADIATION_REGRESSION: status="
+        + status
+        + " suites="
+        + str(len(results))
+        + " passed="
+        + str(summary["total_passed"])
+        + " failed="
+        + str(summary["total_failed"])
+    )
     for r in results:
-        print("THERMAL_RADIATION_REGRESSION: suite=" + r["suite"] +
-              " status=" + r["status"] + " passed=" + str(r["passed"]) +
-              " failed=" + str(r["failed"]))
+        print(
+            "THERMAL_RADIATION_REGRESSION: suite="
+            + r["suite"]
+            + " status="
+            + r["status"]
+            + " passed="
+            + str(r["passed"])
+            + " failed="
+            + str(r["failed"])
+        )
     return 0 if status == "PASS" else 1
+
 
 if __name__ == "__main__":
     raise SystemExit(main())
