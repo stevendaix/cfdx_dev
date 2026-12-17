@@ -51,7 +51,8 @@ public:
                                    AMGSmootherPolicy smoother = AMGSmootherPolicy::DampedJacobi,
                                    double prolongator_filter = 0.0,
                                    std::size_t max_cf_interpolation_entries = 0,
-                                   double max_coarsening_fraction = 1.0)
+                                   double max_coarsening_fraction = 1.0,
+                                   std::vector<double> aggregation_strength_profile = {})
         : op_(op), configured_omega_(omega), omega_(omega), pre_(pre), post_(post),
           strength_threshold_(strength_threshold), max_levels_(max_levels),
           interpolation_(interpolation),
@@ -59,8 +60,18 @@ public:
           require_smoother_certificate_(require_smoother_certificate),
           smoother_policy_(smoother), prolongator_filter_(prolongator_filter),
           max_cf_interpolation_entries_(max_cf_interpolation_entries),
-          max_coarsening_fraction_(max_coarsening_fraction)
+          max_coarsening_fraction_(max_coarsening_fraction),
+          aggregation_strength_profile_(std::move(aggregation_strength_profile))
     {
+        if (!aggregation_strength_profile_.empty() &&
+            (interpolation_ != AMGInterpolationPolicy::SmoothedAggregation ||
+             aggregation_strength_profile_.size() > 25 ||
+             std::any_of(aggregation_strength_profile_.begin(),
+                         aggregation_strength_profile_.end(),
+                         [](double value) { return !std::isfinite(value) ||
+                                                   value < 0.0 || value >= 1.0; }))) {
+            throw std::invalid_argument("invalid AMG aggregation strength profile");
+        }
         if (op.rows() != op.cols() || !(omega_ > 0.0 && omega_ < 2.0) ||
             !std::isfinite(strength_threshold_) || strength_threshold_ < 0.0 ||
             strength_threshold_ > 1.0 || max_levels_ == 0 ||
@@ -124,8 +135,12 @@ public:
                     prolongator_filter_, &levels_.back().directional_pairs);
             } else if (interpolation_ == AMGInterpolationPolicy::SmoothedAggregation ||
                        interpolation_ == AMGInterpolationPolicy::EnergyMinimizingAggregation) {
+                const double level_strength = aggregation_strength_profile_.empty()
+                    ? strength_threshold_
+                    : aggregation_strength_profile_[std::min(
+                        levels_.size() - 1, aggregation_strength_profile_.size() - 1)];
                 build_smoothed_aggregation_interpolation(
-                    levels_.back(), strength_threshold_, prolongation,
+                    levels_.back(), level_strength, prolongation,
                     aggregate, coarse_n,
                     &last_footprint_.fallback_interpolation_rows, prolongator_filter_);
                 if (interpolation_ == AMGInterpolationPolicy::EnergyMinimizingAggregation &&
@@ -244,6 +259,10 @@ public:
 
     bool update_values(const SparseMatrix& A) override
     {
+        if (!aggregation_strength_profile_.empty()) {
+            last_setup_error_ = "AMG aggregation strength profile requires a fresh setup";
+            return false;
+        }
         if (levels_.empty() || A.n_rows() != op_.rows() ||
             A.n_cols() != op_.cols() || !same_pattern(levels_.front().A, A) ||
             !matrix_is_valid(A) ||
@@ -2678,6 +2697,7 @@ private:
     const double prolongator_filter_;
     const std::size_t max_cf_interpolation_entries_;
     const double max_coarsening_fraction_;
+    const std::vector<double> aggregation_strength_profile_;
     std::size_t line_factor_fallback_levels_ = 0;
     std::size_t numeric_line_fallbacks_ = 0;
     std::vector<Level> levels_;

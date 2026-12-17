@@ -267,6 +267,12 @@ inline LinearSolveReport solve_linear_system(
         return report;
     }
     report.plan = select_linear_solver(problem, characteristics, request);
+    if (!request.aggregation_strength_profile.empty() &&
+        (problem == LinearProblemKind::CoupledPressureVelocity ||
+         (report.plan.preconditioner != PreconditionerModel::SmoothedAggregationAMG &&
+          report.plan.preconditioner != PreconditionerModel::AnisotropicSmoothedAggregationAMG))) {
+        throw std::invalid_argument("aggregation strength profile requires native scalar SA AMG");
+    }
 
     if (request.residual_refinement_steps > 8)
         throw std::invalid_argument("residual refinement supports at most eight passes");
@@ -359,6 +365,11 @@ inline LinearSolveReport solve_linear_system(
             report.plan.preconditioner,
             report.plan.null_space == NullSpaceModel::Constant,
             report.plan.krylov == KrylovModel::CG);
+        if (!request.aggregation_strength_profile.empty()) {
+            auto* amg = dynamic_cast<NativeAMGPreconditioner*>(preconditioner.get());
+            if (!amg) throw std::logic_error("scalar SA AMG dispatch did not produce native AMG");
+            amg->configure_aggregation_strength_profile(request.aggregation_strength_profile);
+        }
     }
     Preconditioner* pc = preconditioner.get();
     const Vector& solve_rhs =
