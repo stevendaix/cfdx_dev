@@ -135,6 +135,9 @@ struct WallDistanceAdvectionDiffusionResidualBreakdown {
     std::size_t max_residual_i{0}, max_residual_j{0}, max_residual_k{0};
     double max_residual_x{0.0}, max_residual_y{0.0}, max_residual_z{0.0};
     double max_residual_distance{0.0};
+    double max_residual_gx{0.0}, max_residual_gy{0.0}, max_residual_gz{0.0};
+    double max_residual_gradient_norm{0.0};
+    double max_residual_ux{0.0}, max_residual_uy{0.0}, max_residual_uz{0.0};
     std::size_t fixed_wall_seed_samples{0};
     std::size_t fixed_outer_boundary_samples{0};
     std::size_t active_wall_adjacent_samples{0};
@@ -150,6 +153,8 @@ struct WallDistanceAdvectionDiffusionIteration {
 
 struct WallDistanceAdvectionDiffusionDiagnostics {
     std::vector<WallDistanceAdvectionDiffusionIteration> history;
+    // Diagnostic-only sampling of the last requested sweeps; never changes the acceptance cadence.
+    std::size_t dense_tail_sweeps{0};
 };
 
 enum class WallDistanceMethod {
@@ -2342,6 +2347,9 @@ inline std::vector<double> advection_diffusion_distance(const WallSurface& s,con
                 converged=true;
                 break;
             }
+        } else if(diagnostics_out && max_iter-it<=diagnostics_out->dense_tail_sweeps) {
+            // Additional observation must not change the returned solution or convergence decision.
+            (void)measure_residual(it+1,max_change,max_change_cell);
         }
     }
     if(used_iter) *used_iter=used;
@@ -2865,6 +2873,13 @@ inline double wall_distance_pde_residual_inf(WallDistanceMethod method,
                     breakdown->max_residual_y=g.points[id].y;
                     breakdown->max_residual_z=g.points[id].z;
                     breakdown->max_residual_distance=d[id];
+                    breakdown->max_residual_gx=gx;
+                    breakdown->max_residual_gy=gy;
+                    breakdown->max_residual_gz=gz;
+                    breakdown->max_residual_gradient_norm=gn;
+                    breakdown->max_residual_ux=ux;
+                    breakdown->max_residual_uy=uy;
+                    breakdown->max_residual_uz=uz;
                 }
                 const auto record=[&](double& maximum,std::size_t& samples) {
                     ++samples;
