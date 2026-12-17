@@ -428,3 +428,9 @@ Pour chaque optimisation, garder **témoin + SHA → résultat de départ → ch
 ## Point triangles minces — 18 h 00 UTC, 17 décembre 2026
 
 - **[#1281](https://github.com/stevendaix/cfdx_dev/pull/1281) :** sur 4 158 points intérieurs analytiques d’une famille de triangles minces alignés sur les axes, l’erreur dépasse 1 % de l’altitude du triangle dans 2 457 cas avec le prototype précédent. Une projection strictement intérieure contrôlée par les orientations ramène ce nombre à zéro, et les 924 témoins extérieurs ou dégénérés restent identiques. Release et ASan/UBSan passent. Les identités d’orientation et la borne de distance à un plan ont été vérifiées dans Lean sur les réels, pas en FP64. Candidat local, pas de changement de seuil de qualification, pas de validation sur faces inclinées ni sur N128.
+
+## Point reprise HDF5 — 19 h 30 UTC, 17 décembre 2026
+
+- **[#1282](https://github.com/stevendaix/cfdx_dev/pull/1282)**, `bdab8482` sur master `77396890` : les identifiants de cellules HDF5 étaient convertis en entier non signé avant validation, avec troncature ou changement de signe silencieux. 8 régressions ont échoué sur le témoin ; 38 tests passent avec le correctif, y compris les bornes entières et le remappage. Pré-commit local vert ; [pré-commit GitHub](https://github.com/stevendaix/cfdx_dev/actions/runs/50139163867) en cours lors de l'ouverture. Pas de changement de format, de seuil ou de qualification physique.
+- **[#1281](https://github.com/stevendaix/cfdx_dev/pull/1281)** : sur deux inclinaisons exactement coplanaires (x=±y), 4 884 erreurs d'un prototype local disparaissent sur 8 316 contrôles ; 2 772 témoins extérieurs, collinéaires ou hors plan restent identiques. Il ne s'agit pas d'une correction générale sur faces inclinées ni d'une qualification N128.
+- 17 PR ouvertes dont 7 brouillons. #1277 attend toujours sa revue ; aucune nouvelle fusion.
