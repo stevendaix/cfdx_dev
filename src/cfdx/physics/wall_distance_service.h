@@ -9,6 +9,7 @@
 #include <cmath>
 #include <cstddef>
 #include <limits>
+#include <optional>
 #include <stdexcept>
 #include <string>
 #include <utility>
@@ -156,10 +157,11 @@ inline void validate_wall_distance_service_grid(const WallDistanceGrid& grid) {
     }
 }
 
-// Also exported for regression tests, offline qualification and postprocessing.
-// No part of this function silently modifies the requested algorithm's field.
-inline WallDistanceServiceResult assess_wall_distance_field(
-    WallDistanceResult raw, const WallDistanceMethod method,
+namespace wall_distance_service_detail {
+// A freshly dispatched direct result is already bound to this surface and grid.
+// An externally supplied result may be stale even with unchanged seed distances.
+inline WallDistanceServiceResult assess(
+    WallDistanceResult* supplied, const WallDistanceMethod method,
     const WallSurface& surface, const WallDistanceGrid& grid,
     const WallDistanceServiceOptions& controls)
 {
@@ -168,6 +170,8 @@ inline WallDistanceServiceResult assess_wall_distance_field(
         throw std::invalid_argument("wall-distance service method mismatch");
     validate_wall_distance_surface(surface);
     validate_wall_distance_service_grid(grid);
+    auto raw=supplied ? std::move(*supplied) :
+        compute_wall_distance(method,surface,grid,controls.max_iterations);
     const std::size_t n=grid.points.size();
     if (n==0 || grid.solid.size()!=n || raw.distance.size()!=n || raw.valid.size()!=n)
         throw std::invalid_argument("wall-distance service field/grid sizes mismatch");
@@ -200,21 +204,32 @@ inline WallDistanceServiceResult assess_wall_distance_field(
     q.full_geometry_check=direct || controls.check_scope==WallDistanceCheckScope::ALL_FLUID_NODES;
     q.geometry_within_tolerance=direct && q.invalid_fluid_nodes==0;
 
-    if (!direct && controls.check_scope!=WallDistanceCheckScope::NONE) {
-        const WallDistanceBvh oracle(surface);
+    // Never call a supplied direct field exact merely because its label says so.
+    // Recompute the same direct algorithm, even for NONE or sampled monitoring.
+    bool exact_match=true;
+    if ((direct && supplied) || (!direct && controls.check_scope!=WallDistanceCheckScope::NONE)) {
+        // A saved explicit full fallback carries the service's own BVH label.
+        const bool bvh_fallback=method==WallDistanceMethod::SEARCH_BASED &&
+            out.raw.method=="search_based_bvh_full_fallback";
+        if (direct && (!out.raw.geometrically_exact_on_input_mesh ||
+                       (out.raw.method!=q.source_method && !bvh_fallback)))
+            throw std::invalid_argument("wall-distance service direct provenance mismatch");
+        std::optional<WallDistanceBvh> oracle;
+        if (method!=WallDistanceMethod::EXACT_GEOMETRIC) oracle.emplace(surface);
         long double err2=0.0L, ref2=0.0L;
         long double max_error=0.0L;
         std::size_t ordinal=0;
         for (std::size_t i=0;i<n;++i) {
             if (grid.solid[i]) continue;
-            const bool check=controls.check_scope==WallDistanceCheckScope::ALL_FLUID_NODES ||
+            const bool check=q.full_geometry_check ||
                 (ordinal % controls.sampling_stride)==0 || ordinal+1==q.fluid_nodes;
             ++ordinal;
             if (!check) continue;
             ++q.geometry_checked_nodes;
-            const double exact=oracle.nearest_distance(grid.points[i]);
+            const double exact=oracle ? oracle->nearest_distance(grid.points[i])
+                                      : exact_point_distance(surface,grid.points[i]);
             if (!std::isfinite(exact) || exact<0.0)
-                throw std::runtime_error("invalid wall-distance BVH oracle");
+                throw std::runtime_error("invalid wall-distance geometry oracle");
             const bool valid=out.raw.valid[i] && std::isfinite(out.raw.distance[i]) &&
                 out.raw.distance[i]>=0.0;
             const long double diff=valid
@@ -222,6 +237,7 @@ inline WallDistanceServiceResult assess_wall_distance_field(
                 : std::numeric_limits<long double>::infinity();
             const long double tol=static_cast<long double>(controls.absolute_tolerance) +
                 static_cast<long double>(controls.relative_tolerance)*exact;
+            if (direct && diff!=0.0L) exact_match=false;
             if (!(diff<=tol)) ++q.geometry_tolerance_violations;
             err2+=diff*diff;
             ref2+=static_cast<long double>(exact)*exact;
@@ -239,7 +255,7 @@ inline WallDistanceServiceResult assess_wall_distance_field(
         q.absolute_linf_error_checked=0.0;
     }
 
-    if (direct && q.geometry_within_tolerance && out.raw.converged) {
+    if (direct && exact_match && q.geometry_within_tolerance && out.raw.converged) {
         q.decision=WallDistanceDecision::EXACT_TRIANGULATED_SURFACE;
         q.approved_for_euclidean_wall_distance=true;
     } else if (q.invalid_fluid_nodes!=0) {
@@ -248,6 +264,8 @@ inline WallDistanceServiceResult assess_wall_distance_field(
         q.decision=WallDistanceDecision::REJECTED_METRIC_MISMATCH;
     } else if (!q.solver_converged || !q.solver_actually_exercised) {
         q.decision=WallDistanceDecision::REJECTED_NUMERICAL_FAILURE;
+    } else if (direct && !exact_match) {
+        q.decision=WallDistanceDecision::REJECTED_GEOMETRIC_ERROR;
     } else if (controls.check_scope==WallDistanceCheckScope::NONE) {
         q.decision=WallDistanceDecision::NOT_CHECKED;
     } else if (!q.full_geometry_check) {
@@ -280,16 +298,23 @@ inline WallDistanceServiceResult assess_wall_distance_field(
     return out;
 }
 
+} // namespace wall_distance_service_detail
+
+// Also exported for regression tests, offline qualification and postprocessing.
+// No part of this function silently modifies the requested algorithm's field.
+inline WallDistanceServiceResult assess_wall_distance_field(
+    WallDistanceResult raw, const WallDistanceMethod method,
+    const WallSurface& surface, const WallDistanceGrid& grid,
+    const WallDistanceServiceOptions& controls)
+{
+    return wall_distance_service_detail::assess(&raw,method,surface,grid,controls);
+}
+
 inline WallDistanceServiceResult audit_wall_distance_service(
     const WallSurface& surface,const WallDistanceGrid& grid,
     const WallDistanceServiceOptions& controls={})
 {
-    validate_wall_distance_service_options(controls);
-    validate_wall_distance_surface(surface);
-    validate_wall_distance_service_grid(grid);
-    return assess_wall_distance_field(
-        compute_wall_distance(controls.method,surface,grid,controls.max_iterations),
-        controls.method,surface,grid,controls);
+    return wall_distance_service_detail::assess(nullptr,controls.method,surface,grid,controls);
 }
 
 // Production-facing fail-closed API: an unqualified approximate field cannot

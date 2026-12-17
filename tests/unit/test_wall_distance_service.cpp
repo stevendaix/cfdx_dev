@@ -46,6 +46,48 @@ int main() {
     require(safe.selected.geometrically_exact_on_input_mesh,"missing exact provenance");
     require(!safe.quality.entirely_replaced_by_bvh,"direct BVH must not be called fallback");
 
+    // The exported postprocessor can receive a geometrically exact field for
+    // a *different* surface, with the same grid, validity mask and method.
+    auto moved=surface;
+    for (auto& p:moved.points) if (p.x==1.0) p.x-=0.03125;
+    for (const auto direct:{WallDistanceMethod::SEARCH_BASED,WallDistanceMethod::EXACT_GEOMETRIC}) {
+        WallDistanceServiceOptions opts;
+        opts.method=direct;
+        const auto before=compute_wall_distance(direct,surface,grid);
+        const auto fresh=require_qualified_wall_distance(moved,grid,opts);
+        for (auto scope:{WallDistanceCheckScope::ALL_FLUID_NODES,
+                         WallDistanceCheckScope::SAMPLED_MONITORING,WallDistanceCheckScope::NONE}) {
+            opts.check_scope=scope;
+            const auto ok=assess_wall_distance_field(fresh.raw,direct,moved,grid,opts);
+            require(ok.quality.decision==WallDistanceDecision::EXACT_TRIANGULATED_SURFACE,
+                    "fresh direct field not exact");
+            const auto stale=assess_wall_distance_field(before,direct,moved,grid,opts);
+            require(!stale.quality.approved_for_euclidean_wall_distance,
+                    "stale direct field certified on new surface");
+            require(stale.quality.geometry_tolerance_violations>0 &&
+                    stale.quality.geometry_checked_nodes==stale.quality.fluid_nodes &&
+                    stale.quality.decision==WallDistanceDecision::REJECTED_GEOMETRIC_ERROR,
+                    "stale geometry was not independently checked");
+        }
+        auto altered=before;
+        altered.distance[0]=std::nextafter(altered.distance[0],1.0);
+        const auto near=assess_wall_distance_field(altered,direct,surface,grid,opts);
+        require(near.quality.geometry_within_tolerance &&
+                !near.quality.approved_for_euclidean_wall_distance,
+                "one ulp is within tolerance but not exact");
+        auto mislabelled=before;
+        mislabelled.method="unrelated";
+        bool rejected=false;
+        try { (void)assess_wall_distance_field(mislabelled,direct,surface,grid,opts); }
+        catch (const std::invalid_argument&) { rejected=true; }
+        require(rejected,"direct method and raw label disagree");
+        opts.on_failure=WallDistanceFailureAction::EXPLICIT_FULL_BVH;
+        const auto restored=assess_wall_distance_field(before,direct,moved,grid,opts);
+        require(restored.quality.entirely_replaced_by_bvh && restored.raw.distance==before.distance &&
+                restored.selected.distance==require_qualified_wall_distance(moved,grid).selected.distance,
+                "stale direct recovery lost raw or differs from fresh BVH");
+    }
+
     // A raw Eikonal field and a BVH field are DIFFERENT algorithms. Neither
     // a tiny PDE residual nor the geometric oracle may rewrite raw outputs.
     WallDistanceServiceOptions eik;
@@ -83,6 +125,24 @@ int main() {
     for (std::size_t i=0;i<grid.points.size();++i) if (!grid.solid[i])
         require(std::abs(fallback.selected.distance[i]-safe.selected.distance[i])<1e-12,
                 "fallback did not replace WHOLE field");
+
+    // The exported postprocessor must also accept the service's own saved
+    // BVH fallback, without losing the label or trusting stale geometry.
+    WallDistanceServiceOptions reload;
+    const auto rechecked=assess_wall_distance_field(
+        fallback.selected,reload.method,surface,grid,reload);
+    require(rechecked.quality.decision==WallDistanceDecision::EXACT_TRIANGULATED_SURFACE &&
+            rechecked.selected.method==fallback.selected.method,
+            "saved BVH fallback cannot be checked again");
+    const auto outdated=assess_wall_distance_field(
+        fallback.selected,reload.method,moved,grid,reload);
+    require(outdated.quality.decision==WallDistanceDecision::REJECTED_GEOMETRIC_ERROR,
+            "saved BVH fallback trusted on a changed surface");
+    reload.method=WallDistanceMethod::EXACT_GEOMETRIC;
+    threw=false;
+    try { (void)assess_wall_distance_field(fallback.selected,reload.method,surface,grid,reload); }
+    catch (const std::invalid_argument&) { threw=true; }
+    require(threw,"saved BVH fallback mislabelled as brute force");
 
     // Sampled monitoring never qualifies a whole field, even if the sampled
     // points happen to be exact and an interior unsampled node is wrong.
