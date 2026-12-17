@@ -1,5 +1,6 @@
 #pragma once
 #include "cfdx/core/linalg/amg_setup_footprint.h"
+#include "cfdx/core/linalg/amg_reuse_budget_proof.h"
 #include "cfdx/core/linalg/galerkin_csr_product.h"
 #include "cfdx/core/linalg/algebraic_line_preconditioner.h"
 #include "cfdx/core/linalg/linear_operator.h"
@@ -9,6 +10,8 @@
 #include <cmath>
 #include <cstddef>
 #include <limits>
+#include <iomanip>
+#include <sstream>
 #include <map>
 #include <queue>
 #include <stdexcept>
@@ -51,7 +54,8 @@ public:
                                    AMGSmootherPolicy smoother = AMGSmootherPolicy::DampedJacobi,
                                    double prolongator_filter = 0.0,
                                    std::size_t max_cf_interpolation_entries = 0,
-                                   double max_coarsening_fraction = 1.0)
+                                   double max_coarsening_fraction = 1.0,
+                                   bool guard_fine_strength_reuse = false)
         : op_(op), configured_omega_(omega), omega_(omega), pre_(pre), post_(post),
           strength_threshold_(strength_threshold), max_levels_(max_levels),
           interpolation_(interpolation),
@@ -59,7 +63,8 @@ public:
           require_smoother_certificate_(require_smoother_certificate),
           smoother_policy_(smoother), prolongator_filter_(prolongator_filter),
           max_cf_interpolation_entries_(max_cf_interpolation_entries),
-          max_coarsening_fraction_(max_coarsening_fraction)
+          max_coarsening_fraction_(max_coarsening_fraction),
+          guard_fine_strength_reuse_(guard_fine_strength_reuse)
     {
         if (op.rows() != op.cols() || !(omega_ > 0.0 && omega_ < 2.0) ||
             !std::isfinite(strength_threshold_) || strength_threshold_ < 0.0 ||
@@ -73,9 +78,36 @@ public:
         }
     }
 
+private:
+    static bool is_exactly_symmetric_for_galerkin(const SparseMatrix& a) {
+        const auto* row=a.row_offsets_data();
+        const auto* col=a.columns_data();
+        const auto* value=a.values_data();
+        for (std::size_t i=0;i<a.n_rows();++i) {
+            for (auto k=row[i]; k<row[i+1]; ++k) {
+                const auto j=col[k];
+                if (j==i) continue;
+                const auto* end=col+row[j+1];
+                const auto* reverse=std::lower_bound(col+row[j],end,i);
+                if (reverse==end || *reverse!=i || value[reverse-col]!=value[k])
+                    return false;
+            }
+        }
+        return true;
+    }
+
+public:
     bool setup(const SparseMatrix& A) override
     {
         last_setup_error_.clear();
+        refresh_staging_.clear();
+        refresh_staging_resize_events_ = 0;
+        refresh_staging_graph_copies_ = 0;
+        cg_budget_proof_.reset();
+        active_cg_bound_.reset();
+        cg_budget_prepare_attempted_=false;
+        setup_strong_mask_.clear();
+        setup_strong_count_ = 0;
         last_footprint_ = AMGSetupFootprint{};
         line_factor_fallback_levels_ = 0;
         numeric_line_fallbacks_ = 0;
@@ -111,6 +143,15 @@ public:
         // a direct solve of <=16 unknowns is negligible and gives a cleaner
         // multilevel correction.
         constexpr std::size_t coarse_direct_limit = 16;
+        // A certified Jacobi V-cycle for pinned CG should not lose exact
+        // symmetry solely through round-off order in P^T(AP). Preserve it
+        // on all coarse levels when the finest input is exactly symmetric;
+        // leave approximate-symmetry, null-space and other smoother paths
+        // on their existing arithmetic.
+        const bool mirror_symmetric_pairs = require_smoother_certificate_ &&
+            !constant_null_space_ && smoother_policy_==AMGSmootherPolicy::DampedJacobi &&
+            is_exactly_symmetric_for_galerkin(A);
+        has_mirrored_galerkin_=mirror_symmetric_pairs;
         while (levels_.back().A.n_rows() > coarse_direct_limit &&
                levels_.size() < max_levels_) {
             std::vector<TransferRow> prolongation;
@@ -174,9 +215,27 @@ public:
                 break;
             }
 
+            // Filtered SA (including the directional SA construction) must
+            // not publish an orphaned coarse basis function. Record the
+            // deterministic injection repair before the Galerkin product.
+            if (interpolation_ == AMGInterpolationPolicy::SmoothedAggregation ||
+                interpolation_ == AMGInterpolationPolicy::DirectionalSemiCoarsening) {
+                std::size_t repaired_rows = 0;
+                if (!restore_orphaned_aggregate_columns(
+                        aggregate, coarse_n, prolongation, repaired_rows)) {
+                    last_setup_error_ = "invalid aggregate transfer at level " +
+                                        std::to_string(levels_.size() - 1);
+                    levels_.clear();
+                    first_aggregate_.clear();
+                    return false;
+                }
+                last_footprint_.orphan_column_anchor_rows += repaired_rows;
+            }
+
             GalerkinCSRProduct product;
             SparseMatrix coarse;
-            if (!product.symbolic(levels_.back().A, prolongation, coarse_n) ||
+            if (!product.symbolic(levels_.back().A, prolongation, coarse_n,
+                                  mirror_symmetric_pairs) ||
                 !product.numeric(levels_.back().A, prolongation, coarse,
                                  &last_footprint_.galerkin_dropped_entries) ||
                 !matrix_is_valid(coarse)) {
@@ -201,7 +260,8 @@ public:
                 return false;
             }
             if (!build_level_lines(next)) {
-                last_setup_error_ = "invalid coarse algebraic-line factorization";
+                last_setup_error_ = "invalid coarse algebraic-line factorization at level " +
+                                    std::to_string(levels_.size());
                 levels_.clear();
                 return false;
             }
@@ -239,15 +299,47 @@ public:
             omega_ = configured_omega_;
             last_setup_error_.clear();
         }
+        // Retain a bit per CSR entry, not another graph allocation per row.
+        // Compare future numeric updates against the original setup, not the
+        // previous update: successive small coefficient changes cannot drift
+        // arbitrarily far from the strength graph that chose interpolation.
+        if (guard_fine_strength_reuse_ && levels_.size() > 1) {
+            setup_strong_mask_.assign(levels_.front().A.nnz(), false);
+            visit_strong_edges(levels_.front(), strength_threshold_,
+                [&](std::size_t, std::size_t k, std::size_t) {
+                    setup_strong_mask_[k] = true;
+                    ++setup_strong_count_;
+                });
+        }
         return true;
     }
 
-    bool update_values(const SparseMatrix& A) override
+    bool can_reuse_unchanged(const ZeroStartCgRefreshBudget* budget) const noexcept override {
+        if (!active_cg_bound_) return true;
+        return budget && budget->max_iterations >= active_cg_bound_->steps &&
+               budget->max_iterations <= 100000 &&
+               budget->rhs_relative_tolerance > 0.0 && budget->rhs_relative_tolerance < 1.0 &&
+               active_cg_bound_->residual_upper <= budget->rhs_relative_tolerance;
+    }
+
+    bool update_values(const SparseMatrix& A) override {
+        return update_with_budget(A,nullptr);
+    }
+
+    bool update_values_for_zero_start_cg(
+        const SparseMatrix& A,const ZeroStartCgRefreshBudget& budget) override {
+        return update_with_budget(A,&budget);
+    }
+
+private:
+    bool update_with_budget(const SparseMatrix& A,const ZeroStartCgRefreshBudget* budget)
     {
+        last_setup_error_.clear();
         if (levels_.empty() || A.n_rows() != op_.rows() ||
             A.n_cols() != op_.cols() || !same_pattern(levels_.front().A, A) ||
             !matrix_is_valid(A) ||
             (constant_null_space_ && !has_constant_null_space(A))) {
+            last_setup_error_ = "numeric refresh requires a valid matrix, unchanged CSR and compatible null space";
             return false;
         }
 
@@ -258,7 +350,14 @@ public:
         // Keep the original transfer operators in levels_ until the staged
         // Galerkin matrices, diagonals, line factorizations and damping have
         // all passed their checks. Failure leaves the old hierarchy intact.
-        std::vector<Level> refreshed(levels_.size());
+        // Keep the staging allocations across refreshes. They contain only
+        // disposable numeric state, never the active transfer operators.
+        // On success exchange buffers; on rejection retain the active levels.
+        if (refresh_staging_.size() != levels_.size()) {
+            refresh_staging_.resize(levels_.size());
+            ++refresh_staging_resize_events_;
+        }
+        auto& refreshed = refresh_staging_;
         std::size_t refreshed_line_fallbacks = 0;
         for (std::size_t level = 0; level < refreshed.size(); ++level) {
             refreshed[level].use_lines = levels_[level].use_lines;
@@ -268,51 +367,175 @@ public:
             if (refreshed[level].use_lines)
                 refreshed[level].line_pc = levels_[level].line_pc;
         }
-        refreshed.front().A = A;
-        if (!build_diagonal(refreshed.front()) ||
-            !refresh_level_lines(refreshed.front(), true, refreshed_line_fallbacks))
+        // A retained staging matrix already has the exact active CSR graph.
+        // On repeated refreshes only the fine numeric coefficients are needed.
+        if (same_pattern(refreshed.front().A, A)) {
+            std::copy(A.values_data(), A.values_data() + A.nnz(),
+                      refreshed.front().A.values_data());
+        } else {
+            refreshed.front().A = A;
+            ++refresh_staging_graph_copies_;
+        }
+        if (!build_diagonal(refreshed.front())) {
+            last_setup_error_ = "invalid finest diagonal during numeric refresh";
             return false;
+        }
+        bool verify_candidate_budget=false;
+        if (guard_fine_strength_reuse_ && levels_.size() > 1) {
+            std::size_t count = 0;
+            bool same = setup_strong_mask_.size() == A.nnz();
+            visit_strong_edges(refreshed.front(), strength_threshold_,
+                [&](std::size_t, std::size_t k, std::size_t) {
+                    ++count;
+                    if (k >= setup_strong_mask_.size() || !setup_strong_mask_[k])
+                        same = false;
+                });
+            const bool graph_changed=!same || count!=setup_strong_count_;
+            if (graph_changed && budget && has_mirrored_galerkin_ &&
+                pre_==post_ && pre_>0 && !cg_budget_prepare_attempted_) {
+                cg_budget_prepare_attempted_=true;
+                cg_budget_proof_.emplace();
+                if (!cg_budget_proof_->prepare(levels_)) cg_budget_proof_.reset();
+            }
+            verify_candidate_budget=graph_changed && budget && cg_budget_proof_.has_value();
+            if (graph_changed && !verify_candidate_budget) {
+                // Diagnose only rejected refreshes: compare the proposed
+                // mask with the setup mask, and report margins on the last
+                // accepted matrix and candidate (not a reconstructed setup A).
+                std::vector<bool> candidate_mask(A.nnz(), false);
+                visit_strong_edges(refreshed.front(), strength_threshold_,
+                    [&](std::size_t, std::size_t k, std::size_t) {
+                        candidate_mask[k] = true;
+                    });
+                std::size_t added = 0, removed = 0;
+                std::size_t first_added = A.nnz(), first_removed = A.nnz();
+                for (std::size_t k = 0; k < A.nnz(); ++k) {
+                    const bool was_strong =
+                        k < setup_strong_mask_.size() && setup_strong_mask_[k];
+                    if (candidate_mask[k] && !was_strong) {
+                        if (added++ == 0) first_added = k;
+                    } else if (!candidate_mask[k] && was_strong) {
+                        if (removed++ == 0) first_removed = k;
+                    }
+                }
+                std::ostringstream detail;
+                detail << std::setprecision(17)
+                       << "fine strength graph changed since hierarchy setup"
+                       << " setup_edges=" << setup_strong_count_
+                       << " candidate_edges=" << count
+                       << " added=" << added << " removed=" << removed;
+                const auto describe_edge = [&](const char* label, std::size_t k) {
+                    if (k == A.nnz()) return;
+                    const auto* offsets = A.row_offsets_data();
+                    const auto i = static_cast<std::size_t>(
+                        std::upper_bound(offsets, offsets + A.n_rows() + 1, k)
+                        - offsets - 1);
+                    const auto j = A.columns_data()[k];
+                    detail << ' ' << label << "_row=" << i
+                           << " col=" << j;
+                    const auto describe_state = [&](const char* state, const Level& L) {
+                        const double di = 1.0 / L.inv_diag[i];
+                        const auto* values = L.A.values_data();
+                        double row_sum = di, opposite_max = 0.0, absolute_max = 0.0;
+                        for (std::size_t q = offsets[i]; q < offsets[i + 1]; ++q) {
+                            if (A.columns_data()[q] == i) continue;
+                            row_sum += values[q];
+                            absolute_max = std::max(absolute_max, std::abs(values[q]));
+                            if (di * values[q] < 0.0)
+                                opposite_max = std::max(opposite_max, std::abs(values[q]));
+                        }
+                        const double scale = opposite_max > 0.0 ? opposite_max : absolute_max;
+                        detail << ' ' << state << "_value=" << values[k]
+                               << " diag=" << di
+                               << " scale=" << scale
+                               << " strength_margin="
+                               << strong_edge_margin(values[k], scale, strength_threshold_)
+                               << " row_sum_margin="
+                               << (0.9 * std::abs(di) - std::abs(row_sum))
+                               << " opposite_sign=" << (di * values[k] < 0.0)
+                               << " use_opposite_sign=" << (opposite_max > 0.0);
+                    };
+                    describe_state("accepted", levels_.front());
+                    describe_state("candidate", refreshed.front());
+                };
+                describe_edge("first_added", first_added);
+                describe_edge("first_removed", first_removed);
+                last_setup_error_ = detail.str();
+                return false; // caller can explicitly rebuild; old state intact
+            }
+        }
+        if (!refresh_level_lines(refreshed.front(), true, refreshed_line_fallbacks)) {
+            last_setup_error_ = "finest line topology or factor rejected during numeric refresh";
+            return false;
+        }
 
         std::size_t dropped_entries = 0;
         for (std::size_t level = 0; level + 1 < refreshed.size(); ++level) {
             const std::size_t coarse_n = levels_[level + 1].A.n_rows();
-            // Transactional fixed-graph Galerkin refresh: duplicate the old
-            // coarse CSR once into staging, then recompute only its values.
-            // Unlike a full numeric() build this does not reallocate or
-            // re-copy the row offsets and columns after every multiplication.
-            refreshed[level + 1].A = levels_[level + 1].A;
+            // The product overwrites every coarse value after validating
+            // the complete pruned graph. Old numeric coefficients in staging
+            // are immaterial. Copy the active graph only on first use or
+            // when the staged graph is incompatible.
+            if (!same_pattern(refreshed[level + 1].A, levels_[level + 1].A)) {
+                refreshed[level + 1].A = levels_[level + 1].A;
+                ++refresh_staging_graph_copies_;
+            }
             if (!levels_[level].coarse_product.numeric_into_existing(
                     refreshed[level].A, levels_[level].prolongation,
                     refreshed[level + 1].A, &dropped_entries) ||
                 !matrix_is_valid(refreshed[level + 1].A) ||
-                refreshed[level + 1].A.n_rows() != coarse_n) return false;
-            if (!build_diagonal(refreshed[level + 1]) ||
-                !refresh_level_lines(refreshed[level + 1], false, refreshed_line_fallbacks))
+                refreshed[level + 1].A.n_rows() != coarse_n) {
+                last_setup_error_ = "invalid Galerkin numeric refresh from level " +
+                                    std::to_string(level);
                 return false;
+            }
+            if (!build_diagonal(refreshed[level + 1]) ||
+                !refresh_level_lines(refreshed[level + 1], false, refreshed_line_fallbacks)) {
+                last_setup_error_ = "invalid diagonal or line factor during numeric refresh at level " +
+                                    std::to_string(level + 1);
+                return false;
+            }
         }
 
         double refreshed_omega = 0.0;
-        if (!compute_stable_smoother_omega(refreshed, refreshed_omega)) {
+        if (!compute_stable_smoother_omega(refreshed, refreshed_omega, &last_setup_error_)) {
             if (require_smoother_certificate_) return false;
             refreshed_omega = omega_;
+            last_setup_error_.clear();
+        }
+
+        std::optional<detail::AMGReuseBudgetProof::Result> candidate_bound;
+        if (verify_candidate_budget) {
+            // Prove compatibility with the actual existing CG request.
+            // No structural rejection is bypassed on unavailable proof.
+            candidate_bound=cg_budget_proof_->check(refreshed,levels_,refreshed_omega,
+                budget->max_iterations,budget->rhs_relative_tolerance);
+            if (!candidate_bound) {
+                last_setup_error_="fine strength graph changed; could not verify the retained hierarchy within CG budget";
+                return false;
+            }
         }
 
         // Numeric-only commit: aggregate and interpolation storage is never
         // moved or copied.  Move-assignments are noexcept for these standard
         // containers, so no half-updated hierarchy can be observed.
         for (std::size_t level = 0; level < levels_.size(); ++level) {
-            levels_[level].A = std::move(refreshed[level].A);
-            levels_[level].inv_diag = std::move(refreshed[level].inv_diag);
+            std::swap(levels_[level].A, refreshed[level].A);
+            levels_[level].inv_diag.swap(refreshed[level].inv_diag);
             levels_[level].use_lines = refreshed[level].use_lines;
             if (levels_[level].use_lines)
-                levels_[level].line_pc = std::move(refreshed[level].line_pc);
+                std::swap(levels_[level].line_pc, refreshed[level].line_pc);
         }
+        // Publish the bound only with its hierarchy. A failed refresh must
+        // not clear the prior restriction; an ordinary refresh removes it.
+        active_cg_bound_ = candidate_bound;
         numeric_line_fallbacks_ = refreshed_line_fallbacks;
         omega_ = refreshed_omega;
         last_footprint_.galerkin_dropped_entries += dropped_entries;
         return true;
     }
 
+public:
     std::size_t finest_directional_pairs() const {
         if (interpolation_ != AMGInterpolationPolicy::DirectionalSemiCoarsening ||
             levels_.size() < 2) return 0;
@@ -338,6 +561,8 @@ public:
                levels_.front().line_pc.longest_line();
     }
 
+    std::size_t refresh_staging_resize_events() const noexcept { return refresh_staging_resize_events_; }
+    std::size_t refresh_staging_graph_copies() const noexcept { return refresh_staging_graph_copies_; }
     const std::string& last_setup_error() const noexcept { return last_setup_error_; }
 
     std::size_t coarse_size() const noexcept
@@ -1463,15 +1688,23 @@ private:
         return true;
     }
 
-    static std::vector<std::vector<std::size_t>> build_strength_graph(
-        const Level& level, double strength_threshold)
+    static double strong_edge_margin(double coefficient, double scale, double threshold)
+    {
+        // Strength is a ratio to the row scale. An absolute epsilon in
+        // coefficient units can change the graph when the whole matrix is
+        // multiplied by a positive constant, even for an exact binary scale.
+        return (std::abs(coefficient) - threshold * scale) +
+               std::numeric_limits<double>::epsilon() * scale;
+    }
+
+    template<class Visitor>
+    static void visit_strong_edges(const Level& level, double strength_threshold,
+                                   Visitor&& visit)
     {
         const std::size_t n = level.A.n_rows();
         const auto* row = level.A.row_offsets_data();
         const auto* col = level.A.columns_data();
         const auto* val = level.A.values_data();
-        std::vector<std::vector<std::size_t>> strong(n);
-
         // HYPRE's standard strength graph compares entries having the sign
         // opposite to the diagonal against the largest such entry in the row.
         // Its default max-row-sum guard (0.9) suppresses coarsening for rows
@@ -1498,12 +1731,24 @@ private:
                 const std::size_t j = col[k];
                 if (j == i || j >= n) continue;
                 if (use_opposite_sign && di * val[k] >= 0.0) continue;
-                if (std::abs(val[k]) + std::numeric_limits<double>::epsilon() <
-                    strength_threshold * scale) continue;
-                strong[i].push_back(j);
+                if (strong_edge_margin(val[k], scale, strength_threshold) < 0.0)
+                    continue;
+                visit(i,k,j);
             }
-            std::sort(strong[i].begin(), strong[i].end());
-            strong[i].erase(std::unique(strong[i].begin(), strong[i].end()),                            strong[i].end());
+        }
+    }
+
+    static std::vector<std::vector<std::size_t>> build_strength_graph(
+        const Level& level, double strength_threshold)
+    {
+        std::vector<std::vector<std::size_t>> strong(level.A.n_rows());
+        visit_strong_edges(level,strength_threshold,
+            [&](std::size_t i,std::size_t,std::size_t j) {
+                strong[i].push_back(j);
+            });
+        for (auto& row : strong) {
+            std::sort(row.begin(),row.end());
+            row.erase(std::unique(row.begin(),row.end()),row.end());
         }
         return strong;
     }
@@ -2600,6 +2845,25 @@ private:
             }
         }
 
+        if (constant_null_space_) {
+            double physical_scale = 0.0;
+            for (const double value : m) {
+                if (!std::isfinite(value)) return false;
+                physical_scale = std::max(physical_scale, std::abs(value));
+            }
+            if (!(physical_scale > 0.0)) return false;
+            const int exponent = -std::ilogb(physical_scale);
+            const auto scale_exactly = [exponent](double& value) {
+                const double scaled = std::scalbn(value, exponent);
+                if (!std::isfinite(scaled) ||
+                    std::scalbn(scaled, -exponent) != value) return false;
+                value = scaled;
+                return true;
+            };
+            for (auto& value : m) if (!scale_exactly(value)) return false;
+            for (auto& value : b) if (!scale_exactly(value)) return false;
+        }
+
         // A pure-Neumann coarse operator is singular. The symmetric saddle-
         // point augmentation enforces a zero-mean correction without pinning
         // an arbitrary coarse unknown.
@@ -2678,9 +2942,19 @@ private:
     const double prolongator_filter_;
     const std::size_t max_cf_interpolation_entries_;
     const double max_coarsening_fraction_;
+    std::optional<detail::AMGReuseBudgetProof> cg_budget_proof_;
+    std::optional<detail::AMGReuseBudgetProof::Result> active_cg_bound_;
+    bool has_mirrored_galerkin_=false;
+    bool cg_budget_prepare_attempted_=false;
+    const bool guard_fine_strength_reuse_;
+    std::vector<bool> setup_strong_mask_;
+    std::size_t setup_strong_count_ = 0;
     std::size_t line_factor_fallback_levels_ = 0;
     std::size_t numeric_line_fallbacks_ = 0;
     std::vector<Level> levels_;
+    std::vector<Level> refresh_staging_;
+    std::size_t refresh_staging_resize_events_ = 0;
+    std::size_t refresh_staging_graph_copies_ = 0;
     std::vector<std::size_t> first_aggregate_;
     AMGSetupFootprint last_footprint_;
     std::string last_setup_error_;

@@ -1,5 +1,7 @@
+#include "cfdx/core/linalg/amg_preconditioner.h"
 #include "cfdx/core/linalg/cg_solver.h"
 #include "cfdx/core/linalg/gmres_solver.h"
+#include "cfdx/core/linalg/galerkin_csr_product.h"
 #include "cfdx/core/linalg/hypre_amg.h"
 #include "cfdx/core/linalg/linear_solver_context.h"
 #include "cfdx/core/linalg/linear_solver_dispatch.h"
@@ -37,6 +39,21 @@ SparseMatrix make_scaled_poisson(std::size_t n, double scale) {
     }
     matrix.finalize();
     return matrix;
+}
+
+SparseMatrix budget_diffusion(double vertical) {
+    constexpr std::size_t n=8;
+    SparseMatrix a(n*n,n*n);
+    for (std::size_t y=0;y<n;++y) for (std::size_t x=0;x<n;++x) {
+        const auto i=y*n+x;
+        if (x) a.push_back(i,i-1,-1.0);
+        if (x+1<n) a.push_back(i,i+1,-1.0);
+        if (y) a.push_back(i,i-n,-vertical);
+        if (y+1<n) a.push_back(i,i+n,-vertical);
+        a.push_back(i,i,2.25+2.0*vertical);
+    }
+    a.finalize();
+    return a;
 }
 
 SparseMatrix make_two_field_system() {
@@ -77,6 +94,39 @@ double relative_true_residual(const SparseMatrix& matrix,
 } // namespace
 
 int main() {
+    run_case("filtered_sa_orphan_column_restores_distinct_anchors", [] {
+        const std::vector<std::size_t> aggregate{0, 0, 1, 1, 2, 2};
+        GalerkinCSRProduct::TransferRows P{
+            {{1, 1.0}}, {{0, 1.0}}, {{0, 1.0}},
+            {{0, 1.0}}, {{1, 1.0}}, {{1, 1.0}}};
+        const auto matrix = make_poisson(6);
+        GalerkinCSRProduct product;
+        SparseMatrix before;
+        EXPECT_TRUE(product.symbolic(matrix, P, 3));
+        EXPECT_TRUE(product.numeric(matrix, P, before));
+        // Column 2 has vanished, so its coarse row is structurally empty.
+        EXPECT_TRUE(before.row_offsets_data()[2] == before.row_offsets_data()[3]);
+        std::size_t repairs = 0;
+        EXPECT_TRUE(restore_orphaned_aggregate_columns(aggregate, 3, P, repairs));
+        EXPECT_TRUE(repairs == 3);
+        for (std::size_t j = 0; j < 3; ++j) {
+            EXPECT_TRUE(P[2 * j].size() == 1);
+            EXPECT_TRUE(P[2 * j][0].first == j);
+            EXPECT_NEAR(P[2 * j][0].second, 1.0, 0.0);
+        }
+        EXPECT_TRUE(product.symbolic(matrix, P, 3));
+        SparseMatrix coarse;
+        EXPECT_TRUE(product.numeric(matrix, P, coarse));
+        Vector direction(3, 0.0);
+        direction(2) = 1.0;
+        const auto image = multiply(coarse, direction);
+        EXPECT_TRUE(image(2) > 0.0);
+        const auto repaired = P;
+        EXPECT_TRUE(restore_orphaned_aggregate_columns(aggregate, 3, P, repairs));
+        EXPECT_TRUE(repairs == 0 && P == repaired);
+        EXPECT_TRUE(!restore_orphaned_aggregate_columns({0, 0, 1, 1, 1, 1}, 3, P, repairs));
+    });
+
     run_case("boomer_style_amg_reduces_true_residual", [] {
         const auto matrix = make_poisson(64);
         Vector rhs(64);
@@ -170,6 +220,282 @@ int main() {
         EXPECT_TRUE(context.stats().numeric_updates == 1);
         EXPECT_TRUE(amg.numeric_updates() == 1);
         EXPECT_TRUE(amg.hierarchy_builds() == 1);
+        EXPECT_TRUE(amg.refresh_staging_resize_events() == 1);
+        const auto graph_copies = amg.refresh_staging_graph_copies();
+        EXPECT_TRUE(graph_copies == amg.hierarchy_level_sizes().size());
+        const auto updated_again = make_scaled_poisson(96, 1.5);
+        solution.fill(0.0);
+        const auto rhs_again = multiply(updated_again, exact);
+        const auto repeated = context.solve(updated_again, rhs_again, solution, 300, 1e-10);
+        EXPECT_TRUE(repeated.status == SolverStatus::CONVERGED);
+        EXPECT_TRUE(relative_true_residual(updated_again, solution, rhs_again) < 1e-9);
+        EXPECT_TRUE(amg.numeric_updates() == 2);
+        EXPECT_TRUE(amg.hierarchy_builds() == 1);
+        EXPECT_TRUE(amg.refresh_staging_resize_events() == 1);
+        EXPECT_TRUE(amg.refresh_staging_graph_copies() == graph_copies);
+    });
+
+    run_case("native_boomer_strength_is_invariant_under_positive_rescaling", [] {
+        const auto diffusion = [](double weak, double scale) {
+            constexpr std::size_t n = 12;
+            SparseMatrix matrix(n * n, n * n);
+            for (std::size_t y = 0; y < n; ++y) {
+                for (std::size_t x = 0; x < n; ++x) {
+                    const auto i = y * n + x;
+                    if (x > 0) matrix.push_back(i, i - 1, -scale);
+                    if (x + 1 < n) matrix.push_back(i, i + 1, -scale);
+                    if (y > 0) matrix.push_back(i, i - n, -scale * weak);
+                    if (y + 1 < n) matrix.push_back(i, i + n, -scale * weak);
+                    matrix.push_back(i, i, scale * (2.125 + 2.0 * weak));
+                }
+            }
+            matrix.finalize();
+            return matrix;
+        };
+        // Powers of two change only the exponent, not the strength ratios.
+        constexpr double weak = 0.25 - 0x1p-22;
+        constexpr double scale = 0x1p-36;
+        const auto reference = diffusion(weak, 1.0);
+        const auto scaled = diffusion(weak, scale);
+        NativeBoomerAMGPreconditioner pc(false, false);
+        EXPECT_TRUE(pc.setup(reference));
+        EXPECT_TRUE(pc.hierarchy_level_sizes().size() > 1);
+        Vector rhs(reference.n_rows(), 1.0), before(reference.n_rows(), 0.0);
+        EXPECT_TRUE(pc.apply(rhs, before));
+        EXPECT_TRUE(pc.update_values(scaled));
+        EXPECT_TRUE(pc.hierarchy_builds() == 1 && pc.numeric_updates() == 1);
+
+        Vector scaled_rhs(reference.n_rows(), scale), after(reference.n_rows(), 0.0);
+        EXPECT_TRUE(pc.apply(scaled_rhs, after));
+        EXPECT_NEAR((before - after).norm_inf(), 0.0, 1e-10);
+
+        // A genuine threshold crossing at the small scale still rejects,
+        // and must leave the preceding numeric factors untouched.
+        EXPECT_TRUE(!pc.update_values(diffusion(0.25 + 0x1p-22, scale)));
+        EXPECT_TRUE(pc.last_error().find("fine strength graph changed") != std::string::npos);
+        Vector unchanged(reference.n_rows(), 0.0);
+        EXPECT_TRUE(pc.apply(scaled_rhs, unchanged));
+        EXPECT_TRUE((unchanged - after).norm_inf() == 0.0);
+    });
+
+    run_case("native_boomer_refresh_certifies_actual_zero_start_cg_budget", [] {
+        const auto initial=budget_diffusion(0.25-0x1p-22);
+        const auto crossing=budget_diffusion(0.25+0x1p-22);
+        NativeBoomerAMGPreconditioner pc(false,true);
+        EXPECT_TRUE(pc.setup(initial));
+        Vector rhs(initial.n_rows(),1.0),before,after;
+        EXPECT_TRUE(pc.apply(rhs,before));
+        EXPECT_TRUE(!pc.update_values(crossing)); // no zero-start CG contract
+        EXPECT_TRUE(!pc.update_values_for_zero_start_cg(crossing,{1,1e-12}));
+        EXPECT_TRUE(pc.apply(rhs,after));
+        EXPECT_TRUE((before-after).norm_inf()==0.0);
+        EXPECT_TRUE(pc.update_values_for_zero_start_cg(crossing,{2000,1e-12}));
+        EXPECT_TRUE(pc.hierarchy_builds()==1 && pc.numeric_updates()==1);
+        Vector solution(rhs.size(),0.0);
+        const auto result=solve_cg_prepared(
+            crossing,rhs,solution,pc,2000,1e-12,PrecisionPolicy{},KrylovReductionPolicy{},nullptr);
+        EXPECT_TRUE(result.status==SolverStatus::CONVERGED);
+        EXPECT_TRUE(relative_true_residual(crossing,solution,rhs)<=1e-12);
+    });
+
+    for (const bool warm : {false, true}) {
+        run_case(warm ? "native_boomer_cached_budget_cannot_cover_a_warm_start"
+                      : "native_boomer_cached_budget_cannot_cover_a_tighter_solve", [warm] {
+            const auto initial = budget_diffusion(0.25 - 0x1p-22);
+            const auto crossing = budget_diffusion(0.5);
+            NativeBoomerAMGPreconditioner reused(false, true), cold(false, true);
+            ReusableCgContext context(reused), reference(cold);
+            Vector rhs(initial.n_rows(), 1.0), x(rhs.size(), 0.0);
+            EXPECT_TRUE(context.prepare(initial));
+            EXPECT_TRUE(context.solve(crossing, rhs, x, 2000, 1e-12).status ==
+                        SolverStatus::CONVERGED);
+            EXPECT_TRUE(reused.hierarchy_builds() == 1 && reused.numeric_updates() == 1);
+
+            // The identical zero-start request still needs no refresh.
+            x.fill(0.0);
+            EXPECT_TRUE(context.solve(crossing, rhs, x, 2000, 1e-12).status ==
+                        SolverStatus::CONVERGED);
+            EXPECT_TRUE(context.stats().unchanged_reuses == 1);
+
+            // Same CSR and coefficients, but this request is outside the proof.
+            x.fill(warm ? 0.25 : 0.0);
+            Vector y = x;
+            EXPECT_TRUE(reference.solve(crossing, rhs, y, 5, 1e-13).status ==
+                        SolverStatus::CONVERGED);
+            EXPECT_TRUE(context.solve(crossing, rhs, x, 5, 1e-13).status ==
+                        SolverStatus::CONVERGED);
+            EXPECT_TRUE(relative_true_residual(crossing, x, rhs) <= 1e-13);
+            EXPECT_TRUE((x - y).norm_inf() == 0.0);
+            EXPECT_TRUE(context.stats().unchanged_reuses == 1);
+            EXPECT_TRUE(reused.hierarchy_builds() == 2 && reused.numeric_updates() == 1);
+        });
+    }
+
+    run_case("native_boomer_budget_restriction_follows_the_active_hierarchy", [] {
+        const auto initial = budget_diffusion(0.25 - 0x1p-22);
+        const auto crossing = budget_diffusion(0.5);
+        NativeBoomerAMGPreconditioner pc(false, true);
+        ReusableCgContext context(pc);
+        Vector rhs(initial.n_rows(), 1.0), x(rhs.size(), 0.0);
+        EXPECT_TRUE(context.prepare(initial));
+        EXPECT_TRUE(context.solve(crossing, rhs, x, 2000, 1e-12).status ==
+                    SolverStatus::CONVERGED);
+        // Failed staging must not lift the restriction on the active transfer.
+        EXPECT_TRUE(!pc.update_values_for_zero_start_cg(crossing, {1, 1e-12}));
+        x.fill(0.0);
+        EXPECT_TRUE(context.solve(crossing, rhs, x, 3000, 1e-11).status ==
+                    SolverStatus::CONVERGED);
+        EXPECT_TRUE(context.stats().unchanged_reuses == 1 && pc.hierarchy_builds() == 1);
+
+        // Only the start changes here: no zero-start bound is applicable.
+        x.fill(0.25);
+        EXPECT_TRUE(context.solve(crossing, rhs, x, 2000, 1e-12).status ==
+                    SolverStatus::CONVERGED);
+        EXPECT_TRUE(pc.hierarchy_builds() == 2 && pc.numeric_updates() == 1);
+        // A full setup has no budget-dependent restriction.
+        x.fill(0.25);
+        EXPECT_TRUE(context.solve(crossing, rhs, x, 2000, 1e-12).status ==
+                    SolverStatus::CONVERGED);
+        EXPECT_TRUE(context.stats().unchanged_reuses == 2 && pc.hierarchy_builds() == 2);
+    });
+
+    run_case("native_boomer_rejects_rotated_strength_graph_and_rebuilds", [] {
+        const auto diffusion=[](double ax,double ay,double scale) {
+            constexpr std::size_t n=12;
+            SparseMatrix A(n*n,n*n);
+            for (std::size_t y=0;y<n;++y)
+                for (std::size_t x=0;x<n;++x) {
+                    const auto i=y*n+x;
+                    if (x) A.push_back(i,i-1,-scale*ax);
+                    if (x+1<n) A.push_back(i,i+1,-scale*ax);
+                    if (y) A.push_back(i,i-n,-scale*ay);
+                    if (y+1<n) A.push_back(i,i+n,-scale*ay);
+                    A.push_back(i,i,scale*(1.+2.*ax+2.*ay));
+                }
+            A.finalize();
+            return A;
+        };
+        const auto a=diffusion(1000.,1.,1.);
+        const auto scaled=diffusion(1000.,1.,1.25);
+        const auto rotated=diffusion(1.,1000.,1.25);
+        NativeBoomerAMGPreconditioner pc(false,false);
+        ReusablePreconditionerContext context(pc);
+        EXPECT_TRUE(context.prepare(a));
+        EXPECT_TRUE(pc.hierarchy_level_sizes().size()>1);
+        EXPECT_TRUE(context.prepare(scaled));
+        EXPECT_TRUE(pc.hierarchy_builds()==1 && pc.numeric_updates()==1);
+        Vector rhs(a.n_rows(),1.0), before(a.n_rows(),0.0), after(a.n_rows(),0.0);
+        EXPECT_TRUE(pc.apply(rhs,before));
+        EXPECT_TRUE(!pc.update_values(rotated));
+        EXPECT_TRUE(pc.last_error().find("fine strength graph changed")!=std::string::npos);
+        EXPECT_TRUE(pc.hierarchy_builds()==1 && pc.numeric_updates()==1);
+        EXPECT_TRUE(pc.apply(rhs,after));
+        EXPECT_TRUE((before-after).norm_inf()==0.0);
+        EXPECT_TRUE(context.prepare(rotated));
+        EXPECT_TRUE(pc.hierarchy_builds()==2 && pc.numeric_updates()==1);
+        Vector exact(a.n_rows(),1.0), b(a.n_rows(),0.0), x(a.n_rows(),0.0);
+        rotated.matvec_into(exact,b);
+        const auto result=solve_fgmres(rotated,b,x,30,300,1e-10,&pc,PrecisionPolicy{},false);
+        EXPECT_TRUE(result.status==SolverStatus::CONVERGED);
+        EXPECT_TRUE(relative_true_residual(rotated,x,b)<=1e-10);
+    });
+
+    run_case("native_amg_rebuilds_after_oblique_strength_rotation", [] {
+        const auto diffusion = [](bool rotated) {
+            constexpr std::size_t n = 12;
+            SparseMatrix matrix(n * n, n * n);
+            const double diagonal = rotated ? 0.01 : 1000.0;
+            const double antidiagonal = rotated ? 1000.0 : 0.01;
+            for (std::size_t y = 0; y < n; ++y) {
+                for (std::size_t x = 0; x < n; ++x) {
+                    const auto i = y * n + x;
+                    if (x) matrix.push_back(i, i - 1, -0.5);
+                    if (x + 1 < n) matrix.push_back(i, i + 1, -0.5);
+                    if (y) matrix.push_back(i, i - n, -0.5);
+                    if (y + 1 < n) matrix.push_back(i, i + n, -0.5);
+                    if (x && y) matrix.push_back(i, i - n - 1, -diagonal);
+                    if (x + 1 < n && y + 1 < n)
+                        matrix.push_back(i, i + n + 1, -diagonal);
+                    if (x + 1 < n && y)
+                        matrix.push_back(i, i - n + 1, -antidiagonal);
+                    if (x && y + 1 < n)
+                        matrix.push_back(i, i + n - 1, -antidiagonal);
+                    matrix.push_back(i, i, 3.0 + 2.0 * (diagonal + antidiagonal));
+                }
+            }
+            matrix.finalize();
+            return matrix;
+        };
+        const auto initial = diffusion(false);
+        const auto rotated = diffusion(true);
+        EXPECT_TRUE(initial.nnz() == rotated.nnz());
+        EXPECT_TRUE(std::equal(initial.row_offsets_data(),
+            initial.row_offsets_data() + initial.n_rows() + 1,
+            rotated.row_offsets_data()));
+        EXPECT_TRUE(std::equal(initial.columns_data(),
+            initial.columns_data() + initial.nnz(), rotated.columns_data()));
+        EXPECT_TRUE(!std::equal(initial.values_data(),
+            initial.values_data() + initial.nnz(), rotated.values_data()));
+
+        NativeBoomerAMGPreconditioner boomer(false, false);
+        NativeAnisotropicSmoothedAggregationAMGPreconditioner sa;
+        for (auto* pc : {static_cast<NativeAMGPreconditioner*>(&boomer),
+                         static_cast<NativeAMGPreconditioner*>(&sa)}) {
+            ReusablePreconditionerContext context(*pc);
+            EXPECT_TRUE(context.prepare(initial));
+            EXPECT_TRUE(pc->hierarchy_level_sizes().size() > 1);
+            EXPECT_TRUE(context.prepare(initial));
+            EXPECT_TRUE(context.stats().unchanged_reuses == 1);
+            Vector probe(initial.n_rows(), 1.0), before, after;
+            EXPECT_TRUE(pc->apply(probe, before));
+            EXPECT_TRUE(!pc->update_values(rotated));
+            EXPECT_TRUE(pc->last_error().find("fine strength graph changed") !=
+                        std::string::npos);
+            EXPECT_TRUE(pc->apply(probe, after));
+            EXPECT_TRUE((before - after).norm_inf() == 0.0);
+            EXPECT_TRUE(context.prepare(rotated));
+            EXPECT_TRUE(context.stats().full_setups == 2);
+            EXPECT_TRUE(pc->hierarchy_builds() == 2);
+            Vector exact(rotated.n_rows());
+            for (std::size_t i = 0; i < exact.size(); ++i)
+                exact(i) = 1.0 + std::sin(0.13 * static_cast<double>(i));
+            const auto rhs = multiply(rotated, exact);
+            Vector solution(rotated.n_rows(), 0.0);
+            const auto result = solve_fgmres(rotated, rhs, solution, 30, 300,
+                1e-10, pc, PrecisionPolicy{}, false);
+            EXPECT_TRUE(result.status == SolverStatus::CONVERGED);
+            EXPECT_TRUE(relative_true_residual(rotated, solution, rhs) <= 1e-10);
+        }
+    });
+
+    run_case("scalar_dispatch_reuses_native_hierarchy_and_certifies_residual", [] {
+        const auto matrix = make_poisson(96);
+        const auto updated = make_scaled_poisson(96, 1.25);
+        Vector exact(96);
+        for (std::size_t i = 0; i < exact.size(); ++i)
+            exact(i) = std::cos(0.03 * static_cast<double>(i + 1));
+        ScalarPreconditionerSession session;
+        LinearSolverRequest request;
+        request.krylov = KrylovModel::FGMRES;
+        request.preconditioner = PreconditionerModel::NativeAMG;
+        request.gmres_restart = 24;
+        for (const auto* a : {&matrix, &matrix, &updated}) {
+            const Vector rhs = multiply(*a, exact);
+            Vector x(96, 0.0);
+            const auto report = solve_linear_system(
+                *a, rhs, x, LinearProblemKind::PressurePoisson, request, 300, 1e-10, &session);
+            EXPECT_TRUE(report.result.status == SolverStatus::CONVERGED);
+            EXPECT_TRUE(relative_true_residual(*a, x, rhs) <= 1e-10);
+        }
+        EXPECT_TRUE(session.stats().full_setups == 1);
+        EXPECT_TRUE(session.stats().unchanged_reuses == 1);
+        EXPECT_TRUE(session.stats().numeric_updates == 1);
+        const auto* amg = dynamic_cast<const NativeAMGPreconditioner*>(session.implementation());
+        EXPECT_TRUE(amg != nullptr);
+        if (amg) {
+            EXPECT_TRUE(amg->hierarchy_builds() == 1);
+            EXPECT_TRUE(amg->numeric_updates() == 1);
+        }
     });
 
     run_case("reusable_gmres_updates_amg_without_rebuilding_hierarchy", [] {
@@ -543,6 +869,65 @@ int main() {
         EXPECT_THROW(select_linear_solver(
             LinearProblemKind::General, characteristics),
             std::invalid_argument);
+    });
+
+    run_case("projected_amg_neumann_coarse_pivot_is_scale_invariant", [] {
+        for (const int exponent : {-55, 0, 200, 500, 900}) {
+            const double scale = std::scalbn(1.0, exponent);
+            for (const std::size_t n : {8, 16, 64}) {
+                SparseMatrix matrix(n, n);
+                Vector reference(n), state(n), ax(n);
+                const double size = static_cast<double>(n);
+                for (std::size_t i = 0; i < n; ++i) {
+                    const bool left = i > 0;
+                    const bool right = i + 1 < n;
+                    matrix.push_back(i, i, (left + right) * scale);
+                    if (left) matrix.push_back(i, i - 1, -scale);
+                    if (right) matrix.push_back(i, i + 1, -scale);
+                    reference(i) = (static_cast<double>(i) - (size - 1.0) * 0.5) / size;
+                }
+                matrix.finalize();
+                const auto rhs = multiply(matrix, reference);
+                FunctionalLinearOperator op(n, [&](const Vector& x, Vector& y) {
+                    matrix.matvec_into(x, y);
+                });
+                MatrixFreeVcyclePreconditioner pc(
+                    op, 0.7, 1, 1, 0.25, 25, AMGInterpolationPolicy::DirectCF,
+                    true, true, AMGSmootherPolicy::DampedJacobi);
+                state.fill(0.0);
+                const auto solved = solve_cg(
+                    matrix, rhs, state, pc, NullSpaceProjector::constant(n), 70, 1e-12);
+                EXPECT_TRUE(solved.status == SolverStatus::CONVERGED);
+                if (n == 64) EXPECT_TRUE(pc.coarse_size() < n);
+                matrix.matvec_into(state, ax);
+                double residual = 0.0, rhs_norm = 0.0, mean = 0.0;
+                for (std::size_t i = 0; i < n; ++i) {
+                    residual = std::max(residual, std::abs((ax(i) - rhs(i)) / scale));
+                    rhs_norm = std::max(rhs_norm, std::abs(rhs(i) / scale));
+                    mean += state(i) / size;
+                }
+                EXPECT_TRUE(rhs_norm > 0.0 && residual / rhs_norm <= 1e-12);
+                EXPECT_NEAR(mean, 0.0, 1e-14);
+            }
+
+            // One global gauge cannot remove the two disconnected null modes.
+            SparseMatrix split(4, 4);
+            Vector rhs(4), state(4);
+            for (std::size_t i = 0; i < 4; ++i) {
+                split.push_back(i, i, scale);
+                split.push_back(i, i ^ 1, -scale);
+                rhs(i) = i % 2 == 0 ? scale : -scale;
+            }
+            split.finalize();
+            FunctionalLinearOperator op(4, [&](const Vector& x, Vector& y) {
+                split.matvec_into(x, y);
+            });
+            MatrixFreeVcyclePreconditioner pc(
+                op, 0.7, 1, 1, 0.25, 1, AMGInterpolationPolicy::DirectCF,
+                true, true, AMGSmootherPolicy::DampedJacobi);
+            EXPECT_TRUE(pc.setup(split));
+            EXPECT_TRUE(!pc.apply(rhs, state));
+        }
     });
 
     return run_all();

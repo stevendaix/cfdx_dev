@@ -165,6 +165,63 @@ int main() {
         compare(refreshed, legacy_reference(changed, P, 3));
         EXPECT_TRUE(refreshed.nnz() == C.nnz());
     });
+    run_case("opt_in_galerkin_mirroring_preserves_bitwise_symmetry", [] {
+        const auto make=[](double scale) {
+            SparseMatrix a(32,32);
+            for (std::size_t i=0;i<32;++i) {
+                a.push_back(i,i,(3.0+0.013*static_cast<double>(i))*scale);
+                if (i>0) a.push_back(i,i-1,(-0.2-0.017*static_cast<double>(i-1))*scale);
+                if (i+1<32) a.push_back(i,i+1,(-0.2-0.017*static_cast<double>(i))*scale);
+            }
+            a.finalize();
+            return a;
+        };
+        Rows P(32);
+        for (std::size_t i=0;i<P.size();++i) {
+            const auto c=i/4;
+            if (i%4==0 || c==7) P[i]={{c,1.0}};
+            else {
+                const double t=0.11+0.071*static_cast<double>(i%4);
+                P[i]={{c,1-t},{c+1,t}};
+            }
+        }
+        const auto original=make(1.0),changed=make(.713);
+        GalerkinCSRProduct raw,mirror;
+        EXPECT_TRUE(raw.symbolic(original,P,8));
+        EXPECT_TRUE(mirror.symbolic(original,P,8,true));
+        SparseMatrix ordinary,symmetric;
+        EXPECT_TRUE(raw.numeric(original,P,ordinary));
+        EXPECT_TRUE(mirror.numeric(original,P,symmetric));
+        bool demonstrated=false;
+        for(std::size_t i=0;i<8;++i) {
+            for(std::size_t j=i+1;j<8;++j) {
+                demonstrated|=ordinary(i,j)!=ordinary(j,i);
+                EXPECT_TRUE(symmetric(i,j)==symmetric(j,i));
+                const auto expected=.5*ordinary(i,j)+.5*ordinary(j,i);
+                EXPECT_TRUE(symmetric(i,j)==expected);
+            }
+        }
+        EXPECT_TRUE(demonstrated);
+        compare(symmetric,legacy_reference(original,P,8));
+        EXPECT_TRUE(mirror.numeric_into_existing(changed,P,symmetric));
+        SparseMatrix fresh;
+        EXPECT_TRUE(mirror.numeric(changed,P,fresh));
+        EXPECT_TRUE(fresh.nnz()==symmetric.nnz());
+        EXPECT_TRUE(std::equal(fresh.values_data(),fresh.values_data()+fresh.nnz(),
+                               symmetric.values_data()));
+        const auto* cols=changed.columns_data();
+        const auto* off=changed.row_offsets_data();
+        auto bad=changed;
+        for(auto j=off[0];j<off[1];++j)
+            if(cols[j]==1)
+                bad.values_data()[j]=std::nextafter(bad.values_data()[j],0.0);
+        EXPECT_TRUE(!mirror.numeric_into_existing(bad,P,symmetric));
+        EXPECT_TRUE(std::equal(fresh.values_data(),fresh.values_data()+fresh.nnz(),
+                               symmetric.values_data()));
+        GalerkinCSRProduct rejects;
+        EXPECT_TRUE(!rejects.symbolic(bad,P,8,true));
+        EXPECT_TRUE(rejects.symbolic(bad,P,8)); // generic nonsymmetric path unaffected
+    });
     run_case("numeric_values_only_refresh_preserves_csr_pattern", [] {
         const auto P = transfers();
         const auto original = fine();

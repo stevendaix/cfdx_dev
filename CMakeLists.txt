@@ -673,6 +673,9 @@ if(CFDX_BUILD_TESTS)
     add_executable(cfdx_benchmark_directional_semicoarsening EXCLUDE_FROM_ALL
         tools/benchmarks/benchmark_directional_semicoarsening.cpp)
     target_link_libraries(cfdx_benchmark_directional_semicoarsening PRIVATE cfdx_core)
+    add_executable(cfdx_benchmark_anisotropic_reuse EXCLUDE_FROM_ALL
+        tools/benchmarks/benchmark_anisotropic_reuse.cpp)
+    target_link_libraries(cfdx_benchmark_anisotropic_reuse PRIVATE cfdx_core)
     add_executable(cfdx_benchmark_anisotropic_line_apply EXCLUDE_FROM_ALL
         tools/benchmarks/benchmark_anisotropic_line_apply.cpp)
     target_link_libraries(cfdx_benchmark_anisotropic_line_apply PRIVATE cfdx_core)

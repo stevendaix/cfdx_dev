@@ -62,6 +62,9 @@ public:
     std::size_t bounded_action_fallbacks() const noexcept;
     bool setup(const SparseMatrix& matrix) override;
     bool update_values(const SparseMatrix& matrix) override;
+    bool update_values_for_zero_start_cg(
+        const SparseMatrix& matrix,const ZeroStartCgRefreshBudget& budget) override;
+    bool can_reuse_unchanged(const ZeroStartCgRefreshBudget* budget) const noexcept override;
     bool apply(const Vector& residual, Vector& correction) const override;
     const char* name() const override;
 
@@ -80,11 +83,14 @@ public:
     double finest_line_coupling_share() const;
     std::size_t line_factor_fallback_levels() const;
     std::size_t numeric_line_fallbacks() const;
+    std::size_t orphan_column_anchor_rows() const;
     std::size_t finest_longest_line() const;
     double prolongation_row_sum_min() const;
     double prolongation_row_sum_max() const;
     std::size_t hierarchy_builds() const noexcept;
     std::size_t numeric_updates() const noexcept;
+    std::size_t refresh_staging_resize_events() const noexcept;
+    std::size_t refresh_staging_graph_copies() const noexcept;
 
     // Status of the most recent lifecycle operation. Every configure(),
     // setup(), update_values() and apply() stores its failure reason here
@@ -96,6 +102,7 @@ public:
     const std::string& last_error() const noexcept;
 
 private:
+    bool refresh_impl(const SparseMatrix& matrix,const ZeroStartCgRefreshBudget* budget);
     struct Impl;
     std::unique_ptr<Impl> impl_;
 };

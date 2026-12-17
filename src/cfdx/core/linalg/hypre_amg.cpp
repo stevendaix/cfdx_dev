@@ -4,6 +4,7 @@
 #include "cfdx/core/linalg/linear_operator.h"
 
 #include <cmath>
+#include <iostream>
 #include <limits>
 #include <stdexcept>
 #include <utility>
@@ -216,7 +217,9 @@ bool NativeAMGPreconditioner::setup(const SparseMatrix& matrix) {
             : impl_->algebraic_line_smoother ? AMGSmootherPolicy::AlgebraicLines
                                             : AMGSmootherPolicy::DampedJacobi,
         impl_->prolongator_filter, impl_->cf_interpolation_limit,
-        impl_->max_coarsening_fraction);
+        impl_->max_coarsening_fraction,
+        impl_->method == NativeAMGMethod::BoomerStyle ||
+            impl_->algebraic_line_smoother || impl_->directional_semicoarsening);
     if (!next_amg->setup(next_op->matrix())) {
         impl_->error = "native AMG hierarchy construction failed";
         const auto& detail = next_amg->last_setup_error();
@@ -235,7 +238,22 @@ bool NativeAMGPreconditioner::setup(const SparseMatrix& matrix) {
     return true;
 }
 
+bool NativeAMGPreconditioner::can_reuse_unchanged(
+    const ZeroStartCgRefreshBudget* budget) const noexcept {
+    return impl_->amg && impl_->amg->can_reuse_unchanged(budget);
+}
+
 bool NativeAMGPreconditioner::update_values(const SparseMatrix& matrix) {
+    return refresh_impl(matrix,nullptr);
+}
+
+bool NativeAMGPreconditioner::update_values_for_zero_start_cg(
+    const SparseMatrix& matrix,const ZeroStartCgRefreshBudget& budget) {
+    return refresh_impl(matrix,&budget);
+}
+
+bool NativeAMGPreconditioner::refresh_impl(
+    const SparseMatrix& matrix,const ZeroStartCgRefreshBudget* budget) {
     // update_values() is a numeric-only operation. Symbolic ownership remains
     // with the caller: an uninitialized hierarchy or a changed CSR graph must
     // be rejected rather than silently invoking setup().
@@ -269,8 +287,18 @@ bool NativeAMGPreconditioner::update_values(const SparseMatrix& matrix) {
         impl_->error = "bounded AMG update requires safe diagonal";
         return false;
     }
-    if (!impl_->amg->update_values(matrix)) {
+    const bool ready = budget && impl_->max_image_ratio==0.0
+        ? impl_->amg->update_values_for_zero_start_cg(matrix,*budget)
+        : impl_->amg->update_values(matrix);
+    if (!ready) {
         impl_->error = "native AMG numeric update failed";
+        const auto& detail = impl_->amg->last_setup_error();
+        if (!detail.empty()) impl_->error += ": " + detail;
+        // The reusable context may immediately rebuild and clear last_error().
+        // Preserve the rejection reason in qualification logs before that happens.
+        std::clog << "CFDX_AMG_NUMERIC_REFRESH_REJECT rows=" << matrix.n_rows()
+                  << " nnz=" << matrix.nnz()
+                  << " reason=" << impl_->error << '\n';
         return false;
     }
     impl_->op->update(matrix);
@@ -371,6 +399,18 @@ std::vector<std::size_t> NativeAMGPreconditioner::hierarchy_level_sizes() const 
 std::vector<std::size_t> NativeAMGPreconditioner::hierarchy_level_nnz() const {
     return impl_->amg ? impl_->amg->hierarchy_level_nnz()
                       : std::vector<std::size_t>{};
+}
+
+std::size_t NativeAMGPreconditioner::orphan_column_anchor_rows() const {
+    return impl_->amg ? impl_->amg->setup_footprint().orphan_column_anchor_rows : 0;
+}
+
+std::size_t NativeAMGPreconditioner::refresh_staging_resize_events() const noexcept {
+    return impl_->amg ? impl_->amg->refresh_staging_resize_events() : 0;
+}
+
+std::size_t NativeAMGPreconditioner::refresh_staging_graph_copies() const noexcept {
+    return impl_->amg ? impl_->amg->refresh_staging_graph_copies() : 0;
 }
 
 double NativeAMGPreconditioner::operator_complexity() const {
