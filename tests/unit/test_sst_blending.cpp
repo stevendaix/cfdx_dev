@@ -6,6 +6,12 @@
 #include "cfdx/io/cfdx_io/case_schema.h"
 #include <array>
 #include "common/test_harness.h"
+#include <cfenv>
+#include <cstdint>
+#include <cstring>
+#if defined(__x86_64__) && (defined(__GNUC__) || defined(__clang__))
+#include <xmmintrin.h>
+#endif
 #include <cmath>
 #include <filesystem>
 #include <algorithm>
@@ -685,6 +691,120 @@ int main()
             0.0, -a, 0.0,
             0.0, 0.0, 0.0};
         EXPECT_NEAR(sst_strain_rate_magnitude(grad), 2.0 * a, 1e-14);
+    });
+
+    run_case("sst_strain_rate_preserves_representable_extreme_shear", [] {
+        for (const int exponent : {-1074, -800, -518, 511, 800, 1023}) {
+            const double shear = std::scalbn(1.0, exponent);
+            std::array<double, 9> grad{};
+            grad[1] = -shear;
+            EXPECT_TRUE(sst_strain_rate_magnitude(grad) == shear);
+            grad[3] = shear;
+            EXPECT_TRUE(sst_strain_rate_magnitude(grad) == 0.0);
+        }
+    });
+    run_case("sst_strain_rate_preserves_representable_extreme_extension", [] {
+        for (const int exponent : {-1074, -800, 800}) {
+            const double extension = std::scalbn(1.0, exponent);
+            std::array<double, 9> grad{};
+            grad[0] = extension;
+            grad[4] = -extension;
+            EXPECT_TRUE(sst_strain_rate_magnitude(grad) == 2.0 * extension);
+        }
+        std::array<double, 9> grad{};
+        grad[1] = std::numeric_limits<double>::max();
+        grad[3] = grad[1];
+        EXPECT_THROW(sst_strain_rate_magnitude(grad), std::invalid_argument);
+    });
+    run_case("sst_strain_rate_preserves_finite_rounding_near_limit", [] {
+        std::array<double, 9> grad{};
+        grad[0] = 0x1.0009f6298eb24p1022;
+        grad[4] = 0x1.52a618a303048p1023;
+        EXPECT_TRUE(sst_strain_rate_magnitude(grad) == std::numeric_limits<double>::max());
+    });
+    run_case("sst_strain_rate_rounds_exact_upper_midpoint_and_perturbed_neighbor", [] {
+        constexpr double cap = std::numeric_limits<double>::max();
+        std::array<double, 9> grad{};
+        grad[1] = cap;
+        grad[3] = -0x1p970;
+        EXPECT_TRUE(sst_strain_rate_magnitude(grad) == std::nextafter(cap, 0.0));
+        grad[2] = std::numeric_limits<double>::denorm_min();
+        EXPECT_TRUE(sst_strain_rate_magnitude(grad) == cap);
+    });
+    run_case("sst_strain_rate_rejects_strict_overflow_near_limit", [] {
+        std::array<double, 9> grad{};
+        grad[0] = 0x1.0009f6298eb20p1022;
+        grad[4] = 0x1.52a618a303049p1023;
+        EXPECT_THROW(sst_strain_rate_magnitude(grad), std::invalid_argument);
+        grad = {};
+        grad[1] = std::numeric_limits<double>::max();
+        grad[3] = std::numeric_limits<double>::denorm_min();
+        EXPECT_THROW(sst_strain_rate_magnitude(grad), std::invalid_argument);
+    });
+    run_case("sst_strain_rate_does_not_use_a_saturated_square_in_directed_modes", [] {
+        std::fenv_t original;
+        EXPECT_TRUE(std::fegetenv(&original) == 0);
+        const struct RestoreFloatingPointEnvironment {
+            const std::fenv_t& saved;
+            ~RestoreFloatingPointEnvironment() { std::fesetenv(&saved); }
+        } restore{original};
+        // Read runtime operands after the mode switch, not folded constants.
+        volatile double large_shear = 0x1p513;
+        volatile double cap = std::numeric_limits<double>::max();
+        volatile double just_above_zero = std::numeric_limits<double>::denorm_min();
+        for (const int mode : {FE_DOWNWARD, FE_TOWARDZERO}) {
+            EXPECT_TRUE(std::fesetround(mode) == 0);
+            std::array<double, 9> grad{};
+            grad[1] = large_shear;
+            EXPECT_TRUE(sst_strain_rate_magnitude(grad) == large_shear);
+            grad[1] = cap;
+            EXPECT_TRUE(sst_strain_rate_magnitude(grad) == cap);
+            grad[3] = just_above_zero;
+            EXPECT_THROW(sst_strain_rate_magnitude(grad), std::invalid_argument);
+        }
+    });
+    run_case("sst_strain_rate_certifies_cap_neighbors_across_rounding_modes", [] {
+        std::fenv_t original;
+        EXPECT_TRUE(std::fegetenv(&original) == 0);
+        const struct RestoreFloatingPointEnvironment {
+            const std::fenv_t& saved;
+            ~RestoreFloatingPointEnvironment() { std::fesetenv(&saved); }
+        } restore{original};
+        unsigned mxcsr_variants[4] = {0, 0, 0, 0};
+        unsigned variant_count = 1;
+#if defined(__x86_64__) && (defined(__GNUC__) || defined(__clang__))
+        // Probe the supported bits, rather than assuming optional DAZ exists.
+        struct alignas(16) FxState { unsigned char bytes[512]; } state{};
+        asm volatile("fxsave %0" : "=m"(state));
+        unsigned mask = 0;
+        std::memcpy(&mask, state.bytes + 28, sizeof mask);
+        for (const unsigned variant : {0x40u, 0x8000u, 0x8040u})
+            if ((mask & variant) == variant) mxcsr_variants[variant_count++] = variant;
+        const unsigned csr = _mm_getcsr() & ~0x8040u;
+#endif
+        constexpr double cap = std::numeric_limits<double>::max();
+        const double lower = std::nextafter(cap, 0.0);
+        for (unsigned i = 0; i < variant_count; ++i) {
+#if defined(__x86_64__) && (defined(__GNUC__) || defined(__clang__))
+            _mm_setcsr(csr | mxcsr_variants[i]);
+#endif
+            for (const int mode : {FE_TONEAREST, FE_UPWARD, FE_DOWNWARD, FE_TOWARDZERO}) {
+                EXPECT_TRUE(std::fesetround(mode) == 0);
+                std::array<double, 9> grad{};
+                volatile double at_cap = cap;
+                grad[1] = at_cap;
+                EXPECT_TRUE(sst_strain_rate_magnitude(grad) == cap);
+                std::uint64_t tiny_bits = 1;
+                std::memcpy(&grad[3], &tiny_bits, sizeof tiny_bits);
+                EXPECT_THROW(sst_strain_rate_magnitude(grad), std::invalid_argument);
+                tiny_bits |= std::uint64_t{1} << 63;
+                std::memcpy(&grad[3], &tiny_bits, sizeof tiny_bits);
+                const double expected = (mode == FE_DOWNWARD || mode == FE_TOWARDZERO)
+                    ? lower : cap;
+                EXPECT_TRUE(sst_strain_rate_magnitude(grad) == expected);
+            }
+        }
+        (void)mxcsr_variants;
     });
 
     run_case("sst_strain_rate_magnitude_rejects_nonfinite_gradient", [] {

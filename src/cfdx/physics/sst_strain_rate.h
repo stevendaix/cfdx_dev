@@ -2,13 +2,79 @@
 
 #include "cfdx/core/numerics/gradient.h"
 #include "cfdx/physics/finite_volume_transport.h"
+#include <algorithm>
 #include <array>
+#include <cfenv>
 #include <cmath>
+#include <cstdint>
+#include <cstring>
+#include <limits>
 #include <map>
 #include <stdexcept>
 #include <vector>
 
 namespace cfdx::physics {
+
+namespace sst_strain_detail {
+// Compare exact |S|^2 against (p+q)^2 with no rounding of shear sums.
+inline int compare_strain_square(const std::array<double, 9>& g, double p, double q = 0.0)
+{
+    static_assert(std::numeric_limits<double>::is_iec559 &&
+                  std::numeric_limits<double>::digits == 53 &&
+                  std::numeric_limits<double>::max_exponent == 1024 &&
+                  std::numeric_limits<double>::min_exponent == -1021);
+    // Signed base-2^16 digits in units of 2^-2252. Decode stored
+    // coefficients as integers so DAZ cannot discard their subnormal bits.
+    using I = std::int64_t;
+    constexpr I radix = 65536;
+    constexpr std::uint64_t fraction_mask = (std::uint64_t{1} << 52) - 1;
+    std::array<I, 270> bins{};
+    const auto encoding = [](double x) {
+        std::uint64_t bits;
+        static_assert(sizeof bits == sizeof x);
+        std::memcpy(&bits, &x, sizeof bits);
+        return bits;
+    };
+    const auto product = [&](double x, double y, I weight) {
+        const auto xb = encoding(x), yb = encoding(y);
+        const auto xe = static_cast<int>((xb >> 52) & 2047);
+        const auto ye = static_cast<int>((yb >> 52) & 2047);
+        const I a = static_cast<I>((xb & fraction_mask) + (xe ? (std::uint64_t{1} << 52) : 0));
+        const I b = static_cast<I>((yb & fraction_mask) + (ye ? (std::uint64_t{1} << 52) : 0));
+        if (a == 0 || b == 0) return;
+        const int ex = xe ? xe - 1022 : -1021;
+        const int ey = ye ? ye - 1022 : -1021;
+        const unsigned shift = static_cast<unsigned>(ex + ey + 2146);
+        if ((xb ^ yb) >> 63) weight = -weight;
+        const I unit = weight * (I{1} << (shift % 16));
+        for (unsigned i = 0; i < 4; ++i)
+            for (unsigned j = 0; j < 4; ++j)
+                bins[shift / 16 + i + j] +=
+                    unit * ((a >> (16 * i)) & 65535) * ((b >> (16 * j)) & 65535);
+    };
+    const auto pair = [&](double x, double y, I sign) {
+        product(x, x, sign);
+        product(y, y, sign);
+        product(x, y, 2 * sign);
+    };
+    for (unsigned i : {0u, 4u, 8u}) product(g[i], g[i], 2);
+    pair(g[1], g[3], 1);
+    pair(g[2], g[6], 1);
+    pair(g[5], g[7], 1);
+    pair(p, q, -1);
+
+    // Low to high, using mathematical floor even for negative values.
+    I carry = 0;
+    bool nonzero = false;
+    for (const I bin : bins) {
+        const I v = bin + carry;
+        nonzero |= (v % radix != 0);
+        carry = v / radix - (v % radix < 0);
+    }
+    return carry < 0 ? -1 : (carry > 0 || nonzero ? 1 : 0);
+}
+} // namespace sst_strain_detail
+
 
 // Return the SST strain-rate magnitude |S| = sqrt(2 S_ij S_ij) from the
 // nine components of grad(U), ordered as du_i/dx_j with j varying fastest.
@@ -28,7 +94,65 @@ inline double sst_strain_rate_magnitude(const std::array<double, 9>& grad_u)
     const double norm_squared = 2.0 * (
         sxx * sxx + syy * syy + szz * szz +
         2.0 * (sxy * sxy + sxz * sxz + syz * syz));
-    const double magnitude = std::sqrt(norm_squared);
+    constexpr double cap = std::numeric_limits<double>::max();
+    // In a directed mode, overflow of an intermediate positive square
+    // can saturate at max(); that is not a valid square for sqrt().
+    // Keep the historical fast path for normal values in the default mode.
+    if (norm_squared >= std::numeric_limits<double>::min() && norm_squared < cap)
+        return std::sqrt(norm_squared);
+    if (norm_squared == cap && std::fegetround() == FE_TONEAREST)
+        return std::sqrt(norm_squared);
+
+    // Scaling preserves a representable magnitude when its square overflows
+    // or underflows. Use the paired shear sums directly: halving a tiny
+    // shear before scaling can round it away even when |S| is nonzero.
+    const std::array<double, 6> terms{
+        sxx, syy, szz, grad_u[1] + grad_u[3],
+        grad_u[2] + grad_u[6], grad_u[5] + grad_u[7]};
+    double scale = 0.0;
+    for (const double value : terms)
+        scale = std::max(scale, std::abs(value));
+    if (scale == 0.0)
+        return 0.0;
+    if (!std::isfinite(scale))
+        throw std::invalid_argument("sst_strain_rate_magnitude: strain-rate magnitude overflow");
+    double scaled_square = 0.0;
+    for (std::size_t i = 0; i < terms.size(); ++i) {
+        const double ratio = terms[i] / scale;
+        scaled_square += (i < 3 ? 2.0 : 1.0) * ratio * ratio;
+    }
+    const double magnitude = scale * std::sqrt(scaled_square);
+    // Resolve the high-end boundary from the original gradient, including
+    // residual shear cancellation that was rounded in the scaled seed.
+    if (scale >= 0x1p1021) {
+        const int cmp = sst_strain_detail::compare_strain_square(grad_u, cap);
+        if (cmp > 0)
+            throw std::invalid_argument("sst_strain_rate_magnitude: strain-rate magnitude overflow");
+        if (cmp == 0) return cap;
+        // A rounded product at infinity is a seed, not proof of overflow.
+        double x = std::isfinite(magnitude) ? magnitude : cap;
+        const int rounding = std::fegetround();
+        const bool downward = rounding == FE_DOWNWARD || rounding == FE_TOWARDZERO;
+        const bool upward = rounding == FE_UPWARD;
+        for (;;) {
+            const int side = sst_strain_detail::compare_strain_square(grad_u, x);
+            if (side == 0) return x;
+            const double y = std::nextafter(x, side < 0 ? 0.0 : cap);
+            if (downward || upward) {
+                const int next_side = sst_strain_detail::compare_strain_square(grad_u, y);
+                if (next_side == 0) return y;
+                if (next_side != side)
+                    return upward ? (side < 0 ? x : y) : (side < 0 ? y : x);
+                x = y;
+                continue;
+            }
+            const int mid = sst_strain_detail::compare_strain_square(grad_u, x, (y - x) / 2.0);
+            if (mid == 0)
+                return std::fmod(x / std::abs(y - x), 2.0) == 0.0 ? x : y;
+            if (mid != side) return x;
+            x = y;
+        }
+    }
     if (!std::isfinite(magnitude))
         throw std::invalid_argument("sst_strain_rate_magnitude: strain-rate magnitude overflow");
     return magnitude;
