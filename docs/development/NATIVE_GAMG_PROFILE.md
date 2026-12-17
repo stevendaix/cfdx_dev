@@ -20,8 +20,9 @@ PCGAMG algorithms. There is no new runtime/build dependency.
   Equal PETSc and CFDX numeric values need not produce equal graphs.
 - A changed profile invalidates the hierarchy. With a nonempty profile,
   numeric-only refresh fails without modifying the old hierarchy; call setup
-  on the new matrix. Repeated solves with exactly the same operator may still
-  reuse the prepared object.
+  on the new matrix. The reusable linear-solver context rebuilds after a
+  profile change even when the operator is identical. With both profile and
+  operator unchanged, it reuses the prepared hierarchy.
 - The option is not a new default. General near-null-space bases, aggressive
   coarsening, distributed coarse-grid redistribution and GPU execution are
   outside this slice.

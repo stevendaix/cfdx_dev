@@ -33,7 +33,7 @@ public:
             return false;
         }
 
-        const bool same_structure = structure_matches(matrix);
+        const bool same_structure = !preconditioner_.requires_setup() && structure_matches(matrix);
         const bool same_values = same_structure && values_match(matrix);
         bool ready = false;
         if (!same_structure) {

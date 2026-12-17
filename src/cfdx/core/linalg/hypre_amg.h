@@ -73,6 +73,7 @@ public:
     const char* name() const override;
 
     bool is_ready() const noexcept;
+    bool requires_setup() const noexcept override { return !is_ready(); }
     NativeAMGMethod method() const noexcept;
     bool uses_constant_null_space() const noexcept;
     AMGMemoryPolicy memory_policy() const noexcept;

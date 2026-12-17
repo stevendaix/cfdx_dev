@@ -3,6 +3,7 @@
 // CSR true residual, manufactured solution, and line/AMG setup contracts.
 #include "cfdx/core/linalg/algebraic_line_preconditioner.h"
 #include "cfdx/core/linalg/hypre_amg.h"
+#include "cfdx/core/linalg/linear_solver_context.h"
 #include "cfdx/core/linalg/linear_solver_dispatch.h"
 #include "common/test_harness.h"
 
@@ -239,6 +240,39 @@ int main(int argc, char** argv) {
         request.preconditioner = PreconditionerModel::Jacobi;
         EXPECT_THROW(solve_linear_system(A, rhs, out, LinearProblemKind::Diffusion,
                                          request, 250, 1e-9), std::invalid_argument);
+    });
+
+    run_case("reusable_native_sa_rebuilds_after_profile_or_coefficients_change", [] {
+        const auto A = laplacian(48, 32, 16., true);
+        const auto changed = laplacian(48, 32, 16., false);
+        const auto known = exact_solution(48, 32);
+        NativeSmoothedAggregationAMGPreconditioner pc(false, false);
+        pc.configure_aggregation_strength_profile({0.25});
+        ReusableGmresContext context(pc);
+        const auto solve = [&](const SparseMatrix& op) {
+            const auto rhs = rhs_of(op, known);
+            Vector out(op.n_rows(), 0.0);
+            const auto status = context.solve(op, rhs, out, 35, 250, 1e-10);
+            EXPECT_TRUE(status.status == SolverStatus::CONVERGED);
+            EXPECT_TRUE(physical_relative_residual(op, out, rhs) <= 1e-9);
+            EXPECT_TRUE(relative_error(out, known) <= 1e-7);
+        };
+        solve(A);
+        solve(A);
+        EXPECT_TRUE(context.stats().full_setups == 1);
+        EXPECT_TRUE(context.stats().unchanged_reuses == 1);
+        pc.configure_aggregation_strength_profile({0.0, 0.65});
+        solve(A);
+        EXPECT_TRUE(context.stats().full_setups == 2);
+        EXPECT_TRUE(context.stats().unchanged_reuses == 1);
+        solve(changed);
+        EXPECT_TRUE(context.stats().full_setups == 3);
+        EXPECT_TRUE(context.stats().numeric_updates == 0);
+        EXPECT_TRUE(pc.hierarchy_builds() == 3);
+        pc.configure_aggregation_strength_profile({0.0, 0.65});
+        solve(changed);
+        EXPECT_TRUE(context.stats().full_setups == 3);
+        EXPECT_TRUE(context.stats().unchanged_reuses == 2);
     });
 
     run_case("csr_line_graph_is_anisotropic_not_geometric", [&] {
