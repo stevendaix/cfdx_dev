@@ -25,11 +25,11 @@ Les conditions physiques sont traitées dans l’assembleur existant ; aucune fa
 
 ## 5. Pièges connus
 
-Un même seuil n’est pas équivalent chez PETSc et CFDX. Changer les valeurs de la matrice peut modifier ses connexions fortes sans modifier son patron CSR ; cette option impose donc une nouvelle construction après modification des coefficients. Le meilleur profil dépend de l’anisotropie. Le profil vide garde le réglage historique. Aucun seuil d’acceptation, préconditionneur par défaut, workflow ou chemin GPU/MPI n’est modifié.
+Un même seuil n’est pas équivalent chez PETSc et CFDX. Changer les valeurs de la matrice peut modifier ses connexions fortes sans modifier son patron CSR ; cette option impose donc une nouvelle construction après modification des coefficients. Le meilleur profil dépend de l’anisotropie. Le profil vide garde le réglage historique. Pour un profil explicite, les pivots de la dernière matrice dense sont contrôlés dès la construction, avec le même critère que le solveur direct. Si cette matrice est refusée, le niveau précédent reste terminal et utilise le lisseur creux borné existant ; la garde `terminal_pivot_backoff()` expose ce choix. Le seuil de pivot n’est pas abaissé. Aucun seuil d’acceptation, préconditionneur par défaut, workflow ou chemin GPU/MPI n’est modifié.
 
 ## 6. Ordre de précision attendu et validation exigée
 
-Pas de changement d’ordre de discrétisation ni de critère de convergence. Les preuves locales couvrent le profil historique, le changement de niveaux, le rejet des valeurs/configurations invalides, la conservation de la constante, le résidu physique et l’erreur par rapport à une solution fabriquée. Les 120 essais de diffusion passent ; voir [détails et coûts](../development/NATIVE_GAMG_PROFILE.md). Avant promotion, vérifier sur matrices de pression et de chaleur natives, puis coût complet et résidus/bilans CFD. Ni MPI ni GPU ne sont qualifiés par ce lot.
+Pas de changement d’ordre de discrétisation ni de critère de convergence. Les preuves locales couvrent le profil historique, le changement de niveaux, le rejet des valeurs/configurations invalides, la conservation de la constante, le résidu physique et l’erreur par rapport à une solution fabriquée. Un cas de pression Neumann avec jauge, 13 824 cellules, exerce un pivot trop petit sur le niveau 16 : le repli garde le niveau 17 et le test exige le résidu du système avant jauge. Les 120 essais de diffusion passent ; voir [détails et coûts](../development/NATIVE_GAMG_PROFILE.md). Avant promotion, vérifier sur matrices de pression et de chaleur natives, puis coût complet et résidus/bilans CFD. Ni MPI ni GPU ne sont qualifiés par ce lot.
 
 ## 7. Statut d’implémentation
 

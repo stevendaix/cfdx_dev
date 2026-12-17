@@ -115,6 +115,10 @@ void NativeAMGPreconditioner::configure_aggregation_strength_profile(
     impl_->error.clear();
 }
 
+bool NativeAMGPreconditioner::terminal_pivot_backoff() const noexcept {
+    return impl_->amg && impl_->amg->terminal_pivot_backoff();
+}
+
 void NativeAMGPreconditioner::configure_cf_interpolation_limit(std::size_t max_entries) {
     if (max_entries == 1)
         throw std::invalid_argument("AMG C/F row cap must be 0 or >=2");

@@ -87,6 +87,7 @@ public:
     bool setup(const SparseMatrix& A) override
     {
         last_setup_error_.clear();
+        terminal_pivot_backoff_ = false;
         last_footprint_ = AMGSetupFootprint{};
         line_factor_fallback_levels_ = 0;
         numeric_line_fallbacks_ = 0;
@@ -202,6 +203,19 @@ public:
                 return false;
             }
 
+            // The profile may produce a nearly singular terminal projection.
+            // Certify its pivots with the same direct solve used at runtime.
+            // If rejected, keep the previous larger level and its existing
+            // bounded sparse terminal smoother; do not lower pivot tolerance.
+            if (!aggregation_strength_profile_.empty() && coarse_n <= coarse_direct_limit) {
+                const Vector zero(coarse_n, 0.0);
+                Vector checked(coarse_n, 0.0);
+                if (!solve_coarse_dense(coarse, zero, checked)) {
+                    terminal_pivot_backoff_ = true;
+                    break;
+                }
+            }
+
             if (levels_.size() == 1) {
                 first_aggregate_ = aggregate;
             }
@@ -256,6 +270,8 @@ public:
         }
         return true;
     }
+
+    bool terminal_pivot_backoff() const noexcept { return terminal_pivot_backoff_; }
 
     bool update_values(const SparseMatrix& A) override
     {
@@ -2606,6 +2622,12 @@ private:
             return smooth(level, r, x, sparse_coarse_sweeps);
         }
 
+        return solve_coarse_dense(A, r, x);
+    }
+
+    bool solve_coarse_dense(const SparseMatrix& A, const Vector& r, Vector& x) const
+    {
+        const auto n = A.n_rows();
         const std::size_t system_n = n + (constant_null_space_ ? 1 : 0);
         std::vector<double> m(system_n * system_n, 0.0);
         std::vector<double> b(system_n, 0.0);
@@ -2698,6 +2720,7 @@ private:
     const std::size_t max_cf_interpolation_entries_;
     const double max_coarsening_fraction_;
     const std::vector<double> aggregation_strength_profile_;
+    bool terminal_pivot_backoff_ = false;
     std::size_t line_factor_fallback_levels_ = 0;
     std::size_t numeric_line_fallbacks_ = 0;
     std::vector<Level> levels_;

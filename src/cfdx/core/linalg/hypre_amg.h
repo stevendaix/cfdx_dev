@@ -50,6 +50,9 @@ public:
     // Empty restores the historical threshold. Explicit profiles require a
     // fresh setup after value changes as strength depends on coefficients.
     void configure_aggregation_strength_profile(std::vector<double> thresholds);
+    // True when the tested dense terminal matrix had unsafe pivots and the
+    // preceding level was kept for the existing sparse terminal smoother.
+    bool terminal_pivot_backoff() const noexcept;
     // Opt-in HYPRE-style cap for direct C/F interpolation (0 means legacy).
     // Changing the cap invalidates the current hierarchy; call setup() again.
     void configure_cf_interpolation_limit(std::size_t max_entries);

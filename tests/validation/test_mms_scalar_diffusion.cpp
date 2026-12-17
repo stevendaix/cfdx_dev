@@ -1,6 +1,8 @@
 // Phase 3.7 — Manufactured-solution verification for scalar diffusion.
 
 #include "cfdx/core/solvers/scalar_diffusion.h"
+#include "cfdx/core/linalg/hypre_amg.h"
+#include "cfdx/core/linalg/gmres_solver.h"
 #include "common/test_harness.h"
 
 #include <algorithm>
@@ -379,6 +381,35 @@ int main()
                   << ": " << order << "\n";
         EXPECT_TRUE(order >= 1.80);
     }
+
+    run_case("native_sa_profile_backs_off_unsafe_terminal_pivot", [] {
+        const auto mesh = make_cartesian_cube(24);
+        const auto g = make_geometry_cache(mesh);
+        auto boundary = PoissonBoundaryCondition::neumann(mesh.n_faces());
+        for (std::size_t f = 0; f < mesh.n_faces(); ++f)
+            if (mesh.ownership().neighbour(f) < 0) boundary.face_values[f] = 0.0;
+        std::vector<double> source(mesh.n_cells());
+        for (std::size_t i = 0; i < source.size(); ++i)
+            source[i] = g.cell_centres[i].x < 0.5 ? 1.0 : -1.0;
+        Vector rhs;
+        const auto A = assemble_cell_diffusion_matrix(mesh, boundary, 1.0, source, rhs, g);
+        const Vector original_rhs = rhs;
+        const auto gauged = apply_reference_cell_gauge(A, rhs, 0, 0.0);
+        NativeSmoothedAggregationAMGPreconditioner pc(false, false);
+        pc.configure_aggregation_strength_profile({0.25, 0.65});
+        EXPECT_TRUE(pc.setup(gauged));
+        EXPECT_TRUE(pc.terminal_pivot_backoff());
+        const auto levels = pc.hierarchy_level_sizes();
+        EXPECT_TRUE(!levels.empty() && levels.back() > 16);
+        Vector solution(mesh.n_cells(), 0.0);
+        const auto result = solve_fgmres(gauged, rhs, solution, 35, 250, 1e-10, &pc);
+        EXPECT_TRUE(result.status == SolverStatus::CONVERGED);
+        EXPECT_TRUE(std::abs(solution(0)) <= 1e-12);
+        Vector residual(original_rhs.size(), 0.0);
+        A.matvec_into(solution, residual);
+        for (std::size_t i = 0; i < residual.size(); ++i) residual(i) -= original_rhs(i);
+        EXPECT_TRUE(residual.norm2() / original_rhs.norm2() <= 1e-9);
+    });
 
     return run_all();
 }
