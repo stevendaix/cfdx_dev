@@ -2,6 +2,8 @@ from pathlib import Path
 
 import h5py
 import pytest
+
+from cfdx import CFDXSession, save_case_with_dat
 from cfdx.dat_io import (
     DatField,
     DatRestart,
@@ -9,8 +11,6 @@ from cfdx.dat_io import (
     remap_dat_restart,
     write_dat_hdf5,
 )
-
-from cfdx import CFDXSession, save_case_with_dat
 
 
 def test_read_dat_discovers_all_fields(tmp_path: Path) -> None:
@@ -438,3 +438,46 @@ def test_hdf5_dat_preserves_binary64_face_precision(tmp_path: Path) -> None:
     assert [v.hex() for v in result.face_fields["mdot"].values] == [
         v.hex() for v in values
     ]
+
+
+@pytest.mark.parametrize(
+    "dtype, invalid",
+    [
+        ("int8", -1),
+        (">i8", -2),
+        ("float32", 1.5),
+        ("float64", 1.0),
+        ("float64", -0.75),
+        ("S3", b"4"),
+        ("bool", True),
+        ("complex128", 5 + 2j),
+    ],
+)
+def test_hdf5_cell_ids_reject_lossy_cast(tmp_path, dtype, invalid):
+    import numpy as np
+
+    path = tmp_path / "cell-ids.dat.h5"
+    with h5py.File(path, "w") as h5:
+        h5.attrs.update(format="CFDX-DAT", version=2, cells=1, iteration=0, time=0.0)
+        h5.create_group("fields").create_dataset("p", data=[4.0])
+        h5.create_dataset("cell_ids", data=np.array([invalid], dtype=dtype))
+    with pytest.raises(ValueError, match="non-negative integers"):
+        read_dat_restart(path)
+
+
+@pytest.mark.parametrize(
+    "dtype, high", [("int16", 32767), (">i8", 2**63 - 1), (">u8", 2**64 - 1)]
+)
+def test_hdf5_cell_ids_keep_exact_integer_bits_across_byte_orders(
+    tmp_path, dtype, high
+):
+    import numpy as np
+
+    path = tmp_path / "cell-ids.dat.h5"
+    with h5py.File(path, "w") as h5:
+        h5.attrs.update(format="CFDX-DAT", version=2, cells=2, iteration=0, time=0.0)
+        h5.create_group("fields").create_dataset("p", data=[4.0, 7.0])
+        h5.create_dataset("cell_ids", data=np.array([0, high], dtype=dtype))
+    data = read_dat_restart(path)
+    assert data.cell_ids == (0, high)
+    assert remap_dat_restart(data, [high, 0]).fields["p"].values == [7.0, 4.0]
