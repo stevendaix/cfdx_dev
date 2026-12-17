@@ -409,3 +409,50 @@ def test_bfs_local_leak_cannot_hide_behind_global_balance(tmp_path):
     for bad in ("", "4,0,2,nan", "3,0,2,1", "4,0,3,1", "4,0,0,1"):
         faces.write_text(prefix + bad)
         assert "error" in audit_bfs_mass(tmp_path)
+
+
+def test_pressure_ablation_is_opt_in_and_changes_only_the_face_step(tmp_path):
+    args = _args(tmp_path)
+    args.bfs_variants = ["simple", "simple_v18_jacobian", "simple_v19_full_flux"]
+    assert set(args.bfs_variants[1:]).isdisjoint(campaign.DEFAULT_BFS_VARIANTS)
+    cases = []
+    for _, cmd, _ in campaign.build_commands(args):
+        if "--mesh" in cmd:
+            with h5py.File(cmd[2]) as h5:
+                cases.append(json.loads(h5.attrs["case_setup_json"]))
+    base, jacobian, full = cases
+    assert full["numerics"]["raw_settings"].pop("v19_full_pressure_flux_step") == "true"
+    assert full == jacobian
+    assert (
+        jacobian["numerics"]["raw_settings"].pop("v18_sparse_flux_pressure_jacobian")
+        == "true"
+    )
+    assert jacobian == base
+
+
+def test_native_v19_conserves_before_sst_converges(tmp_path):
+    """The short witness is a conservation regression, never a TH03 pass."""
+    import os
+
+    solver = os.environ.get("CFDX_PRODUCTION_SOLVER")
+    if not solver:
+        pytest.skip("set CFDX_PRODUCTION_SOLVER to run the native BFS witness")
+    binary = Path(solver).resolve()
+    assert binary.is_file()
+    args = _args(tmp_path)
+    args.build = binary.parent
+    args.iterations = 3
+    args.bfs_variants = ["simple_v19_full_flux"]
+    args.out.mkdir()
+    tag, cmd, env = next(campaign.build_commands(args))
+    cmd[0] = str(binary)
+    record = campaign.execute(tag, cmd, env, args.out, wall_timeout=120)
+    assert record["pressure_flux_runtime_trace"]["verified"], record
+    assert record["bfs_mass_gate"]["passed"], record
+    run = Path(cmd[cmd.index("--output-dir") + 1])
+    history = strict_load(run / "convergence.json")["history"]
+    assert len(history) == args.iterations
+    # A three-step diagnostic does not establish joint convergence.
+    if not history[-1]["global_nonlinear_v8"]["converged"]:
+        assert not record["bfs_v8_gate"]["nonlinear_v8_proven"]
+        assert record["execution"] != "EXIT_ZERO"

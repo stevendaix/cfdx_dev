@@ -1,4 +1,4 @@
-name: BFS/SST convergence experiment (SIMPLE, V41, PCD legacy and commutator)
+name: BFS/SST convergence experiment (SIMPLE, V19, V41, PCD legacy and commutator)
 
 # The open PR's synchronize event already covers branch pushes. Running
 # both events starts two identical, multi-hour campaigns per revision.
@@ -23,7 +23,7 @@ concurrency:
 
 jobs:
   bfs-pcd-ab:
-    name: Same-mesh BFS/SST — SIMPLE baseline, V41, PCD legacy vs commutator
+    name: Same-mesh BFS/SST — SIMPLE baseline, V19, V41, PCD legacy vs commutator
     runs-on: ubuntu-24.04
     timeout-minutes: 220
     env:
@@ -70,7 +70,7 @@ jobs:
             --build "$BUILD_DIR" \
             --out "$RESULTS_DIR" \
             --only bfs \
-            --bfs-variants simple simple_v41_two_cycle pcd_auto pcd_lumped_mass_commutator \
+            --bfs-variants simple_v19_full_flux simple simple_v41_two_cycle pcd_auto pcd_lumped_mass_commutator \
             --bfs-upstream 4 \
             --bfs-downstream 16 \
             --bfs-ny 10 \
@@ -91,7 +91,8 @@ jobs:
               for run in data.get("cases", []):
                   print(run.get("case"), run.get("execution"), run.get("wall_seconds"))
                   print("  BFS evidence:", run.get("bfs_v8_gate", {}).get("nonlinear_v8_proven"))
-                  print("  reason:", run.get("bfs_v8_gate", {}).get("reason"))
+                  print("  mass:", run.get("bfs_mass_gate"))
+                  print("  defects:", run.get("bfs_v8_gate", {}).get("defects"))
           else:
               print("No campaign summary was produced.")
           PY

@@ -29,6 +29,8 @@ N9_MODELS = SCHUR_MODELS
 BFS_VARIANTS = {
     "simple": ("simple", None, None),
     "simple_v41_two_cycle": ("simple", None, None),
+    "simple_v18_jacobian": ("simple", None, None),
+    "simple_v19_full_flux": ("simple", None, None),
     "simplec": ("simplec", None, None),
     "pcd_auto": ("coupled", "pcd", "auto"),
     # Same COUPLED/PCD setup, but explicitly selects the research commutator
@@ -45,6 +47,13 @@ BFS_VARIANTS = {
     "block_local_braess": ("coupled", "block_local", "braess_sarazin"),
 }
 BFS_VARIANT_RAW_SETTINGS = {
+    # Compare identical sparse pressure operators with relaxed vs full face
+    # corrections. Keep the physical pressure relaxation and SST gates fixed.
+    "simple_v18_jacobian": {"v18_sparse_flux_pressure_jacobian": "true"},
+    "simple_v19_full_flux": {
+        "v18_sparse_flux_pressure_jacobian": "true",
+        "v19_full_pressure_flux_step": "true",
+    },
     # Controlled SIMPLE-only experiment for the observed persistent SST
     # two-cycle. V41 changes Picard damping only; all physical gates stay fixed.
     "simple_v41_two_cycle": {"sst_two_cycle_rescue_v41_experimental": "true"},
@@ -53,7 +62,10 @@ BFS_VARIANT_RAW_SETTINGS = {
 # Keep experimental action variants explicitly selectable but out of the
 # default campaign until their cost and convergence are independently assessed.
 DEFAULT_BFS_VARIANTS = tuple(
-    name for name in BFS_VARIANTS if name != "pcd_lumped_mass_commutator"
+    name
+    for name in BFS_VARIANTS
+    if name
+    not in {"pcd_lumped_mass_commutator", "simple_v18_jacobian", "simple_v19_full_flux"}
 )
 
 
@@ -192,6 +204,17 @@ def execute(
         variant = tag.removeprefix("bfs_")
         algorithm, schur, preconditioner = BFS_VARIANTS[variant]
         result["bfs_variant_raw_settings"] = BFS_VARIANT_RAW_SETTINGS.get(variant, {})
+        if variant in ("simple_v18_jacobian", "simple_v19_full_flux"):
+            sparse = "V18_FULL_FLUX_OPERATOR mode=sparse iteration=1 " in content
+            full = "V19 full pressure flux step, relaxed physical pressure:" in content
+            verified = sparse and full == (variant == "simple_v19_full_flux")
+            result["pressure_flux_runtime_trace"] = {
+                "sparse_jacobian": sparse,
+                "full_face_step": full,
+                "verified": verified,
+            }
+            if not verified and result["execution"] == "EXIT_ZERO":
+                result["execution"] = "EXIT_ZERO_BUT_PRESSURE_FLUX_TRACE_INVALID"
         if variant in ("pcd_auto", "pcd_lumped_mass_commutator"):
             action_trace = "PCD research pcd_lumped_mass_commutator_experimental="
             expected_trace = variant == "pcd_lumped_mass_commutator"
