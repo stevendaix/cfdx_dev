@@ -60,3 +60,31 @@ These are medians, not full CFD runtimes. The profile helped one regime and
 hurt another; the native default is unchanged. Before selecting a profile
 automatically, validate on captured pressure and thermal matrices, including
 an unanchored pressure case and coefficients that change between time steps.
+
+## Lower-fill profile on assembled matrices
+
+An explicit `{0.25}` uses the historical strength threshold on every level
+but also enables the experimental terminal-pivot preflight. It is not
+equivalent to omitting the profile when the dense coarse solve is rejected.
+On the sheared 24³ conduction fixture with either conductivity ordering
+(ratio 16), it reduced operator complexity (sum of level nonzeros divided by
+fine nonzeros) from about 6.11 to 2.64–2.70, relative to `{0.25, 0.65}`.
+The sparser profile converged in 23 iterations rather than 38–40 and passed
+the same independently recomputed true-residual and manufactured-solution
+checks. The regression checks reduced fill and numerical acceptance, not
+elapsed time, and uses the public linear-solver dispatcher for the solve.
+
+In a repeat on 4,096 and 13,824 cells and a holdout with 8,000 cells, a
+different shear and conductivity ratio 64, both profiles passed 102/102
+solves. Simple interpolation-weight filtering was also screened but lost
+convergence or failed setup in some of these cases and is not recommended as
+a universal replacement. These are linear tests, not thermal validation.
+Neither the production default nor any acceptance threshold changed.
+
+A separate rotation of eight repeats per solver on the same sheared 24³
+matrices included a fresh PETSc 3.26.2 FGMRES+GAMG reference. Median
+preparation plus solution times for the two conduction layouts were
+826/933 ms for `{0.25, 0.65}`, 186/212 ms for `{0.25}`, and 40/39 ms
+for PETSc. The three settings all passed both conduction layouts; the
+historical native configuration failed before its first iteration and its
+timing is not a valid speed baseline. No end-to-end CFD speedup is implied.
