@@ -354,3 +354,58 @@ def test_missing_execution_keeps_native_case_contract_defects(tmp_path):
         "case_post_sst_momentum_gate_not_requested",
     } <= set(report["defects"])
     assert any(item.startswith("evidence_file_invalid:") for item in report["defects"])
+
+
+def test_bfs_ctest_cannot_succeed_with_empty_registry(tmp_path):
+    import shutil
+    import subprocess
+
+    if not shutil.which("ctest"):
+        pytest.skip("CTest unavailable")
+    args = _args(tmp_path)
+    args.bfs_variants = ["simple"]
+    args.build.mkdir(parents=True)
+    tag, cmd, env = list(campaign.build_commands(args))[-1]
+    assert tag == "bfs_test_bfs_quick"
+    registry = args.build / "CTestTestfile.cmake"
+    for name in ("", "test_bfs_quick_other", "test_bfs_quick"):
+        registry.write_text(f'add_test({name} "cmake" "-E" "true")\n' if name else "")
+        result = subprocess.run(
+            cmd, check=False, env=env, capture_output=True, text=True
+        )
+        assert (result.returncode == 0) == (name == "test_bfs_quick"), result.stdout
+
+
+def test_bfs_local_leak_cannot_hide_behind_global_balance(tmp_path):
+    from qualify_bfs_schur_evidence import audit_bfs_mass
+
+    root = tmp_path / "benchmark_observables"
+    root.mkdir()
+    path = root / "mass_conservation.json"
+    faces = root / "face_fluxes.csv"
+    report = {
+        "format": "CFDX-THERMOHYDRAULIC-CONSERVATION",
+        "schema_version": 1,
+        "cells": 3,
+        "faces": 5,
+        "boundary_faces": 3,
+        "global_mass_imbalance_relative": 0.0,
+        "maximum_cell_mass_imbalance_relative": 0.0,
+    }
+    path.write_text(json.dumps(report))
+    assert not audit_bfs_mass(tmp_path)["passed"]
+    prefix = "face_id,owner,neighbour,mass_flux_kg_s\n0,0,-1,-100\n1,0,1,99\n2,1,-1,99\n3,2,-1,1\n"
+    faces.write_text(prefix + "4,0,2,1\n")
+    assert audit_bfs_mass(tmp_path)["passed"]
+    faces.write_text(prefix + "4,0,2,0.5\n")
+    assert "disagree" in audit_bfs_mass(tmp_path)["error"]
+    report["maximum_cell_mass_imbalance_relative"] = 1 / 3
+    path.write_text(json.dumps(report))
+    gate = audit_bfs_mass(tmp_path)
+    assert not gate["passed"]
+    assert gate["global_relative"] == 0
+    assert gate["worst_relative"]["cell"] == 2
+    assert gate["worst_absolute"]["cell"] == 0
+    for bad in ("", "4,0,2,nan", "3,0,2,1", "4,0,3,1", "4,0,0,1"):
+        faces.write_text(prefix + bad)
+        assert "error" in audit_bfs_mass(tmp_path)

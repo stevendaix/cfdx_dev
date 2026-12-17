@@ -1,4 +1,5 @@
 """Diagnostic LDV errors for Cartesian CMP32 Pitot snapshots, including unfinished runs."""
+
 import argparse
 import csv
 import json
@@ -28,11 +29,15 @@ def compare(snapshot):
     if len(metadata) != 1:
         raise ValueError("Expected one nonempty snapshot")
     steps, converged, scheme = metadata.pop()
-    if steps < 1 or converged not in (0, 1) or scheme not in ("tvd", "vanleer", "vanalbada"):
+    if (
+        steps < 1
+        or converged not in (0, 1)
+        or scheme not in ("tvd", "vanleer", "vanalbada")
+    ):
         raise ValueError("Invalid snapshot metadata")
     xs = sorted({x for x, _ in cells})
     ys = sorted({y for _, y in cells})
-    if len(cells) != len(xs)*len(ys) or min(len(xs), len(ys)) < 2:
+    if len(cells) != len(xs) * len(ys) or min(len(xs), len(ys)) < 2:
         raise ValueError("Incomplete Cartesian grid")
     field = np.array([[cells[x, y] for y in ys] for x in xs])
     reference = np.loadtxt(REFERENCE, delimiter=",", skiprows=1)
@@ -42,21 +47,32 @@ def compare(snapshot):
 
     def metrics(values):
         rms = np.sqrt(np.mean(np.square(values), axis=0))
-        return dict(points=len(values), u_rmse=float(rms[0]), v_rmse=float(rms[1]))
+        return {"points": len(values), "u_rmse": float(rms[0]), "v_rmse": float(rms[1])}
 
     for station in (1, 4, 6, 10):
         data = reference[reference[:, 0] == station]
-        if (len(data) != 28 or not xs[0] <= station <= xs[-1] or
-                data[:, 1].min() < ys[0] or data[:, 1].max() > ys[-1]):
+        if (
+            len(data) != 28
+            or not xs[0] <= station <= xs[-1]
+            or data[:, 1].min() < ys[0]
+            or data[:, 1].max() > ys[-1]
+        ):
             raise ValueError("Unresolved LDV station")
         i = max(1, int(np.searchsorted(xs, station)))
-        weight = (station - xs[i-1]) / (xs[i] - xs[i-1])
-        column = (1-weight)*field[i-1] + weight*field[i]
-        interpolated = np.column_stack([np.interp(data[:, 1], ys, col) for col in column.T])
+        weight = (station - xs[i - 1]) / (xs[i] - xs[i - 1])
+        column = (1 - weight) * field[i - 1] + weight * field[i]
+        interpolated = np.column_stack(
+            [np.interp(data[:, 1], ys, col) for col in column.T]
+        )
         errors[station] = interpolated - data[:, 2:]
-    return dict(iterations=steps, scheme=scheme, converged=bool(converged), qualified=False,
-                stations={x: metrics(e) for x, e in errors.items()},
-                overall=metrics(np.concatenate(list(errors.values()))))
+    return {
+        "iterations": steps,
+        "scheme": scheme,
+        "converged": bool(converged),
+        "qualified": False,
+        "stations": {x: metrics(e) for x, e in errors.items()},
+        "overall": metrics(np.concatenate(list(errors.values()))),
+    }
 
 
 if __name__ == "__main__":

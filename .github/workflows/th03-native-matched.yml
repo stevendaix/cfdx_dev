@@ -4,6 +4,9 @@ on:
     paths:
       - '.github/workflows/th03-native-matched.yml'
       - 'scripts/run_th03_native_matched.sh'
+      - 'scripts/th03_native_input_profile.sh'
+      - 'scripts/verify_th03_sst_pair.py'
+      - 'tests/python/test_verify_th03_sst_pair.py'
       - 'scripts/regrade_th03_openfoam_mesh.py'
       - 'scripts/generate_th03_openfoam_blockmesh.py'
       - 'scripts/require_th03_native_geometry.py'
@@ -43,7 +46,7 @@ jobs:
           sudo apt-get install -y cmake ninja-build g++ libhdf5-dev time
           python -m pip install -e . numpy h5py pytest 'scipy>=1.11'
           bash -n scripts/run_th03_native_matched.sh
-          python -m pytest -q tests/python/test_summarize_th03_timings.py tests/python/test_th03_openfoam_blockmesh.py tests/python/test_th03_native_geometry_gate.py tests/python/test_compare_th03_native_fields.py
+          python -m pytest -q tests/python/test_summarize_th03_timings.py tests/python/test_th03_openfoam_blockmesh.py tests/python/test_th03_native_geometry_gate.py tests/python/test_compare_th03_native_fields.py tests/python/test_verify_th03_sst_pair.py
           mkdir -p evidence
           git rev-parse HEAD > evidence/head.txt
           lscpu > evidence/cpu.txt
@@ -52,7 +55,7 @@ jobs:
           cmake -S . -B build-th03-native -G Ninja -DCMAKE_BUILD_TYPE=Release -DCFDX_BUILD_TESTS=OFF -DCFDX_BUILD_PYTHON=OFF -DCFDX_USE_HDF5_SERIAL=ON -DCFDX_ENABLE_MPI=OFF
           cmake --build build-th03-native --target cfdx_production_solver --parallel 2
       - name: Matched CFDX and OpenFOAM on ${{ matrix.mesh }} mesh
-        run: bash scripts/run_th03_native_matched.sh build-th03-native/cfdx_production_solver evidence "${{ matrix.mesh }}"
+        run: bash scripts/run_th03_native_matched.sh build-th03-native/cfdx_production_solver evidence "${{ matrix.mesh }}" consistent-sst-pair
       - uses: actions/upload-artifact@v7
         if: always()
         with:

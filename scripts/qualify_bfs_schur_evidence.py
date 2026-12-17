@@ -44,6 +44,83 @@ def _positive_finite_number(value) -> bool:
     return type(value) in (float, int) and math.isfinite(value) and value >= 0.0
 
 
+def audit_bfs_mass(run_dir: Path) -> dict:
+    """Rebuild both TH03 mass criteria from the returned face field."""
+    import csv
+
+    from qualify_thermohydraulic_benchmarks import MAX_MASS_IMBALANCE
+
+    root = run_dir / "benchmark_observables"
+    try:
+        report = strict_load(root / "mass_conservation.json")
+        if (
+            report.get("format") != "CFDX-THERMOHYDRAULIC-CONSERVATION"
+            or report.get("schema_version") != 1
+            or any(
+                type(report[k]) is not int or report[k] <= 0
+                for k in ("cells", "faces", "boundary_faces")
+            )
+        ):
+            raise ValueError("invalid mass report")
+        n = report["cells"]
+        net, scale = [0.0] * n, [0.0] * n
+        boundary = total = 0.0
+        count = external = 0
+        with (root / "face_fluxes.csv").open(newline="", encoding="utf-8") as stream:
+            for row in csv.DictReader(stream, strict=True):
+                owner, other = int(row["owner"]), int(row["neighbour"])
+                flux = float(row["mass_flux_kg_s"])
+                if (
+                    int(row["face_id"]) != count
+                    or not 0 <= owner < n
+                    or not -1 <= other < n
+                    or owner == other
+                    or not math.isfinite(flux)
+                ):
+                    raise ValueError(f"invalid face {count}")
+                count += 1
+                net[owner] += flux
+                scale[owner] += abs(flux)
+                if other >= 0:
+                    net[other] -= flux
+                    scale[other] += abs(flux)
+                else:
+                    external += 1
+                    boundary += flux
+                    total += abs(flux)
+        if count != report["faces"] or external != report["boundary_faces"]:
+            raise ValueError("incomplete face field")
+        if total <= 0 or not all(map(math.isfinite, [boundary, total, *net, *scale])):
+            raise ValueError("invalid or zero BFS throughput")
+        ratios = [abs(x) / s if s else 0.0 for x, s in zip(net, scale, strict=True)]
+        global_error = abs(boundary) / (0.5 * total)
+        local_error = max(ratios)
+        for key, value in (
+            ("global_mass_imbalance_relative", global_error),
+            ("maximum_cell_mass_imbalance_relative", local_error),
+        ):
+            if not _positive_finite_number(report[key]) or report[key] != value:
+                raise ValueError(f"native and reconstructed {key} disagree")
+
+        def cell(i):
+            return {
+                "cell": i,
+                "net_kg_s": net[i],
+                "sum_abs_kg_s": scale[i],
+                "relative": ratios[i],
+            }
+
+        return {
+            "passed": max(global_error, local_error) <= MAX_MASS_IMBALANCE,
+            "limit": MAX_MASS_IMBALANCE,
+            "global_relative": global_error,
+            "worst_relative": cell(ratios.index(local_error)),
+            "worst_absolute": cell(max(range(n), key=lambda i: abs(net[i]))),
+        }
+    except (OSError, ValueError, TypeError, KeyError, OverflowError, csv.Error) as exc:
+        return {"passed": False, "error": str(exc)}
+
+
 def validate_bfs_evidence(
     output_dir: Path,
     exit_code: int | None,

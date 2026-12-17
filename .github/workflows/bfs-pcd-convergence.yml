@@ -54,13 +54,13 @@ jobs:
         run: |
           cmake -S . -B "$BUILD_DIR" -G Ninja \
             -DCMAKE_BUILD_TYPE=Release \
-            -DCFDX_BUILD_TESTS=OFF \
+            -DCFDX_BUILD_TESTS=ON \
             -DCFDX_BUILD_PYTHON=OFF \
             -DCFDX_USE_HDF5_SERIAL=ON \
             -DCFDX_ENABLE_MPI=OFF
 
       - name: Build production solver
-        run: cmake --build "$BUILD_DIR" --target cfdx_production_solver --parallel 2
+        run: cmake --build "$BUILD_DIR" --target cfdx_production_solver test_bfs_qualification --parallel 2
 
       - name: Run controlled BFS/SST A-B campaign
         shell: bash

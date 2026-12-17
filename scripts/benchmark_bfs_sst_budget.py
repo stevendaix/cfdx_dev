@@ -1,11 +1,12 @@
 """Run a reduced, fixed-physics SST budget comparison on the PR solver."""
+
 import argparse
 import csv
 import os
-from pathlib import Path
 import re
 import subprocess
 import time
+from pathlib import Path
 
 
 def measure(binary, out, level, budget, damping, sweeps, limit=3000, post=False):
@@ -13,8 +14,20 @@ def measure(binary, out, level, budget, damping, sweeps, limit=3000, post=False)
     if post:
         tag += "-post"
     path = out / (tag + ".log")
-    cmd = [str(binary.resolve()), str(level), "tvd", "1", "0.2", "0.003", "10",
-           str(limit), "0.15", str(damping), str(budget), str(sweeps)]
+    cmd = [
+        str(binary.resolve()),
+        str(level),
+        "tvd",
+        "1",
+        "0.2",
+        "0.003",
+        "10",
+        str(limit),
+        "0.15",
+        str(damping),
+        str(budget),
+        str(sweeps),
+    ]
     env = dict(os.environ, CFDX_TIMING="summary")
     for key in ("BFS_GRADED", "BFS_FULL_MESH", "BFS_CERT_POST"):
         env.pop(key, None)
@@ -23,8 +36,14 @@ def measure(binary, out, level, budget, damping, sweeps, limit=3000, post=False)
     with path.open("w") as log:
         start = time.perf_counter()
         try:
-            status = subprocess.run(cmd, stdout=log, stderr=subprocess.STDOUT,
-                                    env=env, timeout=60 if limit == 1 else 1200).returncode
+            status = subprocess.run(
+                cmd,
+                check=False,
+                stdout=log,
+                stderr=subprocess.STDOUT,
+                env=env,
+                timeout=60 if limit == 1 else 1200,
+            ).returncode
         except subprocess.TimeoutExpired:
             status = 124
         elapsed = time.perf_counter() - start
@@ -32,8 +51,13 @@ def measure(binary, out, level, budget, damping, sweeps, limit=3000, post=False)
 
 
 def summarize(log, tag, elapsed, status):
-    row = dict(case=tag, seconds=round(elapsed, 3), status=status)
-    for phase in ("scalar_assembly", "scalar_linear", "pressure_assembly", "pressure_linear"):
+    row = {"case": tag, "seconds": round(elapsed, 3), "status": status}
+    for phase in (
+        "scalar_assembly",
+        "scalar_linear",
+        "pressure_assembly",
+        "pressure_linear",
+    ):
         pattern = rf"TIMING_BATCH kind={phase} calls=(\d+) elapsed_us=(\d+)"
         data = re.findall(pattern, log)
         row[phase + "_calls"] = sum(int(a) for a, _ in data)
@@ -55,18 +79,27 @@ if __name__ == "__main__":
     parser.add_argument("binary", type=Path)
     parser.add_argument("--out", type=Path, default=Path("build/bfs_budget"))
     parser.add_argument("--level", type=int, default=4)
-    parser.add_argument("--certification", action="store_true",
-                        help="Compare certification triggers with a fixed SST budget")
+    parser.add_argument(
+        "--certification",
+        action="store_true",
+        help="Compare certification triggers with a fixed SST budget",
+    )
     args = parser.parse_args()
     args.out.mkdir(parents=True, exist_ok=True)
     failed = False
     with (args.out / "results.csv").open("w", newline="") as stream:
-        cases = [(20, 200, 1, False), (20, 1, 1, False),
-                 (20, 1, 3000, False), (2, 1, 3000, False)]
+        cases = [
+            (20, 200, 1, False),
+            (20, 1, 1, False),
+            (20, 1, 3000, False),
+            (2, 1, 3000, False),
+        ]
         if args.certification:
             cases = [(2, 1, 3000, post) for post in (False, True)]
         for index, (budget, sweeps, limit, post) in enumerate(cases):
-            row = measure(args.binary, args.out, args.level, budget, 0.5, sweeps, limit, post)
+            row = measure(
+                args.binary, args.out, args.level, budget, 0.5, sweeps, limit, post
+            )
             if index == 0:
                 writer = csv.DictWriter(stream, fieldnames=row.keys())
                 writer.writeheader()

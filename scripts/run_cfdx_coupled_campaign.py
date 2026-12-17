@@ -218,10 +218,11 @@ def execute(
                     else result["execution"]
                 )
                 result["reason"] = "pcd_action_runtime_trace_mismatch"
-        from qualify_bfs_schur_evidence import validate_bfs_evidence
+        from qualify_bfs_schur_evidence import audit_bfs_mass, validate_bfs_evidence
 
         output_flag = cmd.index("--output-dir") + 1 if "--output-dir" in cmd else -1
         run_dir = Path(cmd[output_flag]) if output_flag > 0 else out / "missing_run_dir"
+        result["bfs_mass_gate"] = audit_bfs_mass(run_dir)
         result["bfs_v8_gate"] = validate_bfs_evidence(
             run_dir,
             result["exit_code"],
@@ -236,6 +237,10 @@ def execute(
             and not result["bfs_v8_gate"]["nonlinear_v8_proven"]
         ):
             result["execution"] = "EXIT_ZERO_BUT_BFS_V8_EVIDENCE_INVALID"
+        elif (
+            result["execution"] == "EXIT_ZERO" and not result["bfs_mass_gate"]["passed"]
+        ):
+            result["execution"] = "EXIT_ZERO_BUT_BFS_MASS_INVALID"
     # Independently parse only current execution output. A historical log and
     # EXIT_ZERO with missing stages must not become qualification evidence.
     if tag.startswith("n9_") and result["exit_code"] is not None:
@@ -418,6 +423,7 @@ def build_commands(args: argparse.Namespace):
                 tag,
                 [
                     "ctest",
+                    "--no-tests=error",
                     "--test-dir",
                     str(build),
                     "-R",
