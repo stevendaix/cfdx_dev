@@ -33,6 +33,10 @@ BFS_VARIANTS = {
     "simple_v19_full_flux": ("simple", None, None),
     "simplec": ("simplec", None, None),
     "pcd_auto": ("coupled", "pcd", "auto"),
+    "pcd_restart_768": ("coupled", "pcd", "auto"),
+    "pcd_inflow_768": ("coupled", "pcd", "auto"),
+    "pcd_commutator_inflow_384": ("coupled", "pcd", "auto"),
+    "pcd_commutator_inflow_768": ("coupled", "pcd", "auto"),
     # Same COUPLED/PCD setup, but explicitly selects the research commutator
     # action -Mp^-1 Fp Kp^-1. Kept opt-in: it is not part of the default matrix.
     "pcd_lumped_mass_commutator": ("coupled", "pcd", "auto"),
@@ -46,7 +50,25 @@ BFS_VARIANTS = {
     "block_local_mgr": ("coupled", "block_local", "mgr"),
     "block_local_braess": ("coupled", "block_local", "braess_sarazin"),
 }
+PCD_RESTART_EXPERIMENTS = {
+    "pcd_restart_768": {"coupled_gmres_restart": "768"},
+    "pcd_inflow_768": {
+        "coupled_gmres_restart": "768",
+        "pcd_pressure_inflow_dirichlet_experimental": "1",
+    },
+    "pcd_commutator_inflow_768": {
+        "coupled_gmres_restart": "768",
+        "pcd_pressure_inflow_dirichlet_experimental": "1",
+        "pcd_lumped_mass_commutator_experimental": "true",
+    },
+    "pcd_commutator_inflow_384": {
+        "coupled_gmres_restart": "384",
+        "pcd_pressure_inflow_dirichlet_experimental": "1",
+        "pcd_lumped_mass_commutator_experimental": "true",
+    },
+}
 BFS_VARIANT_RAW_SETTINGS = {
+    **PCD_RESTART_EXPERIMENTS,
     # Compare identical sparse pressure operators with relaxed vs full face
     # corrections. Keep the physical pressure relaxation and SST gates fixed.
     "simple_v18_jacobian": {"v18_sparse_flux_pressure_jacobian": "true"},
@@ -64,7 +86,8 @@ BFS_VARIANT_RAW_SETTINGS = {
 DEFAULT_BFS_VARIANTS = tuple(
     name
     for name in BFS_VARIANTS
-    if name
+    if name not in PCD_RESTART_EXPERIMENTS
+    and name
     not in {"pcd_lumped_mass_commutator", "simple_v18_jacobian", "simple_v19_full_flux"}
 )
 
@@ -215,9 +238,34 @@ def execute(
             }
             if not verified and result["execution"] == "EXIT_ZERO":
                 result["execution"] = "EXIT_ZERO_BUT_PRESSURE_FLUX_TRACE_INVALID"
-        if variant in ("pcd_auto", "pcd_lumped_mass_commutator"):
+        if variant in PCD_RESTART_EXPERIMENTS:
+            requested_inflow = (
+                "pcd_pressure_inflow_dirichlet_experimental"
+                in PCD_RESTART_EXPERIMENTS[variant]
+            )
+            observed_inflow = (
+                "PCD auxiliary pressure-inflow Dirichlet: experimental" in content
+            )
+            result["pcd_inflow_trace"] = {
+                "requested": requested_inflow,
+                "observed": observed_inflow,
+            }
+            if (
+                requested_inflow != observed_inflow
+                and result["execution"] == "EXIT_ZERO"
+            ):
+                result["execution"] = "EXIT_ZERO_BUT_PCD_INFLOW_TRACE_INVALID"
+        if (
+            variant in ("pcd_auto", "pcd_lumped_mass_commutator")
+            or variant in PCD_RESTART_EXPERIMENTS
+        ):
             action_trace = "PCD research pcd_lumped_mass_commutator_experimental="
-            expected_trace = variant == "pcd_lumped_mass_commutator"
+            expected_trace = (
+                result["bfs_variant_raw_settings"].get(
+                    "pcd_lumped_mass_commutator_experimental"
+                )
+                == "true"
+            )
             trace_enabled = (
                 f"{action_trace}1 (preconditioner only, physics criteria unchanged)"
                 in content

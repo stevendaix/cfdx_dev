@@ -1329,6 +1329,24 @@ int main(int argc, char** argv)
         // its *unscaled true residual* at the original tolerance. This does
         // not relax any of the nonlinear/physical qualification criteria.
         if (is_case_hdf5) {
+            // A coupled restart is independent of pressure_gmres_restart.
+            // Keep the existing defaults unless the case explicitly requests it.
+            const auto coupled_restart = case_setup.numerics.raw_settings.find(
+                "coupled_gmres_restart");
+            if (coupled_restart != case_setup.numerics.raw_settings.end()) {
+                const auto& value = coupled_restart->second;
+                if (controls.algorithm != PressureVelocityAlgorithm::COUPLED ||
+                    (controls.coupled_linear_solver.krylov != KrylovModel::FGMRES &&
+                     controls.coupled_linear_solver.krylov != KrylovModel::GMRES) ||
+                    options.bfs_converged || options.bfs_fieldsplit || options.bfs_pimple)
+                    throw std::invalid_argument(
+                        "coupled_gmres_restart requires explicit COUPLED GMRES/FGMRES without CLI overrides");
+                if (value.empty() || value.size() > 4 ||
+                    value.find_first_not_of("0123456789") != std::string::npos ||
+                    std::stoi(value) < 1 || std::stoi(value) > 1024)
+                    throw std::invalid_argument("coupled_gmres_restart must be an integer in [1, 1024]");
+                controls.coupled_linear_solver.gmres_restart = std::stoi(value);
+            }
             // Auxiliary pressure-space BCs for the PCD Schur model only.
             // A preconditioner experiment, never a modification of physical p/U BCs.
             const auto pcd_inflow = case_setup.numerics.raw_settings.find(
@@ -2357,7 +2375,7 @@ int main(int argc, char** argv)
                     parsed = std::stoul(declared, &end, 10);
                 } catch (const std::exception&) {
                     throw std::invalid_argument(
-                        "SST transport budget must be a decimal integer in [10, 2000]");
+                        "SST transport budget must be a decimal integer in [1, 2000]");
                 }
                 if (end != declared.size() || parsed < 1 || parsed > 2000)
                     throw std::invalid_argument(

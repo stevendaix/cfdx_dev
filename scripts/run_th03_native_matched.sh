@@ -7,12 +7,12 @@ out=$(realpath "$2")
 mkdir -p "$out"
 variant="${3:-native}"
 case "$variant" in
-  native|regraded) ;;
+  native|regraded|balanced) ;;
   *) echo "Unknown TH03 mesh variant: $variant" >&2; exit 2 ;;
 esac
 profile="${4:-legacy}"
 case "$profile" in
-  legacy|consistent-sst-pair) ;;
+  legacy|consistent-sst-pair|direct-sst-pair) ;;
   *) echo "Unknown TH03 CFDX profile: $profile" >&2; exit 2 ;;
 esac
 source scripts/th03_native_input_profile.sh
@@ -40,9 +40,11 @@ test -s "$case_dir/system/blockMeshDict"
 # Always archive the untouched upstream dictionary. Only modify the private
 # experimental case, after the generator validates both SHA-256 fingerprints.
 cp "$case_dir/system/blockMeshDict" "$out/upstream-blockMeshDict"
-if [[ "$variant" == regraded ]]; then
+if [[ "$variant" == regraded || "$variant" == balanced ]]; then
+  grading_args=()
+  if [[ "$variant" == balanced ]]; then grading_args+=(--balanced); fi
   python scripts/regrade_th03_openfoam_mesh.py \
-    "$out/upstream-blockMeshDict" "$out/regraded-blockMeshDict" \
+    "${grading_args[@]}" "$out/upstream-blockMeshDict" "$out/regraded-blockMeshDict" \
     | tee "$out/regrade.json"
   cp "$out/regraded-blockMeshDict" "$case_dir/system/blockMeshDict"
 fi

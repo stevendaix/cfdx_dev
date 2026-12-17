@@ -11419,12 +11419,6 @@ inline IncompressibleSolveResult solve_steady_incompressible(
                               << " qualified=0\n";
                 }
             }
-            if (std::getenv("CFDX_BFS_STAGE_TRACE"))
-                std::cerr << "BFS_PHASE_V10 iteration=" << iter
-                          << " phase=SST_TRANSPORT_BEGIN budget="
-                          << controls.sst_runtime->max_transport_iterations
-                          << " target=" << controls.sst_runtime->transport_tolerance
-                          << "\n";
             SSTWallRefreshV17 wall_refresh_v17;
             if (need_wall_operator) {
                 wall_refresh_v17=[&](const auto& candidate_k,const auto& candidate_omega,
@@ -11481,24 +11475,34 @@ inline IncompressibleSolveResult solve_steady_incompressible(
             const bool bootstrap_with_reduced_budget =
                 controls.sst_runtime->allow_bounded_provisional_transport &&
                 iter <= bootstrap_iters;
+            // The provisional schedules may reduce the requested transport
+            // budget, never enlarge it. Certification has a separate budget.
+            const auto advance_transport = [&](const char* stage, std::size_t requested,
+                                               double target, bool provisional) {
+                const auto& runtime = *controls.sst_runtime;
+                const auto budget = provisional
+                    ? std::min(requested, runtime.max_transport_iterations) : requested;
+                if (std::getenv("CFDX_BFS_STAGE_TRACE"))
+                    std::cerr << "BFS_PHASE_V10 iteration=" << iter
+                              << " phase=SST_TRANSPORT_BEGIN budget=" << budget
+                              << " target=" << target << " stage=" << stage
+                              << " requested=" << requested
+                              << " frozen_sweeps=" << runtime.transport.sst_frozen_blending_sweeps
+                              << "\n";
+                return advance_sst_production_iterate_transactionally(
+                    mesh, U, p, mass_flux, *runtime.state,
+                    runtime.transport, fixed_velocity_values, runtime.wall_patch_names,
+                    runtime.k_boundary_conditions, runtime.omega_boundary_conditions,
+                    budget, target, &runtime.omega_face_values, provisional,
+                    need_wall_operator ? &wall_refresh_v17 : nullptr, sst_geometry_cache);
+            };
             if (bootstrap_with_reduced_budget) {
                 // Provisional bootstrap: use a small inner budget so the outer
                 // iteration can advance without being blocked by stiff
                 // wall-resolved k/omega transport. SST convergence is not
                 // required here; establish a stable physical state first.
                 // This replaces (does not precede) the full-budget step below.
-                cert_inner = controls.sst_runtime->bootstrap_transport_iterations;
-                cert_tol = controls.sst_runtime->transport_tolerance;
-                sst_step = advance_sst_production_iterate_transactionally(
-                    mesh, U, p, mass_flux, *controls.sst_runtime->state,
-                    controls.sst_runtime->transport, fixed_velocity_values,
-                    controls.sst_runtime->wall_patch_names,
-                    controls.sst_runtime->k_boundary_conditions,
-                    controls.sst_runtime->omega_boundary_conditions,
-                    cert_inner, cert_tol,
-                    &controls.sst_runtime->omega_face_values,
-                    controls.sst_runtime->allow_bounded_provisional_transport,
-                    need_wall_operator ? &wall_refresh_v17 : nullptr, sst_geometry_cache);
+                sst_step = advance_transport("bootstrap", controls.sst_runtime->bootstrap_transport_iterations, cert_tol, true);
                 advanced_bootstrap = true;
             } else if (controls.sst_runtime->allow_bounded_provisional_transport &&
                        !result.history.empty()) {
@@ -11526,29 +11530,11 @@ inline IncompressibleSolveResult solve_steady_incompressible(
             if (try_certification) {
                 if (controls.sst_runtime->skip_transactional_save) {
                     // No backup/restore: measure pure compute time.
-                    sst_step = advance_sst_production_iterate_transactionally(
-                        mesh, U, p, mass_flux, *controls.sst_runtime->state,
-                        controls.sst_runtime->transport, fixed_velocity_values,
-                        controls.sst_runtime->wall_patch_names,
-                        controls.sst_runtime->k_boundary_conditions,
-                        controls.sst_runtime->omega_boundary_conditions,
-                        cert_inner, cert_tol,
-                        &controls.sst_runtime->omega_face_values,
-                        false, // no provisional for certification
-                        need_wall_operator ? &wall_refresh_v17 : nullptr, sst_geometry_cache);
+                    sst_step = advance_transport("certification", cert_inner, cert_tol, false);
                 } else {
                     // Save state for rollback if certification fails.
                     auto cert_state_backup = *controls.sst_runtime->state;
-                    sst_step = advance_sst_production_iterate_transactionally(
-                        mesh, U, p, mass_flux, *controls.sst_runtime->state,
-                        controls.sst_runtime->transport, fixed_velocity_values,
-                        controls.sst_runtime->wall_patch_names,
-                        controls.sst_runtime->k_boundary_conditions,
-                        controls.sst_runtime->omega_boundary_conditions,
-                        cert_inner, cert_tol,
-                        &controls.sst_runtime->omega_face_values,
-                        false, // no provisional for certification
-                        need_wall_operator ? &wall_refresh_v17 : nullptr, sst_geometry_cache);
+                    sst_step = advance_transport("certification", cert_inner, cert_tol, false);
                     if (!sst_step.committed) {
                         // Certification failed, restore and do normal provisional step
                         *controls.sst_runtime->state = cert_state_backup;
@@ -11556,17 +11542,8 @@ inline IncompressibleSolveResult solve_steady_incompressible(
                             std::cerr << "SST_CERTIFICATION iteration=" << iter
                                       << " converged=0 fallback=provisional\n";
                         sst_step = {};
-                        sst_step = advance_sst_production_iterate_transactionally(
-                            mesh, U, p, mass_flux, *controls.sst_runtime->state,
-                            controls.sst_runtime->transport, fixed_velocity_values,
-                            controls.sst_runtime->wall_patch_names,
-                            controls.sst_runtime->k_boundary_conditions,
-                            controls.sst_runtime->omega_boundary_conditions,
-                            controls.sst_runtime->max_transport_iterations,
-                            controls.sst_runtime->transport_tolerance,
-                            &controls.sst_runtime->omega_face_values,
-                            controls.sst_runtime->allow_bounded_provisional_transport,
-                            need_wall_operator ? &wall_refresh_v17 : nullptr, sst_geometry_cache);
+                        sst_step = advance_transport("fallback", controls.sst_runtime->max_transport_iterations,
+                            controls.sst_runtime->transport_tolerance, true);
                     } else if (sst_step.committed && sst_step.transport.converged && !sst_step.provisional) {
                         if (controls.diagnostics.iteration_trace || std::getenv("CFDX_BFS_STAGE_TRACE"))
                             std::cerr << "SST_CERTIFICATION iteration=" << iter
@@ -11595,31 +11572,13 @@ inline IncompressibleSolveResult solve_steady_incompressible(
                             ? controls.sst_runtime->loose_transport_iterations
                             : std::min<std::size_t>(20,
                                                   controls.sst_runtime->max_transport_iterations);
-                    sst_step = advance_sst_production_iterate_transactionally(
-                        mesh, U, p, mass_flux, *controls.sst_runtime->state,
-                        controls.sst_runtime->transport, fixed_velocity_values,
-                        controls.sst_runtime->wall_patch_names,
-                        controls.sst_runtime->k_boundary_conditions,
-                        controls.sst_runtime->omega_boundary_conditions,
-                        loose_inner, controls.sst_runtime->transport_tolerance,
-                        &controls.sst_runtime->omega_face_values,
-                        true, // allow provisional (non-converged) transport
-                        need_wall_operator ? &wall_refresh_v17 : nullptr, sst_geometry_cache);
+                    sst_step = advance_transport("loose", loose_inner, controls.sst_runtime->transport_tolerance, true);
                 } else {
                     // Full-budget step. Fail-closed callers always run here: the
                     // SST transport must converge within max_transport_iterations
                     // or the outer iteration is rejected by contract.
-                    sst_step = advance_sst_production_iterate_transactionally(
-                        mesh, U, p, mass_flux, *controls.sst_runtime->state,
-                        controls.sst_runtime->transport, fixed_velocity_values,
-                        controls.sst_runtime->wall_patch_names,
-                        controls.sst_runtime->k_boundary_conditions,
-                        controls.sst_runtime->omega_boundary_conditions,
-                        controls.sst_runtime->max_transport_iterations,
-                        controls.sst_runtime->transport_tolerance,
-                        &controls.sst_runtime->omega_face_values,
-                        controls.sst_runtime->allow_bounded_provisional_transport,
-                        need_wall_operator ? &wall_refresh_v17 : nullptr, sst_geometry_cache);
+                    sst_step = advance_transport("strict", controls.sst_runtime->max_transport_iterations,
+                        controls.sst_runtime->transport_tolerance, false);
                 }
             }
             sst_timer.stop();

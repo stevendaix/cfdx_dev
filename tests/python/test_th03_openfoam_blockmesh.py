@@ -500,3 +500,36 @@ def test_native_matched_input_profile_sequence(
             str(tmp_path / "bfs-control.cfdx.h5"),
             str(tmp_path / "bfs.cfdx.h5"),
         ]
+
+
+def test_direct_sst_progress_requires_the_full_contract():
+    flags = {
+        "certificate_ready": True,
+        "convection_scheme": "second_order_upwind",
+        "v18_sparse_flux_pressure_jacobian": True,
+        "v19_full_pressure_flux_step": True,
+        "sst_provisional": True,
+    }
+    reference = b.make_case_setup(1500, 0.25, 0.1, **flags)
+    candidate = b.make_case_setup(1500, 0.25, 0.1, **flags, direct_sst_progress=True)
+    raw = candidate.numerics.raw_settings
+    assert raw == {
+        **reference.numerics.raw_settings,
+        "pressure_high_low_production": "true",
+        "v18_umfpack_pressure": "true",
+        "sst_bootstrap_iterations": "1",
+        "sst_transport_loose_iterations": "1",
+        "sst_frozen_blending_sweeps": "1",
+    }
+    for key in flags:
+        options = flags.copy()
+        del options[key]
+        with pytest.raises(ValueError):
+            b.make_case_setup(1500, 0.25, 0.1, **options, direct_sst_progress=True)
+
+
+def test_balanced_mesh_uses_only_verified_v2606_input():
+    from scripts import regrade_th03_openfoam_mesh as grading
+
+    with pytest.raises(ValueError, match="unrecognized"):
+        grading.regrade(b"unverified", balanced=True)

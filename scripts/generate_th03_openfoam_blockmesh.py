@@ -526,6 +526,7 @@ def make_case_setup(
     convection_scheme: str = "upwind",
     certificate_ready: bool = False,
     consistent_inner_sst: bool = False,
+    direct_sst_progress: bool = False,
     pressure_refinement_steps: int = 0,
     initial_velocity: float = VELOCITY,
 ) -> CaseSetup:
@@ -801,6 +802,26 @@ def make_case_setup(
             pressure_refinement_steps
         )
     setup.numerics.raw_settings["pressure_face_interpolation"] = "arithmetic"
+    if direct_sst_progress:
+        if not (
+            certificate_ready
+            and v18_sparse_flux_pressure_jacobian
+            and v19_full_pressure_flux_step
+            and sst_provisional
+            and convection_scheme == "second_order_upwind"
+        ):
+            raise ValueError(
+                "direct SST progress requires V18 sparse, V19 full flux, provisional SST and second-order certification"
+            )
+        # Update the blending and wall state between sweeps. Only provisional
+        # transport is shortened. Keep the final transport budget and gates.
+        setup.numerics.raw_settings.update(
+            pressure_high_low_production="true",
+            v18_umfpack_pressure="true",
+            sst_bootstrap_iterations="1",
+            sst_transport_loose_iterations="1",
+            sst_frozen_blending_sweeps="1",
+        )
     if consistent_inner_sst:
         setup.numerics.raw_settings["sst_consistent_inner_picard_experimental"] = "true"
     if certificate_ready:
@@ -921,6 +942,7 @@ def write_case(
     convection_scheme: str = "upwind",
     certificate_ready: bool = False,
     consistent_inner_sst: bool = False,
+    direct_sst_progress: bool = False,
     pressure_refinement_steps: int = 0,
     native_fields: dict | None = None,
 ) -> dict:
@@ -975,6 +997,7 @@ def write_case(
         convection_scheme=convection_scheme,
         certificate_ready=certificate_ready,
         consistent_inner_sst=consistent_inner_sst,
+        direct_sst_progress=direct_sst_progress,
         pressure_refinement_steps=pressure_refinement_steps,
         initial_velocity=(
             VELOCITY if native_fields is None else native_fields["initial_velocity"]
@@ -1248,6 +1271,11 @@ def main() -> int:
         action="store_true",
         help="Experimental weighted owner-cell omega rows; requires --v17-active-wall-operator.",
     )
+    parser.add_argument(
+        "--direct-sst-progress",
+        action="store_true",
+        help="Experimental UMFPACK high/low pressure with one frozen sweep per SST update",
+    )
     parser.add_argument("--v19-sst-equilibrated-defect", action="store_true")
     parser.add_argument("--v19-omega-corner-equal-faces", action="store_true")
     parser.add_argument(
@@ -1365,6 +1393,7 @@ def main() -> int:
             convection_scheme=args.convection_scheme,
             certificate_ready=args.certificate_ready,
             consistent_inner_sst=args.consistent_inner_sst,
+            direct_sst_progress=args.direct_sst_progress,
             pressure_refinement_steps=args.pressure_refinement_steps,
         )
     except (OSError, ValueError, RuntimeError) as exc:

@@ -456,3 +456,102 @@ def test_native_v19_conserves_before_sst_converges(tmp_path):
     if not history[-1]["global_nonlinear_v8"]["converged"]:
         assert not record["bfs_v8_gate"]["nonlinear_v8_proven"]
         assert record["execution"] != "EXIT_ZERO"
+
+
+@pytest.mark.parametrize("limit,expected", [(1, 1), (8, 8), (100, 10)])
+def test_provisional_bootstrap_respects_transport_limit(tmp_path, limit, expected):
+    import os
+    import re
+    import subprocess
+
+    solver = os.environ.get("CFDX_PRODUCTION_SOLVER")
+    if not solver:
+        pytest.skip("set CFDX_PRODUCTION_SOLVER for native SST budget checks")
+    case = tmp_path / "budget.cfdx.h5"
+    write_case(case, iterations=1)
+    with h5py.File(case, "r+") as data:
+        setup = json.loads(data.attrs["case_setup_json"])
+        setup["numerics"]["raw_settings"].update(
+            sst_transport_max_iterations=str(limit),
+            sst_frozen_blending_sweeps="1",
+            sst_outer_provisional="enabled",
+        )
+        data.attrs["case_setup_json"] = json.dumps(setup)
+    run = subprocess.run(
+        [
+            solver,
+            "--mesh",
+            str(case),
+            "--experimental-sst",
+            "--iterations",
+            "1",
+            "--output-dir",
+            str(tmp_path / "run"),
+        ],
+        env={**os.environ, "CFDX_BFS_STAGE_TRACE": "1"},
+        capture_output=True,
+        text=True,
+        timeout=90,
+        check=False,
+    )
+    assert run.returncode == 1, run.stderr[-1200:]
+    matches = re.findall(r"phase=SST_TRANSPORT_END .*?iterations=(\d+)", run.stderr)
+    assert matches == [str(expected)]
+    assert f"phase=SST_TRANSPORT_BEGIN budget={expected} " in run.stderr
+    assert "stage=bootstrap requested=10 frozen_sweeps=1" in run.stderr
+    assert strict_load(tmp_path / "run" / "execution.json")["converged"] is False
+
+
+@pytest.mark.parametrize("restart", ["0", "1025", "24.1", " 40", "-1"])
+def test_coupled_restart_rejects_invalid_input(tmp_path, restart):
+    import os
+    import subprocess
+
+    solver = os.environ.get("CFDX_PRODUCTION_SOLVER")
+    if not solver:
+        pytest.skip("set CFDX_PRODUCTION_SOLVER for native restart checks")
+    case = tmp_path / "restart.cfdx.h5"
+    write_case(
+        case, iterations=1, algorithm="coupled", schur="pcd", preconditioner="auto"
+    )
+    with h5py.File(case, "r+") as data:
+        setup = json.loads(data.attrs["case_setup_json"])
+        setup["numerics"]["raw_settings"]["coupled_gmres_restart"] = restart
+        data.attrs["case_setup_json"] = json.dumps(setup)
+    run = subprocess.run(
+        [
+            solver,
+            "--mesh",
+            str(case),
+            "--experimental-sst",
+            "--iterations",
+            "1",
+            "--output-dir",
+            str(tmp_path / "run"),
+        ],
+        capture_output=True,
+        text=True,
+        timeout=60,
+        check=False,
+    )
+    assert run.returncode != 0
+    assert "coupled_gmres_restart must be an integer" in run.stderr
+
+
+def test_pcd_restart_variants_modify_only_explicit_auxiliary_options(tmp_path):
+    args = _args(tmp_path)
+    variants = campaign.PCD_RESTART_EXPERIMENTS
+    assert set(variants).isdisjoint(campaign.DEFAULT_BFS_VARIANTS)
+    args.bfs_variants = ["pcd_auto", *variants]
+    cases = {}
+    for tag, cmd, _ in campaign.build_commands(args):
+        if "--mesh" in cmd:
+            with h5py.File(cmd[2]) as data:
+                cases[tag.removeprefix("bfs_")] = json.loads(
+                    data.attrs["case_setup_json"]
+                )
+    for name, changes in variants.items():
+        raw = cases[name]["numerics"]["raw_settings"]
+        for key, value in changes.items():
+            assert raw.pop(key) == value
+        assert cases[name] == cases["pcd_auto"]
