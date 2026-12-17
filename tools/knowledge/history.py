@@ -1,0 +1,245 @@
+"""Local scientific metadata history; no network, raw corpus, or solver writes."""
+
+import argparse
+import json
+import sqlite3
+import unicodedata
+from contextlib import closing
+from datetime import datetime, timezone
+from pathlib import Path
+
+MAX_INPUT = 32 * 1024 * 1024
+FIELDS = (
+    "source",
+    "id",
+    "doi",
+    "title",
+    "year",
+    "url",
+    "config",
+    "split",
+    "evidence_kind",
+)
+SOURCE_FIELDS = (
+    "name",
+    "status",
+    "count",
+    "http_status",
+    "error_type",
+    "config",
+    "split",
+    "partial",
+    "reported_matches",
+    "scope",
+)
+DDL = """
+CREATE TABLE IF NOT EXISTS research_run (
+    id INTEGER PRIMARY KEY,
+    observed_at TEXT NOT NULL,
+    query TEXT NOT NULL,
+    sources_json TEXT NOT NULL
+);
+CREATE TABLE IF NOT EXISTS candidate (
+    run_id INTEGER NOT NULL REFERENCES research_run(id),
+    ordinal INTEGER NOT NULL,
+    doi TEXT,
+    title TEXT,
+    metadata_json TEXT NOT NULL,
+    PRIMARY KEY (run_id, ordinal)
+);
+CREATE INDEX IF NOT EXISTS candidate_doi ON candidate(doi);
+"""
+
+
+def scalar_metadata(item, fields):
+    if not isinstance(item, dict):
+        raise TypeError("metadata must be an object")
+    result = {}
+    for key in fields:
+        value = item.get(key)
+        if value is None or isinstance(value, (bool, int)):
+            result[key] = value
+        elif isinstance(value, str):
+            result[key] = value[:2000]
+        else:
+            raise ValueError(f"invalid metadata field: {key}")
+    return result
+
+
+def normalized_doi(value):
+    if not isinstance(value, str):
+        return None
+    value = value.strip().lower()
+    for prefix in ("https://doi.org/", "http://doi.org/", "doi:"):
+        value = value.removeprefix(prefix)
+    return value if value.startswith("10.") and "/" in value else None
+
+
+def initialize(db):
+    version = db.execute("PRAGMA user_version").fetchone()[0]
+    if version not in (0, 1):
+        raise ValueError("unsupported knowledge database schema")
+    db.execute("PRAGMA foreign_keys = ON")
+    db.executescript(DDL)
+    db.execute("PRAGMA user_version = 1")
+
+
+def ingest(db, report):
+    """Append one retrieval attempt, including failures; do not store corpus text."""
+    if not isinstance(report, dict) or report.get("schema") != 1:
+        raise ValueError("unsupported retrieval report")
+    if report.get("status") != "unverified_candidates":
+        raise ValueError("expected unverified scientific candidates")
+    query = report.get("query")
+    if not isinstance(query, str) or not query.strip() or len(query) > 300:
+        raise ValueError("invalid query")
+    sources = report.get("sources")
+    records = report.get("records")
+    if not isinstance(sources, list) or not 1 <= len(sources) <= 100:
+        raise ValueError("invalid sources")
+    if not isinstance(records, list) or len(records) > 1000:
+        raise ValueError("invalid records")
+    statuses = [scalar_metadata(item, SOURCE_FIELDS) for item in sources]
+    names = set()
+    for item in statuses:
+        name = item["name"]
+        if not isinstance(name, str) or not name or name in names:
+            raise ValueError("invalid or duplicate source")
+        if item["status"] not in ("ok", "error"):
+            raise ValueError("invalid provider status")
+        names.add(name)
+    successful = {item["name"] for item in statuses if item["status"] == "ok"}
+    candidates = [scalar_metadata(item, FIELDS) for item in records]
+    for item in candidates:
+        if item["source"] not in successful or not isinstance(item["id"], str):
+            raise ValueError("candidate lacks successful source provenance")
+        if not item["id"] or not isinstance(item["evidence_kind"], str):
+            raise ValueError("candidate lacks identifier or evidence kind")
+        if item["title"] is not None and not isinstance(item["title"], str):
+            raise ValueError("invalid title")
+    initialize(db)
+    with db:
+        cursor = db.execute(
+            "INSERT INTO research_run(observed_at,query,sources_json) VALUES(?,?,?)",
+            (
+                datetime.now(timezone.utc).isoformat(),
+                query,
+                json.dumps(statuses, ensure_ascii=False),
+            ),
+        )
+        run_id = cursor.lastrowid
+        db.executemany(
+            "INSERT INTO candidate VALUES(?,?,?,?,?)",
+            [
+                (
+                    run_id,
+                    ordinal,
+                    normalized_doi(item["doi"]),
+                    item["title"],
+                    json.dumps(item, ensure_ascii=False),
+                )
+                for ordinal, item in enumerate(candidates)
+            ],
+        )
+    return {"run_id": run_id, "candidates": len(candidates)}
+
+
+def search_fold(text):
+    """Fold Unicode case and canonical equivalents; do not strip accents."""
+    if text is None:
+        return None
+    if text.isascii():
+        return text.lower()
+    return unicodedata.normalize("NFC", unicodedata.normalize("NFC", text).casefold())
+
+
+def lookup(db, term="", limit=20):
+    """Literal substring lookup, newest first; not a relevance or quality score."""
+    if not isinstance(term, str) or len(term) > 300 or not 1 <= limit <= 100:
+        raise ValueError("invalid lookup")
+    db.create_function("knowledge_fold", 1, search_fold, deterministic=True)
+    needle = search_fold(term)
+    # In UTF-8, equal character and byte counts mean ASCII. In UTF-16
+    # nonempty input takes the Unicode path. The folded needle is the same.
+    rows = db.execute(
+        """
+        SELECT r.id,r.observed_at,r.query,c.doi,c.metadata_json
+        FROM candidate c JOIN research_run r ON r.id=c.run_id
+        WHERE instr(CASE WHEN length(CAST(r.query AS BLOB))=length(r.query)
+                       THEN lower(r.query) ELSE knowledge_fold(r.query) END,?)>0
+           OR instr(CASE WHEN length(CAST(c.title AS BLOB))=length(c.title)
+                       THEN lower(c.title) ELSE knowledge_fold(c.title) END,?)>0
+           OR instr(CASE WHEN length(CAST(c.doi AS BLOB))=length(c.doi)
+                       THEN lower(c.doi) ELSE knowledge_fold(c.doi) END,?)>0
+        ORDER BY r.id DESC,c.ordinal ASC LIMIT ?
+        """,
+        (needle, needle, needle, limit),
+    )
+    return [
+        {
+            "run_id": run_id,
+            "observed_at": observed_at,
+            "query": query,
+            "normalized_doi": doi,
+            "status": "unverified_candidate",
+            "metadata": json.loads(metadata),
+        }
+        for run_id, observed_at, query, doi, metadata in rows
+    ]
+
+
+def history(db, limit=20):
+    if not 1 <= limit <= 100:
+        raise ValueError("invalid limit")
+    rows = db.execute(
+        """
+        SELECT id,observed_at,query,sources_json FROM research_run
+        ORDER BY id DESC LIMIT ?
+        """,
+        (limit,),
+    )
+    return [
+        {
+            "run_id": run_id,
+            "observed_at": observed_at,
+            "query": query,
+            "sources": json.loads(sources),
+        }
+        for run_id, observed_at, query, sources in rows
+    ]
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--db", required=True, type=Path)
+    sub = parser.add_subparsers(dest="command", required=True)
+    add = sub.add_parser("ingest")
+    add.add_argument("report", type=Path)
+    add.add_argument("--public-metadata", action="store_true", required=True)
+    find = sub.add_parser("find")
+    find.add_argument("term")
+    find.add_argument("--limit", type=int, default=20)
+    recent = sub.add_parser("history")
+    recent.add_argument("--limit", type=int, default=20)
+    args = parser.parse_args()
+    if args.command == "ingest":
+        with args.report.open("rb") as file:
+            body = file.read(MAX_INPUT + 1)
+        if len(body) > MAX_INPUT:
+            parser.error("report exceeds input size limit")
+        with closing(sqlite3.connect(args.db)) as db:
+            result = ingest(db, json.loads(body))
+    else:
+        uri = args.db.resolve().as_uri() + "?mode=ro"
+        with closing(sqlite3.connect(uri, uri=True)) as db:
+            if db.execute("PRAGMA user_version").fetchone()[0] != 1:
+                parser.error("unsupported knowledge database schema")
+            if args.command == "find":
+                result = lookup(db, args.term, args.limit)
+            else:
+                result = history(db, args.limit)
+    print(json.dumps(result, indent=2, ensure_ascii=False))
+
+
+if __name__ == "__main__":
+    main()
