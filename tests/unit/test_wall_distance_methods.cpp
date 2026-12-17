@@ -78,6 +78,22 @@ int main() {
         s.triangles.push_back({{f[0],f[2],f[3]}});
     }
 
+    // A flat upwind neighborhood next to a cube edge must not change its
+    // selected stencil because the unshifted local quadratic cancels.
+    constexpr double h_n48=1.0/16.0;
+    const auto full_cube_n48=make_wall_distance_grid(
+        48,48,48,{-1.0+h_n48/2,-1.0+h_n48/2,-1.0+h_n48/2},
+        {h_n48,h_n48,h_n48},
+        [](WallDistanceVec3 p) {
+            return p.x>0.0 && p.x<1.0 && p.y>0.0 && p.y<1.0 && p.z>0.0 && p.z<1.0;
+        });
+    const auto second_order_n48=compute_wall_distance(
+        WallDistanceMethod::EIKONAL_SECOND_ORDER,s,full_cube_n48,12);
+    require(second_order_n48.exact_wall_seed_samples==3656,
+            "full-cube N48 witness must retain the original wall seeds");
+    require(second_order_n48.converged,
+            "second-order Eikonal must converge on the full-cube N48 witness");
+
     require(std::abs(exact_point_distance(s,{0.5,0.5,0.5})-0.5)<1e-12,
             "exact point-to-triangle distance is wrong");
     const WallDistanceBvh valid_bvh(s);
