@@ -8,9 +8,15 @@
 #include "common/test_harness.h"
 
 #include <algorithm>
+#include <array>
 #include <cmath>
 #include <cstddef>
+#include <limits>
+#include <string>
 #include <vector>
+#if defined(__x86_64__) && defined(__SSE2__)
+#include <xmmintrin.h>
+#endif
 
 using namespace cfdx::core;
 using namespace cfdx::testing;
@@ -37,6 +43,40 @@ SparseMatrix make_scaled_poisson(std::size_t n, double scale) {
     }
     matrix.finalize();
     return matrix;
+}
+
+SparseMatrix make_small_pressure_chain(double scale, double shift) {
+    SparseMatrix result(3, 3);
+    result.push_back(0, 0, (1.0 + shift) * scale);
+    result.push_back(0, 1, -scale);
+    result.push_back(1, 0, -scale);
+    result.push_back(1, 1, (2.0 + shift) * scale);
+    result.push_back(1, 2, -scale);
+    result.push_back(2, 1, -scale);
+    result.push_back(2, 2, (1.0 + shift) * scale);
+    result.finalize();
+    return result;
+}
+
+SparseMatrix make_threshold_pressure_chain(int exponent, int perturbation,
+                                          const std::array<std::size_t, 3>& p) {
+    const double scale = std::scalbn(1.0, exponent);
+    const double first = (1.0 - 0x1p-44 - 0x1p-53) * scale;
+    const double center = (1.0 + 0x1p-44) * scale;
+    double second = 0x1p-53;
+    if (perturbation < 0) second = std::nextafter(second, 0.0);
+    if (perturbation > 0) second = std::nextafter(second, 1.0);
+    second *= scale;
+    SparseMatrix m(3, 3);
+    m.push_back(p[0], p[0], first);
+    m.push_back(p[1], p[1], second);
+    m.push_back(p[2], p[2], center);
+    m.push_back(p[0], p[2], -first);
+    m.push_back(p[2], p[0], -first);
+    m.push_back(p[1], p[2], -second);
+    m.push_back(p[2], p[1], -second);
+    m.finalize();
+    return m;
 }
 
 SparseMatrix make_two_field_system() {
@@ -77,6 +117,155 @@ double relative_true_residual(const SparseMatrix& matrix,
 } // namespace
 
 int main() {
+    run_case("amg_constant_mode_rejects_nonfinite_and_zero_operators", [] {
+        NativeBoomerAMGPreconditioner amg(true);
+        auto matrix = make_small_pressure_chain(1.0, 0.0);
+        std::fill_n(matrix.values_data(), matrix.nnz(), -0.0);
+        for (double value : {0.0, std::numeric_limits<double>::infinity(),
+                             std::numeric_limits<double>::quiet_NaN()}) {
+            matrix.values_data()[0] = value;
+            matrix.values_data()[1] = -value;
+            EXPECT_TRUE(!amg.setup(matrix));
+            // Either CSR validation or the null-space gate must reject the
+            // input, not a later pivot or smoother check.
+            EXPECT_TRUE(amg.last_error().find("CSR") != std::string::npos);
+        }
+    });
+#if defined(__x86_64__) && defined(__SSE2__)
+    run_case("amg_constant_mode_preserves_stored_inputs_under_daz", [] {
+        struct RestoreMxcsr {
+            unsigned saved = _mm_getcsr();
+            ~RestoreMxcsr() { _mm_setcsr(saved); }
+        } restore;
+        constexpr unsigned daz = 1u << 6, ftz = 1u << 15;
+        const unsigned gradual = restore.saved & ~(daz | ftz);
+        _mm_setcsr(gradual);
+        const auto neumann = make_small_pressure_chain(0x1p-1074, 0.0);
+        // ||A||_inf = 4s, ||A 1||_inf = t > 2^-44 * 4s. DAZ can
+        // discard t before scaling. Load both matrices before changing modes.
+        const double s = 0x1p-1022, t = 0x1p-1063;
+        SparseMatrix anchored(3, 3);
+        anchored.push_back(0, 0, s);
+        anchored.push_back(0, 1, -s);
+        anchored.push_back(0, 2, t);
+        anchored.push_back(1, 0, -s);
+        anchored.push_back(1, 1, 2 * s);
+        anchored.push_back(1, 2, -s);
+        anchored.push_back(2, 0, t);
+        anchored.push_back(2, 1, -s);
+        anchored.push_back(2, 2, s);
+        anchored.finalize();
+        NativeBoomerAMGPreconditioner amg(true);
+        for (unsigned mode : {0u, daz, ftz, daz | ftz}) {
+            _mm_setcsr(gradual | mode);
+            EXPECT_TRUE(!amg.setup(anchored));
+            EXPECT_TRUE(amg.last_error().find("null-space contract") != std::string::npos);
+            // The exact Neumann matrix passes the null-space check, but the
+            // existing finest-level diagonal guard still rejects this scale.
+            EXPECT_TRUE(!amg.setup(neumann));
+            EXPECT_TRUE(amg.last_error().find("diagonal") != std::string::npos);
+        }
+    });
+#endif
+    run_case("amg_constant_mode_boundary_is_independent_of_row_order", [] {
+        // For b=2^-53, the exact defect is 2^-43 and the exact norm is
+        // 2, before common scaling. Lowering b by one ULP makes the
+        // predicate false; raising b makes it true.
+        for (auto method : {NativeAMGMethod::BoomerStyle, NativeAMGMethod::SmoothedAggregation}) {
+            for (int exponent : {-43, 0, 50, 900, 1023}) {
+                std::array<std::size_t, 3> p{0, 1, 2};
+                do {
+                    NativeAMGPreconditioner warm(method, true);
+                    EXPECT_TRUE(warm.setup(make_threshold_pressure_chain(exponent, 0, p)));
+                    for (int change : {-1, 0, 1}) {
+                        const auto matrix = make_threshold_pressure_chain(exponent, change, p);
+                        const auto count = warm.numeric_updates();
+                        NativeAMGPreconditioner cold(method, true);
+                        EXPECT_TRUE(cold.setup(matrix) == (change >= 0));
+                        EXPECT_TRUE(warm.update_values(matrix) == (change >= 0));
+                        EXPECT_TRUE(warm.is_ready());
+                        EXPECT_TRUE(warm.numeric_updates() == count + (change >= 0 ? 1 : 0));
+                    }
+                } while (std::next_permutation(p.begin(), p.end()));
+            }
+        }
+    });
+
+    run_case("amg_constant_mode_retains_subnormal_tail_in_exact_check", [] {
+        const double scale = 0x1p1023;
+        const double diag = (1.0 - 0x1p-44) * scale;
+        const double edge = (0.5 + 0x1p-45) * scale;
+        const double other_edge = 0.25 * scale;
+        const double tiny = std::numeric_limits<double>::denorm_min();
+        for (auto method : {NativeAMGMethod::BoomerStyle, NativeAMGMethod::SmoothedAggregation}) {
+            for (double tail : {0.0, tiny, -tiny}) {
+                // With zero tail, ||A1||/||A|| is exactly 2^-44.
+                // Reusing the scaled FP64 values would lose both nonzero tails.
+                SparseMatrix matrix(4, 4);
+                matrix.push_back(0, 0, diag);
+                matrix.push_back(0, 1, -edge);
+                matrix.push_back(0, 2, -edge);
+                matrix.push_back(0, 3, -tail);
+                matrix.push_back(1, 0, -edge);
+                matrix.push_back(1, 1, edge);
+                matrix.push_back(2, 0, -edge);
+                matrix.push_back(2, 2, edge + other_edge);
+                matrix.push_back(2, 3, -other_edge);
+                matrix.push_back(3, 0, -tail);
+                matrix.push_back(3, 2, -other_edge);
+                matrix.push_back(3, 3, other_edge);
+                matrix.finalize();
+                NativeAMGPreconditioner amg(method, true);
+                EXPECT_TRUE(amg.setup(matrix) == (tail <= 0.0));
+            }
+        }
+    });
+    for (const int exponent : {-43, 0, 1022}) {
+        run_case("amg_constant_mode_uses_relative_row_defect_" + std::to_string(exponent),
+                 [exponent] {
+            const double scale = std::scalbn(1.0, exponent);
+            const auto neumann = make_small_pressure_chain(scale, 0.0);
+            const auto anchored = make_small_pressure_chain(scale, 0.25);
+            NativeBoomerAMGPreconditioner amg(true);
+            EXPECT_TRUE(amg.setup(neumann));
+            Vector rhs(3, 0.0), before;
+            rhs(0) = scale;
+            rhs(2) = -scale;
+            if (exponent != 1022) EXPECT_TRUE(amg.apply(rhs, before));
+
+            // A_anchored * 1 has a normalized infinity defect of 1/17 at
+            // every scale. The rejected refresh must retain the old hierarchy.
+            const auto updates = amg.numeric_updates();
+            EXPECT_TRUE(!amg.update_values(anchored));
+            EXPECT_TRUE(amg.is_ready());
+            EXPECT_TRUE(amg.numeric_updates() == updates);
+            if (exponent != 1022) {
+                Vector after;
+                EXPECT_TRUE(amg.apply(rhs, after));
+                EXPECT_TRUE(after(0) == before(0));
+                EXPECT_TRUE(after(1) == before(1));
+                EXPECT_TRUE(after(2) == before(2));
+                const double r0 = after(0) - after(1) - 1.0;
+                const double r1 = 2.0 * after(1) - after(0) - after(2);
+                const double r2 = after(2) - after(1) + 1.0;
+                EXPECT_TRUE(std::hypot(r0, r1, r2) / std::sqrt(2.0) <= 1e-12);
+            }
+            if (exponent == 0) {
+                NativeBoomerAMGPreconditioner nongauged(false);
+                Vector correction;
+                EXPECT_TRUE(nongauged.setup(anchored));
+                EXPECT_TRUE(nongauged.apply(rhs, correction));
+                EXPECT_TRUE(relative_true_residual(anchored, correction, rhs) <= 1e-12);
+            }
+        });
+        run_case("amg_fresh_setup_rejects_anchored_constant_mode_" + std::to_string(exponent),
+                 [exponent] {
+            const auto anchored = make_small_pressure_chain(std::scalbn(1.0, exponent), 0.25);
+            NativeBoomerAMGPreconditioner fresh(true);
+            EXPECT_TRUE(!fresh.setup(anchored));
+            EXPECT_TRUE(!fresh.is_ready());
+        });
+    }
     run_case("boomer_style_amg_reduces_true_residual", [] {
         const auto matrix = make_poisson(64);
         Vector rhs(64);
