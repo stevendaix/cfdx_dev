@@ -12,6 +12,7 @@ import shutil
 import signal
 import subprocess
 import sys
+import tempfile
 import time
 import xml.etree.ElementTree as ET
 from pathlib import Path
@@ -200,9 +201,17 @@ def snapshot(root):
 
 
 def execute(root, commands, timeout):
+    # CPython can reuse ignored bytecode across clean commits with identical
+    # source size and mtime. A per-run prefix isolates reads as well as writes.
+    with tempfile.TemporaryDirectory(prefix="cfdx-local-ci-") as pycache:
+        return _execute(root, commands, timeout, pycache)
+
+
+def _execute(root, commands, timeout, pycache):
     results = []
     env = dict(
         os.environ,
+        PYTHONPYCACHEPREFIX=pycache,
         ASAN_OPTIONS="detect_leaks=1:halt_on_error=1",
         UBSAN_OPTIONS="halt_on_error=1",
     )

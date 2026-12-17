@@ -1,6 +1,8 @@
 """Local preflight contract tests, without the CFDX native build."""
 
 import json
+import os
+import py_compile
 import subprocess
 import sys
 import tempfile
@@ -101,6 +103,26 @@ class LocalCITests(unittest.TestCase):
                 self.assertEqual(report["status"], "PASS" if passes else "FAIL")
                 self.assertEqual(report["kind"], "local_preflight_only")
                 self.assertTrue(report["source_unchanged"])
+
+    def test_python_cache_cannot_validate_another_commit(self):
+        self.add_test(True)
+        source = self.root / "tools/knowledge/test_sample.py"
+        stamp = source.stat()
+        py_compile.compile(
+            str(source),
+            doraise=True,
+            invalidation_mode=py_compile.PycInvalidationMode.TIMESTAMP,
+        )
+        self.add_test("0==1")
+        self.assertEqual(source.stat().st_size, stamp.st_size)
+        os.utime(source, ns=(stamp.st_atime_ns, stamp.st_mtime_ns))
+
+        result = self.run_ci()
+        report = json.loads(Path(result.stdout.splitlines()[-1]).read_text())
+        self.assertTrue(report["source_unchanged"])
+        self.assertEqual(report["status"], "FAIL", result.stderr)
+        self.assertEqual(result.returncode, 1)
+        self.assertIn("AssertionError", result.stderr)
 
     def test_missing_suite_and_dirty_tree(self):
         self.assertNotEqual(self.run_ci().returncode, 0)
