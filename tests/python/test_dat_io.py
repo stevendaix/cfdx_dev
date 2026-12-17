@@ -2,8 +2,6 @@ from pathlib import Path
 
 import h5py
 import pytest
-
-from cfdx import CFDXSession, save_case_with_dat
 from cfdx.dat_io import (
     DatField,
     DatRestart,
@@ -11,6 +9,8 @@ from cfdx.dat_io import (
     remap_dat_restart,
     write_dat_hdf5,
 )
+
+from cfdx import CFDXSession, save_case_with_dat
 
 
 def test_read_dat_discovers_all_fields(tmp_path: Path) -> None:
