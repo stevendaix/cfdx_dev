@@ -8,6 +8,19 @@
 
 namespace cfdx::core {
 
+// T_k((theta-lambda)/delta) / T_k(theta/delta), including the
+// exceptional first step T_2 = 2 t T_1 - T_0. No division by delta.
+inline double chebyshev_step(double theta, double delta, std::size_t k,
+                             double& alpha) {
+    if (!k) {
+        alpha = 1.0 / theta;
+        return 0.0;
+    }
+    const double shift = (k == 1 ? 0.5 : 0.25) * (delta * alpha) * delta;
+    alpha = 1.0 / (theta - shift);
+    return shift * alpha;
+}
+
 class ChebyshevSmoother {
 public:
     struct Controls {
@@ -53,13 +66,7 @@ public:
             for (std::size_t i = 0; i < rhs.size(); ++i)
                 r(i) = rhs(i) - Ar(i);
 
-            if (k == 0) {
-                alpha = 1.0 / theta;
-                beta = 0.0;
-            } else {
-                beta = std::pow(0.5 * delta * alpha, 2.0);
-                alpha = 1.0 / (theta - beta * delta);
-            }
+            beta = chebyshev_step(theta, delta, k, alpha);
 
             for (std::size_t i = 0; i < rhs.size(); ++i) {
                 const double old = x(i);
@@ -80,7 +87,7 @@ private:
     {
         if (c_.degree == 0 || !(c_.lambda_min > 0.0) ||
             !(c_.lambda_max >= 0.0) || !(c_.damping > 0.0) ||
-            c_.spectral_iterations == 0)
+            !std::isfinite(c_.damping) || c_.spectral_iterations == 0)
             throw std::invalid_argument("invalid Chebyshev controls");
     }
 
@@ -92,18 +99,21 @@ private:
 
     double estimate_lambda_max(const LinearOperatorBase& A) const
     {
+        // A constant seed lies in the kernel of a Neumann Laplacian.
         Vector q(A.cols(), 1.0);
-        Vector Aq(A.rows());
-        const double inv_sqrt_n =
-            1.0 / std::sqrt(static_cast<double>(q.size()));
         for (std::size_t i = 0; i < q.size(); ++i)
-            q(i) *= inv_sqrt_n;
+            q(i) = (i % 2 ? -1.0 : 1.0) * (1.0 + (i % 13) / 13.0);
+        Vector Aq(A.rows());
+        const double norm0 = q.norm2();
+        if (!(norm0 > 0.0)) throw std::invalid_argument("empty Chebyshev operator");
+        for (std::size_t i = 0; i < q.size(); ++i) q(i) /= norm0;
 
         double estimate = c_.lambda_min;
         for (std::size_t iter = 0; iter < c_.spectral_iterations; ++iter) {
             A.apply(q, Aq);
             const double norm = Aq.norm2();
-            if (!(norm > 0.0) || !std::isfinite(norm))
+            if (!std::isfinite(norm)) throw std::invalid_argument("nonfinite spectrum");
+            if (!(norm > 0.0))
                 return c_.lambda_min;
             estimate = std::max(estimate, std::abs(q.dot(Aq)));
             for (std::size_t i = 0; i < q.size(); ++i)

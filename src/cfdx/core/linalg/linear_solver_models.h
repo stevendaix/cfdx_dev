@@ -1,4 +1,5 @@
 #pragma once
+#include "cfdx/core/linalg/sa_options.h"
 
 #include <array>
 #include <cstddef>
@@ -189,6 +190,7 @@ struct LinearSolverRequest {
     double braess_sarazin_alpha = 1.0;
     // Native smoothed aggregation only; empty preserves legacy behavior.
     std::vector<double> aggregation_strength_profile{};
+    SAOptions sa_options{};
 };
 
 struct MatrixCharacteristics {

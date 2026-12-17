@@ -267,6 +267,10 @@ inline LinearSolveReport solve_linear_system(
         return report;
     }
     report.plan = select_linear_solver(problem, characteristics, request);
+    if (request.sa_options.active() &&
+        (problem == LinearProblemKind::CoupledPressureVelocity ||
+         report.plan.preconditioner != PreconditionerModel::SmoothedAggregationAMG))
+        throw std::invalid_argument("SA options require scalar smoothed aggregation");
     if (!request.aggregation_strength_profile.empty() &&
         (problem == LinearProblemKind::CoupledPressureVelocity ||
          (report.plan.preconditioner != PreconditionerModel::SmoothedAggregationAMG &&
@@ -365,9 +369,10 @@ inline LinearSolveReport solve_linear_system(
             report.plan.preconditioner,
             report.plan.null_space == NullSpaceModel::Constant,
             report.plan.krylov == KrylovModel::CG);
-        if (!request.aggregation_strength_profile.empty()) {
+        if (request.sa_options.active() || !request.aggregation_strength_profile.empty()) {
             auto* amg = dynamic_cast<NativeAMGPreconditioner*>(preconditioner.get());
             if (!amg) throw std::logic_error("scalar SA AMG dispatch did not produce native AMG");
+            amg->configure_sa(request.sa_options);
             amg->configure_aggregation_strength_profile(request.aggregation_strength_profile);
         }
     }

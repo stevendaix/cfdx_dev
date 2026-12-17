@@ -1,3 +1,4 @@
+#include "cfdx/core/linalg/chebyshev_smoother.h"
 // Qualification of CFDX-native algorithms inspired by HYPRE/PETSc concepts.
 // This test does not link to either upstream library. It checks the physical
 // CSR true residual, manufactured solution, and line/AMG setup contracts.
@@ -184,6 +185,74 @@ int main(int argc, char** argv) {
         }
         return 0;
     }
+    run_case("chebyshev_matches_independent_polynomial", [] {
+        FunctionalLinearOperator op(3, [](const Vector& x, Vector& y) {
+            for (std::size_t i = 0; i < 3; ++i) y(i) = (1.0 + 2.0*i) * x(i);
+        });
+        for (std::size_t k = 1; k <= 4; ++k) {
+            ChebyshevSmoother smoother({k, 1., 5., 1., 8});
+            Vector x(3, 0.25), b(3, 1.);
+            smoother.apply(op, b, x);
+            for (std::size_t i = 0; i < 3; ++i) {
+                const double lambda = 1.0 + 2.0*i;
+                const double factor = std::cos(k * std::acos((3.0-lambda)/2.0)) /
+                                      std::cosh(k * std::acosh(1.5));
+                EXPECT_TRUE(std::abs(1.-lambda*x(i)-(1.-lambda*0.25)*factor) < 1e-13);
+            }
+        }
+    });
+    run_case("sa_mis2_chebyshev_ablation", [&] {
+        for (double ratio : {1., 16., 1000.}) {
+            const auto A = laplacian(nx, ny, ratio, true);
+            const auto exact = exact_solution(nx, ny);
+            const auto rhs = rhs_of(A, exact);
+            for (int mode = 0; mode < 5; ++mode) {
+                LinearSolverRequest request;
+                request.krylov = KrylovModel::FGMRES;
+                request.gmres_restart = 35;
+                request.preconditioner = PreconditionerModel::SmoothedAggregationAMG;
+                request.aggregation_strength_profile = {0.25};
+                request.sa_options.chebyshev_degree = mode == 0 || mode == 2 ? 0 : 3;
+                request.sa_options.mis2_finest = mode == 2 || mode == 3;
+                request.sa_options.normalized_strength = mode == 4;
+                if (mode == 4) request.aggregation_strength_profile = {0.08};
+                Vector out(A.n_rows());
+                const auto t = std::chrono::steady_clock::now();
+                const auto report = solve_linear_system(A, rhs, out,
+                    LinearProblemKind::Diffusion, request, 250, 1e-10);
+                const auto ms = std::chrono::duration<double, std::milli>(
+                    std::chrono::steady_clock::now() - t).count();
+                std::cout << "sa_mode=" << mode << " ratio=" << ratio
+                          << " iterations=" << report.result.iterations
+                          << " ms=" << ms << " residual=" << report.physical_residual_relative << '\n';
+                EXPECT_TRUE(report.result.status == SolverStatus::CONVERGED);
+                EXPECT_TRUE(physical_relative_residual(A, out, rhs) <= 1e-9);
+                EXPECT_TRUE(relative_error(out, exact) <= 1e-7);
+            }
+        }
+    });
+    run_case("sa_guarded_refresh_rejects_rotated_strength", [] {
+        auto A = laplacian(32, 24, 16., true);
+        auto scaled = A;
+        for (std::size_t i = 0; i < scaled.nnz(); ++i) scaled.values_data()[i] *= 2.;
+        NativeSmoothedAggregationAMGPreconditioner pc(false, false);
+        pc.configure_sa({3, true, false, true});
+        pc.configure_aggregation_strength_profile({0.25});
+        EXPECT_TRUE(pc.setup(A));
+        EXPECT_TRUE(pc.update_values(scaled));
+        EXPECT_TRUE(!pc.update_values(laplacian(32, 24, 16., false)));
+        const auto known = exact_solution(32, 24);
+        const auto rhs = rhs_of(scaled, known);
+        Vector x(A.n_rows());
+        const auto result = solve_fgmres(scaled, rhs, x, 35, 250, 1e-10, &pc, PrecisionPolicy{}, false);
+        EXPECT_TRUE(result.status == SolverStatus::CONVERGED);
+        EXPECT_TRUE(physical_relative_residual(scaled, x, rhs) <= 1e-9);
+        auto asym = scaled;
+        for (auto k = asym.row_offsets_data()[0]; k < asym.row_offsets_data()[1]; ++k)
+            if (asym.columns_data()[k] != 0) asym.values_data()[k] *= 0.8;
+        EXPECT_TRUE(!pc.setup(asym));
+        EXPECT_THROW(pc.configure_sa({5}), std::invalid_argument);
+    });
 
     run_case("native_sa_aggregation_profile_controls_levels_and_preserves_oracle", [&] {
         const auto A = laplacian(48, 32, 16., true);

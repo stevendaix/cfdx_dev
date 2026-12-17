@@ -164,9 +164,8 @@ inline SolverResult solve_gmres(
         op.apply(w.vin, out);
     };
     auto true_residual = [&]() {
-        for (std::size_t i = 0; i < n; ++i) w.vin(i) = x(i);
-        if (op.apply_fp64) op.apply_fp64(w.vin, w.ax);
-        else op.apply(w.vin, w.ax);
+        if (op.apply_fp64) op.apply_fp64(x, w.ax);
+        else op.apply(x, w.ax);
         for (std::size_t i = 0; i < n; ++i) w.r(i) = b(i) - w.ax(i);
         return krylov_norm2(w.r, SolverPrecision::FP64, controls.reduction);
     };
@@ -257,7 +256,8 @@ inline SolverResult solve_gmres(
                 std::copy(w.v(j), w.v(j) + n, w.zv(static_cast<std::size_t>(j)));
             }
 
-            apply_operator(w.zv(static_cast<std::size_t>(j)), w.w);
+            if (preconditioner) op.apply(w.vout, w.w);
+            else apply_operator(w.zv(static_cast<std::size_t>(j)), w.w);
             const double arnoldi_action_norm =
                 krylov_norm2(w.w, SolverPrecision::FP64, controls.reduction);
             if (!std::isfinite(arnoldi_action_norm)) {
