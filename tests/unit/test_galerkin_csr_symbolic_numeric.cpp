@@ -240,6 +240,34 @@ int main() {
         EXPECT_TRUE(!plan.numeric_into_existing(original, reversed, coarse));
         compare(coarse, retained);
     });
+    run_case("numeric_rejects_appended_transfer_entries_transactionally", [] {
+        const auto A = SparseMatrix::from_sorted_csr(
+            2, 2, {0, 2, 4}, {0, 1, 0, 1}, {2.0, -1.0, -1.0, 2.0});
+        const Rows identity{{{0, 1.0}}, {{1, 1.0}}};
+        auto extended = identity;
+        extended[0].push_back({0, 2.0}); // Same coarse column; changed transfer topology.
+        GalerkinCSRProduct plan;
+        EXPECT_TRUE(plan.symbolic(A, identity, 2));
+        SparseMatrix C;
+        EXPECT_TRUE(plan.numeric(A, identity, C));
+        const auto retained = C;
+        std::size_t dropped = 9;
+        const bool changed_new = plan.numeric(A, extended, C, &dropped);
+        const bool changed_existing = plan.numeric_into_existing(A, extended, C, &dropped);
+        std::cout << "changed_transfer_accepted=" << changed_new << ',' << changed_existing
+                  << " diagonal=" << C.values_data()[0] << '\n';
+        EXPECT_TRUE(!changed_new);
+        EXPECT_TRUE(!changed_existing);
+        EXPECT_TRUE(dropped == 9);
+        compare(C, retained);
+        // Existing CSR from the previous plan is still usable after rejection.
+        EXPECT_TRUE(plan.numeric_into_existing(A, identity, C));
+        compare(C, retained);
+        // A new plan may explicitly support duplicate entries.
+        EXPECT_TRUE(plan.symbolic(A, extended, 2));
+        EXPECT_TRUE(plan.numeric(A, extended, C));
+        compare(C, legacy_reference(A, extended, 2));
+    });
     run_case("failed_reuse_does_not_mutate_existing_coarse_matrix", [] {
         const auto P = transfers();
         auto A = fine();

@@ -164,9 +164,8 @@ inline SolverResult solve_gmres(
         op.apply(w.vin, out);
     };
     auto true_residual = [&]() {
-        for (std::size_t i = 0; i < n; ++i) w.vin(i) = x(i);
-        if (op.apply_fp64) op.apply_fp64(w.vin, w.ax);
-        else op.apply(w.vin, w.ax);
+        if (op.apply_fp64) op.apply_fp64(x, w.ax);
+        else op.apply(x, w.ax);
         for (std::size_t i = 0; i < n; ++i) w.r(i) = b(i) - w.ax(i);
         return krylov_norm2(w.r, SolverPrecision::FP64, controls.reduction);
     };
@@ -257,7 +256,8 @@ inline SolverResult solve_gmres(
                 std::copy(w.v(j), w.v(j) + n, w.zv(static_cast<std::size_t>(j)));
             }
 
-            apply_operator(w.zv(static_cast<std::size_t>(j)), w.w);
+            if (preconditioner) op.apply(w.vout, w.w);
+            else apply_operator(w.zv(static_cast<std::size_t>(j)), w.w);
             const double arnoldi_action_norm =
                 krylov_norm2(w.w, SolverPrecision::FP64, controls.reduction);
             if (!std::isfinite(arnoldi_action_norm)) {
@@ -279,14 +279,14 @@ inline SolverResult solve_gmres(
                 const double h = krylov_dot_view(
                     vi, w.w.data(), n, SolverPrecision::FP64, controls.reduction);
                 w.H(static_cast<std::size_t>(i), static_cast<std::size_t>(j)) = h;
-                for (std::size_t k = 0; k < n; ++k) w.w(k) -= h * vi[k];
+                for (std::size_t k = 0; k < n; ++k) w.w.data()[k] -= h * vi[k];
             }
             for (std::size_t i = 0; i <= j; ++i) {
                 const double* vi = w.v(static_cast<std::size_t>(i));
                 const double correction = krylov_dot_view(
                     vi, w.w.data(), n, SolverPrecision::FP64, controls.reduction);
                 w.H(static_cast<std::size_t>(i), static_cast<std::size_t>(j)) += correction;
-                for (std::size_t k = 0; k < n; ++k) w.w(k) -= correction * vi[k];
+                for (std::size_t k = 0; k < n; ++k) w.w.data()[k] -= correction * vi[k];
             }
 
             // Scale the breakdown test with ||A z_j||, not with an arbitrary
@@ -319,7 +319,7 @@ inline SolverResult solve_gmres(
                 arnoldi_action_norm > 0.0;
             if (hnext > 0.0) {
                 double* vnext = w.v(static_cast<std::size_t>(j + 1));
-                for (std::size_t k = 0; k < n; ++k) vnext[k] = w.w(k) / hnext;
+                for (std::size_t k = 0; k < n; ++k) vnext[k] = w.w.data()[k] / hnext;
             }
 
             for (std::size_t i = 0; i < j; ++i) {

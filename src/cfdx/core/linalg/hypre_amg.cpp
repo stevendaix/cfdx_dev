@@ -23,9 +23,8 @@ public:
         if (input.size() != matrix_.n_cols()) {
             throw std::invalid_argument("NativeBoomerAMG input size mismatch");
         }
-        const auto values = matrix_.matvec(input);
-        if (output.size() != values.size()) output.resize(values.size());
-        for (std::size_t i = 0; i < values.size(); ++i) output(i) = values[i];
+        if (output.size() != rows()) output.resize(rows());
+        matrix_.matvec_into_validated(input, output);
     }
 
     const SparseMatrix& matrix() const noexcept { return matrix_; }
@@ -56,6 +55,7 @@ struct NativeAMGPreconditioner::Impl {
     bool directional_semicoarsening = false;
     bool energy_minimizing = false;
     double prolongator_filter = 0.0;
+    SAOptions sa;
     std::vector<double> aggregation_strength_profile;
     std::size_t cf_interpolation_limit = 0;
     double max_coarsening_fraction = 1.0;
@@ -65,6 +65,7 @@ struct NativeAMGPreconditioner::Impl {
     AMGMemoryPolicy policy = AMGMemoryPolicy::Balanced;
     std::unique_ptr<detail::OwnedSparseOperator> op;
     std::unique_ptr<MatrixFreeVcyclePreconditioner> amg;
+    MatrixFreeVcyclePreconditioner::CycleWorkspace cycle_workspace;
     std::string error;
     std::size_t hierarchy_builds = 0;
     std::size_t numeric_updates = 0;
@@ -93,6 +94,26 @@ void NativeAMGPreconditioner::configure(AMGMemoryPolicy policy) {
         impl_->op.reset();
     }
     impl_->policy = policy;
+    impl_->error.clear();
+}
+
+void NativeAMGPreconditioner::configure_sa(SAOptions options) {
+    if (options.active() && (impl_->method != NativeAMGMethod::SmoothedAggregation ||
+        impl_->directional_semicoarsening || impl_->energy_minimizing ||
+        impl_->algebraic_line_smoother || options.chebyshev_degree > 4 ||
+        options.coarse_direct_limit < 16 || options.coarse_direct_limit > 128 ||
+        (options.mis2_second_level && !options.mis2_finest)))
+        throw std::invalid_argument("SA options require scalar SA, degree <= 4 and coarse limit in [16,128]; second-level MIS-2 requires finest MIS-2");
+    const auto& old = impl_->sa;
+    if (old.chebyshev_degree == options.chebyshev_degree &&
+        old.mis2_finest == options.mis2_finest &&
+        old.mis2_second_level == options.mis2_second_level &&
+        old.normalized_strength == options.normalized_strength &&
+        old.reuse_interpolation == options.reuse_interpolation &&
+        old.coarse_direct_limit == options.coarse_direct_limit) return;
+    impl_->amg.reset();
+    impl_->op.reset();
+    impl_->sa = options;
     impl_->error.clear();
 }
 
@@ -241,7 +262,7 @@ bool NativeAMGPreconditioner::setup(const SparseMatrix& matrix) {
             : impl_->algebraic_line_smoother ? AMGSmootherPolicy::AlgebraicLines
                                             : AMGSmootherPolicy::DampedJacobi,
         impl_->prolongator_filter, impl_->cf_interpolation_limit,
-        impl_->max_coarsening_fraction, impl_->aggregation_strength_profile);
+        impl_->max_coarsening_fraction, impl_->aggregation_strength_profile, impl_->sa);
     if (!next_amg->setup(next_op->matrix())) {
         impl_->error = "native AMG hierarchy construction failed";
         const auto& detail = next_amg->last_setup_error();
@@ -311,7 +332,13 @@ bool NativeAMGPreconditioner::apply(
         impl_->error = "native AMG preconditioner has not been set up";
         return false;
     }
-    if (!impl_->amg->apply(residual, correction)) {
+    if (impl_->max_image_ratio > 0.0 && &residual == &correction) {
+        // The V-cycle handles aliasing, but the outer image certificate and
+        // Jacobi fallback must still read the original residual.
+        const Vector original_residual = residual;
+        return apply(original_residual, correction);
+    }
+    if (!impl_->amg->apply_with_workspace(residual, correction, impl_->cycle_workspace)) {
         impl_->error = "native AMG V-cycle failed";
         return false;
     }

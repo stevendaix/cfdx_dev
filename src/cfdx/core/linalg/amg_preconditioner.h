@@ -5,7 +5,10 @@
 #include "cfdx/core/linalg/linear_operator.h"
 #include "cfdx/core/linalg/preconditioner.h"
 #include "cfdx/core/linalg/sparse_matrix.h"
+#include "cfdx/core/linalg/chebyshev_smoother.h"
+#include "cfdx/core/linalg/sa_options.h"
 #include <algorithm>
+#include <array>
 #include <cmath>
 #include <cstddef>
 #include <limits>
@@ -52,7 +55,8 @@ public:
                                    double prolongator_filter = 0.0,
                                    std::size_t max_cf_interpolation_entries = 0,
                                    double max_coarsening_fraction = 1.0,
-                                   std::vector<double> aggregation_strength_profile = {})
+                                   std::vector<double> aggregation_strength_profile = {},
+                                   SAOptions sa = {})
         : op_(op), configured_omega_(omega), omega_(omega), pre_(pre), post_(post),
           strength_threshold_(strength_threshold), max_levels_(max_levels),
           interpolation_(interpolation),
@@ -61,8 +65,13 @@ public:
           smoother_policy_(smoother), prolongator_filter_(prolongator_filter),
           max_cf_interpolation_entries_(max_cf_interpolation_entries),
           max_coarsening_fraction_(max_coarsening_fraction),
-          aggregation_strength_profile_(std::move(aggregation_strength_profile))
+          aggregation_strength_profile_(std::move(aggregation_strength_profile)), sa_(sa)
     {
+        if (sa.active() && (interpolation != AMGInterpolationPolicy::SmoothedAggregation ||
+            smoother != AMGSmootherPolicy::DampedJacobi || sa.chebyshev_degree > 4 ||
+            sa.coarse_direct_limit < 16 || sa.coarse_direct_limit > 128 ||
+            (sa.mis2_second_level && !sa.mis2_finest)))
+            throw std::invalid_argument("unsupported scalar SA options");
         if (!aggregation_strength_profile_.empty() &&
             (interpolation_ != AMGInterpolationPolicy::SmoothedAggregation ||
              aggregation_strength_profile_.size() > 25 ||
@@ -114,15 +123,21 @@ public:
             last_setup_error_ = "invalid finest algebraic-line factorization";
             return false;
         }
+        if (A.n_rows() <= sa_.coarse_direct_limit && !factor_dense(A, fine.terminal)) {
+            fine.terminal = {};
+            if (sa_.active()) {
+                last_setup_error_ = "unsafe dense terminal pivot";
+                return false;
+            }
+        }
         levels_.push_back(std::move(fine));
 
         // Build a genuine multilevel hierarchy until the coarse problem is
         // small. Keep the first aggregation public for diagnostics/tests.
         // Keep a small but non-trivial dense coarse problem. Recursing to
-        // 2 unknowns adds levels without improving the coarse solve materially;
-        // a direct solve of <=16 unknowns is negligible and gives a cleaner
-        // multilevel correction.
-        constexpr std::size_t coarse_direct_limit = 16;
+        // 2 unknowns adds levels without improving the coarse solve materially.
+        // The default remains 16; scalar SA can opt into a larger cached factor.
+        const std::size_t coarse_direct_limit = sa_.coarse_direct_limit;
         while (levels_.back().A.n_rows() > coarse_direct_limit &&
                levels_.size() < max_levels_) {
             std::vector<TransferRow> prolongation;
@@ -143,7 +158,9 @@ public:
                 build_smoothed_aggregation_interpolation(
                     levels_.back(), level_strength, prolongation,
                     aggregate, coarse_n,
-                    &last_footprint_.fallback_interpolation_rows, prolongator_filter_);
+                    &last_footprint_.fallback_interpolation_rows, prolongator_filter_,
+                    sa_.mis2_finest && levels_.size() <= (sa_.mis2_second_level ? 2 : 1),
+                    sa_.normalized_strength);
                 if (interpolation_ == AMGInterpolationPolicy::EnergyMinimizingAggregation &&
                     !minimize_interpolation_energy(levels_.back(), aggregate,
                                                    coarse_n, prolongation)) {
@@ -181,6 +198,9 @@ public:
             // and use the already existing sparse terminal smoother. This
             // opt-in does not change the finest matrix, transfer formula,
             // SPD/CG hierarchy, or the external true-residual criteria.
+            // With a constant Neumann kernel the one-dimensional coarse
+            // space has no compatible correction. Its exact diagonal is zero.
+            if (sa_.chebyshev_degree && constant_null_space_ && coarse_n == 1) break;
             if (coarse_n == 0 ||
                 coarse_n >= levels_.back().A.n_rows() ||
                 (max_coarsening_fraction_ < 1.0 &&
@@ -203,17 +223,14 @@ public:
                 return false;
             }
 
-            // The profile may produce a nearly singular terminal projection.
-            // Certify its pivots with the same direct solve used at runtime.
-            // If rejected, keep the previous larger level and its existing
-            // bounded sparse terminal smoother; do not lower pivot tolerance.
-            if (!aggregation_strength_profile_.empty() && coarse_n <= coarse_direct_limit) {
-                const Vector zero(coarse_n, 0.0);
-                Vector checked(coarse_n, 0.0);
-                if (!solve_coarse_dense(coarse, zero, checked)) {
+            DenseFactors factors;
+            if (coarse_n <= coarse_direct_limit && !factor_dense(coarse, factors)) {
+                if (sa_.active() || !aggregation_strength_profile_.empty()) {
                     terminal_pivot_backoff_ = true;
                     break;
                 }
+                // Preserve legacy failure at apply time for rejected pivots.
+                factors = {};
             }
 
             if (levels_.size() == 1) {
@@ -221,6 +238,7 @@ public:
             }
 
             Level next;
+            next.terminal = std::move(factors);
             next.A = std::move(coarse);
             if (!build_diagonal(next)) {
                 last_setup_error_ = "invalid or zero diagonal on coarse level " +
@@ -257,6 +275,12 @@ public:
         // outer Krylov true-residual checks remaining authoritative. Every
         // structural check above is fail-closed on both paths; only the
         // damping certificate is policy-dependent.
+        if (!prepare_spectrum(levels_)) {
+            last_setup_error_ = "Chebyshev requires symmetric operator and positive diagonal";
+            levels_.clear();
+            first_aggregate_.clear();
+            return false;
+        }
         double safe_omega = 0.0;
         if (compute_stable_smoother_omega(levels_, safe_omega, &last_setup_error_)) {
             omega_ = safe_omega;
@@ -275,7 +299,7 @@ public:
 
     bool update_values(const SparseMatrix& A) override
     {
-        if (!aggregation_strength_profile_.empty()) {
+        if (!aggregation_strength_profile_.empty() && !sa_.reuse_interpolation) {
             last_setup_error_ = "AMG aggregation strength profile requires a fresh setup";
             return false;
         }
@@ -311,6 +335,12 @@ public:
         std::size_t dropped_entries = 0;
         for (std::size_t level = 0; level + 1 < refreshed.size(); ++level) {
             const std::size_t coarse_n = levels_[level + 1].A.n_rows();
+            if (sa_.reuse_interpolation || sa_.normalized_strength || sa_.mis2_finest) {
+                const double t = aggregation_strength_profile_.empty() ? strength_threshold_ :
+                    aggregation_strength_profile_[std::min(level, aggregation_strength_profile_.size() - 1)];
+                if (!same_sa_graph(levels_[level], refreshed[level], t,
+                                   sa_.normalized_strength)) return false;
+            }
             // Transactional fixed-graph Galerkin refresh: duplicate the old
             // coarse CSR once into staging, then recompute only its values.
             // Unlike a full numeric() build this does not reallocate or
@@ -326,6 +356,12 @@ public:
                 return false;
         }
 
+        if (!prepare_spectrum(refreshed)) return false;
+        if (refreshed.back().A.n_rows() <= sa_.coarse_direct_limit &&
+            !factor_dense(refreshed.back().A, refreshed.back().terminal)) {
+            if (sa_.active()) return false;
+            refreshed.back().terminal = {};
+        }
         double refreshed_omega = 0.0;
         if (!compute_stable_smoother_omega(refreshed, refreshed_omega)) {
             if (require_smoother_certificate_) return false;
@@ -336,6 +372,8 @@ public:
         // moved or copied.  Move-assignments are noexcept for these standard
         // containers, so no half-updated hierarchy can be observed.
         for (std::size_t level = 0; level < levels_.size(); ++level) {
+            levels_[level].terminal = std::move(refreshed[level].terminal);
+            levels_[level].spectral_upper = refreshed[level].spectral_upper;
             levels_[level].A = std::move(refreshed[level].A);
             levels_[level].inv_diag = std::move(refreshed[level].inv_diag);
             levels_[level].use_lines = refreshed[level].use_lines;
@@ -1223,16 +1261,36 @@ public:
         return sum;
     }
 
-    bool apply(const Vector& r, Vector& z) const override
+    struct CycleWorkspace {
+        struct Buffers {
+            Vector ax, direction, coarse_rhs, coarse_solution;
+        };
+        std::vector<Buffers> buffers;
+        Vector compatible_rhs;
+    };
+
+    bool apply(const Vector& r, Vector& z) const override {
+        CycleWorkspace work;
+        return apply_with_workspace(r, z, work);
+    }
+
+    // One workspace per active invocation. NativeAMG owns one for repeated
+    // serial solves; independent callers can supply separate workspaces.
+    bool apply_with_workspace(const Vector& r, Vector& z, CycleWorkspace& work) const
     {
         if (levels_.empty() || r.size() != op_.rows() || !r.is_valid()) {
             return false;
         }
-        Vector compatible_r = r;
-        if (constant_null_space_) remove_constant(compatible_r);
+        const Vector* rhs = &r;
+        if (constant_null_space_ || &r == &z) {
+            work.compatible_rhs = r;
+            if (constant_null_space_) remove_constant(work.compatible_rhs);
+            rhs = &work.compatible_rhs;
+        }
+        work.buffers.resize(levels_.size());
         if (z.size() != r.size()) z.resize(r.size());
         z.fill(0.0);
-        if (!vcycle(0, compatible_r, z)) return false;
+        if (!vcycle(0, *rhs, z, &work)) return false;
         if (constant_null_space_) remove_constant(z);
         return z.is_valid();
     }
@@ -1279,7 +1337,15 @@ public:
 private:
     using TransferRow = std::vector<std::pair<std::size_t, double>>;
 
+    struct DenseFactors {
+        std::vector<double> lu;
+        std::vector<std::size_t> pivots;
+        double tolerance = 0.0;
+    };
+
     struct Level {
+        DenseFactors terminal;
+        double spectral_upper = 0.0;
         SparseMatrix A;
         std::vector<double> inv_diag;
         AlgebraicLinePreconditioner line_pc;
@@ -1346,11 +1412,44 @@ private:
     {
         if (values.size() == 0) return;
         double mean = 0.0;
+        auto* data = values.data();
         for (std::size_t i = 0; i < values.size(); ++i)
-            mean += values(i);
-        mean /= static_cast<double>(values.size());
+            mean += data[i];
+        if (std::isfinite(mean)) {
+            mean /= static_cast<double>(values.size());
+        } else {
+            // A sum can overflow before division even when the arithmetic
+            // mean is finite. Rescale only this exceptional path; keep the
+            // existing accumulation and rounding for ordinary projections.
+            double lower = data[0], upper = data[0];
+            for (std::size_t i = 0; i < values.size(); ++i) {
+                if (!std::isfinite(data[i])) {
+                    values.fill(std::numeric_limits<double>::quiet_NaN());
+                    return;
+                }
+                lower = std::min(lower, data[i]);
+                upper = std::max(upper, data[i]);
+            }
+            if (lower == upper) {
+                values.fill(0.0);
+                return;
+            }
+            const int exponent = std::ilogb(std::max(std::abs(lower), std::abs(upper)));
+            double sum = 0.0, correction = 0.0;
+            for (std::size_t i = 0; i < values.size(); ++i) {
+                const double term = std::scalbn(data[i], -exponent);
+                const double next = sum + term;
+                correction += std::abs(sum) >= std::abs(term)
+                    ? (sum - next) + term : (term - next) + sum;
+                sum = next;
+            }
+            const double scaled_mean = std::clamp(
+                (sum + correction) / static_cast<double>(values.size()),
+                std::scalbn(lower, -exponent), std::scalbn(upper, -exponent));
+            mean = std::scalbn(scaled_mean, exponent);
+        }
         for (std::size_t i = 0; i < values.size(); ++i)
-            values(i) -= mean;
+            data[i] -= mean;
     }
 
     // A symmetric Jacobi smoother is stable when omega * lambda_max(D^-1/2 A D^-1/2) < 2.
@@ -1369,6 +1468,7 @@ private:
             diagonal[i] = 1.0 / level.inv_diag[i];
             if (!(diagonal[i] > 0.0) || !std::isfinite(diagonal[i]))
                 return std::numeric_limits<double>::infinity();
+            diagonal[i] = std::sqrt(diagonal[i]);
         }
         const auto* row = A.row_offsets_data();
         const auto* col = A.columns_data();
@@ -1382,7 +1482,7 @@ private:
                 // diagonal[i] * diagonal[j] when the normalized scale itself
                 // is representable.
                 const double scale =
-                    std::sqrt(diagonal[i]) * std::sqrt(diagonal[j]);
+                    diagonal[i] * diagonal[j];
                 if (!(scale > 0.0) || !std::isfinite(scale))
                     return std::numeric_limits<double>::infinity();
                 row_sum += std::abs(val[k]) / scale;
@@ -1392,6 +1492,23 @@ private:
             upper_bound = std::max(upper_bound, row_sum);
         }
         return upper_bound;
+    }
+
+    bool prepare_spectrum(std::vector<Level>& hierarchy) const {
+        if (!sa_.chebyshev_degree) return true;
+        const auto& A = hierarchy.front().A;
+        for (std::size_t i = 0; i < A.n_rows(); ++i) {
+            for (auto k = A.row_offsets_data()[i]; k < A.row_offsets_data()[i+1]; ++k) {
+                const auto j = A.columns_data()[k];
+                const double v = A.values_data()[k], w = A(j, i);
+                if (std::abs(v - w) > 1e-12 * std::max(std::abs(v), std::abs(w))) return false;
+            }
+        }
+        for (auto& level : hierarchy) {
+            level.spectral_upper = normalized_gershgorin_upper_bound(level);
+            if (!(level.spectral_upper > 0.0) || !std::isfinite(level.spectral_upper)) return false;
+        }
+        return true;
     }
 
     bool compute_stable_smoother_omega(
@@ -1414,7 +1531,8 @@ private:
                                 std::to_string(level_index) + " row=" + std::to_string(row) +
                                 " inverse_diagonal=" + std::to_string(level.inv_diag[row]));
             }
-            const double bound = normalized_gershgorin_upper_bound(level);
+            const double bound = sa_.chebyshev_degree ? level.spectral_upper :
+                normalized_gershgorin_upper_bound(level);
             if (!std::isfinite(bound) || !(bound > 0.0))
                 return fail("normalized Gershgorin bound is invalid at level " +
                             std::to_string(level_index) + " bound=" + std::to_string(bound));
@@ -1498,49 +1616,75 @@ private:
         return true;
     }
 
+    // The row-local graph predicate is shared by full setup and the guarded
+    // fixed-P refresh. Canonical CSR rows are already ordered and unique.
+    static void strength_row(const Level& level, std::size_t i, double threshold,
+                             bool normalized, std::vector<std::size_t>& strong)
+    {
+        strong.clear();
+        const auto& A = level.A;
+        const auto* row = A.row_offsets_data();
+        const auto* col = A.columns_data();
+        const auto* val = A.values_data();
+        if (normalized) {
+            const double scale = std::sqrt(std::abs(level.inv_diag[i]));
+            for (std::size_t k = row[i]; k < row[i + 1]; ++k) {
+                const auto j = col[k];
+                if (i == j) continue;
+                const double w = std::abs(val[k]) * scale *
+                    std::sqrt(std::abs(level.inv_diag[j]));
+                if (w > 0.0 && w >= threshold) strong.push_back(j);
+            }
+            return;
+        }
+        // Opposite-sign row-relative strength with the existing max-row-sum
+        // guard. Retain the original operation order and epsilon.
+        constexpr double max_row_sum = 0.9;
+        const double di = 1.0 / level.inv_diag[i];
+        double row_sum = di, opposite_max = 0.0, absolute_max = 0.0;
+        for (std::size_t k = row[i]; k < row[i + 1]; ++k) {
+            if (col[k] == i) continue;
+            row_sum += val[k];
+            absolute_max = std::max(absolute_max, std::abs(val[k]));
+            if (di * val[k] < 0.0)
+                opposite_max = std::max(opposite_max, std::abs(val[k]));
+        }
+        if (std::abs(row_sum) > std::abs(di) * max_row_sum) return;
+        const bool use_opposite = opposite_max > 0.0;
+        const double scale = use_opposite ? opposite_max : absolute_max;
+        if (!(scale > 0.0) || !std::isfinite(scale)) return;
+        for (std::size_t k = row[i]; k < row[i + 1]; ++k) {
+            const std::size_t j = col[k];
+            if (j == i || j >= A.n_rows()) continue;
+            if (use_opposite && di * val[k] >= 0.0) continue;
+            if (std::abs(val[k]) + std::numeric_limits<double>::epsilon() <
+                threshold * scale) continue;
+            strong.push_back(j);
+        }
+    }
+
     static std::vector<std::vector<std::size_t>> build_strength_graph(
         const Level& level, double strength_threshold)
     {
-        const std::size_t n = level.A.n_rows();
-        const auto* row = level.A.row_offsets_data();
-        const auto* col = level.A.columns_data();
-        const auto* val = level.A.values_data();
-        std::vector<std::vector<std::size_t>> strong(n);
-
-        // HYPRE's standard strength graph compares entries having the sign
-        // opposite to the diagonal against the largest such entry in the row.
-        // Its default max-row-sum guard (0.9) suppresses coarsening for rows
-        // that are already strongly diagonally dominant.
-        constexpr double max_row_sum = 0.9;
-        for (std::size_t i = 0; i < n; ++i) {
-            const double di = 1.0 / level.inv_diag[i];
-            double row_sum = di;
-            double opposite_max = 0.0;
-            double absolute_max = 0.0;
-            for (std::size_t k = row[i]; k < row[i + 1]; ++k) {
-                if (col[k] == i) continue;
-                row_sum += val[k];
-                absolute_max = std::max(absolute_max, std::abs(val[k]));
-                if (di * val[k] < 0.0)
-                    opposite_max = std::max(opposite_max, std::abs(val[k]));
-            }
-            if (std::abs(row_sum) > std::abs(di) * max_row_sum) continue;
-
-            const bool use_opposite_sign = opposite_max > 0.0;
-            const double scale = use_opposite_sign ? opposite_max : absolute_max;
-            if (!(scale > 0.0) || !std::isfinite(scale)) continue;
-            for (std::size_t k = row[i]; k < row[i + 1]; ++k) {
-                const std::size_t j = col[k];
-                if (j == i || j >= n) continue;
-                if (use_opposite_sign && di * val[k] >= 0.0) continue;
-                if (std::abs(val[k]) + std::numeric_limits<double>::epsilon() <
-                    strength_threshold * scale) continue;
-                strong[i].push_back(j);
-            }
-            std::sort(strong[i].begin(), strong[i].end());
-            strong[i].erase(std::unique(strong[i].begin(), strong[i].end()),                            strong[i].end());
-        }
+        std::vector<std::vector<std::size_t>> strong(level.A.n_rows());
+        for (std::size_t i = 0; i < strong.size(); ++i)
+            strength_row(level, i, strength_threshold, false, strong[i]);
         return strong;
+    }
+
+    static bool same_sa_graph(const Level& before, const Level& after,
+                              double threshold, bool normalized)
+    {
+        if (before.A.n_rows() != after.A.n_rows()) return false;
+        // Reuse two row buffers. Do not construct and destroy two full
+        // vector-of-vector graphs on every pressure/momentum update.
+        std::vector<std::size_t> old_row, new_row;
+        for (std::size_t i = 0; i < before.A.n_rows(); ++i) {
+            strength_row(before, i, threshold, normalized, old_row);
+            strength_row(after, i, threshold, normalized, new_row);
+            if (old_row != new_row) return false;
+        }
+        return true;
     }
 
     static bool build_cf_interpolation(const Level& level,
@@ -1919,6 +2063,16 @@ private:
         return true;
     }
 
+    static std::vector<std::vector<std::size_t>> sa_graph(
+        const Level& level, double threshold, bool normalized)
+    {
+        if (!normalized) return build_strength_graph(level, threshold);
+        std::vector<std::vector<std::size_t>> graph(level.A.n_rows());
+        for (std::size_t i = 0; i < graph.size(); ++i)
+            strength_row(level, i, threshold, true, graph[i]);
+        return graph;
+    }
+
     static void build_smoothed_aggregation_interpolation(
         const Level& level,
         double strength_threshold,
@@ -1926,10 +2080,10 @@ private:
         std::vector<std::size_t>& aggregate,
         std::size_t& coarse_n,
         std::size_t* fallback_rows = nullptr,
-        double filter = 0.0)
+        double filter = 0.0, bool mis2 = false, bool normalized = false)
     {
         const std::size_t n = level.A.n_rows();
-        const auto strong = build_strength_graph(level, strength_threshold);
+        const auto strong = sa_graph(level, strength_threshold, normalized);
         std::vector<std::vector<std::size_t>> neighborhood = strong;
         for (std::size_t i = 0; i < n; ++i) {
             for (const std::size_t j : strong[i]) neighborhood[j].push_back(i);
@@ -1938,6 +2092,41 @@ private:
             std::sort(neighbors.begin(), neighbors.end());
             neighbors.erase(std::unique(neighbors.begin(), neighbors.end()),
                             neighbors.end());
+        }
+
+        if (mis2) {
+            // Greedy maximal distance-two independent set without storing G^2.
+            // Assign distance-one vertices first, then attach remaining vertices
+            // through an assigned neighbour so each aggregate stays connected.
+            aggregate.assign(n, n);
+            std::vector<unsigned char> blocked(n, 0);
+            std::vector<std::size_t> seeds;
+            for (std::size_t i = 0; i < n; ++i) {
+                if (blocked[i]) continue;
+                aggregate[i] = seeds.size();
+                seeds.push_back(i);
+                blocked[i] = 1;
+                for (auto j : neighborhood[i]) {
+                    blocked[j] = 1;
+                    for (auto k : neighborhood[j]) blocked[k] = 1;
+                }
+            }
+            coarse_n = seeds.size();
+            for (auto i : seeds)
+                for (auto j : neighborhood[i]) aggregate[j] = aggregate[i];
+            const auto one_hop = aggregate;
+            for (std::size_t i = 0; i < n; ++i) {
+                if (aggregate[i] != n) continue;
+                for (auto j : neighborhood[i]) {
+                    if (one_hop[j] == n) continue;
+                    aggregate[i] = one_hop[j];
+                    break;
+                }
+                if (aggregate[i] == n) throw std::logic_error("incomplete MIS-2 cover");
+            }
+            smooth_tentative_prolongator(level, aggregate, coarse_n,
+                                         prolongation, fallback_rows, filter);
+            return;
         }
 
         // Deterministic uncoupled aggregation. The most connected unassigned
@@ -2395,14 +2584,14 @@ private:
             return y.is_valid();
         }
         const auto& A = levels_[level].A;
-        const auto result = A.matvec(x);
-        if (y.size() != result.size()) y.resize(result.size());
-        for (std::size_t i = 0; i < result.size(); ++i) y(i) = result[i];
+        if (y.size() != A.n_rows()) y.resize(A.n_rows());
+        A.matvec_into_validated(x, y);
         return y.is_valid();
     }
 
     bool smooth(std::size_t level, const Vector& r, Vector& x,
-                std::size_t sweeps, bool backward = false) const
+                std::size_t sweeps, bool backward = false, Vector* scratch = nullptr,
+                Vector* direction_scratch = nullptr, bool known_zero = false) const
     {
         const auto& current = levels_[level];
         if (current.use_lines &&
@@ -2418,10 +2607,47 @@ private:
             }
             return true;
         }
-        Vector Ax(r.size());
+        Vector local;
+        Vector& Ax = scratch ? *scratch : local;
+        Ax.resize(r.size());
         const auto& inv_diag = current.inv_diag;
-        Vector residual(r.size(), 0.0);
-        Vector line_correction(r.size(), 0.0);
+        if (sa_.chebyshev_degree && level + 1 < levels_.size()) {
+            Vector local_direction;
+            Vector& direction = direction_scratch ? *direction_scratch : local_direction;
+            direction.resize(r.size());
+            double alpha = 0.0;
+            const double upper = current.spectral_upper;
+            for (std::size_t k = 0; k < sa_.chebyshev_degree; ++k) {
+                if (!(known_zero && k == 0) && !apply_operator(level, x, Ax)) return false;
+                const double beta = chebyshev_step(0.55 * upper, 0.45 * upper, k, alpha);
+                const auto* rhs = r.data();
+                const auto* ax = Ax.data();
+                const auto* diagonal = inv_diag.data();
+                auto* d = direction.data();
+                auto* solution = x.data();
+                if (k == 0) {
+                    // Initial momentum is zero; do not read a stale direction.
+                    if (known_zero) {
+                        for (std::size_t i = 0; i < r.size(); ++i)
+                            solution[i] = d[i] = alpha * diagonal[i] * rhs[i];
+                    } else {
+                        for (std::size_t i = 0; i < r.size(); ++i) {
+                            d[i] = alpha * diagonal[i] * (rhs[i] - ax[i]);
+                            solution[i] += d[i];
+                        }
+                    }
+                } else {
+                    for (std::size_t i = 0; i < r.size(); ++i) {
+                        d[i] = alpha * diagonal[i] * (rhs[i] - ax[i]) + beta * d[i];
+                        solution[i] += d[i];
+                    }
+                }
+                if (constant_null_space_) remove_constant(x);
+            }
+            return x.is_valid();
+        }
+        Vector residual(current.use_lines ? r.size() : 0);
+        Vector line_correction(current.use_lines ? r.size() : 0);
         const std::size_t effective_sweeps =
             smoother_policy_ == AMGSmootherPolicy::AlgebraicLineGaussSeidel
                 ? std::max<std::size_t>(4, sweeps) : sweeps;
@@ -2443,38 +2669,47 @@ private:
         return true;
     }
 
-    bool vcycle(std::size_t level, const Vector& r, Vector& x) const
+    bool vcycle(std::size_t level, const Vector& r, Vector& x,
+                CycleWorkspace* work = nullptr) const
     {
         const auto& current = levels_[level];
         if (level + 1 == levels_.size()) {
-            return smooth_coarsest(level, r, x);        }
+            return smooth_coarsest(level, r, x);
+        }
 
-        if (!smooth(level, r, x, pre_)) return false;
-
-        Vector Ax(r.size());
+        CycleWorkspace::Buffers local;
+        auto& buffers = work ? work->buffers[level] : local;
+        Vector& Ax = buffers.ax;
+        Ax.resize(r.size());
+        if (!smooth(level, r, x, pre_, false, &Ax, &buffers.direction,
+                    work != nullptr)) return false;
         if (!apply_operator(level, x, Ax)) return false;
 
         const auto& prolongation = current.prolongation;
         const std::size_t nc = levels_[level + 1].A.n_rows();
-        Vector coarse_r(nc, 0.0);
+        Vector& coarse_r = buffers.coarse_rhs;
+        coarse_r.resize(nc);
+        coarse_r.fill(0.0);
         for (std::size_t i = 0; i < r.size(); ++i) {
-            const double residual = r(i) - Ax(i);
+            const double residual = r.data()[i] - Ax.data()[i];
             for (const auto& [coarse, weight] : prolongation[i])
-                coarse_r(coarse) += weight * residual;
+                coarse_r.data()[coarse] += weight * residual;
         }
         if (constant_null_space_) remove_constant(coarse_r);
 
-        Vector coarse_x(nc, 0.0);
-        if (!vcycle(level + 1, coarse_r, coarse_x)) return false;
+        Vector& coarse_x = buffers.coarse_solution;
+        coarse_x.resize(nc);
+        coarse_x.fill(0.0);
+        if (!vcycle(level + 1, coarse_r, coarse_x, work)) return false;
 
         for (std::size_t i = 0; i < r.size(); ++i) {
             for (const auto& [coarse, weight] : prolongation[i])
-                x(i) += weight * coarse_x(coarse);
-            if (!std::isfinite(x(i))) return false;
+                x.data()[i] += weight * coarse_x.data()[coarse];
+            if (!std::isfinite(x.data()[i])) return false;
         }
         if (constant_null_space_) remove_constant(x);
 
-        return smooth(level, r, x, post_, true);
+        return smooth(level, r, x, post_, true, &Ax, &buffers.direction);
     }
     bool vcycle_diagnostic(std::size_t level, const Vector& r, Vector& x,
                            std::vector<VcycleDiagnostic>& diagnostics) const
@@ -2614,7 +2849,7 @@ private:
         // seconds per V-cycle. Use a fixed, linear sparse relaxation as a
         // bounded coarse correction. The outer Krylov solver must still
         // certify the true residual; no tolerance or convergence gate changes.
-        constexpr std::size_t dense_direct_limit = 16;
+        const std::size_t dense_direct_limit = sa_.coarse_direct_limit;
         constexpr std::size_t sparse_coarse_sweeps = 24;
         if (n > dense_direct_limit) {
             if (x.size() != n) x.resize(n);
@@ -2622,20 +2857,47 @@ private:
             return smooth(level, r, x, sparse_coarse_sweeps);
         }
 
-        return solve_coarse_dense(A, r, x);
+        const auto& factors = levels_[level].terminal;
+        const auto system_n = n + (constant_null_space_ ? 1 : 0);
+        if (factors.pivots.size() != system_n) return false;
+        const auto& m = factors.lu;
+        std::array<double, 129> b{}, solution{};
+        for (std::size_t i = 0; i < n; ++i) b[i] = r(i);
+        // Replay each pivot before its elimination. Earlier multiplier
+        // columns were deliberately excluded from later row swaps.
+        for (std::size_t k = 0; k < system_n; ++k) {
+            std::swap(b[k], b[factors.pivots[k]]);
+            for (std::size_t i = k + 1; i < system_n; ++i)
+                b[i] -= m[i * system_n + k] * b[k];
+        }
+        const double pivot_tol = factors.tolerance;
+        for (std::size_t ii = system_n; ii-- > 0;) {
+            double sum = b[ii];
+            for (std::size_t j = ii + 1; j < system_n; ++j) {
+                sum -= m[ii * system_n + j] * solution[j];
+            }
+            const double diagonal = m[ii * system_n + ii];
+            if (!std::isfinite(diagonal) || std::abs(diagonal) <= pivot_tol) return false;
+            solution[ii] = sum / diagonal;
+            if (!std::isfinite(solution[ii])) return false;
+        }
+        if (x.size() != n) x.resize(n);
+        for (std::size_t i = 0; i < n; ++i) x(i) = solution[i];
+        if (constant_null_space_) remove_constant(x);
+        return x.is_valid();
     }
 
-    bool solve_coarse_dense(const SparseMatrix& A, const Vector& r, Vector& x) const
+    bool factor_dense(const SparseMatrix& A, DenseFactors& factors) const
     {
         const auto n = A.n_rows();
         const std::size_t system_n = n + (constant_null_space_ ? 1 : 0);
-        std::vector<double> m(system_n * system_n, 0.0);
-        std::vector<double> b(system_n, 0.0);
+        auto& m = factors.lu;
+        m.assign(system_n * system_n, 0.0);
+        factors.pivots.resize(system_n);
         const auto* row = A.row_offsets_data();
         const auto* col = A.columns_data();
         const auto* val = A.values_data();
         for (std::size_t i = 0; i < n; ++i) {
-            b[i] = r(i);
             for (std::size_t k = row[i]; k < row[i + 1]; ++k) {
                 m[i * system_n + col[k]] += val[k];
             }
@@ -2673,37 +2935,23 @@ private:
                     std::swap(m[k * system_n + j],
                               m[pivot * system_n + j]);
                 }
-                std::swap(b[k], b[pivot]);
             }
+            factors.pivots[k] = pivot;
 
             const double diagonal = m[k * system_n + k];
             for (std::size_t i = k + 1; i < system_n; ++i) {
                 const double factor = m[i * system_n + k] / diagonal;
                 if (!std::isfinite(factor)) return false;
-                m[i * system_n + k] = 0.0;
+                m[i * system_n + k] = factor;
                 for (std::size_t j = k + 1; j < system_n; ++j) {
                     m[i * system_n + j] -=
                         factor * m[k * system_n + j];
                 }
-                b[i] -= factor * b[k];
             }
         }
 
-        std::vector<double> solution(system_n, 0.0);
-        for (std::size_t ii = system_n; ii-- > 0;) {
-            double sum = b[ii];
-            for (std::size_t j = ii + 1; j < system_n; ++j) {
-                sum -= m[ii * system_n + j] * solution[j];
-            }
-            const double diagonal = m[ii * system_n + ii];
-            if (!std::isfinite(diagonal) || std::abs(diagonal) <= pivot_tol) return false;
-            solution[ii] = sum / diagonal;
-            if (!std::isfinite(solution[ii])) return false;
-        }
-        if (x.size() != n) x.resize(n);
-        for (std::size_t i = 0; i < n; ++i) x(i) = solution[i];
-        if (constant_null_space_) remove_constant(x);
-        return x.is_valid();
+        factors.tolerance = pivot_tol;
+        return true;
     }
 
     const LinearOperatorBase& op_;
@@ -2720,6 +2968,7 @@ private:
     const std::size_t max_cf_interpolation_entries_;
     const double max_coarsening_fraction_;
     const std::vector<double> aggregation_strength_profile_;
+    const SAOptions sa_;
     bool terminal_pivot_backoff_ = false;
     std::size_t line_factor_fallback_levels_ = 0;
     std::size_t numeric_line_fallbacks_ = 0;

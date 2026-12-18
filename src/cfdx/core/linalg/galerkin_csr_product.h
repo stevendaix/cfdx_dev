@@ -50,7 +50,10 @@ public:
         // improves locality on the large NACA AMG levels.  Preserve the
         // original stable (fine row, entry) order for numeric equivalence.
         std::vector<Index> transpose_counts(coarse_size, 0);
+        candidate.transfer_row_sizes_.reserve(P.size());
         for (std::size_t i = 0; i < P.size(); ++i) {
+            if (P[i].size() > std::numeric_limits<Index>::max()) return false;
+            candidate.transfer_row_sizes_.push_back(static_cast<Index>(P[i].size()));
             for (std::size_t j = 0; j < P[i].size(); ++j) {
                 const auto [ci, weight] = P[i][j];
                 if (ci >= coarse_size || !std::isfinite(weight) ||
@@ -263,6 +266,9 @@ private:
         const auto* a_col = A.columns_data();
         const auto* a_val = A.values_data();
         for (std::size_t i = 0; i < n_fine_; ++i) {
+            // An appended entry can target an existing AP column but has
+            // no entry in the stored transpose. Reject before committing C.
+            if (P[i].size() != transfer_row_sizes_[i]) return false;
             for (std::size_t p = ap_offsets_[i]; p < ap_offsets_[i + 1]; ++p)
                 lookup[ap_columns_[p]] = p;
             for (std::size_t k = a_row[i]; k < a_row[i + 1]; ++k) {
@@ -306,6 +312,7 @@ private:
     std::size_t n_coarse_ = 0;
     std::vector<Index> input_offsets_;
     std::vector<Index> input_columns_;
+    std::vector<Index> transfer_row_sizes_;
     std::vector<Index> ap_offsets_;
     std::vector<Index> ap_columns_;
     std::vector<Index> coarse_offsets_;

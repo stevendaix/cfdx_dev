@@ -1,3 +1,4 @@
+#include "cfdx/core/linalg/chebyshev_smoother.h"
 // Qualification of CFDX-native algorithms inspired by HYPRE/PETSc concepts.
 // This test does not link to either upstream library. It checks the physical
 // CSR true residual, manufactured solution, and line/AMG setup contracts.
@@ -184,6 +185,226 @@ int main(int argc, char** argv) {
         }
         return 0;
     }
+    run_case("chebyshev_matches_independent_polynomial", [] {
+        FunctionalLinearOperator op(3, [](const Vector& x, Vector& y) {
+            for (std::size_t i = 0; i < 3; ++i) y(i) = (1.0 + 2.0*i) * x(i);
+        });
+        for (std::size_t k = 1; k <= 4; ++k) {
+            ChebyshevSmoother smoother({k, 1., 5., 1., 8});
+            Vector x(3, 0.25), b(3, 1.);
+            smoother.apply(op, b, x);
+            for (std::size_t i = 0; i < 3; ++i) {
+                const double lambda = 1.0 + 2.0*i;
+                const double factor = std::cos(k * std::acos((3.0-lambda)/2.0)) /
+                                      std::cosh(k * std::acosh(1.5));
+                EXPECT_TRUE(std::abs(1.-lambda*x(i)-(1.-lambda*0.25)*factor) < 1e-13);
+            }
+        }
+    });
+    run_case("chebyshev_damping_keeps_representable_extreme_step", [] {
+        for (const int exponent : {-1020,-1000,-920,-800,-500,0,500,800,920,1000,1020})
+            for (const int damping_exponent : {-400,-128,-80,-16,0,16,80,128,400})
+                for (const double sign : {-1.0,1.0}) {
+                    const double lambda = std::scalbn(1.0, exponent);
+                    const double damping = std::scalbn(1.0, damping_exponent);
+                    const FunctionalLinearOperator op(1, [lambda](const Vector& in, Vector& out) {
+                        out(0) = lambda * in(0);
+                    });
+                    Vector rhs(1), x(1);
+                    rhs(0) = sign * lambda;
+                    x(0) = 0.0;
+                    ChebyshevSmoother({1,lambda,lambda,damping,8}).apply(op,rhs,x);
+                    EXPECT_TRUE(x(0) == sign * damping);
+                }
+    });
+
+    run_case("chebyshev_extreme_spectra_and_in_place_rhs", [] {
+        for (const double scale : {1.0, std::ldexp(1.0, -1035), std::ldexp(1.0, 1023)}) {
+            const double lower = scale > 1.0 ? 1.0 : 0.5;
+            const double upper = lower + 0.5;
+            const FunctionalLinearOperator op(3, [&](const Vector& x, Vector& y) {
+                for (std::size_t i = 0; i < 3; ++i)
+                    y(i) = (scale * (lower + 0.25 * i)) * x(i);
+            });
+            for (std::size_t degree = 1; degree <= 8; ++degree) {
+                Vector x(3, 0.0), rhs(3, scale * 0.125);
+                ChebyshevSmoother({degree, scale * lower, scale * upper, 1.0, 8})
+                    .apply(op, rhs, x);
+                const double midpoint = 0.5 * (lower + upper);
+                for (std::size_t i = 0; i < 3; ++i) {
+                    const double coefficient = lower + 0.25 * i;
+                    const double factor = std::cos(degree * std::acos((midpoint - coefficient) / 0.25)) /
+                                          std::cosh(degree * std::acosh(midpoint / 0.25));
+                    EXPECT_TRUE(std::abs(x(i) - 0.125 * (1.0 - factor) / coefficient) < 2e-12);
+                }
+            }
+        }
+        const FunctionalLinearOperator op(2, [](const Vector& x, Vector& y) {
+            y(0) = x(0);
+            y(1) = 2.0 * x(1);
+        });
+        ChebyshevSmoother smoother({4, 1.0, 2.0, 1.0, 8});
+        Vector aliased(2, 0.25), rhs = aliased, expected = aliased;
+        smoother.apply(op, rhs, expected);
+        smoother.apply(op, aliased, aliased);
+        for (std::size_t i = 0; i < 2; ++i) EXPECT_TRUE(aliased(i) == expected(i));
+    });
+    run_case("bounded_sa_checks_the_original_aliased_rhs", [] {
+        const auto matrix = SparseMatrix::from_sorted_csr(
+            2, 2, {0, 1, 2}, {0, 1}, {2.0, 2.0});
+        NativeSmoothedAggregationAMGPreconditioner pc(false, false);
+        pc.configure_bounded_nonsymmetric_action(1.25);
+        EXPECT_TRUE(pc.setup(matrix));
+        const Vector rhs(2, 1.0);
+        Vector expected(2, 0.0), aliased = rhs;
+        EXPECT_TRUE(pc.apply(rhs, expected));
+        EXPECT_TRUE(pc.apply(aliased, aliased));
+        for (std::size_t i = 0; i < 2; ++i) {
+            EXPECT_TRUE(expected(i) == 0.5);
+            EXPECT_TRUE(aliased(i) == expected(i));
+        }
+    });
+    run_case("native_sa_projects_finite_rhs_when_raw_sum_overflows", [] {
+        const double largest = std::numeric_limits<double>::max();
+        for (const std::size_t n : {2, 3, 7, 65, 257}) {
+            SparseMatrix matrix(n, n);
+            for (std::size_t i = 0; i < n; ++i) {
+                if (i > 0) matrix.push_back(i, i - 1, -1.0);
+                if (i + 1 < n) matrix.push_back(i, i + 1, -1.0);
+                matrix.push_back(i, i, (i > 0) + (i + 1 < n));
+            }
+            matrix.finalize();
+            NativeSmoothedAggregationAMGPreconditioner pc(true, false);
+            EXPECT_TRUE(pc.setup(matrix));
+            for (const double value : {-largest, -1e308, -2.0, 2.0, 1e308, largest}) {
+                const Vector rhs(n, value);
+                Vector solution(n);
+                EXPECT_TRUE(pc.apply(rhs, solution));
+                EXPECT_TRUE(solution.norm_inf() == 0.0);
+            }
+        }
+
+        const auto matrix = SparseMatrix::from_sorted_csr(
+            4, 4, {0, 2, 5, 8, 10}, {0, 1, 0, 1, 2, 1, 2, 3, 2, 3},
+            {4.0, -4.0, -4.0, 8.0, -4.0, -4.0, 8.0, -4.0, -4.0, 4.0});
+        NativeSmoothedAggregationAMGPreconditioner pc(true, false);
+        EXPECT_TRUE(pc.setup(matrix));
+        Vector rhs(4), reference(4);
+        for (std::size_t i = 0; i < 4; ++i) rhs(i) = i % 2 ? 0.5 : 1.0;
+        EXPECT_TRUE(pc.apply(rhs, reference));
+        for (const double scale : {1e308, -1e308}) {
+            Vector solution(4);
+            EXPECT_TRUE(pc.apply(rhs * scale, solution));
+            for (std::size_t i = 0; i < 4; ++i)
+                EXPECT_TRUE(std::abs(solution(i) / scale - reference(i)) < 1e-14);
+        }
+    });
+    run_case("sa_mis2_chebyshev_ablation", [&] {
+        for (double ratio : {1., 16., 1000.}) {
+            const auto A = laplacian(nx, ny, ratio, true);
+            const auto exact = exact_solution(nx, ny);
+            const auto rhs = rhs_of(A, exact);
+            for (int mode = 0; mode < 5; ++mode) {
+                LinearSolverRequest request;
+                request.krylov = KrylovModel::FGMRES;
+                request.gmres_restart = 35;
+                request.preconditioner = PreconditionerModel::SmoothedAggregationAMG;
+                request.aggregation_strength_profile = {0.25};
+                request.sa_options.chebyshev_degree = mode == 0 || mode == 2 ? 0 : 3;
+                request.sa_options.mis2_finest = mode == 2 || mode == 3;
+                request.sa_options.normalized_strength = mode == 4;
+                if (mode == 4) request.aggregation_strength_profile = {0.08};
+                Vector out(A.n_rows());
+                const auto t = std::chrono::steady_clock::now();
+                const auto report = solve_linear_system(A, rhs, out,
+                    LinearProblemKind::Diffusion, request, 250, 1e-10);
+                const auto ms = std::chrono::duration<double, std::milli>(
+                    std::chrono::steady_clock::now() - t).count();
+                std::cout << "sa_mode=" << mode << " ratio=" << ratio
+                          << " iterations=" << report.result.iterations
+                          << " ms=" << ms << " residual=" << report.physical_residual_relative << '\n';
+                EXPECT_TRUE(report.result.status == SolverStatus::CONVERGED);
+                EXPECT_TRUE(physical_relative_residual(A, out, rhs) <= 1e-9);
+                EXPECT_TRUE(relative_error(out, exact) <= 1e-7);
+            }
+        }
+    });
+    run_case("sa_guarded_refresh_rejects_rotated_strength", [] {
+        auto A = laplacian(32, 24, 16., true);
+        auto scaled = A;
+        for (std::size_t i = 0; i < scaled.nnz(); ++i) scaled.values_data()[i] *= 2.;
+        NativeSmoothedAggregationAMGPreconditioner pc(false, false);
+        pc.configure_sa({3, true, false, true});
+        pc.configure_aggregation_strength_profile({0.25});
+        EXPECT_TRUE(pc.setup(A));
+        EXPECT_TRUE(pc.update_values(scaled));
+        EXPECT_TRUE(!pc.update_values(laplacian(32, 24, 16., false)));
+        const auto known = exact_solution(32, 24);
+        const auto rhs = rhs_of(scaled, known);
+        Vector x(A.n_rows());
+        const auto result = solve_fgmres(scaled, rhs, x, 35, 250, 1e-10, &pc, PrecisionPolicy{}, false);
+        EXPECT_TRUE(result.status == SolverStatus::CONVERGED);
+        EXPECT_TRUE(physical_relative_residual(scaled, x, rhs) <= 1e-9);
+        auto asym = scaled;
+        for (auto k = asym.row_offsets_data()[0]; k < asym.row_offsets_data()[1]; ++k)
+            if (asym.columns_data()[k] != 0) asym.values_data()[k] *= 0.8;
+        EXPECT_TRUE(!pc.setup(asym));
+        EXPECT_THROW(pc.configure_sa({5}), std::invalid_argument);
+    });
+
+    run_case("sa_workspace_reuse_and_cached_coarse_factor", [] {
+        const auto A = laplacian(32, 24, 16., true);
+        auto scaled = A;
+        for (std::size_t k = 0; k < scaled.nnz(); ++k) scaled.values_data()[k] *= 2.;
+        const auto exact = exact_solution(32, 24);
+        const auto rhs = rhs_of(A, exact);
+        const auto scaled_rhs = rhs_of(scaled, exact);
+        NativeSmoothedAggregationAMGPreconditioner reused(false, false);
+        NativeSmoothedAggregationAMGPreconditioner fresh(false, false);
+        SAOptions options{3, true, false, true, 64};
+        for (auto* pc : {&reused, &fresh}) {
+            pc->configure_sa(options);
+            pc->configure_aggregation_strength_profile({0.25});
+            EXPECT_TRUE(pc->setup(A));
+            EXPECT_TRUE(pc->hierarchy_level_sizes().back() <= 64);
+        }
+        Vector applied(A.n_rows()), expected(A.n_rows());
+        Vector zero(A.n_rows(), 0.0);
+        EXPECT_TRUE(reused.apply(rhs, applied));
+        EXPECT_TRUE(reused.apply(zero, applied));
+        EXPECT_TRUE(applied.norm_inf() == 0.0);
+        auto alias = rhs;
+        EXPECT_TRUE(reused.apply(alias, alias));
+        EXPECT_TRUE(fresh.apply(rhs, expected));
+        EXPECT_TRUE(relative_error(alias, expected) <= 1e-13);
+        EXPECT_TRUE(reused.update_values(scaled));
+        EXPECT_TRUE(fresh.setup(scaled));
+        EXPECT_TRUE(reused.apply(scaled_rhs, applied));
+        EXPECT_TRUE(fresh.apply(scaled_rhs, expected));
+        EXPECT_TRUE(relative_error(applied, expected) <= 1e-12);
+        Vector solution(A.n_rows());
+        const auto result = solve_fgmres(scaled, scaled_rhs, solution, 35, 250, 1e-10,
+                                         &reused, PrecisionPolicy{}, false);
+        EXPECT_TRUE(result.status == SolverStatus::CONVERGED);
+        EXPECT_TRUE(physical_relative_residual(scaled, solution, scaled_rhs) <= 1e-9);
+        EXPECT_TRUE(relative_error(solution, exact) <= 1e-7);
+        // A changed coarsening policy invalidates the previously installed hierarchy.
+        options.mis2_second_level = true;
+        reused.configure_sa(options);
+        EXPECT_TRUE(!reused.is_ready());
+        EXPECT_TRUE(reused.setup(A));
+        solution.fill(0.0);
+        const auto report2 = solve_fgmres(A, rhs, solution, 35, 250, 1e-10,
+                                          &reused, PrecisionPolicy{}, false);
+        EXPECT_TRUE(report2.status == SolverStatus::CONVERGED);
+        EXPECT_TRUE(physical_relative_residual(A, solution, rhs) <= 1e-9);
+        EXPECT_TRUE(relative_error(solution, exact) <= 1e-7);
+        options.mis2_finest = false;
+        EXPECT_THROW(reused.configure_sa(options), std::invalid_argument);
+        options.mis2_finest = true;
+        options.coarse_direct_limit = 129;
+        EXPECT_THROW(reused.configure_sa(options), std::invalid_argument);
+    });
 
     run_case("native_sa_aggregation_profile_controls_levels_and_preserves_oracle", [&] {
         const auto A = laplacian(48, 32, 16., true);

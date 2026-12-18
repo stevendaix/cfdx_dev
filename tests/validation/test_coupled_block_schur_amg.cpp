@@ -75,9 +75,12 @@ int main(){
  // Schur scaling ladder: verify that the 4N block construction remains
  // convergent as the pressure/velocity system grows beyond the small exact
  // algebraic contract above.
+ for (const auto method : {NativeAMGMethod::BoomerStyle, NativeAMGMethod::SmoothedAggregation})
  for (const std::size_t n : {8u, 16u, 32u, 64u}) {
    const auto A=make_coupled(n);
-   CoupledBlockSchurAMGPreconditioner pc(n);
+   CoupledBlockSchurOptions options;
+   options.pressure_method = method;
+   CoupledBlockSchurAMGPreconditioner pc(n, options);
    EXPECT_TRUE(pc.setup(A));
    EXPECT_TRUE(pc.is_ready());
    EXPECT_TRUE(pc.pressure_hierarchy_builds()==1);

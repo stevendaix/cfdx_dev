@@ -60,7 +60,7 @@ public:
             invalidate();
             return false;
         }
-        snapshot(matrix);
+        if (!same_values) snapshot(matrix);
         return true;
     }
 

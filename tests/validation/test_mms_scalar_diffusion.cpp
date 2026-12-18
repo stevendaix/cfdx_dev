@@ -395,6 +395,17 @@ int main()
             source[i] = g.cell_centres[i].x < 0.5 ? 1.0 : -1.0;
         Vector rhs;
         const auto A = assemble_cell_diffusion_matrix(mesh, boundary, 1.0, source, rhs, g);
+        for (bool aggressive : {false, true}) {
+            NativeSmoothedAggregationAMGPreconditioner projected(true, false);
+            projected.configure_sa({3, aggressive, false, false});
+            projected.configure_aggregation_strength_profile({0.25});
+            Vector x(mesh.n_cells());
+            const auto result = solve_fgmres(A, rhs, x, 35, 250, 1e-10, &projected);
+            EXPECT_TRUE(result.status == SolverStatus::CONVERGED);
+            EXPECT_TRUE(physical_relative_residual(A, x, rhs) <= 1e-9);
+            std::cout << "SA Neumann mis2=" << aggressive << " iterations="
+                      << result.iterations << " residual=" << result.residual_relative << '\n';
+        }
         const Vector original_rhs = rhs;
         const auto gauged = apply_reference_cell_gauge(A, rhs, 0, 0.0);
         NativeSmoothedAggregationAMGPreconditioner pc(false, false);
@@ -479,6 +490,20 @@ int main()
             EXPECT_TRUE(physical_relative_residual(eq.matrix, out, rhs) <= 1e-9);
             for (std::size_t i = 0; i < nc; ++i) out(i) -= known(i);
             EXPECT_TRUE(out.norm2() / known.norm2() <= 1e-7);
+
+            for (bool aggressive : {false, true}) {
+                request.sa_options = {3, aggressive, false, false};
+                out.fill(0.0);
+                const auto polynomial = solve_linear_system(eq.matrix, rhs, out,
+                    LinearProblemKind::Diffusion, request, 250, 1e-10);
+                std::cout << "SA conduction flip=" << flip << " mis2=" << aggressive
+                          << " iterations=" << polynomial.result.iterations
+                          << " residual=" << polynomial.physical_residual_relative << '\n';
+                EXPECT_TRUE(polynomial.result.status == SolverStatus::CONVERGED);
+                EXPECT_TRUE(physical_relative_residual(eq.matrix, out, rhs) <= 1e-9);
+                for (std::size_t i = 0; i < nc; ++i) out(i) -= known(i);
+                EXPECT_TRUE(out.norm2() / known.norm2() <= 1e-7);
+            }
         }
     });
 

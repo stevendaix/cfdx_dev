@@ -65,6 +65,7 @@ struct CoupledBlockSchurOptions {
     // A*M^-1*r image BEFORE the outer FGMRES/Arnoldi basis is contaminated.
     // Zero keeps the existing production path exactly unchanged.
     double max_action_amplification = 0.0;
+    NativeAMGMethod pressure_method = NativeAMGMethod::BoomerStyle;
 };
 
 // Block preconditioner for the pressure-based coupled ordering
@@ -96,7 +97,7 @@ public:
           // approximation S~ = C - D M_b^-1 G inside the coupled
           // GMRES/FGMRES outer solve: general nonsymmetric preconditioner
           // path, not the SPD/CG certification path.
-          pressure_amg_(false, /*require_smoother_certificate=*/false) {}
+          pressure_amg_(options.pressure_method, false, /*require_smoother_certificate=*/false) {}
 
     void set_pcd_schur(std::unique_ptr<PcdSchurApproximation> pcd) {
         pcd_schur_ = std::move(pcd);
@@ -837,7 +838,7 @@ private:
     SparseMatrix G_;
     SparseMatrix D_;
     SparseMatrix C_;
-    NativeBoomerAMGPreconditioner pressure_amg_;
+    NativeAMGPreconditioner pressure_amg_;
     std::unique_ptr<PcdSchurApproximation> pcd_schur_;
     std::unique_ptr<BlockOperator> pcd_blocks_;
     std::unique_ptr<SchurApproximation> algebraic_schur_;

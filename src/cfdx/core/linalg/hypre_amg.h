@@ -1,4 +1,5 @@
 #pragma once
+#include "cfdx/core/linalg/sa_options.h"
 
 #include "cfdx/core/linalg/amg_setup_footprint.h"
 #include "cfdx/core/linalg/preconditioner.h"
@@ -46,6 +47,7 @@ public:
     NativeAMGPreconditioner& operator=(NativeAMGPreconditioner&&) noexcept;
 
     void configure(AMGMemoryPolicy policy);
+    void configure_sa(SAOptions options);
     // Native SA only. Values in [0,1); the last is reused on subsequent levels.
     // Empty restores the historical threshold. Explicit profiles require a
     // fresh setup after value changes as strength depends on coefficients.
