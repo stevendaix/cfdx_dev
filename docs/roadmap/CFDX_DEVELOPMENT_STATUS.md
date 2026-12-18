@@ -677,3 +677,15 @@ En parallèle, le mode gauche creux concorde avec l’oracle SVD sur les quatre 
 - **#1194, `b2e8e32f`**, même capture Kp du BFS réduit (192 cellules, 900 coefficients) : prototype local à pivot partiel séparant factorisation et résolution. 32 seconds membres manufacturés, une seule factorisation ; résidu vrai maximal 5,03e−15 et erreur relative maximale 9,47e−14 avec réordonnancement. ASan/UBSan vert.
 - Ordre naturel puis RCM, treize paires sur le même CPU : 6 854 → 3 774 entrées dans les facteurs ; médianes de préparation 1 242 → 633 µs, résolution 30,3 → 17,5 µs. Ces valeurs comparent deux ordres du prototype, pas UMFPACK. Le prototype n’est pas multifrontal et n’est pas validé sur le grand maillage.
 - **#1267** : 360 témoins plans sans plancher actif, translations et permutations d’axes. Aucune erreur de localisation du lien coupé, résidus au niveau de l’arrondi. Aucun nouveau résultat N128 ou SST ; aucune fusion.
+
+
+### Réplique native des capacités UMFPACK : contrat de qualification
+
+UMFPACK ne sera lié que dans le banc de référence. Le solveur CFDX de production doit rester autonome. Référence comportementale : [guide UMFPACK](https://github.com/DrTimothyAldenDavis/SuiteSparse/blob/dev/UMFPACK/Doc/UMFPACK_UserGuide.tex).
+
+1. **Contrat de base** : distinguer analyse symbolique, factorisation numérique et résolution ; vérifier `Ax=b`, `Aᵀx=b`, seconds membres multiples, invalidation des facteurs quand les coefficients changent, et rejet atomique d’une matrice singulière ou d’un résultat non certifié.
+2. **Algorithme creux** : ordre réducteur de remplissage, arbre d’élimination, analyse par fronts, pivotage à seuil, mise à l’échelle et raffinement itératif. Mesurer aussi la mémoire maximale, le remplissage et le coût de chaque phase, pas seulement la résolution chaude.
+3. **Couverture de la référence** : factorisation des matrices rectangulaires, variantes réelles/complexes et index 32/64 bits, diagnostics de rang, statistiques et limites de ressources. Les fonctions hors chemin PCD restent non qualifiées tant que leurs témoins ne passent pas.
+4. **Qualification avant activation** : mêmes matrices et seconds membres, mêmes seuils et résidu évalué dans le CSR original ; témoins pivotés, singuliers, mal conditionnés puis matrices issues de la physique. Passer du Kp réduit au Kp à 20 540 cellules et aux comparaisons PCD/BFS complètes. Aucune activation par défaut avant preuves.
+
+Premier comparatif (18 décembre, 21 h 34 Paris), CSR Kp exact de 192 cellules : 32 résolutions normales et 32 transposées, mêmes vecteurs pour les deux implémentations ; contrôle supplémentaire non symétrique avec pivot. Résidus vrais maximaux : CFDX prototype 5,03e−15, UMFPACK 4,45e−15. Quinze paires sur le même CPU : préparation médiane 859 contre 472 µs, résolution chaude 21,3 contre 16,3 µs, 3 774 contre 2 450 entrées dans les facteurs (diagonale comptée une fois). Prototype vérifié sous ASan/UBSan mais **pas multifrontal ni en production**. La référence garde l’avantage sur ce témoin.
