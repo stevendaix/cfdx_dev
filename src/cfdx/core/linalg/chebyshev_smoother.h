@@ -82,13 +82,27 @@ public:
 
             beta = chebyshev_step(theta, delta, k, alpha);
 
-            for (std::size_t i = 0; i < rhs.size(); ++i) {
-                const double old = x(i);
-                const double update = scaled
-                    ? scaled_update(r(i), alpha, c_.damping, lmax)
-                    : c_.damping * alpha * r(i);
-                x(i) += update + beta * (x(i) - xprev(i));
-                xprev(i) = old;
+            bool scaled_correction = scaled;
+            if (!scaled && c_.damping != 1.0) {
+                const int exponent = std::ilogb(c_.damping) + std::ilogb(alpha);
+                // Borderline exponents use the exact same scaled fallback.
+                scaled_correction = exponent < std::numeric_limits<double>::min_exponent - 1 ||
+                    exponent >= std::numeric_limits<double>::max_exponent - 1;
+            }
+            if (scaled_correction) {
+                for (std::size_t i = 0; i < rhs.size(); ++i) {
+                    const double old = x(i);
+                    const double update = scaled_update(r(i), alpha, c_.damping, divisor);
+                    x(i) += update + beta * (x(i) - xprev(i));
+                    xprev(i) = old;
+                }
+            } else {
+                const double damped_alpha = c_.damping * alpha;
+                for (std::size_t i = 0; i < rhs.size(); ++i) {
+                    const double old = x(i);
+                    x(i) += damped_alpha * r(i) + beta * (x(i) - xprev(i));
+                    xprev(i) = old;
+                }
             }
         }
     }

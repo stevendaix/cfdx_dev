@@ -201,6 +201,23 @@ int main(int argc, char** argv) {
             }
         }
     });
+    run_case("chebyshev_damping_keeps_representable_extreme_step", [] {
+        for (const int exponent : {-1020,-1000,-920,-800,-500,0,500,800,920,1000,1020})
+            for (const int damping_exponent : {-400,-128,-80,-16,0,16,80,128,400})
+                for (const double sign : {-1.0,1.0}) {
+                    const double lambda = std::scalbn(1.0, exponent);
+                    const double damping = std::scalbn(1.0, damping_exponent);
+                    const FunctionalLinearOperator op(1, [lambda](const Vector& in, Vector& out) {
+                        out(0) = lambda * in(0);
+                    });
+                    Vector rhs(1), x(1);
+                    rhs(0) = sign * lambda;
+                    x(0) = 0.0;
+                    ChebyshevSmoother({1,lambda,lambda,damping,8}).apply(op,rhs,x);
+                    EXPECT_TRUE(x(0) == sign * damping);
+                }
+    });
+
     run_case("chebyshev_extreme_spectra_and_in_place_rhs", [] {
         for (const double scale : {1.0, std::ldexp(1.0, -1035), std::ldexp(1.0, 1023)}) {
             const double lower = scale > 1.0 ? 1.0 : 0.5;
