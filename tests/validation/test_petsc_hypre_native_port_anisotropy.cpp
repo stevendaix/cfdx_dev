@@ -247,6 +247,41 @@ int main(int argc, char** argv) {
             EXPECT_TRUE(aliased(i) == expected(i));
         }
     });
+    run_case("native_sa_projects_finite_rhs_when_raw_sum_overflows", [] {
+        const double largest = std::numeric_limits<double>::max();
+        for (const std::size_t n : {2, 3, 7, 65, 257}) {
+            SparseMatrix matrix(n, n);
+            for (std::size_t i = 0; i < n; ++i) {
+                if (i > 0) matrix.push_back(i, i - 1, -1.0);
+                if (i + 1 < n) matrix.push_back(i, i + 1, -1.0);
+                matrix.push_back(i, i, (i > 0) + (i + 1 < n));
+            }
+            matrix.finalize();
+            NativeSmoothedAggregationAMGPreconditioner pc(true, false);
+            EXPECT_TRUE(pc.setup(matrix));
+            for (const double value : {-largest, -1e308, -2.0, 2.0, 1e308, largest}) {
+                const Vector rhs(n, value);
+                Vector solution(n);
+                EXPECT_TRUE(pc.apply(rhs, solution));
+                EXPECT_TRUE(solution.norm_inf() == 0.0);
+            }
+        }
+
+        const auto matrix = SparseMatrix::from_sorted_csr(
+            4, 4, {0, 2, 5, 8, 10}, {0, 1, 0, 1, 2, 1, 2, 3, 2, 3},
+            {4.0, -4.0, -4.0, 8.0, -4.0, -4.0, 8.0, -4.0, -4.0, 4.0});
+        NativeSmoothedAggregationAMGPreconditioner pc(true, false);
+        EXPECT_TRUE(pc.setup(matrix));
+        Vector rhs(4), reference(4);
+        for (std::size_t i = 0; i < 4; ++i) rhs(i) = i % 2 ? 0.5 : 1.0;
+        EXPECT_TRUE(pc.apply(rhs, reference));
+        for (const double scale : {1e308, -1e308}) {
+            Vector solution(4);
+            EXPECT_TRUE(pc.apply(rhs * scale, solution));
+            for (std::size_t i = 0; i < 4; ++i)
+                EXPECT_TRUE(std::abs(solution(i) / scale - reference(i)) < 1e-14);
+        }
+    });
     run_case("sa_mis2_chebyshev_ablation", [&] {
         for (double ratio : {1., 16., 1000.}) {
             const auto A = laplacian(nx, ny, ratio, true);

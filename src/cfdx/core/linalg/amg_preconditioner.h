@@ -1415,7 +1415,39 @@ private:
         auto* data = values.data();
         for (std::size_t i = 0; i < values.size(); ++i)
             mean += data[i];
-        mean /= static_cast<double>(values.size());
+        if (std::isfinite(mean)) {
+            mean /= static_cast<double>(values.size());
+        } else {
+            // A sum can overflow before division even when the arithmetic
+            // mean is finite. Rescale only this exceptional path; keep the
+            // existing accumulation and rounding for ordinary projections.
+            double lower = data[0], upper = data[0];
+            for (std::size_t i = 0; i < values.size(); ++i) {
+                if (!std::isfinite(data[i])) {
+                    values.fill(std::numeric_limits<double>::quiet_NaN());
+                    return;
+                }
+                lower = std::min(lower, data[i]);
+                upper = std::max(upper, data[i]);
+            }
+            if (lower == upper) {
+                values.fill(0.0);
+                return;
+            }
+            const int exponent = std::ilogb(std::max(std::abs(lower), std::abs(upper)));
+            double sum = 0.0, correction = 0.0;
+            for (std::size_t i = 0; i < values.size(); ++i) {
+                const double term = std::scalbn(data[i], -exponent);
+                const double next = sum + term;
+                correction += std::abs(sum) >= std::abs(term)
+                    ? (sum - next) + term : (term - next) + sum;
+                sum = next;
+            }
+            const double scaled_mean = std::clamp(
+                (sum + correction) / static_cast<double>(values.size()),
+                std::scalbn(lower, -exponent), std::scalbn(upper, -exponent));
+            mean = std::scalbn(scaled_mean, exponent);
+        }
         for (std::size_t i = 0; i < values.size(); ++i)
             data[i] -= mean;
     }
