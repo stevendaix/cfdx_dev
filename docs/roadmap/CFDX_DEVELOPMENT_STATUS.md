@@ -770,3 +770,15 @@ Premier comparatif (18 décembre, 21 h 34 Paris), CSR Kp exact de 192 cellules :
 - Prototype indépendant : trouver des poids positifs w et vérifier pour chaque ligne une marge strictement positive δᵢ = |aᵢᵢ|wᵢ − Σⱼ≠ᵢ |aᵢⱼ|wⱼ. Pour e solution de Ae = b − Ax, choisir l’indice k où |eᵢ|/wᵢ est maximal donne ||e||∞ ≤ ||w||∞ maxᵢ |(b − Ax)ᵢ|/δᵢ. Variante pondérée de l’argument de [dominance diagonale](https://doi.org/10.1016/0024-3795(75)90112-3). Les marges sont minorées et les résidus majorés en arithmétique avec arrondi sortant ; les modes flottants non pris en charge sont refusés. Une marge non prouvée signifie « non certifié », pas « matrice singulière ».
 - Sur le Kp de 192 cellules : 64/64 solutions certifiées, borne absolue maximale **8,18e−12**, sous le seuil du banc **1e−8**, sans utiliser la solution attendue dans la décision. Sur Fp, 0/64 certifiées avec le témoin essayé ; les critères ne sont pas relâchés. Témoin quasi singulier : résidu absolu 3,56e−15 pour une erreur vraie de 1, avec borne 1,001 qui refuse bien le résultat. 1 200 cas dyadiques aux deux orientations et à des échelles de 2⁻⁹⁰⁰ à 2⁹⁰⁰ : aucune sous-estimation de l’erreur connue.
 - Sur le 20 540 manufacturé : borne 3,04e−14, contrôle autour de 15 ms sur ce poste. Coût distinct de la factorisation ; ne pas en faire une obligation de production sans étudier son coût et la couverture de matrices. La preuve porte sur la solution du système stocké, pas sur la fidélité physique ni une incertitude sur le second membre avant arrondi. Vrai Kp BFS 20 540 toujours non qualifié ; aucune fusion.
+
+### 18 décembre, 23 h 16 Paris : même certificat face à UMFPACK
+
+Même CSR et mêmes seconds membres, contrôle de l’erreur directe avec les mêmes poids candidats pour les deux solutions. UMFPACK 6.3.5 reçoit le vrai CSC de A, avec test aller-retour CSR/CSC exact. Les bornes portent sur le système stocké, l’écart mesuré compare les deux solutions, et l’absence de certificat ne prouve pas une singularité.
+
+| Cas | Certifiées CFDX / UMFPACK | Borne d’erreur absolue max CFDX / UMFPACK | Écart absolu max observé entre solutions |
+| --- | ---: | ---: | ---: |
+| Kp BFS réduit, 192, 32 directes + 32 transposées | 64/64 / 64/64 | 8,18e−12 / 3,44e−12 | 1,56e−13 |
+| Fp BFS réduit, 192, mêmes nombres de seconds membres | 0/64 / 0/64 | Non certifiées | 149,3 |
+| CSR manufacturé non symétrique, 20 540, 16 + 16 | 32/32 / 32/32 | 4,83e−14 / 4,34e−15 | 1,03e−14 |
+
+La somme des bornes indépendantes couvre chaque écart observé pour les systèmes certifiés. La borne plus serrée d’UMFPACK ne constitue pas un classement de l’erreur vraie. Le Fp n’est pas requalifié d’après un petit résidu. Le vrai Kp BFS à 20 540 reste absent de ce banc ; aucune modification de production ni fusion.
