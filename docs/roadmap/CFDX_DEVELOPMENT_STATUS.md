@@ -613,3 +613,9 @@ Sur l’ancienne capture Fp réduite (192 inconnues) et les mêmes 32 seconds me
 Sur le même témoin Fp réduit avec deux numérotations, FGMRES+ILU0 converge nominalement après fixation de la moyenne pour 192 seconds membres rendus incompatibles ; le résidu du système d’origine et le test du mode gauche les rejettent tous. Les 64 témoins compatibles restent acceptés. La renumérotation n’est pas une deuxième capture indépendante.
 
 Trois lemmes compilés sous Lean 4.19 (sans `sorry`) : récupération de la ligne écartée pour un second membre compatible et un poids gauche non nul ; unicité du décalage quand la jauge n’annule pas la direction du noyau ; équivalence entre multiplicateur de bord nul et compatibilité. Ces lemmes supposent l’arithmétique réelle exacte et un noyau connu ; ils ne prouvent pas ces hypothèses pour Fp ni le comportement C++ en FP64. Prochain pas : mode gauche calculé en creux, contrôle indépendant et autre capture. #1285 et #1194 inchangées, 20 PR ouvertes dont 10 brouillons, aucune fusion.
+
+### 18 décembre, 14 h (Paris) : contrat DAT6 dans le lecteur natif
+
+Sur #1194 `899abd7f`, le lecteur C++ public acceptait l’absence de `p_low`, de `mdot` ou des deux si aucune sortie optionnelle n’était demandée. Le candidat refuse les trois fichiers avant toute modification des champs et préserve le DAT6 complet. 20/20 tests natifs Release et ASan/UBSan. Le lecteur Python a préservé un flottant sous-normal et les zéros signés écrits par C++, puis refusé les trois mêmes omissions. Candidat local sans push : pas de qualification de reprise après panne ni de BFS/SST.
+
+En parallèle, le mode gauche creux concorde avec l’oracle SVD sur les quatre numérotations du même petit Fp, mais le défaut du vecteur constant à droite (2,36e−6) ne permet pas de supposer un noyau exact. Pas de projection en production. 20 PR ouvertes, aucune fusion.
