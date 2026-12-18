@@ -16,7 +16,12 @@ SparseMatrix fixture(double d, bool extra = false) {
     return a;
 }
 
+bool native_kp_certificate_links_across_translation_units();
+
 int main() {
+    run_case("Kp certificate links across translation units", [] {
+        EXPECT_TRUE(native_kp_certificate_links_across_translation_units());
+    });
     run_case("Kp certified, symbolic and numeric reuse have distinct keys", [] {
         const auto first=fixture(4.0);
         const auto second=fixture(4.5);
@@ -29,6 +34,9 @@ int main() {
             const auto result=solver.solve(a,rhs,x,1e-10);
             EXPECT_TRUE(result.status==SolverStatus::CONVERGED);
             EXPECT_TRUE(result.residual_relative<=1e-10);
+            EXPECT_TRUE(solver.diagnostics().refusal==NativeKpRefusal::NONE);
+            EXPECT_TRUE(solver.diagnostics().forward_bound<=1e-8L);
+            EXPECT_TRUE(solver.diagnostics().relative_residual_upper<=1e-10L);
             EXPECT_TRUE(!solver.used_delayed_pivots());
             const auto ax=a.matvec(x);
             for (std::size_t i=0;i<4;++i) EXPECT_NEAR(ax[i],rhs(i),1e-12);
@@ -56,10 +64,12 @@ int main() {
         Vector x(2,7.0),b(2,1.0);
         EXPECT_TRUE(solver.solve(a,b,x,1e-10).status==SolverStatus::NOT_APPLICABLE);
         EXPECT_TRUE(x(0)==7.0 && x(1)==7.0);
+        EXPECT_TRUE(solver.diagnostics().refusal==NativeKpRefusal::UNSTABLE_PIVOT);
         SparseMatrix weak(2,2);
         weak.push_back(0,1,1.0);weak.push_back(1,0,2.0);weak.finalize();
         EXPECT_TRUE(solver.solve(weak,b,x,1e-10).status==SolverStatus::NOT_APPLICABLE);
         EXPECT_TRUE(solver.used_delayed_pivots());
+        EXPECT_TRUE(solver.diagnostics().refusal==NativeKpRefusal::UNCERTIFIED_FORWARD_ERROR);
         EXPECT_TRUE(x(0)==7.0 && x(1)==7.0);
     });
     run_case("unattainable residual cannot return an accepted nested status", [] {
@@ -68,6 +78,8 @@ int main() {
         Vector x(4,7.0),b(4,1.0);
         b(0)=1.25;
         EXPECT_TRUE(solver.solve(a,b,x,1e-30).status==SolverStatus::NOT_APPLICABLE);
+        EXPECT_TRUE(solver.diagnostics().refusal==NativeKpRefusal::CONSERVATIVE_RESIDUAL_BUDGET);
+        EXPECT_TRUE(solver.diagnostics().relative_residual_upper>1e-30L);
         for (std::size_t i=0;i<4;++i) EXPECT_TRUE(x(i)==7.0);
     });
     run_case("noncanonical or oversize input is rejected without publication", [] {
@@ -77,6 +89,7 @@ int main() {
         changing.columns_data()[0]=99;
         EXPECT_TRUE(solver.solve(changing,b,x,1e-10).status==SolverStatus::NOT_APPLICABLE);
         EXPECT_TRUE(solver.symbolic_builds()==0);
+        EXPECT_TRUE(solver.diagnostics().refusal==NativeKpRefusal::INVALID_INPUT);
         EXPECT_TRUE(x(0)==2.0);
         const auto extent=NativeMultifrontalKp::max_rows+1;
         SparseMatrix oversize(extent,extent);
@@ -84,6 +97,7 @@ int main() {
         EXPECT_TRUE(solver.solve(oversize,large_rhs,large_x,1e-10).status==
                     SolverStatus::NOT_APPLICABLE);
         EXPECT_TRUE(large_x(0)==3.0);
+        EXPECT_TRUE(solver.diagnostics().refusal==NativeKpRefusal::RESOURCE_LIMIT);
     });
     return run_all();
 }

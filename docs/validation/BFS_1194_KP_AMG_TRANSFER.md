@@ -137,3 +137,31 @@ PCD certificate, momentum, SST and physical criteria remain unchanged.
 
 This is an experimental integration, not qualification of the native direct
 solver on the 20,540-cell BFS capture or promotion to the default configuration.
+
+#### Observability and explicit recovery
+
+The native Kp trace identifies input/FP-environment failures, a resource limit,
+no admissible pivot, nonfinite arithmetic, an absent forward certificate, and
+whether the forward-error or residual budget failed. A finite outward
+Euclidean residual bound checks the existing relative L2 target; it does not
+replace the independent outer PCD check. An inapplicable result never publishes
+the candidate. If the experiment refuses, retain the input capture and reason;
+to continue with the established backend, explicitly disable the experimental
+flag and replay the unchanged case. No automatic change of backend or tolerance.
+
+One context belongs to a serial nonlinear solve. A subsequent outer iteration
+can reuse the symbolic plan only with the same CSR pattern, and numeric factors
+only with byte-identical coefficients; the context is not shared across cases.
+Timings separate symbolic preparation, numeric factorization, witness,
+triangular solve and certification. The reported front payload counts only the
+dense numeric buffers, not overall process peak memory.
+
+Local paired observation on the 192-cell fixture, two nonlinear iterations,
+same tolerances and diagnostic flags, unoptimized functional binary: three
+alternating pairs gave median 5.37 s with the existing iterative Kp and 3.85 s
+with the experimental native Kp. Process peak RSS was 20,284 versus 20,328 KiB.
+The native runs performed one symbolic and one numeric preparation across both
+outer iterations, and accepted all 887 Kp actions; the iterative runs accepted
+890. Neither complete case declared physical convergence at the two-iteration
+cap. This is not a Release performance claim or a substitute for measuring the
+20,540-cell BFS case with the same configurations.

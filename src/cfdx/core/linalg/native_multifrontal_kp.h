@@ -7,6 +7,7 @@
 #include "cfdx/core/linalg/sparse_matrix.h"
 #include <algorithm>
 #include <cfenv>
+#include <chrono>
 #include <cmath>
 #include <cstddef>
 #include <cstring>
@@ -390,10 +391,10 @@ struct DelayedNumeric {
 // Scale-weighted strict diagonal dominance is a sufficient certificate
 // for the exact system represented by FP64 A,b, not a condition estimator.
 using Wide=long double;
-constexpr Wide INF=std::numeric_limits<Wide>::infinity();
-Wide up(Wide x){return std::nextafter(x,INF);}
-Wide down(Wide x){return std::nextafter(x,-INF);}
-bool fp_model(){
+inline constexpr Wide INF=std::numeric_limits<Wide>::infinity();
+inline Wide up(Wide x){return std::nextafter(x,INF);}
+inline Wide down(Wide x){return std::nextafter(x,-INF);}
+inline bool fp_model(){
 #if defined(__FAST_MATH__) || (defined(__FINITE_MATH_ONLY__) && __FINITE_MATH_ONLY__)
     return false;
 #endif
@@ -411,17 +412,28 @@ bool fp_model(){
     volatile Wide probe=one_w+ulp;
     return tiny*one>0 && tiny_w*one_w>0 && probe==std::nextafter(Wide(1),INF);
 }
-struct Certification {bool proved=false; Wide bound=INF,min_margin=0,max_residual=INF;};
-Certification certify(const CSR& A,const Vec& b,const Vec& x,const Vec& w){
+struct Certification {
+    bool proved=false;
+    Wide bound=INF,min_margin=0,max_residual=INF;
+    Wide residual_l2_upper=INF,rhs_l2_lower=0;
+    bool nonzero_rhs=false;
+};
+inline Certification certify(const CSR& A,const Vec& b,const Vec& x,const Vec& w){
     const Index n=A.n;
     if(!fp_model()||n<1||A.rows.size()!=size_t(n)+1||A.cols.size()!=A.v.size()||
        A.rows.front()!=0||A.rows.back()!=A.v.size()||
        b.size()!=size_t(n)||x.size()!=size_t(n)||w.size()!=size_t(n))return {};
-    Wide wmax=0,ratio=0,minmargin=INF,res=0;
+    Wide wmax=0,ratio=0,minmargin=INF,res=0,rsum=0,bsum=0;
+    bool nonzero_rhs=false;
     for(Index i=0;i<n;++i){
         if(!std::isfinite(b[i])||!std::isfinite(x[i])||!std::isfinite(w[i])||w[i]<=0||
            A.rows[i+1]<A.rows[i]||A.rows[i+1]>A.v.size())return {};
         wmax=std::max(wmax,Wide(w[i]));
+        if(b[i]!=0.0){
+            nonzero_rhs=true;
+            const Wide wv=b[i];
+            bsum=std::max(Wide(0),down(bsum+std::max(Wide(0),down(wv*wv))));
+        }
     }
     for(Index i=0;i<n;++i){
         Wide diag=0,off=0,l=Wide(b[i]),u=l;Index prev=no_index;
@@ -447,11 +459,16 @@ Certification certify(const CSR& A,const Vec& b,const Vec& x,const Vec& w){
         if(!std::isfinite(margin)||margin<=0)return {};
         const Wide row_res=std::max(std::abs(l),std::abs(u));
         res=std::max(res,row_res);minmargin=std::min(minmargin,margin);
+        if(row_res!=0)rsum=up(rsum+up(row_res*row_res));
         ratio=std::max(ratio,up(row_res/margin));
     }
     const Wide bound=up(ratio*wmax);
     if(!std::isfinite(bound))return {};
-    return {true,bound,minmargin,res};
+    const Wide residual_l2_upper=rsum>0?up(std::sqrt(rsum)):Wide(0);
+    const Wide rhs_l2_lower=std::max(Wide(0),down(std::sqrt(bsum)));
+    if(!std::isfinite(residual_l2_upper)||!std::isfinite(bsum)||
+       (nonzero_rhs&&!(rhs_l2_lower>0)))return {};
+    return {true,bound,minmargin,res,residual_l2_upper,rhs_l2_lower,nonzero_rhs};
 }
 
 // A deterministic fill-reducing baseline for arbitrary CSR without mesh IDs.
@@ -487,6 +504,38 @@ inline std::vector<Index> rcm_order(const CSR& A) {
 }
 }  // namespace native_multifrontal_detail
 
+enum class NativeKpRefusal {
+    NONE, INVALID_INPUT, FP_ENVIRONMENT, RESOURCE_LIMIT, UNSTABLE_PIVOT,
+    NONFINITE_ARITHMETIC, FACTORIZATION_ERROR, UNCERTIFIED_FORWARD_ERROR,
+    FORWARD_ERROR_BUDGET, CONSERVATIVE_RESIDUAL_BUDGET, RECOMPUTED_RESIDUAL_BUDGET
+};
+
+inline const char* to_string(NativeKpRefusal reason) noexcept {
+    switch (reason) {
+        case NativeKpRefusal::NONE: return "none";
+        case NativeKpRefusal::INVALID_INPUT: return "invalid_input";
+        case NativeKpRefusal::FP_ENVIRONMENT: return "fp_environment";
+        case NativeKpRefusal::RESOURCE_LIMIT: return "resource_limit";
+        case NativeKpRefusal::UNSTABLE_PIVOT: return "unstable_pivot";
+        case NativeKpRefusal::NONFINITE_ARITHMETIC: return "nonfinite_arithmetic";
+        case NativeKpRefusal::FACTORIZATION_ERROR: return "factorization_error";
+        case NativeKpRefusal::UNCERTIFIED_FORWARD_ERROR: return "uncertified_forward_error";
+        case NativeKpRefusal::FORWARD_ERROR_BUDGET: return "forward_error_budget";
+        case NativeKpRefusal::CONSERVATIVE_RESIDUAL_BUDGET: return "conservative_residual_budget";
+        case NativeKpRefusal::RECOMPUTED_RESIDUAL_BUDGET: return "recomputed_residual_budget";
+    }
+    return "unknown";
+}
+
+struct NativeKpDiagnostics {
+    NativeKpRefusal refusal=NativeKpRefusal::NONE;
+    long double forward_bound=std::numeric_limits<long double>::quiet_NaN();
+    long double relative_residual_upper=std::numeric_limits<long double>::quiet_NaN();
+    std::size_t front_double_payload_peak=0;
+    double symbolic_us=0.0,numeric_us=0.0,witness_us=0.0,triangular_us=0.0,certificate_us=0.0;
+    bool reused_symbolic=false,reused_numeric=false;
+};
+
 class NativeMultifrontalKp {
     using CSR=native_multifrontal_detail::CSR;
     using Vec=native_multifrontal_detail::Vec;
@@ -499,6 +548,11 @@ class NativeMultifrontalKp {
     std::unique_ptr<DynamicFactor> dynamic_;
     Vec weights_;
     std::size_t symbolic_builds_=0,numeric_builds_=0;
+    NativeKpDiagnostics diagnostics_;
+    using Clock=std::chrono::steady_clock;
+    static double elapsed_us(Clock::time_point start) noexcept {
+        return std::chrono::duration<double,std::micro>(Clock::now()-start).count();
+    }
 
     Vec apply(const Vec& rhs) const {
         return static_?static_->solve(rhs,false):dynamic_->solve(rhs,false);
@@ -510,14 +564,22 @@ public:
     std::size_t symbolic_builds() const noexcept {return symbolic_builds_;}
     std::size_t numeric_builds() const noexcept {return numeric_builds_;}
     bool used_delayed_pivots() const noexcept {return bool(dynamic_);}
+    const NativeKpDiagnostics& diagnostics() const noexcept {return diagnostics_;}
 
     SolverResult solve(const SparseMatrix& a,const Vector& b,Vector& x,double tolerance) {
         SolverResult status;
+        diagnostics_={};
+        const auto refuse=[&](NativeKpRefusal reason) {
+            diagnostics_.refusal=reason;
+            return status;
+        };
         const auto n=a.n_rows(),nz=a.nnz();
-        if(n==0||n>max_rows||a.n_cols()!=n||nz==0||nz>max_nnz||
+        if(n>max_rows||nz>max_nnz) return refuse(NativeKpRefusal::RESOURCE_LIMIT);
+        if(n==0||a.n_cols()!=n||nz==0||
            b.size()!=n||x.size()!=n||!b.is_valid()||!a.is_consistent()||
-           !std::isfinite(tolerance)||tolerance<=0.0||
-           !native_multifrontal_detail::fp_model())return status;
+           !std::isfinite(tolerance)||tolerance<=0.0)
+            return refuse(NativeKpRefusal::INVALID_INPUT);
+        if(!native_multifrontal_detail::fp_model())return refuse(NativeKpRefusal::FP_ENVIRONMENT);
         const auto* ap=a.row_offsets_data();
         const auto* ai=a.columns_data();
         const auto* av=a.values_data();
@@ -526,6 +588,8 @@ public:
             std::equal(cached_.cols.begin(),cached_.cols.end(),ai);
         const bool same_matrix=same_pattern&&(static_||dynamic_)&&cached_.v.size()==nz&&
             std::memcmp(cached_.v.data(),av,nz*sizeof(double))==0;
+        diagnostics_.reused_symbolic=same_pattern;
+        diagnostics_.reused_numeric=same_matrix;
         try {
             if(!same_matrix){
                 static_.reset();dynamic_.reset();weights_.clear();
@@ -537,57 +601,79 @@ public:
                 }
                 cached_.v.assign(av,av+nz);
                 if(!plan_){
+                    const auto started=Clock::now();
                     auto order=native_multifrontal_detail::rcm_order(cached_);
                     plan_=std::make_unique<Plan>(cached_,std::move(order),16);
+                    diagnostics_.symbolic_us=elapsed_us(started);
                     ++symbolic_builds_;
                 }
+                const auto started=Clock::now();
                 try{static_=std::make_unique<StaticFactor>(cached_,*plan_,true);}
                 catch(const std::domain_error&){
                     dynamic_=std::make_unique<DynamicFactor>(cached_,*plan_);
                 }
+                diagnostics_.numeric_us=elapsed_us(started);
                 ++numeric_builds_;
+                const auto witness_started=Clock::now();
                 Vec sign(n,1.0);
                 for(std::size_t i=0;i<n;++i)for(std::size_t p=ap[i];p<ap[i+1];++p)
                     if(ai[p]==i)sign[i]=std::copysign(1.0,av[p]);
                 weights_=apply(sign);
+                diagnostics_.witness_us=elapsed_us(witness_started);
             }
+            diagnostics_.front_double_payload_peak=static_ ? static_->peak_front_payload
+                                                            : dynamic_->peak_front_bytes;
             const Vec rhs(b.data(),b.data()+n);
+            const auto triangular_started=Clock::now();
             const auto v=apply(rhs);
+            diagnostics_.triangular_us=elapsed_us(triangular_started);
+            const auto certificate_started=Clock::now();
             const auto certificate=native_multifrontal_detail::certify(cached_,rhs,v,weights_);
+            diagnostics_.certificate_us=elapsed_us(certificate_started);
             // For a known witness w, require both the existing relative
             // residual budget and an independent absolute infinity bound.
-            if(!certificate.proved||certificate.bound>1e-8L)return status;
-            const auto upper_l2 = native_multifrontal_detail::up(
-                certificate.max_residual *
-                native_multifrontal_detail::up(std::sqrt(static_cast<long double>(n))));
-            double rhs_inf=0.0;
-            for(double value:rhs)rhs_inf=std::max(rhs_inf,std::abs(value));
-            // ||b||_inf is a safe lower bound for ||b||_2; no cancellation or
-            // underflow in a rounded matvec can certify a smaller tolerance.
-            const auto residual_upper = rhs_inf>0.0
-                ? native_multifrontal_detail::up(upper_l2/rhs_inf)
-                : upper_l2;
-            if(!std::isfinite(residual_upper)||residual_upper>tolerance)return status;
+            if(!certificate.proved)return refuse(NativeKpRefusal::UNCERTIFIED_FORWARD_ERROR);
+            diagnostics_.forward_bound=certificate.bound;
+            if(certificate.bound>1e-8L)return refuse(NativeKpRefusal::FORWARD_ERROR_BUDGET);
+            // Bound the same L2-relative criterion, rather than deriving
+            // an overconservative L2/inf bound from the largest residual row.
+            const auto residual_upper = certificate.nonzero_rhs
+                ? native_multifrontal_detail::up(
+                    certificate.residual_l2_upper/certificate.rhs_l2_lower)
+                : certificate.residual_l2_upper;
+            diagnostics_.relative_residual_upper=residual_upper;
+            if(!std::isfinite(residual_upper)||residual_upper>tolerance)
+                return refuse(NativeKpRefusal::CONSERVATIVE_RESIDUAL_BUDGET);
             Vector candidate(n),residual(n);
             std::copy(v.begin(),v.end(),candidate.data());
-            if(!candidate.is_valid())return status;
+            if(!candidate.is_valid())return refuse(NativeKpRefusal::NONFINITE_ARITHMETIC);
             a.matvec_into(candidate,residual);
             for(std::size_t i=0;i<n;++i)residual(i)=b(i)-residual(i);
             const double scale=b.norm2(),error=residual.norm2();
-            if(!std::isfinite(scale)||!std::isfinite(error))return status;
+            if(!std::isfinite(scale)||!std::isfinite(error))
+                return refuse(NativeKpRefusal::NONFINITE_ARITHMETIC);
             status.iterations=1;status.residual=error;
             status.residual_relative=scale>0?error/scale:error;
             if(!std::isfinite(status.residual_relative)||
                status.residual_relative>tolerance){
                 // MAX_ITER_REACHED is usable for existing iterative
                 // preconditioners. Here no candidate is published on refusal.
-                return status;
+                return refuse(NativeKpRefusal::RECOMPUTED_RESIDUAL_BUDGET);
             }
             status.status=SolverStatus::CONVERGED;x=std::move(candidate);
             return status;
+        }catch(const std::length_error&){
+            diagnostics_.refusal=NativeKpRefusal::RESOURCE_LIMIT;
+        }catch(const std::bad_alloc&){
+            diagnostics_.refusal=NativeKpRefusal::RESOURCE_LIMIT;
+        }catch(const std::domain_error&){
+            diagnostics_.refusal=NativeKpRefusal::UNSTABLE_PIVOT;
+        }catch(const std::overflow_error&){
+            diagnostics_.refusal=NativeKpRefusal::NONFINITE_ARITHMETIC;
         }catch(const std::exception&){
-            static_.reset();dynamic_.reset();weights_.clear();return status;
+            diagnostics_.refusal=NativeKpRefusal::FACTORIZATION_ERROR;
         }
+        static_.reset();dynamic_.reset();weights_.clear();return status;
     }
 };
 }  // namespace cfdx::core

@@ -4161,7 +4161,8 @@ inline cfdx::core::SolverResult solve_coupled_momentum_continuity(
     cfdx::core::LinearSolverPlan* resolved_linear_plan = nullptr,
     // V52 only: hand off the already-configured, successful native Schur
     // action for a bounded private nonlinear trial. The default is null.
-    std::unique_ptr<cfdx::core::Preconditioner>* v52_native_preconditioner = nullptr)
+    std::unique_ptr<cfdx::core::Preconditioner>* v52_native_preconditioner = nullptr,
+    std::shared_ptr<cfdx::core::NativeMultifrontalKp> persistent_native_kp = {})
 {
     using namespace cfdx::core;
     const std::size_t nc = mesh.n_cells();
@@ -5191,7 +5192,8 @@ inline cfdx::core::SolverResult solve_coupled_momentum_continuity(
             direct_kp = std::make_shared<cfdx::core::UmfpackPressure>();
 #endif
         auto native_kp = use_native_direct_kp
-            ? std::make_shared<cfdx::core::NativeMultifrontalKp>()
+            ? (persistent_native_kp ? std::move(persistent_native_kp)
+                                    : std::make_shared<cfdx::core::NativeMultifrontalKp>())
             : std::shared_ptr<cfdx::core::NativeMultifrontalKp>{};
         if (!controls.coupling.pcd_kp_direct_umfpack_experimental && !native_kp)
             pcd_ops->laplacian_preconditioner =
@@ -5353,7 +5355,23 @@ inline cfdx::core::SolverResult solve_coupled_momentum_continuity(
                 result, x, matrix.n_rows());
             if (controls.diagnostics.coupled_matrix_summary || pcd_inner_trace) {
                 std::cerr << "COUPLED_NESTED_PCD_KP";
-                if (native_kp) std::cerr << " direct_native_multifrontal=1";
+                if (native_kp) {
+                    const auto& d=native_kp->diagnostics();
+                    std::cerr << " direct_native_multifrontal=1"
+                              << " native_kp_refusal=" << cfdx::core::to_string(d.refusal)
+                              << " native_kp_forward_bound=" << d.forward_bound
+                              << " native_kp_residual_upper=" << d.relative_residual_upper
+                              << " native_kp_symbolic_builds=" << native_kp->symbolic_builds()
+                              << " native_kp_numeric_builds=" << native_kp->numeric_builds()
+                              << " native_kp_reused_symbolic=" << (d.reused_symbolic ? 1 : 0)
+                              << " native_kp_reused_numeric=" << (d.reused_numeric ? 1 : 0)
+                              << " native_kp_front_payload_peak_bytes=" << d.front_double_payload_peak
+                              << " native_kp_symbolic_us=" << d.symbolic_us
+                              << " native_kp_numeric_us=" << d.numeric_us
+                              << " native_kp_witness_us=" << d.witness_us
+                              << " native_kp_triangular_us=" << d.triangular_us
+                              << " native_kp_certificate_us=" << d.certificate_us;
+                }
                 std::cerr << " direct_umfpack=" << (controls.coupling.pcd_kp_direct_umfpack_experimental ? 1 : 0)
                           << " requested_tolerance=" << controls.pcd_laplacian_tolerance
                           << " effective_tolerance=" << kp_effective_tolerance
@@ -6973,6 +6991,12 @@ inline IncompressibleSolveResult solve_steady_incompressible(
     std::optional<CoupledInverseMomentumDiagonalV48> committed_carrier_rAU_v66;
     std::array<double, 3> pending_cell_rhs_scales{1.0, 1.0, 1.0};
     std::size_t last_committed_cell_iteration = 0;
+    // One opt-in Kp context per nonlinear solve, never shared across cases.
+    // The context itself validates exact CSR structure and coefficient keys.
+    auto persistent_native_kp =
+        controls.coupling.pcd_kp_direct_native_multifrontal_experimental
+            ? std::make_shared<cfdx::core::NativeMultifrontalKp>()
+            : std::shared_ptr<cfdx::core::NativeMultifrontalKp>{};
 
     for (std::size_t iter = 1; iter <= controls.convergence.max_iterations; ++iter) {
         // Per-iteration diagnostic snapshots are published only after
@@ -7780,7 +7804,8 @@ inline IncompressibleSolveResult solve_steady_incompressible(
                 retry_controller.alpha_u(effective_alpha_u),
                 U, p, &result.coupled_linear_plan,
                 (v51_requested && opt_in_v51("CFDX_FPHYS_JFNK_V52"))
-                    ? &v52_native_preconditioner : nullptr);
+                    ? &v52_native_preconditioner : nullptr,
+                persistent_native_kp);
             coupled_timer.stop();
             result.coupled_linear_plan_resolved = true;
             if (std::getenv("CFDX_BFS_STAGE_TRACE"))

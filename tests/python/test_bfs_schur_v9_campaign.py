@@ -748,9 +748,14 @@ def test_pcd_direct_kp_capture_preserves_nested_certificate(tmp_path, backend):
     solver = os.environ.get("CFDX_PRODUCTION_SOLVER")
     if not solver:
         pytest.skip("set CFDX_PRODUCTION_SOLVER for native PCD replay checks")
+    iterations = 2 if backend == "native_multifrontal" else 1
     case = tmp_path / "direct.cfdx.h5"
     write_case(
-        case, iterations=1, algorithm="coupled", schur="pcd", preconditioner="auto"
+        case,
+        iterations=iterations,
+        algorithm="coupled",
+        schur="pcd",
+        preconditioner="auto",
     )
     with h5py.File(case, "r+") as data:
         setup = json.loads(data.attrs["case_setup_json"])
@@ -770,13 +775,14 @@ def test_pcd_direct_kp_capture_preserves_nested_certificate(tmp_path, backend):
         str(case),
         "--experimental-sst",
         "--iterations",
-        "1",
+        str(iterations),
         "--output-dir",
         str(tmp_path / "run"),
     ]
     env = {
         **os.environ,
         "CFDX_BFS_PCD_INNER_TRACE": "1",
+        "CFDX_BFS_STAGE_TRACE": "1",
         "CFDX_COUPLED_LINEAR_TOL": "1e-13",
         "CFDX_PCD_KP_CAPTURE_PREFIX": str(tmp_path / "kp"),
     }
@@ -804,6 +810,24 @@ def test_pcd_direct_kp_capture_preserves_nested_certificate(tmp_path, backend):
         and float(m["independent_true_relative_rhs"]) <= 1e-10
         for m in matches
     )
+    if backend == "native_multifrontal":
+        assert all(
+            m["native_kp_refusal"] == "none"
+            and float(m["native_kp_forward_bound"]) <= 1e-8
+            and float(m["native_kp_residual_upper"]) <= 1e-10
+            and m["native_kp_symbolic_builds"] == "1"
+            and int(m["native_kp_front_payload_peak_bytes"]) > 0
+            and float(m["native_kp_certificate_us"]) > 0
+            for m in matches
+        )
+        outer_begin = "BFS_PHASE_V10 iteration=2 phase=COUPLED_LINEAR_BEGIN"
+        assert outer_begin in run.stderr, run.stderr[-2500:]
+        outer_log = run.stderr.split(outer_begin, 1)[1]
+        assert any(
+            "native_kp_reused_symbolic=1" in line
+            for line in outer_log.splitlines()
+            if line.startswith("COUPLED_NESTED_PCD_KP ")
+        ), outer_log[-2500:]
     captures = sorted(tmp_path.glob("kp_rhs*.cfp"))
     assert [p.name for p in captures] == [f"kp_rhs{i}.cfp" for i in range(1, 4)]
     for path in captures:
