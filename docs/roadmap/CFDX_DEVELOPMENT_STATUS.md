@@ -527,3 +527,9 @@ Prototype isolé, 200 essais POSIX avec processus séparés. Une lecture en un s
 ### 18 décembre, 05 h 30 (Paris) : résidu signé sur une ligne médiane
 
 Sur l’en-tête exact de #1267 (`dca74f47`), 216 évaluations C++ isolent la discontinuité de direction entre deux parois planes parallèles. À égalité exacte des pentes, le résidu signé de la cellule médiane vaut −0,84 ; une perturbation relative de 2⁻³⁶, d’un côté ou de l’autre, le fait passer à +0,160000000015716. Le résidu de Godunov reste proche de 0,16 sur ce témoin. Résultats concordants en Release et ASan/UBSan. Ce cas ne prouve ni la cause du N128 ni une qualification de Godunov. Prochain contrôle : localiser les cellules N128 aux pentes opposées presque égales à partir des traces de gradient existantes, avant tout nouveau calcul lourd. Aucun changement de seuil, de solveur ou de défaut.
+
+### 18 décembre, 06 h 00 (Paris) : rejeu local du N128 et coût du résidu
+
+Le champ N128 sauvegardé après 140 balayages reproduit exactement le maximum du journal : 1,1310566883889854 sur 1 713 656 cellules intérieures non coupées. Aucun des trois résidus à ≥90 % du maximum n’a de pentes opposées >0,5 égales à 1 % près sur un axe. Le témoin de ligne médiane n’explique donc pas ces pics de cet état court ; cet état n’est pas le dernier état de la qualification à 64 000 balayages.
+
+Microbenchmark C++ de cette boucle intérieure, seul sur un cœur : 21 paires alternées par variante, résultats bit à bit inchangés. Liste d’indices : 55,76→55,73 ms, médiane des rapports −1,1 %, +8 Mio. Intervalles contigus : 59,44→56,56 ms, médiane des rapports −3,0 %, +256 Kio et 4,45 ms de préparation. Gain modeste, non démontré en solveur complet ni sur d’autres géométries : aucune optimisation de production retenue.
