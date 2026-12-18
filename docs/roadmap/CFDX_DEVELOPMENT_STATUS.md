@@ -645,3 +645,10 @@ En parallèle, le mode gauche creux concorde avec l’oracle SVD sur les quatre 
 - **#1236, `f242895d`** : un oracle indépendant valide les offsets et les 1 816 106 positions sur 8 192 graphes avec arêtes multiples et cellules isolées, en Release et sous ASan/UBSan. Il échoue si on retire la déduplication.
 - Compaction candidate par copie conditionnelle, mêmes graphes cubiques, mêmes empreintes CSR, 9 paires alternées × 30 constructions mesurées par cas, mono-CPU, hors assemblage numérique. Sur cinq cas, variation médiane appariée de −2,11 % à +8,13 %. Sur 64 000 cellules avec liens triplés : médianes marginales 5,470 → 5,684 ms. Variante écartée, aucun gain global revendiqué ; aucune modification du solveur.
 - N128 toujours bloquant, aucune nouvelle qualification SST ni fusion. 20 PR ouvertes dont 10 brouillons ; master `77396890`.
+
+
+### 18 décembre, 19 h (Paris) : conservation des flux sur interfaces découpées
+
+- **#1236, `f242895d`** : cas numérique à deux cellules, interface entière puis triangulée. Un témoin qui écrase une contribution au lieu de l’additionner échoue sur ce cas ; les 36 contrôles passent sans le défaut (Release et ASan/UBSan).
+- Quatre lemmes Lean compilés sur le flux interne upwind-diffusion, dont conservation et contre-exemple à l’agrégation des débits de sens opposé. Sur deux sous-faces avec débits +F et −F, le débit net est nul mais la contribution scalaire vaut F(u−v) en plus de la diffusion. Quatre amplitudes vérifiées dans le code ; 37 tests Release passent. Ne pas agréger les débits signés avant la sélection amont ; la preuve est sur les réels et ne qualifie pas toute la chaîne en virgule flottante.
+- Aucun push solveur ni fusion ; 20 PR ouvertes, N128 reste bloquant. Aucun nouveau résultat de qualification SST.
