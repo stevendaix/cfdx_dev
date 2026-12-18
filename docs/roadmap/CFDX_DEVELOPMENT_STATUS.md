@@ -555,3 +555,7 @@ Sur les six matrices exactes de la #1285, les deux passes d’orthogonalisation 
 ### 18 décembre, 07 h 30 (Paris) : effet du plancher sur un lien coupé
 
 Sur #1267 (`dca74f47`), 396 évaluations du résidu natif d’une distance plane exacte, sur trois maillages, trois axes, deux translations et deux diffusivités. Les rayons trouvent tous la paroi. Dans les 180 cas où la distance sur le lien est inférieure à 5 % du pas, le plancher produit à lui seul un résidu analytique non nul ; par exemple 0,405 pour un impact à 1/32 du pas et une diffusivité de 0,08 h. Les 216 cas hors plancher donnent zéro. Résultats concordants sous ASan/UBSan. Ce biais local ne peut pas expliquer directement l’ancien pic N128, situé dans une cellule non coupée. Garder le garde-fou et ne pas modifier le seuil de qualification.
+
+### 18 décembre, 07 h 32 (Paris) : coût PCD sur deux systèmes de production
+
+Sur le SHA `d42b9da4`, le test de fidélité des captures Ghia Re=100 (32×32, 4 096 inconnues, étapes non linéaires 2 et 5) passe. Les mêmes systèmes et le même seuil de résidu externe 10⁻¹⁰ donnent 19,91 s cumulées avec Fp+ILU0, 13,22 s avec Fp+AMG (×1,51) et 6,35 s avec Kp+AMG (×3,14). L’action interne de Kp+AMG tombe de 13,10 s (témoin Fp+ILU0) à 1,30 s. C’est un gain d’algèbre linéaire en rejeu de deux étapes, pas une accélération MOL ou une qualification BFS/SST. Prochain essai : plusieurs captures de la pression/MOL/BFS existantes et contrôle des bilans et de la convergence globale avant toute option de production.
