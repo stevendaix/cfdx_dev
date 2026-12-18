@@ -523,3 +523,7 @@ Sur le SHA `ea1f5f69` de #1283, un oracle rationnel indépendant couvre 5 050 ve
 ### 18 décembre, 05 h 00 (Paris) : lecture d’un restart pendant la purge
 
 Prototype isolé, 200 essais POSIX avec processus séparés. Une lecture en un seul essai échoue dans les 60 fenêtres où l’ancienne génération est supprimée avant ouverture complète. Relire le pointeur après disparition et vérifier les deux fichiers récupère 60/60 générations nouvelles cohérentes. Si les deux descripteurs sont déjà ouverts, 40/40 lectures terminent sur l’ancienne génération cohérente. Vingt corruptions stables sont refusées et vingt doubles bascules rendent une erreur explicite. Ce test ne simule pas de perte électrique et ne valide pas le restart natif de #1194. Aucun changement de production ni fusion.
+
+### 18 décembre, 05 h 30 (Paris) : résidu signé sur une ligne médiane
+
+Sur l’en-tête exact de #1267 (`dca74f47`), 216 évaluations C++ isolent la discontinuité de direction entre deux parois planes parallèles. À égalité exacte des pentes, le résidu signé de la cellule médiane vaut −0,84 ; une perturbation relative de 2⁻³⁶, d’un côté ou de l’autre, le fait passer à +0,160000000015716. Le résidu de Godunov reste proche de 0,16 sur ce témoin. Résultats concordants en Release et ASan/UBSan. Ce cas ne prouve ni la cause du N128 ni une qualification de Godunov. Prochain contrôle : localiser les cellules N128 aux pentes opposées presque égales à partir des traces de gradient existantes, avant tout nouveau calcul lourd. Aucun changement de seuil, de solveur ou de défaut.
