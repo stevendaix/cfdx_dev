@@ -589,3 +589,9 @@ Reprise au contrôle permanent de 09 h 00 (heure de Paris) : vérifier DebugSani
 [#1285](https://github.com/stevendaix/cfdx_dev/pull/1285) : `e2ff5d54`, après Release et DebugSanitizers verts sur `2338f301`. Arbre exact vérifié, 0 échec sur 32 cas de projection, pre-commit local vert. Les contrôles hébergés du nouveau commit sont lancés ; validation totale non exécutée, pas de fusion. Aucun seuil ni réglage par défaut modifié.
 
 Sur l’ancienne capture BFS réduite, une décomposition indépendante confirme que le mode quasi nul droit de Fp est presque constant (corrélation > 0,99999999998), contrairement au mode gauche (0,204). Le témoin perturbé garde un résidu de 5,93e−14 malgré une erreur relative de 40. Prochain test : distinguer choix de jauge, compatibilité du second membre et erreur de solution modulo la constante. Ce résultat n’est pas une qualification BFS ou MOL.
+
+### 18 décembre, 10 h (Paris) : distinguer choix de jauge et compatibilité BFS
+
+Sur l’ancienne capture Fp réduite (192 inconnues) et 32 seconds membres manufacturés, imposer la jauge sur une ligne où le mode quasi nul gauche a une forte amplitude ramène l’erreur maximale de 10,58 (ligne 0) à 4,68e−11, avec un résidu de 9,71e−16 sur les équations d’origine. Un second membre rendu incompatible volontairement conserve un résidu de 1e−4 sur le système non modifié ; la soustraction de la moyenne ne corrige pas cette incompatibilité. Témoin dense uniquement : vérifier ensuite l’équivalent natif creux avant d’envisager une modification de production. Pas de généralisation à Kp ni de qualification BFS/MOL.
+
+#1285 `e2ff5d54` : pré-commit, audit et Release réussis, DebugSanitizers en cours. 20 PR ouvertes dont 10 brouillons ; aucune fusion.
