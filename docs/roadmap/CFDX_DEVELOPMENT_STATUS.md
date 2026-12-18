@@ -567,3 +567,7 @@ Le commit `2338f301` sur [#1285](https://github.com/stevendaix/cfdx_dev/pull/128
 ### 18 décembre, 08 h 00 (Paris) : précision des champs HDF5 d’une reprise DAT6
 
 Sur #1194 (`899abd7f`), le lecteur HDF5 accepte silencieusement des champs de reprise U, p, p_low ou mdot enregistrés en FP16, FP32 ou entier. Douze cas reproduits. Le candidat impose FP64 à ces quatre champs pour DAT6 uniquement : 44/44 tests du module contre 32/44 avant, changements de codage little/big endian et de signe zéro vérifiés, lecture DAT5 FP32 préservée. Aucun changement de format natif, de seuil ou de durabilité annoncée. Correctif local, non publié ; la validation d’une reprise après panne reste distincte.
+
+### 18 décembre, 08 h 21 (Paris) : débordement de la projection AMG Neumann
+
+Sur le SHA `2338f301` de #1285, l’action réelle du préconditionneur échoue dans 22/32 cas où la somme brute déborde alors que la moyenne reste finie. Le candidat ne change pas la voie ordinaire : seule la somme exceptionnelle est recalculée après changement d’échelle. Résultat 0/32 échec, empreintes FP64 identiques dans 22 paires sur les témoins ordinaires, temps médian de +1 à +3 % sur ce microbenchmark. 17/17 tests en Release et ASan/UBSan, pré-commit série PASS. Pas de garantie d’arrondi exact général ni de qualification BFS/MOL. Correctif conservé localement pendant la CI DebugSanitizers du commit courant.
