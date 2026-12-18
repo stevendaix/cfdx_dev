@@ -71,6 +71,17 @@ int main() {
         EXPECT_NEAR(z(2),0.625,1e-14);
     });
 
+    run_case("ilu0_reuses_output_even_with_aliased_input", [] {
+        auto A = make_dense3();
+        ILU0Preconditioner p;
+        EXPECT_TRUE(p.setup(A));
+        Vector rhs(3);
+        rhs(0)=9.0; rhs(1)=15.0; rhs(2)=12.0;
+        auto in_place = rhs;
+        EXPECT_TRUE(p.apply(in_place, in_place));
+        EXPECT_TRUE(residual_inf(A, in_place, rhs) < 1e-12);
+    });
+
     run_case("ilu0_exact_on_zero_fill_complete_pattern", [] {
         auto A = make_dense3();
         ILU0Preconditioner p;

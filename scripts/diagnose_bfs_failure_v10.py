@@ -35,6 +35,8 @@ _GLOBAL_FAILURE = re.compile(
     re.IGNORECASE,
 )
 
+_PREFLIGHT_FAILURE = re.compile(r"CFDX production solver error: ([^\r\n]+)")
+
 
 def classify_log(content: str, *, execution: str, exit_code: int | None) -> dict:
     """Fail closed; a stopped run has only an observed stage, not convergence."""
@@ -70,6 +72,15 @@ def classify_log(content: str, *, execution: str, exit_code: int | None) -> dict
         events.append((match.start(), "SST", match.group(0), {}))
     for match in _GLOBAL_FAILURE.finditer(content):
         events.append((match.start(), "GLOBAL_U_P_K_OMEGA", match.group(0), {}))
+    for match in _PREFLIGHT_FAILURE.finditer(content):
+        events.append(
+            (
+                match.start(),
+                "PRODUCTION_PREFLIGHT_REJECTED",
+                match.group(0),
+                {"error_message": match.group(1)},
+            )
+        )
     events.sort(key=lambda e: e[0])
     result: dict = {
         "schema": "CFDX-BFS-FIRST-BLOCKER/v10",

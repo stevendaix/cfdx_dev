@@ -666,7 +666,7 @@ inline SolverResult solve_fgmres(
             out(i) = sum;
         }
     };
-    if (setup_preconditioner && preconditioner && !preconditioner->setup(A)) {
+    if (setup_preconditioner && preconditioner && !timed_preconditioner_setup(*preconditioner, A)) {
         SolverResult result;
         result.status = SolverStatus::NOT_APPLICABLE;
         return result;
@@ -732,7 +732,7 @@ inline SolverResult solve_gmres(
             out(i) = sum;
         }
     };
-    if (setup_preconditioner && preconditioner && !preconditioner->setup(A)) {
+    if (setup_preconditioner && preconditioner && !timed_preconditioner_setup(*preconditioner, A)) {
         SolverResult result;
         result.status = SolverStatus::NOT_APPLICABLE;
         return result;

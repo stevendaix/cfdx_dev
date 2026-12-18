@@ -131,5 +131,36 @@ int main() {
             mesh,geometry,phi,k,omega,strain,distance,c,kb,wb,&face,
             mesh.n_cells(),&G),std::invalid_argument);
     });
+    run_case("v17_physical_budgets_are_invariant_to_implicit_production_split", [] {
+        const auto mesh=make_1d_chain(3);
+        const auto geometry=build_fv_geometry(mesh);
+        cfdx::core::Field<double,cfdx::core::Location::FACE> phi(
+            mesh.n_faces(),"flux","kg/s",1);
+        phi.fill(0.);
+        cfdx::core::Field<double,cfdx::core::Location::CELL>
+            k(mesh.n_cells(),"k","m2/s2",1), omega(mesh.n_cells(),"omega","1/s",1),
+            strain(mesh.n_cells(),"S","1/s",1), distance(mesh.n_cells(),"d","m",1);
+        k.fill(.05); omega.fill(2.); strain.fill(1.); distance.fill(.3);
+        TurbulenceTransportControls c;
+        c.model=TurbulenceModel::SST; c.density=2.;
+        SSTWallProductionV17 G;
+        G.g_by_cell.assign(mesh.n_cells(),.25);
+        G.has_wall_cell.assign(mesh.n_cells(),1);
+        const auto observe=[&](const TurbulenceTransportControls& controls) {
+            return sst_reassembled_discrete_cell_budgets(
+                mesh,geometry,phi,k,omega,strain,distance,controls,{},{},nullptr,1,&G);
+        };
+        const auto unsplit=observe(c);
+        c.sst_implicit_production_experimental=true;
+        const auto split=observe(c);
+        // Verify that the test actually exercised a nonzero compensation.
+        EXPECT_TRUE(std::abs(unsplit.first.explicit_source-split.first.explicit_source)>1.e-4);
+        EXPECT_NEAR(split.first.full_residual,unsplit.first.full_residual,1.e-12);
+        EXPECT_NEAR(split.second.full_residual,unsplit.second.full_residual,1.e-12);
+        EXPECT_NEAR(split.first.physical_production,unsplit.first.physical_production,1.e-13);
+        EXPECT_NEAR(split.second.physical_production,unsplit.second.physical_production,1.e-13);
+        EXPECT_NEAR(split.first.nonlinear_source_identity_error,0.,1.e-12);
+        EXPECT_NEAR(split.second.nonlinear_source_identity_error,0.,1.e-12);
+    });
     return run_all();
 }

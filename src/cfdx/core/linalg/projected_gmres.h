@@ -115,7 +115,7 @@ inline SolverResult solve_projected_gmres(
         return converged;
     }
     ProjectedPreconditioner projected_pc(inner_preconditioner, space);
-    if (!projected_pc.setup(matrix)) return failed;
+    if (!timed_preconditioner_setup(projected_pc, matrix)) return failed;
 
     LinearOperator projected_operator;
     projected_operator.size = matrix.n_rows();

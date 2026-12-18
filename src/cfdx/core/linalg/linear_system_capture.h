@@ -64,6 +64,17 @@ inline std::vector<std::size_t> parse_linear_capture_iterations(
     return values;
 }
 
+// Retries can assemble a different matrix/RHS for the same outer iteration
+// and corrector. Keep the original file name at attempt zero for existing tools.
+inline std::string pressure_replay_capture_path(
+    const std::string& prefix, std::size_t iteration,
+    std::size_t corrector, std::size_t retry) {
+    auto path = prefix + "_i" + std::to_string(iteration)
+        + "_c" + std::to_string(corrector);
+    if (retry != 0) path += "_r" + std::to_string(retry);
+    return path + ".cfdxlin";
+}
+
 struct LinearSystemCapture {
     SparseMatrix matrix;
     Vector rhs;

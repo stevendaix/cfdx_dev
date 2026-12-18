@@ -1,6 +1,6 @@
 #pragma once
 // V43 opt-in, read-only diagnostic. Contrast COMPLETE committed outer states
-// n, n-1 and n-4 instead of inferring a field cycle from a periodic scalar
+// n, n-1, n-2 and n-4 instead of inferring a field cycle from a periodic scalar
 // merit. Does not participate in any nonlinear decision or acceptance gate.
 // Memory is allocated once (five history snapshots plus a staged buffer); no allocation
 // for this feature when disabled. Restricted to a bounded-size CPU audit.
@@ -15,6 +15,11 @@
 namespace cfdx::physics {
 
 struct OuterFieldPeriodReportV43 {
+    bool has_two_back = false;
+    std::array<double, 8> relative_two_back{};
+    double maximum_two_back = 0.0;
+    std::size_t consecutive_two_back = 0;
+    bool period_two_candidate = false;
     bool has_four_back = false;
     std::array<double, 8> relative_four_back{};
     std::array<double, 8> relative_previous{};
@@ -32,8 +37,9 @@ public:
     // k, omega, nu_t. Face flux has n_faces values, the others n_cells.
     static constexpr std::size_t channels = 8;
     explicit OuterFieldPeriodProbeV43(std::size_t n_cells,
-                                     std::size_t n_faces)
-        : n_cells_(n_cells), n_faces_(n_faces) {
+                                     std::size_t n_faces,
+                                     bool observe_two_back = false)
+        : n_cells_(n_cells), n_faces_(n_faces), observe_two_back_(observe_two_back) {
         if (!n_cells || !n_faces || n_cells > 500000 || n_faces > 3000000)
             throw std::invalid_argument("V43 field cycle: invalid diagnostic size");
         for (auto& snapshot : snapshots_)
@@ -69,6 +75,22 @@ public:
             const auto& previous=snapshots_[(slot+snapshots_.size()-1)%snapshots_.size()];
             compare(current, previous, report.relative_previous,
                     report.maximum_previous, nullptr, nullptr);
+        }
+        if (observe_two_back_ && count_ >= 2) {
+            report.has_two_back = true;
+            const auto& old=snapshots_[(slot+snapshots_.size()-2)%snapshots_.size()];
+            compare(current,old,report.relative_two_back,report.maximum_two_back,
+                    nullptr,nullptr);
+            // Use the existing diagnostic contrast. Eight successive
+            // two-step returns exclude an isolated coincidence and a fixed
+            // point. A two-cycle may also satisfy the legacy four-step
+            // diagnostic: never alter its predictor inputs or trigger.
+            const bool near=report.maximum_two_back <= 1e-3 &&
+                report.maximum_previous >=
+                    std::max(1e-4,10.0*report.maximum_two_back);
+            consecutive_two_=near ? consecutive_two_+1 : 0;
+            report.consecutive_two_back=consecutive_two_;
+            report.period_two_candidate=consecutive_two_ >= 8;
         }
         if (count_ >= 4) {
             report.has_four_back=true;
@@ -137,10 +159,12 @@ private:
     }
 
     std::size_t n_cells_,n_faces_;
+    bool observe_two_back_;
     std::array<Snapshot,5> snapshots_;
     Snapshot pending_; // transactionally staged, preallocated once
     std::size_t count_=0;
     std::size_t consecutive_=0;
+    std::size_t consecutive_two_=0;
     bool period_candidate_=false;
 };
 

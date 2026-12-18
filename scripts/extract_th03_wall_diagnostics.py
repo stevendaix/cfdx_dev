@@ -121,6 +121,10 @@ def main() -> int:
                 "reattachment_x_over_h": root,
                 "physical_qualification": "NOT_QUALIFIED",
                 "wall_shear_method": "first_order_one_sided_diagnostic",
+                "wall_shear_limitation": (
+                    "One-sided estimate, not the production wall traction; "
+                    "native SST exports include owner-cell eddy viscosity."
+                ),
                 "wall_face_stations": len(profiles),
             },
             indent=2,

@@ -69,19 +69,28 @@ def cf_and_reattachment(
         raise ValueError("insufficient distinct downstream wall faces for Cf")
     if any(x2 <= x1 for (x1, _), (x2, _) in itertools.pairwise(rows)):
         raise ValueError("nonmonotone downstream wall geometry")
-    zero_crossings = []
-    for (x0, y0), (x1, y1) in itertools.pairwise(rows):
-        if y0 < 0.0 <= y1:
-            crossing = x1 if y1 == 0.0 else x0 - y0 * (x1 - x0) / (y1 - y0)
-            zero_crossings.append(crossing)
-    if not zero_crossings:
-        xr = None
-    else:
-        xr = zero_crossings[0]
+    # A sampled zero is not itself a crossing: require nonzero shear with
+    # opposite signs on either side. Multiple consecutive zeros localize only
+    # a diagnostic interval, not a unique point.
+    xr = None
+    bracket = None
+    nonzero = ((i, x, cf) for i, (x, cf) in enumerate(rows) if cf != 0.0)
+    for (i0, x0, cf0), (i1, x1, cf1) in itertools.pairwise(nonzero):
+        if not cf0 < 0.0 < cf1:
+            continue
+        if i1 == i0 + 1:
+            bracket = [x0, x1]
+            xr = x0 - cf0 * (x1 - x0) / (cf1 - cf0)
+        else:
+            bracket = [rows[i0 + 1][0], rows[i1 - 1][0]]
+            if i1 == i0 + 2:
+                xr = bracket[0]
+        break
     return {
         "cf_series": [{"x_over_h": x, "cf_diagnostic": y} for x, y in rows],
         "wall_shear_methods": sorted(methods),
         "reattachment_x_over_h_diagnostic": xr,
+        "reattachment_x_over_h_bracket": bracket,
         "reattachment_error_vs_driver_seegmiller": (
             xr - EXPERIMENTAL_XR_H if xr is not None else None
         ),
@@ -169,14 +178,28 @@ def make_report(
         result["reason"] = "GLOBAL_U_P_K_OMEGA_NOT_CONVERGED_NO_QOI_COMPUTED"
         return result
     obs = output_dir / "benchmark_observables"
-    result["comparison"] = {
-        "cf_and_reattachment": cf_and_reattachment(
+    # Post-processing is independent of the already verified nonlinear
+    # certificate. In particular, skewed native grids may not have common
+    # cell-centre x stations. Retain the certificate and report missing
+    # observables explicitly, without granting physical qualification.
+    result["comparison"] = {}
+    diagnostic_errors = {}
+    try:
+        result["comparison"]["cf_and_reattachment"] = cf_and_reattachment(
             obs / "face_fluxes.csv", rho=rho, u_ref=u_ref, step_height=step_height
-        ),
-        "velocity_profiles": extract_velocity_profiles(
+        )
+    except (ValueError, KeyError, OSError) as exc:
+        result["comparison"]["cf_and_reattachment"] = None
+        diagnostic_errors["cf_and_reattachment"] = str(exc)
+    try:
+        result["comparison"]["velocity_profiles"] = extract_velocity_profiles(
             obs / "cell_fields.csv", step_height=step_height, u_ref=u_ref
-        ),
-    }
+        )
+    except (ValueError, KeyError, OSError) as exc:
+        result["comparison"]["velocity_profiles"] = None
+        diagnostic_errors["velocity_profiles"] = str(exc)
+    if diagnostic_errors:
+        result["diagnostic_errors"] = diagnostic_errors
     result["reason"] = "DIAGNOSTIC_ONLY_NASA_PROFILES_AND_STRESSES_NOT_CHECKED"
     return result
 

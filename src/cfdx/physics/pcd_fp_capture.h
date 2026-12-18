@@ -33,6 +33,13 @@ inline std::size_t reserve_pcd_fp_capture_slot(bool difficult) {
     return prior < 3 ? prior + 1 : 0;
 }
 
+// Kp inputs need their own bounded budget: PCD may invoke Kp before Fp.
+inline std::size_t reserve_pcd_kp_capture_slot() {
+    static std::atomic<std::size_t> samples{0};
+    const auto prior = samples.fetch_add(1, std::memory_order_relaxed);
+    return prior < 3 ? prior + 1 : 0;
+}
+
 struct PcdFpCapture {
     cfdx::core::SparseMatrix matrix;
     cfdx::core::Vector rhs;

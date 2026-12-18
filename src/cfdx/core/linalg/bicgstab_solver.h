@@ -83,9 +83,14 @@ inline SolverResult solve_bicgstab(
     for(std::size_t i=0;i<n;++i)w.r_hat(i)=w.r(i);
 
     const double bnorm = krylov_norm2(b, SolverPrecision::FP64, reduction);
-    Vector true_r(n);
-    mixed_precision_true_residual(A, b, x, true_r);
-    double res = krylov_norm2(true_r, SolverPrecision::FP64, reduction);
+    double res;
+    if (mp32) {
+        Vector true_r(n);
+        mixed_precision_true_residual(A, b, x, true_r);
+        res = krylov_norm2(true_r, SolverPrecision::FP64, reduction);
+    } else {
+        res = krylov_norm2(w.r, SolverPrecision::FP64, reduction);
+    }
     if (!std::isfinite(bnorm) || !std::isfinite(res)) {
         result.status = SolverStatus::DIVERGED;
         result.residual = res;
@@ -104,7 +109,7 @@ inline SolverResult solve_bicgstab(
         return result;
     }
 
-    if (preconditioner && !preconditioner->setup(A)) {
+    if (preconditioner && !timed_preconditioner_setup(*preconditioner, A)) {
         result.status = SolverStatus::NOT_APPLICABLE;
         result.residual = res;
         result.residual_relative = reference_norm > 0.0 ? res / reference_norm : 0.0;
@@ -117,15 +122,16 @@ inline SolverResult solve_bicgstab(
     auto true_residual = [&]() {
         // Recompute b-Ax with the original sparse operator in FP64, even
         // when the iterative matvec is configured for FP32.
-        const double residual = mixed_precision_true_residual(A, b, x, true_r);
-        if (!std::isfinite(residual)) return std::numeric_limits<double>::infinity();
+        mixed_precision_matvec(A, x, Ax, SolverPrecision::FP64);
         for (std::size_t i = 0; i < n; ++i) {
-            if (!std::isfinite(true_r(i))) return std::numeric_limits<double>::infinity();
-            w.r(i) = true_r(i);
+            w.r(i) = b(i) - Ax(i);
         }
-        return krylov_norm2(w.r, SolverPrecision::FP64, reduction);
+        const double norm = krylov_norm2(w.r, SolverPrecision::FP64, reduction);
+        return std::isfinite(norm) ? norm : std::numeric_limits<double>::infinity();
     };
 
+    // The shadow residual changes only on a recurrence restart.
+    double shadow_norm = krylov_norm2(w.r_hat, redp, reduction);
     const double breakdown_factor = 64.0 * std::numeric_limits<double>::epsilon();
     auto fail_with_true_residual = [&](std::size_t iterations) {
         result.status = SolverStatus::DIVERGED;
@@ -137,7 +143,7 @@ inline SolverResult solve_bicgstab(
 
     for(std::size_t iter=1;iter<=max_iter;++iter){
         const double rho_new=krylov_dot(w.r_hat, w.r, redp, reduction);
-        const double rho_scale = krylov_norm2(w.r_hat, redp, reduction)
+        const double rho_scale = shadow_norm
                                * krylov_norm2(w.r, redp, reduction);
         if(!std::isfinite(rho_new)||!std::isfinite(rho_scale)||
            !(rho_scale > 0.0)||std::abs(rho_new)<=breakdown_factor*rho_scale)
@@ -162,7 +168,7 @@ inline SolverResult solve_bicgstab(
         if(!finite_vector(w.v)) return fail_with_true_residual(iter);
 
         const double rv=krylov_dot(w.r_hat, w.v, redp, reduction);
-        const double rv_scale = krylov_norm2(w.r_hat, redp, reduction)
+        const double rv_scale = shadow_norm
                               * krylov_norm2(w.v, redp, reduction);
         if(!std::isfinite(rv)||!std::isfinite(rv_scale)||!(rv_scale > 0.0)||
            std::abs(rv)<=breakdown_factor*rv_scale)
@@ -189,6 +195,7 @@ inline SolverResult solve_bicgstab(
                 w.p(i) = 0.0;
                 w.v(i) = 0.0;
             }
+            shadow_norm = krylov_norm2(w.r_hat, redp, reduction);
             rho = 1.0;
             alpha = 1.0;
             omega = 1.0;

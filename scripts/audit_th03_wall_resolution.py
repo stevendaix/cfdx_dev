@@ -10,6 +10,7 @@ import argparse
 import csv
 import json
 import math
+from itertools import pairwise
 from pathlib import Path
 
 
@@ -27,6 +28,63 @@ def finite_positive(raw: str, name: str) -> float:
     return value
 
 
+def expected_wall_faces(case_h5: Path, wall_patches: tuple[str, ...]) -> dict:
+    """Read the face-to-(patch, owner) contract from the exact solver input."""
+    import h5py
+
+    try:
+        with h5py.File(case_h5, "r") as mesh:
+            metadata = mesh.attrs["boundary_patches"]
+            if isinstance(metadata, bytes):
+                metadata = metadata.decode("utf-8")
+            names = [entry.rsplit(":", 3)[0] for entry in metadata.split(";")]
+            arrays = [
+                mesh[name][:]
+                for name in (
+                    "patch_face_offsets",
+                    "patch_face_ids",
+                    "owner",
+                    "neighbour",
+                )
+            ]
+            if any(a.ndim != 1 or a.dtype.kind not in "iu" for a in arrays):
+                raise ValueError(
+                    "expected one-dimensional integer patch and face tables"
+                )
+            offsets, ids, owners, neighbours = arrays
+            if (
+                len(names) != len(set(names))
+                or not all(names)
+                or len(offsets) != len(names) + 1
+                or offsets[0] != 0
+                or offsets[-1] != len(ids)
+                or any(int(a) >= int(b) for a, b in pairwise(offsets))
+                or len(owners) != len(neighbours)
+                or not set(wall_patches).issubset(names)
+            ):
+                raise ValueError("inconsistent wall patch inventory")
+            expected = {}
+            for i, patch in enumerate(names):
+                if patch not in wall_patches:
+                    continue
+                for fid in map(int, ids[int(offsets[i]) : int(offsets[i + 1])]):
+                    if (
+                        not 0 <= fid < len(owners)
+                        or neighbours[fid] != -1
+                        or owners[fid] < 0
+                        or fid in expected
+                    ):
+                        raise ValueError(
+                            "invalid or duplicate wall face in solver mesh"
+                        )
+                    expected[fid] = (patch, int(owners[fid]))
+            return expected
+    except (AttributeError, KeyError, TypeError, ValueError) as exc:
+        raise WallResolutionError(
+            f"invalid solver mesh wall-face inventory: {exc}"
+        ) from exc
+
+
 def audit(
     face_path: Path,
     cell_path: Path,
@@ -35,9 +93,12 @@ def audit(
     density: float,
     viscosity: float,
     max_y_plus: float = 1.0,
+    case_h5: Path | None = None,
 ) -> dict:
     if not wall_patches or len(wall_patches) != len(set(wall_patches)):
         raise WallResolutionError("wall patches must be distinct and nonempty")
+    expected = expected_wall_faces(case_h5, wall_patches) if case_h5 else None
+    measured: set[int] = set()
     density = finite_positive(density, "density")
     viscosity = finite_positive(viscosity, "molecular kinematic viscosity")
     max_y_plus = finite_positive(max_y_plus, "max acceptable estimated y+")
@@ -76,6 +137,8 @@ def audit(
             "wall_shear_z_Pa",
             "wall_shear_method",
         }
+        if expected is not None:
+            needed.add("face_id")
         if not reader.fieldnames or not needed.issubset(reader.fieldnames):
             raise WallResolutionError("missing native wall face diagnostics")
         for row in reader:
@@ -91,6 +154,18 @@ def audit(
                 ]
             except (TypeError, ValueError) as exc:
                 raise WallResolutionError("invalid owner or stress components") from exc
+            if expected is not None:
+                try:
+                    face_id = int(row["face_id"])
+                except (TypeError, ValueError) as exc:
+                    raise WallResolutionError("invalid native wall face ID") from exc
+                if expected.get(face_id) != (row["patch"], owner):
+                    raise WallResolutionError(
+                        f"wall face {face_id} does not match mesh patch and owner"
+                    )
+                if face_id in measured:
+                    raise WallResolutionError(f"duplicate wall face {face_id}")
+                measured.add(face_id)
             if owner not in cells or any(not math.isfinite(t) for t in tau):
                 raise WallResolutionError("nonfinite stress or unknown owner cell")
             d = finite_positive(row["wall_normal_distance_m"], "wall-normal distance")
@@ -126,6 +201,11 @@ def audit(
             "missing requested wall patches: "
             + ", ".join(sorted(set(wall_patches) - covered_patches))
         )
+    if expected is not None and len(expected) != len(measured):
+        missing = expected.keys() - measured
+        raise WallResolutionError(
+            f"missing {len(missing)} expected wall face(s), first ID {min(missing)}"
+        )
     maximum = max(e["y_plus_estimate"] for e in entries)
     minimum = min(e["y_plus_estimate"] for e in entries)
     return {
@@ -133,7 +213,12 @@ def audit(
         "status": "PREFLIGHT_PASS" if maximum <= max_y_plus else "BLOCKED",
         "physical_qualification": "NOT_QUALIFIED",
         "wall_method": "first_order_one_sided_diagnostic",
+        "wall_shear_limitation": (
+            "Legacy label is a one-sided estimate; in native SST exports "
+            "the coefficient uses molecular plus owner-cell eddy viscosity."
+        ),
         "n_faces": len(entries),
+        "exact_mesh_wall_face_coverage": expected is not None,
         "min_y_plus_estimate": minimum,
         "max_y_plus_estimate": maximum,
         "max_owner_nu_t_over_nu": max(e["owner_nu_t_over_nu"] for e in entries),
@@ -150,6 +235,11 @@ def main() -> int:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--face-csv", type=Path, required=True)
     parser.add_argument("--cell-csv", type=Path, required=True)
+    parser.add_argument(
+        "--case-h5",
+        type=Path,
+        help="verify exact wall face coverage against solver input",
+    )
     parser.add_argument("--patch", action="append", required=True)
     parser.add_argument("--density", type=float, required=True)
     parser.add_argument("--kinematic-viscosity", type=float, required=True)
@@ -164,6 +254,7 @@ def main() -> int:
             density=args.density,
             viscosity=args.kinematic_viscosity,
             max_y_plus=args.max_y_plus,
+            case_h5=args.case_h5,
         )
     except (OSError, WallResolutionError, ValueError) as exc:
         parser.exit(2, f"TH-03 wall resolution preflight ERROR: {exc}\n")

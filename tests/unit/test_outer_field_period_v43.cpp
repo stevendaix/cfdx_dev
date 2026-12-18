@@ -75,6 +75,52 @@ int main() {
         }
         require(!report.period_four_candidate && report.maximum_four_back>0.,
                 "nonperiodic fields wrongly classified from a scalar norm");
+        require(!report.has_two_back && !report.period_two_candidate,
+                "default V43 observer must retain its old scope");
+        OuterFieldPeriodProbeV43 two(2,3,true), four(2,3,true),
+            fixed(2,3,true), flux_drift(2,3,true);
+        const auto phase_value=[](int phase, std::size_t channel, std::size_t i) {
+            return static_cast<double>((phase+1)*(channel+1)*(i+1));
+        };
+        for (int k=0;k<14;++k) {
+            const auto r2=two.record([&](std::size_t ch,std::size_t i) {
+                return phase_value(k%2,ch,i);
+            });
+            require(r2.has_two_back==(k>=2),"two-back ring access incorrect");
+            require(r2.period_two_candidate==(k>=9),"wrong two-phase activation");
+            if (r2.has_two_back)
+                require(r2.maximum_two_back==0.0 && r2.maximum_previous>0.0,
+                        "two-cycle contrast is not a two-step return");
+            const auto r4=four.record([&](std::size_t ch,std::size_t i) {
+                return phase_value(k%4,ch,i);
+            });
+            require(!r4.period_two_candidate,"fundamental period four is not two");
+            if (k==13)
+                require(r4.period_four_candidate,"legacy period four changed");
+            const auto still=fixed.record([&](std::size_t ch,std::size_t i) {
+                return phase_value(0,ch,i);
+            });
+            require(!still.period_two_candidate,"fixed point is not a cycle");
+            const auto drift=flux_drift.record([&](std::size_t ch,std::size_t i) {
+                return phase_value(k%2,ch,i)+(ch==4 ? 1.0*k : 0.0);
+            });
+            require(!drift.period_two_candidate,
+                    "drift in conservative face flux must block a field cycle");
+        }
+        try {
+            two.record([](std::size_t ch,std::size_t i) {
+                return ch==7 && i==1 ? std::nan("") : -1.0;
+            });
+            require(false,"nonfinite period-two trial was accepted");
+        } catch (const std::invalid_argument&) {}
+        require(two.observed()==14,"nonfinite trial advanced two-cycle history");
+        report=two.record([&](std::size_t ch,std::size_t i) {
+            return phase_value(0,ch,i);
+        });
+        require(report.period_two_candidate && report.consecutive_two_back==13,
+                "rejected snapshot broke two-cycle history");
+        require(report.period_four_candidate,
+                "legacy period-four trigger must remain unchanged on period two");
         std::cout<<"OUTER_FIELD_PERIOD_V43_PASS gauge=1 four_states=1 no_false_cycle=1\n";
         return 0;
     } catch(const std::exception& error) {

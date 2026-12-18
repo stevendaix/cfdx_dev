@@ -9,6 +9,7 @@
 #include <cmath>
 #include <cstddef>
 #include <functional>
+#include <limits>
 #include <optional>
 #include <stdexcept>
 #include <utility>
@@ -109,7 +110,7 @@ public:
     SchurAction action() const noexcept override { return SchurAction::InverseOperator; }
 
     bool setup(const BlockOperator& blocks) override {
-        if (!blocks.is_valid() || !laplacian_solve_ || !convection_diffusion_solve_)
+        if (!valid_block_storage(blocks) || !laplacian_solve_ || !convection_diffusion_solve_)
             return false;
 
         const std::size_t np = blocks.pressure_size();
@@ -141,10 +142,11 @@ public:
     }
 
     bool update_values(const BlockOperator& blocks) override {
-        if (pressure_size_ == 0 || graph_signature(blocks) != graph_signature_)
+        if (pressure_size_ == 0 || !valid_block_storage(blocks) ||
+            graph_signature(blocks) != graph_signature_)
             return false;
         const std::size_t np = blocks.pressure_size();
-        if (!blocks.is_valid() || np == 0 ||
+        if (np == 0 ||
             !laplacian_solve_ || !convection_diffusion_solve_ ||
             !valid_pressure_operator(pressure_mass_, np) ||
             !valid_pressure_operator(pressure_laplacian_, np) ||
@@ -171,7 +173,8 @@ public:
                                 const SparseMatrix& pressure_mass,
                                 const SparseMatrix& pressure_laplacian,
                                 const SparseMatrix& pressure_convection_diffusion) {
-        if (pressure_size_ == 0 || graph_signature(blocks) != graph_signature_)
+        if (pressure_size_ == 0 || !valid_block_storage(blocks) ||
+            graph_signature(blocks) != graph_signature_)
             return false;
 
         const std::size_t np = blocks.pressure_size();
@@ -221,7 +224,7 @@ public:
         PressureSolve laplacian_solve,
         PressureSolve convection_diffusion_solve,
         PressureSolve pressure_mass_solve = {}) {
-        if (pressure_size_ == 0 || !blocks.is_valid() ||
+        if (pressure_size_ == 0 || !valid_block_storage(blocks) ||
             graph_signature(blocks) != graph_signature_ ||
             !laplacian_solve || !convection_diffusion_solve)
             return false;
@@ -419,6 +422,12 @@ private:
                                                  std::size_t np) {
         if (!valid_pressure_operator(matrix, np)) return false;
         double maximum_diagonal = 0.0;
+        double maximum_coefficient = 0.0;
+        for (std::size_t k = 0; k < matrix.nnz(); ++k)
+            maximum_coefficient = std::max(
+                maximum_coefficient, std::abs(matrix.values_data()[k]));
+        const double symmetry_scale = std::max(
+            maximum_coefficient, std::numeric_limits<double>::min());
         bool strict_diagonal_dominance = true;
         for (std::size_t row = 0; row < np; ++row) {
             const double diagonal = matrix(row, row);
@@ -432,8 +441,7 @@ private:
                 if (col >= np) return false;
                 const double opposite = matrix(col, row);
                 if (!std::isfinite(opposite) ||
-                    std::abs(val - opposite) >
-                        1e-12 * std::max({1.0, std::abs(val), std::abs(opposite)}))
+                    std::abs(val - opposite) > 1e-12 * symmetry_scale)
                     return false;
                 if (col != row) off_diagonal_sum += std::abs(val);
             }
@@ -474,15 +482,20 @@ private:
         return true;
     }
 
+    // Dimension checks alone do not guarantee readable CSR storage:
+    // an unfinalized matrix can report pending nnz while values_data()
+    // and columns_data() do not contain those entries. Validate before
+    // any graph hashing or pressure-side indexing.
+    static bool valid_block_storage(const BlockOperator& blocks) {
+        return blocks.is_valid() && blocks.Auu().is_consistent() &&
+            blocks.G().is_consistent() && blocks.D().is_consistent() &&
+            blocks.C().is_consistent();
+    }
+
     static bool valid_pressure_operator(const SparseMatrix& matrix,
                                         std::size_t np) {
-        if (matrix.n_rows() != np || matrix.n_cols() != np)
-            return false;
-        for (std::size_t k = 0; k < matrix.nnz(); ++k) {
-            if (!std::isfinite(matrix.values_data()[k]))
-                return false;
-        }
-        return true;
+        return matrix.n_rows() == np && matrix.n_cols() == np &&
+            matrix.is_consistent();
     }
 
     struct GraphSignature {

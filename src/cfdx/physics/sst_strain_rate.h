@@ -88,7 +88,8 @@ inline cfdx::core::Field<double, cfdx::core::Location::CELL>
 compute_sst_strain_rate_with_boundary_values(
     const cfdx::core::Field<double, cfdx::core::Location::CELL>& velocity,
     const cfdx::core::Mesh& mesh,
-    const std::map<std::string, std::array<double, 3>>& fixed_boundary_values)
+    const std::map<std::string, std::array<double, 3>>& fixed_boundary_values,
+    const FvGeometry& geometry)
 {
     using namespace cfdx::core;
     if (velocity.dimension() != 3 || velocity.size() != mesh.n_cells())
@@ -111,7 +112,6 @@ compute_sst_strain_rate_with_boundary_values(
         }
     }
 
-    const FvGeometry geometry = build_fv_geometry(mesh);
     const std::size_t n_faces = mesh.n_faces();
     const std::size_t n_patches = mesh.boundary().n_patches();
     std::vector<std::size_t> face_patch(n_faces, n_patches);
@@ -170,6 +170,19 @@ compute_sst_strain_rate_with_boundary_values(
         strain(cell) = sst_strain_rate_magnitude(grad);
     }
     return strain;
+}
+
+// Preserve the standalone API; production may reuse the geometry built for
+// the same immutable mesh during the current SST transaction.
+inline cfdx::core::Field<double, cfdx::core::Location::CELL>
+compute_sst_strain_rate_with_boundary_values(
+    const cfdx::core::Field<double, cfdx::core::Location::CELL>& velocity,
+    const cfdx::core::Mesh& mesh,
+    const std::map<std::string, std::array<double, 3>>& fixed_boundary_values)
+{
+    const FvGeometry geometry = build_fv_geometry(mesh);
+    return compute_sst_strain_rate_with_boundary_values(
+        velocity, mesh, fixed_boundary_values, geometry);
 }
 
 } // namespace cfdx::physics

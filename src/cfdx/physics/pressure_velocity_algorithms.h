@@ -85,6 +85,10 @@ struct CouplingControls {
     // noncommuting reverse composition -Kp^-1 Fp Mp^-1. OFF by default.
     // Must not be combined with the original commutator flag.
     bool pcd_reverse_lumped_mass_v39_experimental = false;
+    // Opt-in bounded serial direct Kp inverse for the two commutator modes.
+    // Reuses numeric factors only for identical CSR values; Fp and all
+    // original-operator certificates remain unchanged.
+    bool pcd_kp_direct_umfpack_experimental = false;
     // Diagnostic A/B only: align the nested pressure operators' gauge column
     // with the monolithic eliminated gauge column. No production default change.
     bool pcd_consistent_gauge_experimental = false;
@@ -144,6 +148,11 @@ struct CouplingControls {
     std::size_t coupled_schwarz_overlap_hops = 1;
     std::size_t coupled_schwarz_max_local_unknowns = 64;
     bool coupled_schwarz_weighted = false;
+    // Opt-in monolithic 6N Jacobian-Free Newton-Krylov solve for the
+    // U+p+k+omega system. When enabled, the solver attempts JFNK before each
+    // SIMPLE sweep and falls back to SIMPLE if JFNK does not converge.
+    // Completely off by default; existing behaviour is unchanged.
+    bool coupled_jfnk_experimental = false;
 };
 
 inline void validate_coupling_controls(const CouplingControls& c)

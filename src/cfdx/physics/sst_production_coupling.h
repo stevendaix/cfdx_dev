@@ -9,14 +9,20 @@
 #include <algorithm>
 #include <array>
 #include <cmath>
+#include <chrono>
+#include <cstdlib>
+#include <iostream>
 #include <cstddef>
+#include <cstdint>
 #include <iomanip>
 #include <limits>
 #include <locale>
 #include <map>
+#include <optional>
 #include <sstream>
 #include <stdexcept>
 #include <string>
+#include <utility>
 #include <vector>
 
 namespace cfdx::physics {
@@ -40,6 +46,228 @@ struct SSTProductionState {
             throw std::invalid_argument("SST production state requires at least one cell");
     }
 };
+
+// Build the face-wise modified-pressure trace from the accepted SST k field.
+// Input pressure BCs remain physical static pressure and are never mutated.
+// FIXED_VALUE k uses its prescribed trace; ZERO_GRADIENT k uses the owner value
+// independently on each face. Publish only after every face validates.
+inline void update_sst_static_pressure_face_values(
+    const cfdx::core::Mesh& mesh,
+    const SSTProductionState& state,
+    double density,
+    const ScalarBoundaryConditions& static_pressure_bcs,
+    const ScalarBoundaryConditions& k_bcs,
+    ScalarBoundaryFaceValues& output,
+    std::uint64_t generation)
+{
+    if (!(density > 0.0) || !std::isfinite(density) ||
+        state.k.dimension() != 1 || state.k.size() != mesh.n_cells() ||
+        generation == 0)
+        throw std::invalid_argument(
+            "SST pressure face snapshot: invalid density, state, or generation");
+    ScalarBoundaryFaceValues candidate;
+    candidate.generation = generation;
+    const double nan = std::numeric_limits<double>::quiet_NaN();
+    for (const auto& [patch_name, pressure_bc] : static_pressure_bcs) {
+        if (pressure_bc.type != ScalarBoundaryType::FIXED_VALUE) continue;
+        if (!std::isfinite(pressure_bc.value))
+            throw std::invalid_argument(
+                "SST pressure face snapshot: non-finite static pressure on " + patch_name);
+        const std::size_t patch_id = mesh.boundary().find(patch_name);
+        if (patch_id >= mesh.boundary().n_patches())
+            throw std::invalid_argument(
+                "SST pressure face snapshot: unknown pressure patch " + patch_name);
+        const auto& patch = mesh.boundary().patch(patch_id);
+        if (patch.face_ids.empty())
+            throw std::invalid_argument(
+                "SST pressure face snapshot: empty pressure patch " + patch_name);
+        const auto k_it = k_bcs.find(patch_name);
+        if (k_it == k_bcs.end())
+            throw std::invalid_argument(
+                "SST pressure face snapshot: missing k boundary condition on " + patch_name);
+        std::vector<double> face_values(mesh.n_faces(), nan);
+        for (const std::size_t face : patch.face_ids) {
+            if (face >= mesh.n_faces() || mesh.ownership().neighbour(face) >= 0)
+                throw std::invalid_argument(
+                    "SST pressure face snapshot: invalid boundary face on " + patch_name);
+            const std::size_t owner = mesh.ownership().owner(face);
+            if (owner >= mesh.n_cells())
+                throw std::invalid_argument(
+                    "SST pressure face snapshot: invalid owner on " + patch_name);
+            double k_face = 0.0;
+            if (k_it->second.type == ScalarBoundaryType::FIXED_VALUE)
+                k_face = k_it->second.value;
+            else if (k_it->second.type == ScalarBoundaryType::ZERO_GRADIENT)
+                k_face = state.k(owner);
+            else
+                throw std::invalid_argument(
+                    "SST pressure face snapshot: unsupported k boundary type on " + patch_name);
+            if (!std::isfinite(k_face) || k_face < 0.0)
+                throw std::invalid_argument(
+                    "SST pressure face snapshot: invalid k trace on " + patch_name);
+            const double p_star = pressure_bc.value + (2.0 / 3.0) * density * k_face;
+            if (!std::isfinite(p_star))
+                throw std::overflow_error(
+                    "SST pressure face snapshot: non-finite modified pressure on " + patch_name);
+            face_values[face] = p_star;
+        }
+        candidate.values.emplace(patch_name, std::move(face_values));
+    }
+    output = std::move(candidate);
+}
+
+// Rebuild the shared modified-pressure trace after the carrier/SST
+// transaction restores its accepted k field. Build into a temporary object
+// first, then publish in one assignment so a failed rebuild cannot expose a
+// partially updated face map. A fresh generation invalidates consumers of the
+// rejected candidate's snapshot.
+inline void rebuild_sst_pressure_face_values_after_state_restore(
+    const cfdx::core::Mesh& mesh,
+    const SSTProductionState& restored_state,
+    double density,
+    const ScalarBoundaryConditions& static_pressure_bcs,
+    const ScalarBoundaryConditions& k_bcs,
+    ScalarBoundaryFaceValues& shared_snapshot)
+{
+    if (shared_snapshot.generation == std::numeric_limits<std::uint64_t>::max())
+        throw std::overflow_error(
+            "SST pressure face snapshot: generation counter exhausted on rollback");
+    ScalarBoundaryFaceValues restored_snapshot;
+    update_sst_static_pressure_face_values(
+        mesh, restored_state, density, static_pressure_bcs, k_bcs,
+        restored_snapshot, shared_snapshot.generation + 1);
+    shared_snapshot = std::move(restored_snapshot);
+}
+
+// Case pressure values are static pressure. The incompressible SST
+// momentum equation solves modified pressure p* = p_static + 2/3 rho k.
+// The current pressure FV adapter stores one scalar value per patch. Only a
+// fixed-value k condition gives a prescribed, iteration-invariant offset on
+// that patch. Zero-gradient k is rejected because its owner-cell trace evolves
+// during the SST iteration and cannot be frozen into one patch scalar.
+inline void apply_sst_static_pressure_boundary_contract(
+    const cfdx::core::Mesh& mesh,
+    const cfdx::io::CaseSetup& setup,
+    const SSTProductionState& state,
+    double density,
+    ScalarBoundaryConditions& pressure_bcs)
+{
+    if (!std::isfinite(density) || density <= 0.0 ||
+        state.k.size() != mesh.n_cells() || state.k.dimension() != 1)
+        throw std::invalid_argument(
+            "SST pressure boundary conversion requires positive density and a valid k field");
+
+    for (std::size_t patch_index = 0;
+         patch_index < mesh.boundary().n_patches(); ++patch_index) {
+        const auto& patch = mesh.boundary().patch(patch_index);
+        const auto* boundary = setup.find_boundary(patch.name);
+        if (boundary == nullptr || boundary->type != cfdx::io::BCType::PRESSURE_OUTLET)
+            continue;
+
+        const auto pressure_it = pressure_bcs.find(patch.name);
+        if (pressure_it == pressure_bcs.end() ||
+            pressure_it->second.type != ScalarBoundaryType::FIXED_VALUE ||
+            !std::isfinite(pressure_it->second.value))
+            throw std::invalid_argument(
+                "SST pressure outlet '" + patch.name +
+                "' requires a finite fixed static-pressure value");
+
+        const cfdx::io::SSTScalarBoundarySpec* k_condition = nullptr;
+        for (const auto& condition : boundary->sst_scalar_conditions) {
+            if (condition.field != "k") continue;
+            if (k_condition != nullptr)
+                throw std::invalid_argument(
+                    "SST pressure outlet '" + patch.name +
+                    "' has duplicate k boundary conditions");
+            k_condition = &condition;
+        }
+        if (k_condition == nullptr)
+            throw std::invalid_argument(
+                "SST pressure outlet '" + patch.name +
+                "' has no explicit k boundary condition");
+
+        if (patch.face_ids.empty())
+            throw std::invalid_argument(
+                "SST pressure outlet '" + patch.name + "' has no boundary faces");
+
+        double k_trace = 0.0;
+        bool first_face = true;
+        double trace_scale = 0.0;
+        std::vector<double> face_k;
+        face_k.reserve(patch.face_ids.size());
+        for (const auto face : patch.face_ids) {
+            if (face >= mesh.n_faces())
+                throw std::invalid_argument(
+                    "SST pressure outlet '" + patch.name + "' contains an invalid face");
+            double value = 0.0;
+            if (k_condition->type != cfdx::io::SSTScalarBoundaryType::FIXED_VALUE)
+                throw std::invalid_argument(
+                    "SST pressure outlet '" + patch.name +
+                    "' requires fixed-value k: zero-gradient k evolves with the owner "
+                    "cell and cannot be represented by the patch-constant pressure adapter");
+            value = k_condition->value;
+            if (!std::isfinite(value) || value < 0.0)
+                throw std::invalid_argument(
+                    "SST pressure outlet '" + patch.name +
+                    "' has a non-finite or negative k boundary trace");
+            face_k.push_back(value);
+            trace_scale = std::max(trace_scale, std::abs(value));
+            if (first_face) {
+                k_trace = value;
+                first_face = false;
+            }
+        }
+
+        const double uniformity_tolerance =
+            64.0 * std::numeric_limits<double>::epsilon() *
+            std::max(trace_scale, std::numeric_limits<double>::min());
+        for (const double value : face_k) {
+            if (std::abs(value - k_trace) > uniformity_tolerance)
+                throw std::invalid_argument(
+                    "SST pressure outlet '" + patch.name +
+                    "' has nonuniform k; face-valued modified-pressure BC is required");
+        }
+
+        const double modified_pressure =
+            pressure_it->second.value + (2.0 / 3.0) * density * k_trace;
+        if (!std::isfinite(modified_pressure))
+            throw std::overflow_error(
+                "SST modified pressure boundary value is non-finite on patch '" +
+                patch.name + "'");
+        pressure_it->second.value = modified_pressure;
+    }
+}
+
+// Case-file and imported initial pressure values are physical static pressure,
+// while the SST momentum operator stores modified pressure p* = p_static +
+// 2/3 rho k. Convert the cell field exactly once before the first solve. DAT
+// restarts already store the solver's p* state and must not call this helper.
+inline void convert_sst_static_pressure_initial_field(
+    cfdx::core::Field<double, cfdx::core::Location::CELL>& pressure,
+    const SSTProductionState& state,
+    double density)
+{
+    if (!std::isfinite(density) || density <= 0.0 ||
+        pressure.dimension() != 1 || pressure.size() == 0 ||
+        pressure.size() != state.k.size() || state.k.dimension() != 1)
+        throw std::invalid_argument(
+            "SST initial pressure conversion requires positive density and matching scalar fields");
+
+    std::vector<double> modified_pressure(pressure.size());
+    for (std::size_t cell = 0; cell < pressure.size(); ++cell) {
+        const double p_static = pressure(cell);
+        const double k = state.k(cell);
+        if (!std::isfinite(p_static) || !std::isfinite(k) || k < 0.0)
+            throw std::invalid_argument(
+                "SST initial pressure conversion received a non-finite pressure or invalid k");
+        modified_pressure[cell] = p_static + (2.0 / 3.0) * density * k;
+        if (!std::isfinite(modified_pressure[cell]))
+            throw std::overflow_error(
+                "SST initial modified pressure is non-finite");
+    }
+    for (std::size_t cell = 0; cell < pressure.size(); ++cell)
+        pressure(cell) = modified_pressure[cell];
+}
 
 // Validate the production-owned fields before a state is used by transport or
 // momentum assembly. Model conventions are governed by docs/audits/09-turbulence-rans.md.
@@ -299,8 +527,8 @@ inline SSTProductionStepResult advance_sst_transport_transactionally(
         // Opt-in only. Never permit an iterate with clipping or nonfinite data.
         const bool finite_undistorted =
             step.transport.nonfinite_bound_events == 0 &&
-            step.transport.k_floor_events == 0 &&
-            step.transport.second_floor_events == 0 &&
+            step.transport.k_floor_events <= controls.sst_max_k_floor_events &&
+            step.transport.second_floor_events <= controls.sst_max_omega_floor_events &&
             std::isfinite(step.transport.k_residual) &&
             std::isfinite(step.transport.second_residual);
         step.provisional = allow_bounded_provisional &&
@@ -355,7 +583,8 @@ inline SSTProductionStepResult advance_sst_transport_transactionally(
 // Restore a DAT checkpoint into a candidate carrier + SST state. The
 // checkpoint must contain explicitly named k and omega fields (DAT v4+).
 // Wall distance is geometric state supplied by the caller for this mesh; it is
-// validated, while strain rate and nu_t are recomputed from the restored U/k/omega.
+// validated. Legacy primary-field hydration recomputes strain and nu_t;
+// exact production restart explicitly requires their accepted predictor history.
 // All checkpoint reads and SST closure checks happen on temporaries; validation
 // failures leave U, p, and the production-owned SST state unchanged.
 //
@@ -369,7 +598,8 @@ inline cfdx::io::DatRestartState restore_sst_production_state_from_dat(
     SSTProductionState& state,
     const std::vector<double>& current_wall_distance,
     const TurbulenceTransportControls& controls,
-    const std::map<std::string, std::array<double, 3>>& fixed_velocity_boundary_values = {})
+    const std::map<std::string, std::array<double, 3>>& fixed_velocity_boundary_values = {},
+    bool require_predictor_history = false)
 {
     using cfdx::core::Field;
     using cfdx::core::Location;
@@ -394,14 +624,19 @@ inline cfdx::io::DatRestartState restore_sst_production_state_from_dat(
     cfdx::io::DatRestartFields restart_fields{};
     restart_fields.k = &candidate_k;
     restart_fields.omega = &candidate_omega;
+    SSTProductionState candidate(n);
+    if (require_predictor_history) {
+        restart_fields.sst_strain_rate = &candidate.strain_rate;
+        restart_fields.sst_nu_t = &candidate.nu_t;
+    }
     const auto metadata = cfdx::io::read_dat_restart_fields(
         path, mesh, candidate_velocity, candidate_pressure, restart_fields);
 
-    SSTProductionState candidate(n);
     candidate.k = candidate_k;
     candidate.omega = candidate_omega;
-    candidate.strain_rate = compute_sst_strain_rate_with_boundary_values(
-        candidate_velocity, mesh, fixed_velocity_boundary_values);
+    if (!require_predictor_history)
+        candidate.strain_rate = compute_sst_strain_rate_with_boundary_values(
+            candidate_velocity, mesh, fixed_velocity_boundary_values);
     for (std::size_t cell = 0; cell < n; ++cell)
         candidate.wall_distance(cell) = current_wall_distance[cell];
 
@@ -420,8 +655,9 @@ inline cfdx::io::DatRestartState restore_sst_production_state_from_dat(
             controls.density, controls.sst_sigma_w2);
         F2(cell) = blending.second;
     }
-    refresh_sst_production_eddy_viscosity(
-        candidate.k, candidate.omega, candidate.strain_rate, F2, controls, candidate.nu_t);
+    if (!require_predictor_history)
+        refresh_sst_production_eddy_viscosity(
+            candidate.k, candidate.omega, candidate.strain_rate, F2, controls, candidate.nu_t);
     validate_sst_production_state(candidate, n);
 
     velocity = candidate_velocity;
@@ -429,6 +665,126 @@ inline cfdx::io::DatRestartState restore_sst_production_state_from_dat(
     state = candidate;
     return metadata;
 }
+
+// ============================================================================
+// K-epsilon production state and runtime (simpler alternative to SST)
+// ============================================================================
+
+struct KEpsilonProductionState {
+    cfdx::core::Field<double, cfdx::core::Location::CELL> k;
+    cfdx::core::Field<double, cfdx::core::Location::CELL> epsilon;
+    cfdx::core::Field<double, cfdx::core::Location::CELL> nu_t;
+    cfdx::core::Field<double, cfdx::core::Location::CELL> wall_distance;
+    cfdx::core::Field<double, cfdx::core::Location::CELL> strain_rate;
+
+    explicit KEpsilonProductionState(std::size_t n_cells)
+        : k(n_cells, "k", "m2/s2", 1),
+          epsilon(n_cells, "epsilon", "m2/s3", 1),
+          nu_t(n_cells, "nu_t", "m2/s", 1),
+          wall_distance(n_cells, "wall_distance", "m", 1),
+          strain_rate(n_cells, "kepsilon_strain_rate", "1/s", 1)
+    {
+        if (n_cells == 0)
+            throw std::invalid_argument("KEpsilon production state requires at least one cell");
+    }
+};
+
+inline void validate_kepsilon_production_state(const KEpsilonProductionState& state,
+                                               std::size_t expected_cells)
+{
+    const auto valid_shape = [expected_cells](const auto& field) {
+        return field.size() == expected_cells && field.dimension() == 1;
+    };
+    if (expected_cells == 0 ||
+        !valid_shape(state.k) || !valid_shape(state.epsilon) ||
+        !valid_shape(state.nu_t) || !valid_shape(state.wall_distance) ||
+        !valid_shape(state.strain_rate))
+        throw std::invalid_argument("KEpsilon production state has an invalid field shape");
+
+    for (std::size_t cell = 0; cell < expected_cells; ++cell) {
+        if (!std::isfinite(state.k(cell)) || state.k(cell) < 0.0 ||
+            !std::isfinite(state.epsilon(cell)) || state.epsilon(cell) <= 0.0 ||
+            !std::isfinite(state.nu_t(cell)) || state.nu_t(cell) < 0.0 ||
+            !std::isfinite(state.wall_distance(cell)) || state.wall_distance(cell) <= 0.0 ||
+            !std::isfinite(state.strain_rate(cell)) || state.strain_rate(cell) < 0.0)
+            throw std::invalid_argument(
+                "KEpsilon production state contains a non-finite or physically invalid cell value");
+    }
+}
+
+struct KEpsilonProductionRuntime {
+    KEpsilonProductionState* state = nullptr;
+    TurbulenceTransportControls transport;
+    ScalarBoundaryConditions k_boundary_conditions;
+    ScalarBoundaryConditions epsilon_boundary_conditions;
+    std::vector<std::string> wall_patch_names;
+    std::size_t max_transport_iterations = 100;
+    double transport_tolerance = 1e-8;
+    bool allow_bounded_provisional_transport = false;
+};
+
+struct KEpsilonProductionStepResult {
+    bool committed = false;
+    bool converged = false;
+    bool provisional = false;
+    std::string reason;
+    TurbulenceTransportResult transport;
+};
+
+// Compute k-epsilon eddy viscosity: nu_t = C_mu * k^2 / epsilon
+inline void refresh_kepsilon_production_eddy_viscosity(
+    const cfdx::core::Field<double, cfdx::core::Location::CELL>& k,
+    const cfdx::core::Field<double, cfdx::core::Location::CELL>& epsilon,
+    const TurbulenceTransportControls& controls,
+    cfdx::core::Field<double, cfdx::core::Location::CELL>& nu_t)
+{
+    const std::size_t n = k.size();
+    for (std::size_t i = 0; i < n; ++i) {
+        const double ki = std::max(k(i), controls.k_min);
+        const double ei = std::max(epsilon(i), controls.epsilon_min);
+        nu_t(i) = controls.C_mu * ki * ki / ei;
+    }
+}
+
+// Standard k-epsilon wall function for epsilon at wall-adjacent cells.
+// epsilon_wall = C_mu^(3/4) * sqrt(k) * C_mu^(1/4) ... -> C_mu^0.75 * k^1.5 / (kappa * y)
+inline double kepsilon_wall_epsilon(double k, double y, double C_mu, double kappa)
+{
+    if (k <= 0.0 || y <= 0.0 || C_mu <= 0.0 || kappa <= 0.0)
+        return 0.0;
+    const double c_mu_075 = std::pow(C_mu, 0.75);
+    return c_mu_075 * std::pow(k, 1.5) / (kappa * y);
+}
+
+// Construct the initial production-owned KEpsilon state from explicit case data.
+inline KEpsilonProductionState initialize_kepsilon_production_state(
+    const cfdx::core::Mesh& mesh,
+    const TurbulenceTransportControls& controls,
+    const std::vector<double>& wall_distance,
+    const std::vector<double>& strain_rate,
+    const double initial_k,
+    const double initial_epsilon)
+{
+    const std::size_t n = mesh.n_cells();
+    if (n == 0 || wall_distance.size() != n || strain_rate.size() != n)
+        throw std::invalid_argument(
+            "KEpsilon production initialization requires mesh-sized wall-distance and strain-rate fields");
+
+    KEpsilonProductionState state(n);
+    for (std::size_t i = 0; i < n; ++i) {
+        state.k(i) = initial_k;
+        state.epsilon(i) = initial_epsilon;
+        state.wall_distance(i) = wall_distance[i];
+        state.strain_rate(i) = strain_rate[i];
+    }
+    // Compute initial nu_t
+    std::vector<double> F2(n, 1.0); // not used for k-epsilon
+    refresh_kepsilon_production_eddy_viscosity(state.k, state.epsilon, controls, state.nu_t);
+    validate_kepsilon_production_state(state, n);
+    return state;
+}
+
+// ============================================================================
 
 // Construct the initial production-owned SST state from explicit case data.
 // Wall distance and strain rate are required inputs from the production mesh and
@@ -508,6 +864,30 @@ inline SSTProductionState initialize_sst_production_state_from_mesh(
         mesh, setup, controls, wall_distance.distance, strain_rate);
 }
 
+// Immutable, solve-scoped geometry for the fixed-mesh SST path. The caller
+// must keep mesh and geometry alive and unmodified for this object's lifetime.
+// No process-global cache or reuse across solves/meshes is permitted.
+class SSTFixedMeshGeometry {
+public:
+    SSTFixedMeshGeometry(const cfdx::core::Mesh& mesh, const FvGeometry& geometry,
+                         const std::vector<std::string>& wall_patches)
+        : mesh_(&mesh), geometry_(&geometry), wall_patches_(wall_patches),
+          distance_(compute_mesh_cell_wall_distance(mesh, geometry, wall_patches).distance) {}
+
+    void require_match(const cfdx::core::Mesh& mesh,
+                       const std::vector<std::string>& wall_patches) const {
+        if (&mesh != mesh_ || wall_patches != wall_patches_)
+            throw std::invalid_argument("SST fixed-mesh cache used with different mesh or wall patches");
+    }
+    const FvGeometry& geometry() const { return *geometry_; }
+    const std::vector<double>& distance() const { return distance_; }
+private:
+    const cfdx::core::Mesh* mesh_;
+    const FvGeometry* geometry_;
+    const std::vector<std::string> wall_patches_;
+    const std::vector<double> distance_;
+};
+
 // Refresh mesh- and carrier-derived SST quantities atomically from an accepted iterate.
 inline void refresh_sst_production_derived_state_from_mesh(
     SSTProductionState& state,
@@ -515,18 +895,27 @@ inline void refresh_sst_production_derived_state_from_mesh(
     const TurbulenceTransportControls& controls,
     const cfdx::core::Field<double, cfdx::core::Location::CELL>& velocity,
     const std::map<std::string, std::array<double, 3>>& fixed_velocity_boundary_values,
-    const std::vector<std::string>& wall_patch_names = {})
+    const std::vector<std::string>& wall_patch_names,
+    const FvGeometry& geometry,
+    const SSTFixedMeshGeometry* cache = nullptr)
 {
     const std::size_t n = mesh.n_cells();
     if (n == 0 || velocity.size() != n || velocity.dimension() != 3)
         throw std::invalid_argument("refresh_sst_production_derived_state_from_mesh: velocity field shape mismatch");
     validate_sst_production_state(state, n);
-    const FvGeometry geometry = build_fv_geometry(mesh);
-    const auto wall_distance = compute_mesh_cell_wall_distance(mesh, geometry, wall_patch_names);
-    const auto strain_field = compute_sst_strain_rate_with_boundary_values(velocity, mesh, fixed_velocity_boundary_values);
+    if (cache) {
+        cache->require_match(mesh, wall_patch_names);
+        if (&geometry != &cache->geometry())
+            throw std::invalid_argument("SST fixed-mesh cache geometry mismatch");
+    }
+    const auto uncached_distance = cache ? std::vector<double>{} :
+        compute_mesh_cell_wall_distance(mesh, geometry, wall_patch_names).distance;
+    const auto& wall_distance = cache ? cache->distance() : uncached_distance;
+    const auto strain_field = compute_sst_strain_rate_with_boundary_values(
+        velocity, mesh, fixed_velocity_boundary_values, geometry);
     SSTProductionState candidate = state;
     for (std::size_t cell = 0; cell < n; ++cell) {
-        candidate.wall_distance(cell) = wall_distance.distance[cell];
+        candidate.wall_distance(cell) = wall_distance[cell];
         candidate.strain_rate(cell) = strain_field(cell);
     }
     cfdx::core::Field<double, cfdx::core::Location::CELL> F2(n, "sst_F2", "1", 1);
@@ -539,6 +928,21 @@ inline void refresh_sst_production_derived_state_from_mesh(
     state = candidate;
 }
 
+
+// Standalone callers still build their own geometry.
+inline void refresh_sst_production_derived_state_from_mesh(
+    SSTProductionState& state,
+    const cfdx::core::Mesh& mesh,
+    const TurbulenceTransportControls& controls,
+    const cfdx::core::Field<double, cfdx::core::Location::CELL>& velocity,
+    const std::map<std::string, std::array<double, 3>>& fixed_velocity_boundary_values,
+    const std::vector<std::string>& wall_patch_names = {})
+{
+    const FvGeometry geometry = build_fv_geometry(mesh);
+    refresh_sst_production_derived_state_from_mesh(
+        state, mesh, controls, velocity, fixed_velocity_boundary_values,
+        wall_patch_names, geometry);
+}
 
 // Execute the production-side SST state update as one accept/reject unit.
 // Derived wall distance and strain are refreshed from the current carrier
@@ -561,7 +965,8 @@ inline SSTProductionStepResult advance_sst_production_iterate_transactionally(
     double tolerance = 1e-8,
     const ScalarBoundaryFaceValues* omega_face_values = nullptr,
     bool allow_bounded_provisional = false,
-    const SSTWallRefreshV17* wall_refresh = nullptr)
+    const SSTWallRefreshV17* wall_refresh = nullptr,
+    const SSTFixedMeshGeometry* cache = nullptr)
 {
     if (velocity.size() != mesh.n_cells() || velocity.dimension() != 3 ||
         pressure.size() != mesh.n_cells() || pressure.dimension() != 1 ||
@@ -575,15 +980,35 @@ inline SSTProductionStepResult advance_sst_production_iterate_transactionally(
     SSTCoupledStateTransaction transaction(velocity, pressure, mass_flux, state);
     transaction.begin();
     try {
+        using Clock = std::chrono::steady_clock;
+        const bool timing = std::getenv("CFDX_TIMING") != nullptr;
+        const auto t0 = timing ? Clock::now() : Clock::time_point{};
+        if (cache) cache->require_match(mesh, wall_patch_names);
+        std::optional<FvGeometry> local_geometry;
+        if (!cache) local_geometry.emplace(build_fv_geometry(mesh));
+        const FvGeometry& geometry = cache ? cache->geometry() : *local_geometry;
+        const auto t1 = timing ? Clock::now() : Clock::time_point{};
         refresh_sst_production_derived_state_from_mesh(
             state, mesh, controls, velocity, fixed_velocity_boundary_values,
-            wall_patch_names);
-        const FvGeometry geometry = build_fv_geometry(mesh);
+            wall_patch_names, geometry, cache);
+        const auto t2 = timing ? Clock::now() : Clock::time_point{};
         auto result = advance_sst_transport_transactionally(
             mesh, geometry, mass_flux, state.k, state.omega, state.strain_rate,
             state.wall_distance, controls, state.nu_t, k_bcs, omega_bcs,
             max_iterations, tolerance, omega_face_values,
             allow_bounded_provisional, wall_refresh);
+        if (timing) {
+            const auto t3 = Clock::now();
+            const auto us = [](auto a, auto b) {
+                return std::chrono::duration_cast<std::chrono::microseconds>(b-a).count();
+            };
+            std::cerr << "SST_TIMING geometry_us=" << us(t0,t1)
+                      << " cached_geometry=" << (cache ? 1 : 0)
+                      << " refresh_us=" << us(t1,t2)
+                      << " transport_us=" << us(t2,t3)
+                      << " inner_iterations=" << result.transport.iterations
+                      << " committed=" << result.committed << '\n';
+        }
         if (!result.committed) {
             transaction.rollback();
             result.reason =

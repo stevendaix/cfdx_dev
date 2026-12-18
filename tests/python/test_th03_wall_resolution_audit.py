@@ -90,3 +90,62 @@ def test_every_requested_wall_patch_must_be_present(tmp_path: Path) -> None:
     f, c = fixture(tmp_path)
     with pytest.raises(WallResolutionError, match="missing requested wall patches"):
         audit(f, c, wall_patches=("downstream_wall", "top"), density=1, viscosity=1)
+
+
+def test_complete_native_wall_inventory_is_required(tmp_path: Path) -> None:
+    import h5py
+
+    f, c = fixture(tmp_path)
+    with f.open(newline="") as stream:
+        rows = list(csv.DictReader(stream))
+    first = {"face_id": 2, **rows[0]}
+    second = {
+        **first,
+        "face_id": 0,
+        "wall_shear_x_Pa": 2500,
+        "wall_y_plus_estimate": 5,
+    }
+    mesh = tmp_path / "geometry.h5"
+    with h5py.File(mesh, "w") as h:
+        h.attrs["boundary_patches"] = "downstream_wall:0:2:0;outlet:1:1:1"
+        h["patch_face_offsets"] = [0, 2, 3]
+        h["patch_face_ids"] = [0, 2, 1]
+        h["owner"] = [0, 0, 0]
+        h["neighbour"] = [-1, -1, -1]
+
+    def render(*items):
+        with f.open("w", newline="") as stream:
+            writer = csv.DictWriter(stream, fieldnames=first)
+            writer.writeheader()
+            writer.writerows(items)
+
+    def verify():
+        return audit(
+            f,
+            c,
+            wall_patches=("downstream_wall",),
+            density=1,
+            viscosity=1,
+            case_h5=mesh,
+        )
+
+    render(first)
+    # A patch name alone is not proof the unresolved face was measured.
+    assert (
+        audit(f, c, wall_patches=("downstream_wall",), density=1, viscosity=1)["status"]
+        == "PREFLIGHT_PASS"
+    )
+    with pytest.raises(WallResolutionError, match="missing 1 expected wall face"):
+        verify()
+
+    render(second, first)
+    assert verify()["status"] == "BLOCKED"
+    render(first, first)
+    with pytest.raises(WallResolutionError, match="duplicate wall face"):
+        verify()
+    render(first, {**second, "face_id": 1})
+    with pytest.raises(WallResolutionError, match="does not match mesh"):
+        verify()
+    render(first, {**second, "owner": 9})
+    with pytest.raises(WallResolutionError, match="does not match mesh"):
+        verify()
