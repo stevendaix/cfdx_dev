@@ -563,3 +563,7 @@ Sur le SHA `d42b9da4`, le test de fidélité des captures Ghia Re=100 (32×32, 4
 ### 18 décembre, 07 h 50 (Paris) : audit de la chaîne AMG #1283/#1285
 
 Le commit `2338f301` sur [#1285](https://github.com/stevendaix/cfdx_dev/pull/1285) corrige deux contrats : Chebyshev autonome sur un spectre FP64 extrême (normalisation dimensionnelle ; 17 écarts sur 25 témoins → 0 avec le cas en place), et action AMG bornée quand entrée et sortie partagent le même vecteur (certificat et repli utilisent le second membre original). Vérifications ciblées : 134 tests en Release, 16 sous ASan/UBSan, pré-commit série avec HDF5 ; aucune modification des seuils ni des défauts. Spectre estimé générique non certifié, concurrence sur une instance non promise ; qualification MPI et boucle MOL/BFS complète distinctes. Aucun merge.
+
+### 18 décembre, 08 h 00 (Paris) : précision des champs HDF5 d’une reprise DAT6
+
+Sur #1194 (`899abd7f`), le lecteur HDF5 accepte silencieusement des champs de reprise U, p, p_low ou mdot enregistrés en FP16, FP32 ou entier. Douze cas reproduits. Le candidat impose FP64 à ces quatre champs pour DAT6 uniquement : 44/44 tests du module contre 32/44 avant, changements de codage little/big endian et de signe zéro vérifiés, lecture DAT5 FP32 préservée. Aucun changement de format natif, de seuil ou de durabilité annoncée. Correctif local, non publié ; la validation d’une reprise après panne reste distincte.
