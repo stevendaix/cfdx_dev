@@ -1947,13 +1947,15 @@ int main(int argc, char** argv)
         // state: it is read from the DAT into this caller-owned field and
         // consumed by the solver after its own initialization transaction.
         std::optional<Field<double, Location::FACE>> restart_face_flux;
-        if (!options.restart.empty() &&
+        if (!options.restart.empty() && !controls.pressure_high_low_production &&
             (options.experimental_sst || controls.v19_full_pressure_flux_step)) {
             // DAT v4 checkpoints created before the optional face_fields
             // section remain valid for established non-SST restart paths.
             // Experimental SST and the V19 split pressure/flux policy need
             // the authoritative mdot to replay the same momentum predictor.
             // Do not silently reconstruct mdot from U and relaxed p here.
+            // DAT6 restores p_low and mdot atomically inside the FV solver;
+            // it owns both targets and rejects conflicting caller pointers.
             restart_face_flux.emplace(mesh.n_faces(), "mdot", "kg/s", 1);
             solver_restart_fields.face_mass_flux = &*restart_face_flux;
         }
@@ -3871,8 +3873,27 @@ int main(int argc, char** argv)
         if (result.authoritative_mass_flux.dimension() == 1 &&
             result.authoritative_mass_flux.size() == mesh.n_faces())
             checkpoint_fields.face_mass_flux = &result.authoritative_mass_flux;
-        write_dat_restart_fields(dat.string(), mesh, U, p, checkpoint_fields,
-                                 result.iterations, 0.0);
+        // The split pressure representation is an atomic DAT6 contract.
+        // Persist the accepted low part with its authoritative face flux.
+        // A failed solve without an accepted split state must not emit a
+        // legacy DAT5 file that would be unusable for the requested restart.
+        std::optional<Field<double, Location::CELL>> checkpoint_pressure_low;
+        bool checkpoint_valid = true;
+        if (controls.pressure_high_low_production) {
+            checkpoint_valid = checkpoint_fields.face_mass_flux &&
+                result.authoritative_pressure_low.size() == mesh.n_cells();
+            if (checkpoint_valid) {
+                checkpoint_pressure_low.emplace(mesh.n_cells(), "p_low", "Pa", 1);
+                for (std::size_t c = 0; c < mesh.n_cells(); ++c)
+                    (*checkpoint_pressure_low)(c) = result.authoritative_pressure_low(c);
+                checkpoint_fields.pressure_low = &*checkpoint_pressure_low;
+            } else {
+                std::cerr << "DAT6 checkpoint unavailable: no accepted paired pressure/flux state\n";
+            }
+        }
+        if (checkpoint_valid)
+            write_dat_restart_fields(dat.string(), mesh, U, p, checkpoint_fields,
+                                     result.iterations, 0.0);
         const auto convergence = options.output_dir / "convergence.json";
         write_convergence_history(convergence.string(), result);
         write_execution_summary(execution.string(), ExecutionSummary{
@@ -3881,9 +3902,10 @@ int main(int argc, char** argv)
             result.iterations,
             static_cast<int>(overall_status),
             overall_reason,
-            std::filesystem::is_regular_file(dat),
+            checkpoint_valid && std::filesystem::is_regular_file(dat),
             std::filesystem::is_regular_file(convergence)});
-        std::cout << "Checkpoint " << dat.string() << "\n";
+        if (checkpoint_valid)
+            std::cout << "Checkpoint " << dat.string() << "\n";
         std::cout << "Convergence history " << convergence.string() << "\n";
         std::cout << "Execution summary " << execution.string() << "\n";
 

@@ -112,9 +112,10 @@ vaut 0,948861 sur 4 168 faces de lowerWall/upperWall, couverture
 exacte, pour un seuil strict de 1. Cette estimation est issue
 du cisaillement unilatéral au premier état non convergé. Elle doit
 être vérifiée sur l'état convergé et sur les parois de développement.
-Il n'y a pas de validation expérimentale. Le rejeu avec le
-restart.dat produit par le pilote échoue à la restauration DAT6
-(voir le correctif de reprise à venir).
+Il n'y a pas de validation expérimentale. Le premier rejeu avec le
+restart.dat produit par le pilote échouait à la restauration DAT6.
+Le [correctif DAT6](BFS_1194_DAT6_RESTART.md) rétablit la reprise native,
+sans certifier la convergence physique.
 
 Sous v1912, simpleFoam termine 20 pas sans convergence physique et
 borne des valeurs négatives de k (minimum -0,033413 au dernier pas).
@@ -140,7 +141,7 @@ La comparaison physique directe sous v2606 reste accessible via
 ## Conditions de fusion restantes
 
 - Poursuivre les calculs natifs jusqu'aux critères U/p/k/omega, ET y+ sur
-  l'état final. Réparer la reprise DAT6 pour les longues campagnes.
+  l'état final. Rejouer la reprise DAT6 sur la trajectoire complète.
 - Traiter le coût de PCD sur les maillages physiques, ainsi que FieldSplit
   et PIMPLE, au-delà des essais courts antérieurs. Aucun seuil à relâcher.
 - Établir le débit/Reynolds et le profil d'entrée correspondant aux

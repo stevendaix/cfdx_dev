@@ -636,3 +636,102 @@ def test_simplec_full_pressure_changes_only_its_declared_settings(tmp_path):
         candidate[key] = control[key]
     assert candidate["raw_settings"].pop("sst_frozen_blending_sweeps") == "1"
     assert cases["simplec_full_pressure"] == cases["simplec"]
+
+
+def test_hilo_sst_cli_checkpoint_and_restart(tmp_path):
+    import os
+    import subprocess
+
+    solver = os.environ.get("CFDX_PRODUCTION_SOLVER")
+    if not solver:
+        pytest.skip("set CFDX_PRODUCTION_SOLVER for native DAT6 restart checks")
+    case = tmp_path / "hilo.cfdx.h5"
+    write_case(case, iterations=10)
+    with h5py.File(case, "r+") as data:
+        setup = json.loads(data.attrs["case_setup_json"])
+        setup["numerics"]["raw_settings"].update(
+            v18_sparse_flux_pressure_jacobian="true",
+            v19_full_pressure_flux_step="true",
+            pressure_high_low_production="true",
+            sst_bootstrap_iterations="1",
+            sst_transport_loose_iterations="1",
+            sst_frozen_blending_sweeps="1",
+        )
+        data.attrs["case_setup_json"] = json.dumps(setup)
+
+    def run(name, iterations, restart=None):
+        output = tmp_path / name
+        command = [
+            solver,
+            "--mesh",
+            str(case),
+            "--experimental-sst",
+            "--iterations",
+            str(iterations),
+            "--output-dir",
+            str(output),
+        ]
+        if restart:
+            command.extend(["--restart", str(restart)])
+        result = subprocess.run(
+            command, capture_output=True, text=True, timeout=90, check=False
+        )
+        assert result.returncode == 1, result.stderr[-2500:]
+        checkpoint = output / "restart.dat"
+        contents = checkpoint.read_text().splitlines()
+        assert contents[0] == "CFDX-DAT 6"
+        assert contents[5].startswith("topology ")
+        assert "field p_low 1" in contents
+        assert "field mdot 1" in contents
+        assert "field k 1" in contents and "field omega 1" in contents
+        return checkpoint, contents
+
+    first, _ = run("first", 1)
+    _, uninterrupted = run("full", 2)
+    _, resumed = run("resumed", 1, restart=first)
+    # The per-run iteration counter is intentionally relative. Compare all
+    # serialized physical fields, including the low half and exact face flux.
+    assert uninterrupted[:2] == resumed[:2]
+    assert uninterrupted[3:] == resumed[3:]
+
+
+def test_hilo_cli_rejected_first_state_does_not_publish_legacy_dat(tmp_path):
+    import os
+    import subprocess
+
+    solver = os.environ.get("CFDX_PRODUCTION_SOLVER")
+    if not solver:
+        pytest.skip("set CFDX_PRODUCTION_SOLVER for native DAT6 failure checks")
+    case = tmp_path / "reject.cfdx.h5"
+    write_case(case, iterations=1)
+    with h5py.File(case, "r+") as data:
+        setup = json.loads(data.attrs["case_setup_json"])
+        setup["numerics"]["raw_settings"].update(
+            v18_sparse_flux_pressure_jacobian="true",
+            v19_full_pressure_flux_step="true",
+            pressure_high_low_production="true",
+            # Deliberately unreachable tolerance to exercise rejected state.
+            pressure_linear_tolerance="1e-300",
+            pressure_linear_max_iterations="1",
+        )
+        data.attrs["case_setup_json"] = json.dumps(setup)
+    output = tmp_path / "run"
+    process = subprocess.run(
+        [
+            solver,
+            "--mesh",
+            str(case),
+            "--experimental-sst",
+            "--iterations",
+            "1",
+            "--output-dir",
+            str(output),
+        ],
+        capture_output=True,
+        text=True,
+        timeout=90,
+        check=False,
+    )
+    assert process.returncode != 0
+    assert not (output / "restart.dat").exists()
+    assert not strict_load(output / "execution.json")["artifacts"]["restart_dat"]
