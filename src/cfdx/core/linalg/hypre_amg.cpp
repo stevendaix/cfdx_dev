@@ -332,6 +332,12 @@ bool NativeAMGPreconditioner::apply(
         impl_->error = "native AMG preconditioner has not been set up";
         return false;
     }
+    if (impl_->max_image_ratio > 0.0 && &residual == &correction) {
+        // The V-cycle handles aliasing, but the outer image certificate and
+        // Jacobi fallback must still read the original residual.
+        const Vector original_residual = residual;
+        return apply(original_residual, correction);
+    }
     if (!impl_->amg->apply_with_workspace(residual, correction, impl_->cycle_workspace)) {
         impl_->error = "native AMG V-cycle failed";
         return false;

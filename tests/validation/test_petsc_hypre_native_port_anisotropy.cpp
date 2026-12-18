@@ -201,6 +201,52 @@ int main(int argc, char** argv) {
             }
         }
     });
+    run_case("chebyshev_extreme_spectra_and_in_place_rhs", [] {
+        for (const double scale : {1.0, std::ldexp(1.0, -1035), std::ldexp(1.0, 1023)}) {
+            const double lower = scale > 1.0 ? 1.0 : 0.5;
+            const double upper = lower + 0.5;
+            const FunctionalLinearOperator op(3, [&](const Vector& x, Vector& y) {
+                for (std::size_t i = 0; i < 3; ++i)
+                    y(i) = (scale * (lower + 0.25 * i)) * x(i);
+            });
+            for (std::size_t degree = 1; degree <= 8; ++degree) {
+                Vector x(3, 0.0), rhs(3, scale * 0.125);
+                ChebyshevSmoother({degree, scale * lower, scale * upper, 1.0, 8})
+                    .apply(op, rhs, x);
+                const double midpoint = 0.5 * (lower + upper);
+                for (std::size_t i = 0; i < 3; ++i) {
+                    const double coefficient = lower + 0.25 * i;
+                    const double factor = std::cos(degree * std::acos((midpoint - coefficient) / 0.25)) /
+                                          std::cosh(degree * std::acosh(midpoint / 0.25));
+                    EXPECT_TRUE(std::abs(x(i) - 0.125 * (1.0 - factor) / coefficient) < 2e-12);
+                }
+            }
+        }
+        const FunctionalLinearOperator op(2, [](const Vector& x, Vector& y) {
+            y(0) = x(0);
+            y(1) = 2.0 * x(1);
+        });
+        ChebyshevSmoother smoother({4, 1.0, 2.0, 1.0, 8});
+        Vector aliased(2, 0.25), rhs = aliased, expected = aliased;
+        smoother.apply(op, rhs, expected);
+        smoother.apply(op, aliased, aliased);
+        for (std::size_t i = 0; i < 2; ++i) EXPECT_TRUE(aliased(i) == expected(i));
+    });
+    run_case("bounded_sa_checks_the_original_aliased_rhs", [] {
+        const auto matrix = SparseMatrix::from_sorted_csr(
+            2, 2, {0, 1, 2}, {0, 1}, {2.0, 2.0});
+        NativeSmoothedAggregationAMGPreconditioner pc(false, false);
+        pc.configure_bounded_nonsymmetric_action(1.25);
+        EXPECT_TRUE(pc.setup(matrix));
+        const Vector rhs(2, 1.0);
+        Vector expected(2, 0.0), aliased = rhs;
+        EXPECT_TRUE(pc.apply(rhs, expected));
+        EXPECT_TRUE(pc.apply(aliased, aliased));
+        for (std::size_t i = 0; i < 2; ++i) {
+            EXPECT_TRUE(expected(i) == 0.5);
+            EXPECT_TRUE(aliased(i) == expected(i));
+        }
+    });
     run_case("sa_mis2_chebyshev_ablation", [&] {
         for (double ratio : {1., 16., 1000.}) {
             const auto A = laplacian(nx, ny, ratio, true);

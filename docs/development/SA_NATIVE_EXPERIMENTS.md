@@ -168,3 +168,20 @@ edge weights by 0.01%, 1% and 20% while preserving row sums. It accepted only
 the two 0.01% conduction cases (six of 27 trials); all 21 refusals
 reconverged after rebuild at unchanged tolerances. The uniform 2x scaling
 benchmark does not establish reuse frequency on evolving MOL operators.
+
+### Follow-up audit: extreme spectra and overlapping vectors
+
+The standalone Chebyshev smoother keeps its ordinary FP64 recurrence. For
+explicit spectra near overflow/underflow, it uses dimensionless recurrence
+coefficients and an exponent-scaled correction so an intermediate midpoint
+or reciprocal cannot break an otherwise representable update. The analytical
+polynomial regression spans degrees 1–8 and standard, small and large
+spectra. The generic power-iteration estimate is still an estimate, not a
+certified upper bound; it is not the bound used by native scalar SA.
+
+The bounded native AMG action checks its correction against the original
+residual, including when input and output are the same Vector. The overlapping
+path copies only that input; the ordinary path incurs no extra allocation.
+The matrix, residual thresholds, ability to rebuild, and default policies do
+not change. Concurrent calls on one NativeAMG instance remain outside its
+documented contract. Independent workspaces/callers remain distinct.

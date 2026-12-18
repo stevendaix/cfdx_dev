@@ -4,6 +4,7 @@
 #include <algorithm>
 #include <cmath>
 #include <cstddef>
+#include <limits>
 #include <stdexcept>
 
 namespace cfdx::core {
@@ -44,6 +45,11 @@ public:
     {
         if (rhs.size() != A.rows() || A.rows() != A.cols())
             throw std::invalid_argument("Chebyshev dimension mismatch");
+        if (&rhs == &x) {
+            const Vector saved_rhs = rhs;
+            apply(A, saved_rhs, x);
+            return;
+        }
         if (x.size() != rhs.size()) {
             x.resize(rhs.size());
             x.fill(0.0);
@@ -53,8 +59,16 @@ public:
             c_.lambda_max > 0.0 ? c_.lambda_max : estimate_lambda_max(A);
         validate_spectrum(lmax);
 
-        const double theta = 0.5 * (lmax + c_.lambda_min);
-        const double delta = 0.5 * (lmax - c_.lambda_min);
+        // Preserve the usual FP64 recurrence. Scale extreme spectra before
+        // forming the midpoint or its reciprocal; both can overflow even
+        // though the polynomial correction itself is representable.
+        const double largest = std::numeric_limits<double>::max();
+        const bool scaled = lmax > largest - c_.lambda_min || lmax < 8.0 / largest;
+        const double divisor = scaled ? lmax : 1.0;
+        const double upper = lmax / divisor;
+        const double lower = c_.lambda_min / divisor;
+        const double theta = 0.5 * (upper + lower);
+        const double delta = 0.5 * (upper - lower);
         Vector r(rhs.size());
         Vector Ar(rhs.size());
         Vector xprev(x);
@@ -70,8 +84,10 @@ public:
 
             for (std::size_t i = 0; i < rhs.size(); ++i) {
                 const double old = x(i);
-                x(i) += c_.damping * alpha * r(i) +
-                        beta * (x(i) - xprev(i));
+                const double update = scaled
+                    ? scaled_update(r(i), alpha, c_.damping, lmax)
+                    : c_.damping * alpha * r(i);
+                x(i) += update + beta * (x(i) - xprev(i));
                 xprev(i) = old;
             }
         }
@@ -83,6 +99,18 @@ public:
     }
 
 private:
+    static double scaled_update(double residual, double alpha, double damping,
+                                double scale)
+    {
+        if (!std::isfinite(residual)) return residual;
+        int er = 0, ea = 0, ed = 0, es = 0;
+        const double mr = std::frexp(residual, &er);
+        const double ma = std::frexp(alpha, &ea);
+        const double md = std::frexp(damping, &ed);
+        const double ms = std::frexp(scale, &es);
+        return std::scalbn((mr * ma * md) / ms, er + ea + ed - es);
+    }
+
     void validate_controls() const
     {
         if (c_.degree == 0 || !(c_.lambda_min > 0.0) ||
