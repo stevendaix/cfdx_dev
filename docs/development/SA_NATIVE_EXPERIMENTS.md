@@ -133,3 +133,38 @@ versus 54.3, 65.2 and 60.5 ms for full setup in the same batch. All refreshed
 systems passed the same independent residual/error gates. This is a
 controlled refresh oracle, not evidence that an actual evolving momentum
 or pressure matrix will retain its strength graph or achieve these savings.
+
+### Second aggregation level (opt-in)
+
+`SAOptions::mis2_second_level` extends MIS-2 to one additional level and
+requires `mis2_finest`. A change invalidates the previously installed
+hierarchy. Benchmark mode 13 is mode 2 plus that single extension, with
+the same direct coarse solve limit. It does not alter defaults, Schur or PCD.
+
+Serial same-CSR experiment on 4,096 and 13,824 unknowns: GCC 14.2,
+PETSc 3.26.2, one pinned logical CPU, three alternating batches of five
+repeats. Both FGMRES implementations use restart 35, cap 250, and relative
+tolerance 1e-10. Independent gates use true relative residual <= 1e-9 and
+manufactured relative error <= 1e-7, modulo the constant pressure gauge.
+All six case/size combinations passed in each method. Timings are batch
+medians in milliseconds, not end-to-end CFD or a universal ranking.
+
+| Unknowns / case | Native setup / warm | Native + level 2 setup / warm | PETSc setup / warm |
+| --- | ---: | ---: | ---: |
+| 4,096 pressure | 7.27 / 5.69 | 6.05 / 5.85 | 10.79 / 3.53 |
+| 4,096 conduction A | 7.94 / 4.70 | 6.38 / 4.48 | 10.34 / 2.70 |
+| 4,096 conduction B | 8.11 / 4.77 | 6.40 / 4.57 | 10.58 / 2.76 |
+| 13,824 pressure | 27.15 / 19.69 | 22.93 / 22.52 | 37.41 / 12.85 |
+| 13,824 conduction A | 31.96 / 19.20 | 17.82 / 14.94 | 33.79 / 8.01 |
+| 13,824 conduction B | 30.17 / 19.08 | 22.41 / 15.74 | 38.84 / 10.81 |
+
+The second level reduced setup on this bank and lowered conduction
+complexity from 1.71–1.74 to 1.56 at 13,824 unknowns. Pressure took one
+extra iteration (11 to 12) and was slower once setup was amortized, so
+do not promote this option wholesale. Extending MIS-2 beyond level two
+did not show a consistent win. The PETSc warm solver timing excludes setup.
+A separate numeric-update control preserved CSR topology but varied symmetric
+edge weights by 0.01%, 1% and 20% while preserving row sums. It accepted only
+the two 0.01% conduction cases (six of 27 trials); all 21 refusals
+reconverged after rebuild at unchanged tolerances. The uniform 2x scaling
+benchmark does not establish reuse frequency on evolving MOL operators.

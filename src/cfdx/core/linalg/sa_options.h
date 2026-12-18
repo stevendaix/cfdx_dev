@@ -11,10 +11,12 @@ struct SAOptions {
     bool normalized_strength = false;
     bool reuse_interpolation = false;
     std::size_t coarse_direct_limit = 16;
+    // Extends existing MIS-2 to the second aggregation step, when enabled.
+    bool mis2_second_level = false;
 
     bool active() const noexcept {
         return chebyshev_degree || mis2_finest || normalized_strength || reuse_interpolation ||
-               coarse_direct_limit != 16;
+               coarse_direct_limit != 16 || mis2_second_level;
     }
 };
 

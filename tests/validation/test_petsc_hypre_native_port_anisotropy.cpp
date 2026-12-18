@@ -290,6 +290,20 @@ int main(int argc, char** argv) {
         EXPECT_TRUE(result.status == SolverStatus::CONVERGED);
         EXPECT_TRUE(physical_relative_residual(scaled, solution, scaled_rhs) <= 1e-9);
         EXPECT_TRUE(relative_error(solution, exact) <= 1e-7);
+        // A changed coarsening policy invalidates the previously installed hierarchy.
+        options.mis2_second_level = true;
+        reused.configure_sa(options);
+        EXPECT_TRUE(!reused.is_ready());
+        EXPECT_TRUE(reused.setup(A));
+        solution.fill(0.0);
+        const auto report2 = solve_fgmres(A, rhs, solution, 35, 250, 1e-10,
+                                          &reused, PrecisionPolicy{}, false);
+        EXPECT_TRUE(report2.status == SolverStatus::CONVERGED);
+        EXPECT_TRUE(physical_relative_residual(A, solution, rhs) <= 1e-9);
+        EXPECT_TRUE(relative_error(solution, exact) <= 1e-7);
+        options.mis2_finest = false;
+        EXPECT_THROW(reused.configure_sa(options), std::invalid_argument);
+        options.mis2_finest = true;
         options.coarse_direct_limit = 129;
         EXPECT_THROW(reused.configure_sa(options), std::invalid_argument);
     });

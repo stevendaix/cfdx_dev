@@ -101,11 +101,13 @@ void NativeAMGPreconditioner::configure_sa(SAOptions options) {
     if (options.active() && (impl_->method != NativeAMGMethod::SmoothedAggregation ||
         impl_->directional_semicoarsening || impl_->energy_minimizing ||
         impl_->algebraic_line_smoother || options.chebyshev_degree > 4 ||
-        options.coarse_direct_limit < 16 || options.coarse_direct_limit > 128))
-        throw std::invalid_argument("SA options require scalar SA, degree <= 4 and coarse limit in [16,128]");
+        options.coarse_direct_limit < 16 || options.coarse_direct_limit > 128 ||
+        (options.mis2_second_level && !options.mis2_finest)))
+        throw std::invalid_argument("SA options require scalar SA, degree <= 4 and coarse limit in [16,128]; second-level MIS-2 requires finest MIS-2");
     const auto& old = impl_->sa;
     if (old.chebyshev_degree == options.chebyshev_degree &&
         old.mis2_finest == options.mis2_finest &&
+        old.mis2_second_level == options.mis2_second_level &&
         old.normalized_strength == options.normalized_strength &&
         old.reuse_interpolation == options.reuse_interpolation &&
         old.coarse_direct_limit == options.coarse_direct_limit) return;

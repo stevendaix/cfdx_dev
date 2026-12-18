@@ -188,15 +188,16 @@ bool benchmark(const std::string& kind, const SparseMatrix& A,
                int reps, int mode) {
     bool passed = true;
     const auto n=A.n_rows();
-    for (const int m : {0,1,2,3,4,5,6,7,8,9,10,11,12}) {
+    for (const int m : {0,1,2,3,4,5,6,7,8,9,10,11,12,13}) {
         if (mode >= 0 && mode != m) continue;
         SAOptions options{};
         double threshold=0.25;
         if(m>0) options.chebyshev_degree=m==5?2:(m==6?4:3);
         options.mis2_finest=(m==2 || m==4 || m>=7);
-        if(m>=7) options.coarse_direct_limit=m==7?48:(m==8||m>=10?64:128);
+        if(m>=7 && m!=13) options.coarse_direct_limit=m==7?48:(m==8||m>=10?64:128);
         if(m==10 || m==11) options.chebyshev_degree=m==10?2:1;
         if(m==12) options.reuse_interpolation=true;
+        if(m==13) options.mis2_second_level=true;
         options.normalized_strength=(m==3 || m==4);
         if(options.normalized_strength) threshold=0.08;
         std::vector<double> setup_ms,cold_ms,warm_ms,pc_ms,refresh_ms,refresh_solve_ms;
@@ -305,7 +306,7 @@ int main(int argc,char** argv) {
     const std::size_t n=argc>1?std::stoul(argv[1]):24;
     const int reps=argc>2?std::stoi(argv[2]):5;
     const int mode=argc>3?std::stoi(argv[3]):-1;
-    if(n<4||n>64||reps<1||mode< -1||mode>12)return 2;
+    if(n<4||n>64||reps<1||mode< -1||mode>13)return 2;
     const std::filesystem::path export_dir = argc>4?argv[4]:"";
     bool ok=true;
     std::cout << std::setprecision(10)

@@ -69,7 +69,8 @@ public:
     {
         if (sa.active() && (interpolation != AMGInterpolationPolicy::SmoothedAggregation ||
             smoother != AMGSmootherPolicy::DampedJacobi || sa.chebyshev_degree > 4 ||
-            sa.coarse_direct_limit < 16 || sa.coarse_direct_limit > 128))
+            sa.coarse_direct_limit < 16 || sa.coarse_direct_limit > 128 ||
+            (sa.mis2_second_level && !sa.mis2_finest)))
             throw std::invalid_argument("unsupported scalar SA options");
         if (!aggregation_strength_profile_.empty() &&
             (interpolation_ != AMGInterpolationPolicy::SmoothedAggregation ||
@@ -158,7 +159,8 @@ public:
                     levels_.back(), level_strength, prolongation,
                     aggregate, coarse_n,
                     &last_footprint_.fallback_interpolation_rows, prolongator_filter_,
-                    sa_.mis2_finest && levels_.size() == 1, sa_.normalized_strength);
+                    sa_.mis2_finest && levels_.size() <= (sa_.mis2_second_level ? 2 : 1),
+                    sa_.normalized_strength);
                 if (interpolation_ == AMGInterpolationPolicy::EnergyMinimizingAggregation &&
                     !minimize_interpolation_energy(levels_.back(), aggregate,
                                                    coarse_n, prolongation)) {
