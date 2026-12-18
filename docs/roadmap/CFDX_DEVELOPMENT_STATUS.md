@@ -619,3 +619,10 @@ Trois lemmes compilés sous Lean 4.19 (sans `sorry`) : récupération de la lign
 Sur #1194 `899abd7f`, le lecteur C++ public acceptait l’absence de `p_low`, de `mdot` ou des deux si aucune sortie optionnelle n’était demandée. Le candidat refuse les trois fichiers avant toute modification des champs et préserve le DAT6 complet. 20/20 tests natifs Release et ASan/UBSan. Le lecteur Python a préservé un flottant sous-normal et les zéros signés écrits par C++, puis refusé les trois mêmes omissions. Candidat local sans push : pas de qualification de reprise après panne ni de BFS/SST.
 
 En parallèle, le mode gauche creux concorde avec l’oracle SVD sur les quatre numérotations du même petit Fp, mais le défaut du vecteur constant à droite (2,36e−6) ne permet pas de supposer un noyau exact. Pas de projection en production. 20 PR ouvertes, aucune fusion.
+
+
+### 18 décembre, 15 h (Paris) : reprise DAT6 et coût du résidu à la paroi
+
+- **#1194, `899abd7f`** : trois compteurs négatifs étaient convertis en entiers non signés. Le correctif local, combiné au contrôle de présence de `p_low` et `mdot`, passe 24/24 en Release et 24/24 avec ASan/UBSan. DAT5 et les seuils restent inchangés. Pas de publication ni de qualification BFS.
+- **#1267, `dca74f47`** : deux variantes de réutilisation des distances de coupe, comparées au même opérateur sur un plan manufacturé (grille 96³, CPU épinglé, résultats contrôlés bit à bit). La meilleure variante sur les seules cellules coupées gagne 14 % (2,242 → 1,926 ms) mais coûte 52 % de plus sur l’ensemble des lignes (21,302 → 32,312 ms, sept paires). Variantes écartées ; aucun gain global ni résolution du blocage N128.
+- **#1240** : la [campagne TH-01](https://github.com/stevendaix/cfdx_dev/actions/runs/49230859898) n’a toujours pas de comparaison DNS qualifiée. 20 PR ouvertes, dont 10 brouillons ; aucune fusion.
