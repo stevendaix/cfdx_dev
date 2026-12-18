@@ -489,3 +489,8 @@ Pour chaque optimisation, garder **témoin + SHA → résultat de départ → ch
 
 - Sur la #1283 `ea1f5f69`, 16 cas de diffusion discrète ont produit 70 niveaux Galerkin et 14 864 lignes (avec et sans noyau constant, contrastes jusqu’à ×1 024). Deux bornes locales ont été comparées à des références indépendantes, rationnelle pour la normalisation à gauche et décimale à 100 chiffres pour la normalisation symétrique : aucune sous-estimation observée.
 - La borne normalisée à gauche dépasse de plus de 10 % celle actuellement utilisée sur 28 niveaux (jusqu’à ×62,91). Ne pas la retenir pour le lisseur. La borne symétrique arrondie vers le haut s’écarte de moins de 4×10⁻¹⁵ de la valeur actuelle sur le banc. C’est le candidat à tester dans le cycle Chebyshev ; la stabilité de l’opérateur et le gain de temps restent à mesurer. Aucun changement de production ni fusion.
+
+## Point robustesse AMG — 18 décembre 2026, 02 h 00 Paris
+
+- Sur les 70 niveaux natifs du banc, tous les coefficients diagonaux sont positifs, mais seuls 16 niveaux sont exactement symétriques et à diagonale dominante. Ce critère suffisant écarterait les 54 niveaux grossiers. L’asymétrie relative maximale reste de 1,28×10⁻¹⁵.
+- Au sens rationnel exact des coefficients stockés, 13 niveaux Neumann ont une forme quadratique légèrement négative sur le vecteur constant. Sur 46 niveaux de taille ≤128 et de dimension utile non nulle, la partie symétrique normalisée, restreinte hors du mode constant pour Neumann, a un minimum numérique de 1,06×10⁻⁵. Ce témoin ne certifie ni les autres niveaux ni l’opérateur non symétrique. Ne pas activer Chebyshev sur la seule foi de la diagonale positive et de la borne supérieure ; tester la projection sur le noyau et la stabilité des cycles avant intégration.
