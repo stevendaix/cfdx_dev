@@ -632,3 +632,9 @@ En parallèle, le mode gauche creux concorde avec l’oracle SVD sur les quatre 
 
 - **#1267, `dca74f47`** : 288 lignes sur paroi plane de pente et échelle variables, même diffusion adimensionnelle. Sur les 264 coupes hors plancher de distance, résidus advection–diffusion et Eikonal < 1,9e−14. Sur les 24 cas où le plancher est actif, maxima 0,782 et 0,723. Neutraliser le plancher uniquement dans le témoin local rend les deux résidus < 9e−14 ; aucun réglage ni code de production modifié. Trois lemmes Lean isolent le biais sur le modèle réduit à un lien. Ni stabilité globale ni échec N128 expliqués par ce test.
 - **#1194** : pré-commit du dépôt et 2/2 CTest ciblés sur le candidat DAT6 ; correctif toujours local. 20 PR ouvertes, aucune fusion.
+
+
+### 18 décembre, 17 h (Paris) : bilan thermique à l’interface
+
+- **#1258, `a182aeaa`** : 14 cas transitoires manufacturés supplémentaires, sept rapports de conductivité de 1/64 à 64 dans les deux ordres des régions. L’instrumentation locale a mesuré la température d’interface et les flux réellement vus par le solveur : écart maximal 7,11e−12 K sur la température, 5,66e−12 W sur l’écart de bilan par face. 26/26 en Release, seuils et production inchangés.
+- La [validation totale](https://github.com/stevendaix/cfdx_dev/actions/runs/49470016132) du même commit reste bloquée hors CHT par la distance signée N128 : résidu 1,024 après 64 000 itérations. 20 PR ouvertes, aucune fusion. Pas de nouvelle qualification SST.
