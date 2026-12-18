@@ -478,3 +478,9 @@ Pour chaque optimisation, garder **témoin + SHA → résultat de départ → ch
 
 - **Intégration :** sur la #1284 `3a0ec298`, Release et DebugSanitizers réussissent. Sur la #1283 `ea1f5f69`, Release réussit et DebugSanitizers est en cours au relevé. Aucune fusion.
 - **Spectre :** le vecteur constant utilisé par l’estimation automatique est dans le noyau d’un Laplacien périodique et reste un mode de basse fréquence avec un terme de réaction. Sur 96 cas analytiques (4 tailles, 4 échelles, avec/sans réaction, degrés 1–3), la valeur estimée amplifie le résidu du mode alterné au lieu de l’atténuer ; la borne exacte donne le polynôme attendu dans les 96 cas, aussi sous ASan/UBSan. Exemple, degré 3 : facteur 343 avec estimation automatique, 0,215317 avec borne explicite. Pour un futur AMG natif, utiliser une vraie borne construite sur l’opérateur assemblé, pas cette estimation. Aucun gain de vitesse ni changement du solveur revendiqué à ce passage.
+
+## Point Lean / AMG natif — 18 décembre 2026, 01 h 00 Paris
+
+- **[#1283](https://github.com/stevendaix/cfdx_dev/pull/1283), `ea1f5f69` :** Release et DebugSanitizers réussissent. La branche reste en brouillon, aucun changement par défaut ni fusion.
+- **Preuve vérifiée avec Lean 4.19.0 :** toute valeur propre réelle d’une matrice finie est bornée en module par le maximum des sommes absolues de ligne. Pour Chebyshev, ce résultat doit être appliqué à l’opérateur effectivement lissé ; il ne démontre ni sa symétrie ni sa positivité.
+- **Lien avec FP64 :** sur 2 404 sommes de ligne testées contre des rationnels exacts, la somme FP64 ordinaire sous-estime 1 184 fois ; le prototype d’accumulation vers le haut, via récupération de l’erreur d’addition, ne sous-estime aucune fois. Même résultat sous ASan/UBSan, en arrondi au plus proche et sans réassociation. Essai local, pas de certification de la normalisation, pas de gain de temps annoncé, pas de changement dans le solveur.
