@@ -638,3 +638,10 @@ En parallèle, le mode gauche creux concorde avec l’oracle SVD sur les quatre 
 
 - **#1258, `a182aeaa`** : 14 cas transitoires manufacturés supplémentaires, sept rapports de conductivité de 1/64 à 64 dans les deux ordres des régions. L’instrumentation locale a mesuré la température d’interface et les flux réellement vus par le solveur : écart maximal 7,11e−12 K sur la température, 5,66e−12 W sur l’écart de bilan par face. 26/26 en Release, seuils et production inchangés.
 - La [validation totale](https://github.com/stevendaix/cfdx_dev/actions/runs/49470016132) du même commit reste bloquée hors CHT par la distance signée N128 : résidu 1,024 après 64 000 itérations. 20 PR ouvertes, aucune fusion. Pas de nouvelle qualification SST.
+
+
+### 18 décembre, 18 h (Paris) : structure CSR et coût de construction
+
+- **#1236, `f242895d`** : un oracle indépendant valide les offsets et les 1 816 106 positions sur 8 192 graphes avec arêtes multiples et cellules isolées, en Release et sous ASan/UBSan. Il échoue si on retire la déduplication.
+- Compaction candidate par copie conditionnelle, mêmes graphes cubiques, mêmes empreintes CSR, 9 paires alternées × 30 constructions mesurées par cas, mono-CPU, hors assemblage numérique. Sur cinq cas, variation médiane appariée de −2,11 % à +8,13 %. Sur 64 000 cellules avec liens triplés : médianes marginales 5,470 → 5,684 ms. Variante écartée, aucun gain global revendiqué ; aucune modification du solveur.
+- N128 toujours bloquant, aucune nouvelle qualification SST ni fusion. 20 PR ouvertes dont 10 brouillons ; master `77396890`.
