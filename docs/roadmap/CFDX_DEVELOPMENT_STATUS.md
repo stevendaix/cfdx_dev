@@ -782,3 +782,9 @@ Même CSR et mêmes seconds membres, contrôle de l’erreur directe avec les m�
 | CSR manufacturé non symétrique, 20 540, 16 + 16 | 32/32 / 32/32 | 4,83e−14 / 4,34e−15 | 1,03e−14 |
 
 La somme des bornes indépendantes couvre chaque écart observé pour les systèmes certifiés. La borne plus serrée d’UMFPACK ne constitue pas un classement de l’erreur vraie. Le Fp n’est pas requalifié d’après un petit résidu. Le vrai Kp BFS à 20 540 reste absent de ce banc ; aucune modification de production ni fusion.
+
+### 18 décembre, 23 h 25 Paris : intégration expérimentale dans le binaire
+
+- [PR #1286](https://github.com/stevendaix/cfdx_dev/pull/1286), brouillon empilé sur #1194, commit `99579baec9175c36979219651de074536a47f986`. Option `pcd_kp_direct_native_multifrontal_experimental` désactivée par défaut, réservée au Kp auxiliaire pour la PCD couplée, exclusive de l’option externe UMFPACK. Le solveur tente les panneaux statiques, reporte les pivots si nécessaire et ne publie la solution que si la cible de résidu et la borne d’erreur directe passent. Aucun changement de Fp, de la certification PCD extérieure ni des seuils physiques.
+- Arbre Git distant identique au contenu et aux modes contrôlés localement. Pré-commit et audit local vérifiés, 5 contrôles C++ dont ASan/UBSan, 4 parcours ciblés du binaire sur le maillage réduit. Le backend a résolu 32/32 seconds membres manufacturés sur le CSR Kp réduit capturé ; sa capture historique de RHS est nulle et n’est pas assimilée à une preuve physique. Fp réduit refusé sur les 32 seconds membres de contrôle.
+- Contrôles GitHub lancés normalement par le brouillon. Pas de fusion, pas d’activation par défaut et pas de qualification sur le véritable Kp BFS de 20 540 cellules.
