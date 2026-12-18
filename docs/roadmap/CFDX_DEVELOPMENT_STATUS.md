@@ -571,3 +571,9 @@ Sur #1194 (`899abd7f`), le lecteur HDF5 accepte silencieusement des champs de re
 ### 18 décembre, 08 h 21 (Paris) : débordement de la projection AMG Neumann
 
 Sur le SHA `2338f301` de #1285, l’action réelle du préconditionneur échoue dans 22/32 cas où la somme brute déborde alors que la moyenne reste finie. Le candidat ne change pas la voie ordinaire : seule la somme exceptionnelle est recalculée après changement d’échelle. Résultat 0/32 échec, empreintes FP64 identiques dans 22 paires sur les témoins ordinaires, temps médian de +1 à +3 % sur ce microbenchmark. 17/17 tests en Release et ASan/UBSan, pré-commit série PASS. Pas de garantie d’arrondi exact général ni de qualification BFS/MOL. Correctif conservé localement pendant la CI DebugSanitizers du commit courant.
+
+### 18 décembre, 08 h 30 (Paris) : positions CSR mises en cache pour l’assemblage
+
+Sur le SHA exact `f242895d` de #1236, un prototype préindexe les deux coefficients par face et les diagonales, avec vérification des lignes et des colonnes et repli explicite sur la recherche existante si la topologie ne correspond plus. Dans 47 paires, empreintes CSR et second membre identiques. Gain médian de 2,8 à 6,5 % sur les chaînes 1D et de 8,0 % puis 5,3 % sur les cubes 3D déformés de 4 096 et 13 824 cellules, hors construction. 36 tests natifs Release réussis. Coût mémoire supplémentaire : environ 8 octets par face + 4 par cellule. Pas de publication ni de gain BFS/MOL déduit.
+
+Reprise au contrôle permanent de 09 h 00 (heure de Paris) : vérifier DebugSanitizers sur `2338f301` et requalifier le correctif Neumann local avant toute publication ; mesurer l’assemblage sur les captures déjà disponibles pour #1236, puis le reste de la chaîne BFS/MOL, aux mêmes critères.
