@@ -664,3 +664,9 @@ En parallèle, le mode gauche creux concorde avec l’oracle SVD sur les quatre 
 ### 18 décembre, 20 h 30 (Paris) : correctif Chebyshev publié
 
 - **#1285, `29b34bfe`** : code et régression publiés sur le brouillon après le pré-commit local. 18/18 tests en Release et 18/18 sous ASan/UBSan, dont l’oracle à 198 corrections. Les contrôles hébergés du SHA exact restent à vérifier. Aucun merge ni changement de seuil, pas de qualification physique nouvelle.
+
+
+### 18 décembre, 21 h (Paris) : contrôles après publication et rebase DAT6
+
+- **#1285, `29b34bfe`** : [pré-commit distant](https://github.com/stevendaix/cfdx_dev/actions/runs/50372339303) et audit verts. Release distant vert ; DebugSanitizers distant encore en cours à ce point, validation totale non exécutée.
+- **#1194, `b2e8e32f`** : candidat DAT6 reporté sans conflit sur la nouvelle base, qui contient le banc Kp. Les 24 contrôles passent en Release et sous ASan/UBSan, pré-commit local vert. Aucun changement publié sur #1194, aucune campagne BFS/SST relancée. N128 et l’absence de qualification physique restent inchangés.
