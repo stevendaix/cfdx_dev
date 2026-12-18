@@ -652,3 +652,10 @@ En parallèle, le mode gauche creux concorde avec l’oracle SVD sur les quatre 
 - **#1236, `f242895d`** : cas numérique à deux cellules, interface entière puis triangulée. Un témoin qui écrase une contribution au lieu de l’additionner échoue sur ce cas ; les 36 contrôles passent sans le défaut (Release et ASan/UBSan).
 - Quatre lemmes Lean compilés sur le flux interne upwind-diffusion, dont conservation et contre-exemple à l’agrégation des débits de sens opposé. Sur deux sous-faces avec débits +F et −F, le débit net est nul mais la contribution scalaire vaut F(u−v) en plus de la diffusion. Quatre amplitudes vérifiées dans le code ; 37 tests Release passent. Ne pas agréger les débits signés avant la sélection amont ; la preuve est sur les réels et ne qualifie pas toute la chaîne en virgule flottante.
 - Aucun push solveur ni fusion ; 20 PR ouvertes, N128 reste bloquant. Aucun nouveau résultat de qualification SST.
+
+
+### 18 décembre, 20 h (Paris) : robustesse de l’amortissement Chebyshev
+
+- **#1285, `e2ff5d54`** : 36 erreurs sur 198 corrections analytiques à résultat représentable, dont 20 non finies. Le candidat sépare les boucles normale et redimensionnée et évite le produit intermédiaire risqué. 198/198 conformes et aucun indicateur de dépassement/sous-dépassement sur ce témoin, confirmé sous ASan/UBSan.
+- Microbanc série, amortissement 1, degré 3, 13 paires sur chacune de trois tailles, opérateur SPD identique : empreintes de solution exactes. Première variante +3,49 % à +10,40 % en médiane appariée, écartée. Variante séparée −7,08 %, +3,10 % et −3,96 % ; dispersion trop forte pour revendiquer un gain global. Aucun changement de défaut ni publication du correctif.
+- **#1194, `b2e8e32f`** : la branche documente trois seconds membres Kp sur le BFS à 20 540 cellules ; le meilleur profil SA testé passe le résidu mais pas le contrôle additionnel de solution. Voir le [rapport de branche](https://github.com/stevendaix/cfdx_dev/blob/b2e8e32f6028d70a4067abeb99a26ed2881cb454/docs/validation/BFS_1194_KP_AMG_TRANSFER.md). Ce n’est pas une qualification physique, et aucune campagne n’a été relancée ici. Aucun merge ; N128 non qualifié.
