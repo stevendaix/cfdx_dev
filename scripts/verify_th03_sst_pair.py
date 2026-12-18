@@ -69,6 +69,24 @@ def _matching_attribute(left, right):
     return a.tobytes() == b.tobytes()
 
 
+def _matching_mesh_array(x, y):
+    """Compare every byte, using bounded row slabs even on refined meshes."""
+    if x.shape != y.shape or x.dtype != y.dtype:
+        return False
+    if not x.shape:
+        return x[()].tobytes() == y[()].tobytes()
+    if x.nbytes == 0:
+        return True
+    row_bytes = math.prod(x.shape[1:]) * x.dtype.itemsize
+    if row_bytes > MAX_ARRAY_BYTES:
+        raise ValueError("TH03 mesh array row exceeds comparison block budget")
+    rows = max(1, MAX_ARRAY_BYTES // row_bytes)
+    return all(
+        x[start : start + rows].tobytes() == y[start : start + rows].tobytes()
+        for start in range(0, x.shape[0], rows)
+    )
+
+
 def verify(control, experiment):
     digests = [_sha(control), _sha(experiment)]
     with h5py.File(control, "r") as a, h5py.File(experiment, "r") as b:
@@ -96,16 +114,12 @@ def verify(control, experiment):
                 and not buf.is_virtual
                 and not buf.external
                 and buf.dtype.kind in "uif"
-                and buf.nbytes <= MAX_ARRAY_BYTES
+                and buf.shape is not None
                 and not buf.attrs
                 for buf in (x, y)
             ):
                 raise ValueError(f"not a plain TH03 mesh array: {key}")
-            if (
-                x.shape != y.shape
-                or x.dtype != y.dtype
-                or x[()].tobytes() != y[()].tobytes()
-            ):
+            if not _matching_mesh_array(x, y):
                 raise ValueError(f"mesh array differs: {key}")
         count = len(a)
     if digests != [_sha(control), _sha(experiment)]:

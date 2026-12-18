@@ -7,12 +7,12 @@ out=$(realpath "$2")
 mkdir -p "$out"
 variant="${3:-native}"
 case "$variant" in
-  native|regraded|balanced) ;;
+  native|regraded|balanced|wall-refined) ;;
   *) echo "Unknown TH03 mesh variant: $variant" >&2; exit 2 ;;
 esac
 profile="${4:-legacy}"
 case "$profile" in
-  legacy|consistent-sst-pair|direct-sst-pair) ;;
+  legacy|consistent-sst-pair|direct-sst-pair|provisional-sst-pair) ;;
   *) echo "Unknown TH03 CFDX profile: $profile" >&2; exit 2 ;;
 esac
 source scripts/th03_native_input_profile.sh
@@ -40,9 +40,10 @@ test -s "$case_dir/system/blockMeshDict"
 # Always archive the untouched upstream dictionary. Only modify the private
 # experimental case, after the generator validates both SHA-256 fingerprints.
 cp "$case_dir/system/blockMeshDict" "$out/upstream-blockMeshDict"
-if [[ "$variant" == regraded || "$variant" == balanced ]]; then
+if [[ "$variant" == regraded || "$variant" == balanced || "$variant" == wall-refined ]]; then
   grading_args=()
   if [[ "$variant" == balanced ]]; then grading_args+=(--balanced); fi
+  if [[ "$variant" == wall-refined ]]; then grading_args+=(--wall-refined); fi
   python scripts/regrade_th03_openfoam_mesh.py \
     "${grading_args[@]}" "$out/upstream-blockMeshDict" "$out/regraded-blockMeshDict" \
     | tee "$out/regrade.json"
@@ -101,12 +102,14 @@ find "$case_dir/constant/polyMesh" -maxdepth 1 -type f -print0 | sort -z | xargs
 # setting difference. Only the candidate is executed by this driver.
 th03_native_input_profile "$profile" "$case_dir" "$out" | tee "$out/import.log"
 python scripts/require_th03_native_geometry.py --case-h5 "$out/bfs.cfdx.h5" --output "$out/geometry.json"
-python - "$out/bfs.cfdx.h5" <<'PY'
+python - "$out/bfs.cfdx.h5" "$variant" <<'PY'
 import sys
 import h5py
+from scripts.regrade_th03_openfoam_mesh import WALL_REFINED_CELLS
+expected = WALL_REFINED_CELLS if sys.argv[2] == "wall-refined" else 20540
 with h5py.File(sys.argv[1]) as h:
-    if int(h.attrs["n_cells"]) != 20540:
-        raise SystemExit("Expected native TH03 20540 cells; refusing surrogate")
+    if int(h.attrs["n_cells"]) != expected:
+        raise SystemExit(f"Expected native TH03 {expected} cells; refusing surrogate")
 PY
 # Preserve the original OpenFOAM configuration and log both exit statuses,
 # even if one solver does not converge. No speedup claimed on unequal models.

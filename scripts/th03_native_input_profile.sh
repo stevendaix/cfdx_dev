@@ -3,7 +3,7 @@
 th03_native_input_profile() {
   local profile="$1" case_dir="$2" out="$3"
   case "$profile" in
-    legacy|consistent-sst-pair|direct-sst-pair) ;;
+    legacy|consistent-sst-pair|direct-sst-pair|provisional-sst-pair) ;;
     *) echo "Unknown TH03 CFDX profile: $profile" >&2; return 2 ;;
   esac
   local common=(
@@ -23,6 +23,8 @@ th03_native_input_profile() {
   if [[ "$profile" == direct-sst-pair ]]; then
     ready+=(--v18-sparse-flux-pressure-jacobian --v19-full-pressure-flux-step
             --sst-provisional --direct-sst-progress)
+  elif [[ "$profile" == provisional-sst-pair ]]; then
+    ready+=(--sst-provisional --short-provisional-sst)
   fi
   python scripts/generate_th03_openfoam_blockmesh.py "${common[@]}" "${ready[@]}" \
     --output "$out/bfs-control.cfdx.h5" > "$out/import-control.json" || return "$?"

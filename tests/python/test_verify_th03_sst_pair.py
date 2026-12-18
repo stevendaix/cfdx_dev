@@ -90,3 +90,33 @@ def test_reject_same_nonstring_raw_setting_in_both_inputs(pair):
             file.attrs[ATTR] = json.dumps({"numerics": {"raw_settings": raw}})
     with pytest.raises(TypeError, match="raw settings must map strings to strings"):
         verify(*pair)
+
+
+def test_compare_every_slab_of_large_mesh_array(pair, monkeypatch):
+    from scripts import verify_th03_sst_pair as checker
+
+    # Exercise multiple slabs without allocating a large fixture.
+    monkeypatch.setattr(checker, "MAX_ARRAY_BYTES", 64)
+    for path in pair:
+        with h5py.File(path, "r+") as file:
+            file["cell_faces"] = list(range(100))
+    assert verify(*pair)["matched_arrays"] == 2
+    with h5py.File(pair[1], "r+") as file:
+        file["cell_faces"][-1] = 123
+    with pytest.raises(ValueError, match="mesh array differs"):
+        verify(*pair)
+
+
+def test_compare_multirow_points_preserves_signed_zero(pair, monkeypatch):
+    from scripts import verify_th03_sst_pair as checker
+
+    monkeypatch.setattr(checker, "MAX_ARRAY_BYTES", 48)
+    for path in pair:
+        with h5py.File(path, "r+") as file:
+            del file["points"]
+            file["points"] = [[1.0, 0.0, -0.0]] * 5
+    assert verify(*pair)["matched_arrays"] == 1
+    with h5py.File(pair[1], "r+") as file:
+        file["points"][-1, -1] = 0.0
+    with pytest.raises(ValueError, match="mesh array differs"):
+        verify(*pair)

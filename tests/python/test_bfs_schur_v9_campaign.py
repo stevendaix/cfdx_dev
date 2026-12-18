@@ -542,7 +542,7 @@ def test_pcd_restart_variants_modify_only_explicit_auxiliary_options(tmp_path):
     args = _args(tmp_path)
     variants = campaign.PCD_RESTART_EXPERIMENTS
     assert set(variants).isdisjoint(campaign.DEFAULT_BFS_VARIANTS)
-    args.bfs_variants = ["pcd_auto", *variants]
+    args.bfs_variants = ["pcd_auto", "pcd_pcd", "pcd_amg", *variants]
     cases = {}
     for tag, cmd, _ in campaign.build_commands(args):
         if "--mesh" in cmd:
@@ -554,4 +554,85 @@ def test_pcd_restart_variants_modify_only_explicit_auxiliary_options(tmp_path):
         raw = cases[name]["numerics"]["raw_settings"]
         for key, value in changes.items():
             assert raw.pop(key) == value
-        assert cases[name] == cases["pcd_auto"]
+        base = campaign.COUPLED_OUTER_BASES.get(name, "pcd_auto")
+        if base == "pcd_commutator_inflow_384":
+            base = "pcd_auto"
+        assert cases[name] == cases[base]
+
+
+def test_coupled_outer_experiments_are_opt_in_and_controlled(tmp_path):
+    args = _args(tmp_path)
+    variants = campaign.COUPLED_OUTER_EXPERIMENTS
+    assert set(variants).isdisjoint(campaign.DEFAULT_BFS_VARIANTS)
+    args.bfs_variants = list(
+        dict.fromkeys([*campaign.COUPLED_OUTER_BASES.values(), *variants])
+    )
+    cases = {}
+    for tag, cmd, _ in campaign.build_commands(args):
+        if "--mesh" in cmd:
+            with h5py.File(cmd[2]) as data:
+                cases[tag.removeprefix("bfs_")] = json.loads(
+                    data.attrs["case_setup_json"]
+                )
+    for name, changes in variants.items():
+        raw = cases[name]["numerics"]["raw_settings"]
+        for key, value in changes.items():
+            assert raw.pop(key) == value
+        base = campaign.COUPLED_OUTER_BASES[name]
+        # Explicit PCD preconditioners add the same auxiliary changes as auto.
+        for key, value in campaign.PCD_RESTART_EXPERIMENTS.get(base, {}).items():
+            assert raw[key] == value
+        for key, value in campaign.PCD_RESTART_EXPERIMENTS.get(name, {}).items():
+            if key not in changes and key not in campaign.PCD_RESTART_EXPERIMENTS.get(
+                base, {}
+            ):
+                assert raw.pop(key) == value
+        assert cases[name] == cases[base]
+
+
+def test_coupled_outer_trace_rejects_missing_or_wrong_settings():
+    settings = campaign.COUPLED_OUTER_EXPERIMENTS["pcd_commutator_beta05"]
+    sweep = "BFS_PHASE_V10 iteration=1 phase=SST_TRANSPORT_BEGIN budget=10 target=1e-08 stage=bootstrap requested=10 frozen_sweeps=1\n"
+    step = (
+        "COUPLED_CARRIER_STEP_V43 iteration=1 retry=0 beta=0.5 "
+        "linear_candidate_certified=1 updated_linear_solution_certified=0 "
+        "flux_rederived_from_trial_state=1 physical_qualified=0\n"
+    )
+    audit = campaign.audit_outer_experiment_trace
+    assert audit(step + sweep, settings)["verified"]
+    assert not audit(sweep, settings)["verified"]
+    assert not audit(step, settings)["verified"]
+    assert not audit(step.replace("beta=0.5", "beta=0.25") + sweep, settings)[
+        "verified"
+    ]
+    assert not audit(step + sweep + sweep.replace("sweeps=1", "sweeps=200"), settings)[
+        "verified"
+    ]
+    assert not audit(step + sweep + sweep.replace(" frozen_sweeps=1", ""), settings)[
+        "verified"
+    ]
+    control = campaign.COUPLED_OUTER_EXPERIMENTS["block_local_frozen1"]
+    assert audit(sweep, control)["verified"]
+    assert not audit(step + sweep, control)["verified"]
+
+
+def test_simplec_full_pressure_changes_only_its_declared_settings(tmp_path):
+    args = _args(tmp_path)
+    args.bfs_variants = ["simplec", "simplec_full_pressure"]
+    assert args.bfs_variants[1] not in campaign.DEFAULT_BFS_VARIANTS
+    cases = {}
+    for tag, cmd, _ in campaign.build_commands(args):
+        if "--mesh" in cmd:
+            with h5py.File(cmd[2]) as data:
+                cases[tag.removeprefix("bfs_")] = json.loads(
+                    data.attrs["case_setup_json"]
+                )
+    candidate = cases["simplec_full_pressure"]["numerics"]
+    control = cases["simplec"]["numerics"]
+    for key, value in campaign.SEGREGATED_RELAXATION_EXPERIMENTS[
+        "simplec_full_pressure"
+    ].items():
+        assert candidate[key] == value
+        candidate[key] = control[key]
+    assert candidate["raw_settings"].pop("sst_frozen_blending_sweeps") == "1"
+    assert cases["simplec_full_pressure"] == cases["simplec"]

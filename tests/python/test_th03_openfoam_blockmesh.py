@@ -533,3 +533,46 @@ def test_balanced_mesh_uses_only_verified_v2606_input():
 
     with pytest.raises(ValueError, match="unrecognized"):
         grading.regrade(b"unverified", balanced=True)
+
+
+def test_wall_refined_mesh_is_explicit_and_has_consistent_cell_count():
+    import re
+
+    from scripts import regrade_th03_openfoam_mesh as grading
+
+    with pytest.raises(ValueError, match="unrecognized"):
+        grading.regrade(b"unverified", wall_refined=True)
+    with pytest.raises(ValueError, match="single mesh variant"):
+        grading.regrade(b"unverified", balanced=True, wall_refined=True)
+    counts = [
+        tuple(map(int, match.groups()))
+        for _, updated, _ in grading._WALL_REFINED_EDITS
+        if (match := re.match(rb"\((\d+) (\d+) (\d+)\)", updated))
+    ]
+    assert len(counts) == 6
+    assert sum(nx * ny * nz for nx, ny, nz in counts) == grading.WALL_REFINED_CELLS
+    assert grading.WALL_REFINED_CELLS == 397044
+    assert counts[2][0] == counts[4][0]  # same streamwise divisions
+    assert counts[3][0] == counts[5][0]
+    assert counts[0][1] == counts[1][1] == counts[4][1] == counts[5][1]
+    assert counts[2][1] == counts[3][1]
+
+
+def test_short_provisional_sst_does_not_require_segregated_pressure():
+    flags = {
+        "sst_provisional": True,
+        "certificate_ready": True,
+        "convection_scheme": "second_order_upwind",
+    }
+    reference = b.make_case_setup(1500, 0.25, 0.1, **flags)
+    candidate = b.make_case_setup(1500, 0.25, 0.1, **flags, short_provisional_sst=True)
+    assert candidate.numerics.raw_settings == {
+        **reference.numerics.raw_settings,
+        "sst_bootstrap_iterations": "1",
+        "sst_transport_loose_iterations": "1",
+        "sst_frozen_blending_sweeps": "1",
+    }
+    for key in ("sst_provisional", "certificate_ready"):
+        bad = {**flags, key: False}
+        with pytest.raises(ValueError, match="short provisional"):
+            b.make_case_setup(1500, 0.25, 0.1, **bad, short_provisional_sst=True)
