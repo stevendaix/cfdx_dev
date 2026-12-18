@@ -559,3 +559,7 @@ Sur #1267 (`dca74f47`), 396 évaluations du résidu natif d’une distance plane
 ### 18 décembre, 07 h 32 (Paris) : coût PCD sur deux systèmes de production
 
 Sur le SHA `d42b9da4`, le test de fidélité des captures Ghia Re=100 (32×32, 4 096 inconnues, étapes non linéaires 2 et 5) passe. Les mêmes systèmes et le même seuil de résidu externe 10⁻¹⁰ donnent 19,91 s cumulées avec Fp+ILU0, 13,22 s avec Fp+AMG (×1,51) et 6,35 s avec Kp+AMG (×3,14). L’action interne de Kp+AMG tombe de 13,10 s (témoin Fp+ILU0) à 1,30 s. C’est un gain d’algèbre linéaire en rejeu de deux étapes, pas une accélération MOL ou une qualification BFS/SST. Prochain essai : plusieurs captures de la pression/MOL/BFS existantes et contrôle des bilans et de la convergence globale avant toute option de production.
+
+### 18 décembre, 07 h 50 (Paris) : audit de la chaîne AMG #1283/#1285
+
+Le commit `2338f301` sur [#1285](https://github.com/stevendaix/cfdx_dev/pull/1285) corrige deux contrats : Chebyshev autonome sur un spectre FP64 extrême (normalisation dimensionnelle ; 17 écarts sur 25 témoins → 0 avec le cas en place), et action AMG bornée quand entrée et sortie partagent le même vecteur (certificat et repli utilisent le second membre original). Vérifications ciblées : 134 tests en Release, 16 sous ASan/UBSan, pré-commit série avec HDF5 ; aucune modification des seuils ni des défauts. Spectre estimé générique non certifié, concurrence sur une instance non promise ; qualification MPI et boucle MOL/BFS complète distinctes. Aucun merge.
