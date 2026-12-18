@@ -4,6 +4,7 @@
 Run in a serial PETSc installation with petsc4py and scipy. All timers exclude
 matrix/RHS loading and the independently calculated residual and error.
 """
+
 import argparse
 import csv
 import statistics
@@ -32,10 +33,24 @@ def main():
         parser.error("Use real double precision PETSc")
 
     writer = csv.writer(sys.stdout)
-    writer.writerow(("kind", "n", "pass", "iters", "setup_ms", "cold_solve_ms",
-                     "warm_solve_ms", "residual", "error"))
-    print(f"PETSc {PETSc.Sys.getVersion()}; FGMRES(35), GAMG defaults; "
-          "rtol=1e-10, atol=0, max_it=250", file=sys.stderr)
+    writer.writerow(
+        (
+            "kind",
+            "n",
+            "pass",
+            "iters",
+            "setup_ms",
+            "cold_solve_ms",
+            "warm_solve_ms",
+            "residual",
+            "error",
+        )
+    )
+    print(
+        f"PETSc {PETSc.Sys.getVersion()}; FGMRES(35), GAMG defaults; "
+        "rtol=1e-10, atol=0, max_it=250",
+        file=sys.stderr,
+    )
     success = True
     for kind in ("pressure", "conduction_A", "conduction_B"):
         csr = mmread(args.cases / f"{kind}.mtx").tocsr()
@@ -46,9 +61,12 @@ def main():
         residual, error, passed = 0.0, 0.0, True
         for _ in range(args.repeats):
             matrix = PETSc.Mat().createAIJ(
-                size=csr.shape, csr=(csr.indptr.astype(PETSc.IntType),
-                                    csr.indices.astype(PETSc.IntType),
-                                    csr.data.astype(PETSc.ScalarType)),
+                size=csr.shape,
+                csr=(
+                    csr.indptr.astype(PETSc.IntType),
+                    csr.indices.astype(PETSc.IntType),
+                    csr.data.astype(PETSc.ScalarType),
+                ),
                 comm=PETSc.COMM_SELF,
             )
             null = None
@@ -83,8 +101,7 @@ def main():
                     e -= e.mean()
                 err = np.linalg.norm(e) / np.linalg.norm(exact)
                 residual, error = max(residual, r), max(error, err)
-                passed &= (ksp.getConvergedReason() > 0 and
-                           r <= 1e-9 and err <= 1e-7)
+                passed &= ksp.getConvergedReason() > 0 and r <= 1e-9 and err <= 1e-7
             ksp.destroy()
             x.destroy()
             b.destroy()
@@ -92,9 +109,19 @@ def main():
             if null is not None:
                 null.destroy()
         success &= passed
-        writer.writerow((kind, csr.shape[0], int(passed), max(iterations),
-                         statistics.median(setup), statistics.median(cold),
-                         statistics.median(warm), residual, error))
+        writer.writerow(
+            (
+                kind,
+                csr.shape[0],
+                int(passed),
+                max(iterations),
+                statistics.median(setup),
+                statistics.median(cold),
+                statistics.median(warm),
+                residual,
+                error,
+            )
+        )
     return 0 if success else 1
 
 
