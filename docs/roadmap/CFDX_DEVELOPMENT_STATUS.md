@@ -595,3 +595,9 @@ Sur l’ancienne capture BFS réduite, une décomposition indépendante confirme
 Sur l’ancienne capture Fp réduite (192 inconnues) et 32 seconds membres manufacturés, imposer la jauge sur une ligne où le mode quasi nul gauche a une forte amplitude ramène l’erreur maximale de 10,58 (ligne 0) à 4,68e−11, avec un résidu de 9,71e−16 sur les équations d’origine. Un second membre rendu incompatible volontairement conserve un résidu de 1e−4 sur le système non modifié ; la soustraction de la moyenne ne corrige pas cette incompatibilité. Témoin dense uniquement : vérifier ensuite l’équivalent natif creux avant d’envisager une modification de production. Pas de généralisation à Kp ni de qualification BFS/MOL.
 
 #1285 `e2ff5d54` : pré-commit, audit et Release réussis, DebugSanitizers en cours. 20 PR ouvertes dont 10 brouillons ; aucune fusion.
+
+### 18 décembre, 11 h (Paris) : CI Neumann et reprise DAT6
+
+- #1285 `e2ff5d54` : Release et DebugSanitizers réussis, pré-commit et audit verts. Validation totale non exécutée, PR brouillon, aucune fusion. 20 PR ouvertes dont 10 brouillons.
+- BFS Fp réduit (192 inconnues) : dans le solveur natif, épingler une cellule améliore le résidu de la ligne omise mais pas le contrôle de justesse : 2/32 témoins passent avec cet épinglage et ILU0, contre 25/32 sans épinglage. Le raffinement itératif ramène le résidu maximal à 5,14e−16 sans faire passer d’autre témoin. Écarté seul ; essayer une contrainte de moyenne, distincte de l’épinglage ponctuel. Pas de qualification physique.
+- #1194 `899abd7f`, reprise HDF5 DAT6 : l’ancien lecteur tronque ou convertit huit métadonnées/identifiants mal typés. Le candidat les refuse avant conversion ; 40/40 tests Python de reprise, sans modifier la voie des versions antérieures. Candidat local, pas de garantie de durabilité ni de qualification BFS/SST.
