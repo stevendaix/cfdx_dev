@@ -670,3 +670,10 @@ En parallèle, le mode gauche creux concorde avec l’oracle SVD sur les quatre 
 
 - **#1285, `29b34bfe`** : [pré-commit distant](https://github.com/stevendaix/cfdx_dev/actions/runs/50372339303) et audit verts. Release distant vert ; DebugSanitizers distant encore en cours à ce point, validation totale non exécutée.
 - **#1194, `b2e8e32f`** : candidat DAT6 reporté sans conflit sur la nouvelle base, qui contient le banc Kp. Les 24 contrôles passent en Release et sous ASan/UBSan, pré-commit local vert. Aucun changement publié sur #1194, aucune campagne BFS/SST relancée. N128 et l’absence de qualification physique restent inchangés.
+
+
+### 18 décembre, 21 h 30 (Paris) : témoin de LU creuse native pour Kp
+
+- **#1194, `b2e8e32f`**, même capture Kp du BFS réduit (192 cellules, 900 coefficients) : prototype local à pivot partiel séparant factorisation et résolution. 32 seconds membres manufacturés, une seule factorisation ; résidu vrai maximal 5,03e−15 et erreur relative maximale 9,47e−14 avec réordonnancement. ASan/UBSan vert.
+- Ordre naturel puis RCM, treize paires sur le même CPU : 6 854 → 3 774 entrées dans les facteurs ; médianes de préparation 1 242 → 633 µs, résolution 30,3 → 17,5 µs. Ces valeurs comparent deux ordres du prototype, pas UMFPACK. Le prototype n’est pas multifrontal et n’est pas validé sur le grand maillage.
+- **#1267** : 360 témoins plans sans plancher actif, translations et permutations d’axes. Aucune erreur de localisation du lien coupé, résidus au niveau de l’arrondi. Aucun nouveau résultat N128 ou SST ; aucune fusion.
