@@ -737,8 +737,9 @@ def test_hilo_cli_rejected_first_state_does_not_publish_legacy_dat(tmp_path):
     assert not strict_load(output / "execution.json")["artifacts"]["restart_dat"]
 
 
-def test_pcd_direct_kp_capture_preserves_nested_certificate(tmp_path):
-    """Optional UMFPACK path, rejects unsupported builds instead of falling back."""
+@pytest.mark.parametrize("backend", ["umfpack", "native_multifrontal"])
+def test_pcd_direct_kp_capture_preserves_nested_certificate(tmp_path, backend):
+    """Both optional direct Kp paths preserve the independent RHS certificate."""
     import os
     import re
     import struct
@@ -759,8 +760,8 @@ def test_pcd_direct_kp_capture_preserves_nested_certificate(tmp_path):
         setup["numerics"]["raw_settings"].update(
             campaign.COUPLED_OUTER_EXPERIMENTS["pcd_commutator_beta05"]
         )
-        setup["numerics"]["raw_settings"].update(
-            pcd_kp_direct_umfpack_experimental="true",
+        setup["numerics"]["raw_settings"][f"pcd_kp_direct_{backend}_experimental"] = (
+            "true"
         )
         data.attrs["case_setup_json"] = json.dumps(setup)
     command = [
@@ -782,7 +783,7 @@ def test_pcd_direct_kp_capture_preserves_nested_certificate(tmp_path):
     run = subprocess.run(
         command, env=env, capture_output=True, text=True, timeout=90, check=False
     )
-    if "direct Kp requires CFDX_WITH_UMFPACK" in run.stderr:
+    if backend == "umfpack" and "direct Kp requires CFDX_WITH_UMFPACK" in run.stderr:
         assert run.returncode != 0
         assert not list(tmp_path.glob("kp_rhs*.cfp"))
         return
@@ -794,7 +795,9 @@ def test_pcd_direct_kp_capture_preserves_nested_certificate(tmp_path):
     ]
     assert len(matches) >= 3, run.stderr[-2500:]
     assert all(
-        m["direct_umfpack"] == "1"
+        m["direct_umfpack"] == ("1" if backend == "umfpack" else "0")
+        and m.get("direct_native_multifrontal", "0")
+        == ("1" if backend == "native_multifrontal" else "0")
         and m["status"] == "0"
         and m["accepted"] == "1"
         and float(m["effective_tolerance"]) == 1e-10
@@ -814,7 +817,8 @@ def test_pcd_direct_kp_capture_preserves_nested_certificate(tmp_path):
     assert not strict_load(tmp_path / "run" / "execution.json")["converged"]
 
 
-def test_pcd_direct_kp_rejects_legacy_action(tmp_path):
+@pytest.mark.parametrize("backend", ["umfpack", "native_multifrontal"])
+def test_pcd_direct_kp_rejects_legacy_action(tmp_path, backend):
     import os
     import subprocess
 
@@ -827,7 +831,9 @@ def test_pcd_direct_kp_rejects_legacy_action(tmp_path):
     )
     with h5py.File(case, "r+") as data:
         setup = json.loads(data.attrs["case_setup_json"])
-        setup["numerics"]["raw_settings"]["pcd_kp_direct_umfpack_experimental"] = "true"
+        setup["numerics"]["raw_settings"][f"pcd_kp_direct_{backend}_experimental"] = (
+            "true"
+        )
         data.attrs["case_setup_json"] = json.dumps(setup)
     result = subprocess.run(
         [

@@ -118,3 +118,22 @@ Validation locale sur l'exécutable final : 677 tests Python ciblés
 réussis, 13 ignorés, 4 contrôles C++ du fichier de capture réussis,
 Ruff PASS. Aucune CI distante lourde relancée, aucun seuil numérique
 changé; la qualification physique, MPI et GPU restent ouvertes.
+
+### Optional native multifrontal Kp
+
+A separate research flag, `pcd_kp_direct_native_multifrontal_experimental=true`,
+selects the native backend for the nested Kp of either commutator action.
+It is off by default, mutually exclusive with the external UMFPACK option,
+and limited to a serial auxiliary CSR of at most 25,000 rows. The pre-existing
+Krylov and UMFPACK paths remain unchanged when this flag is off.
+
+The adapter rebuilds the symbolic analysis on any pattern change and the
+numeric factors on any coefficient change. It attempts bounded frontal panels
+first and uses the native delayed-pivot path only if that factorization rejects
+an unsafe pivot. An uncertain forward-error bound, an inapplicable operator,
+or a failure of the original inner residual target is a refusal: no candidate
+is published and no implicit switch to another backend takes place. The outer
+PCD certificate, momentum, SST and physical criteria remain unchanged.
+
+This is an experimental integration, not qualification of the native direct
+solver on the 20,540-cell BFS capture or promotion to the default configuration.

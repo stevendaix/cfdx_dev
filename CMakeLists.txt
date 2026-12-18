@@ -1492,6 +1492,7 @@ add_cfdx_test(test_n11_fw2_positivity_clamp_counter tests/unit/test_n11_fw2_posi
     add_cfdx_test(test_sst_anderson_v20 tests/unit/test_sst_anderson_v20.cpp)
     add_cfdx_test(test_sst_equilibrated_v19 tests/unit/test_sst_equilibrated_v19.cpp)
     add_cfdx_test(test_sst_wall_owner_v18 tests/unit/test_sst_wall_owner_v18.cpp)
+    add_cfdx_test(test_native_multifrontal_kp tests/unit/test_native_multifrontal_kp.cpp)
     add_cfdx_test(test_pcd_fp_equilibration tests/unit/test_pcd_fp_equilibration.cpp)
     add_cfdx_test(test_pcd_fp_bisided_basis_v13 tests/unit/test_pcd_fp_bisided_basis_v13.cpp)
     add_cfdx_test(test_global_nonlinear_acceptance_v13 tests/unit/test_global_nonlinear_acceptance_v13.cpp)

@@ -1745,6 +1745,8 @@ int main(int argc, char** argv)
             };
             pcd_flag("pcd_kp_direct_umfpack_experimental",
                      controls.coupling.pcd_kp_direct_umfpack_experimental);
+            pcd_flag("pcd_kp_direct_native_multifrontal_experimental",
+                     controls.coupling.pcd_kp_direct_native_multifrontal_experimental);
             pcd_flag("pcd_fp_row_equilibration_experimental",
                      controls.coupling.pcd_fp_row_equilibration_experimental);
             pcd_flag("pcd_fp_quality_guard_experimental",
