@@ -626,3 +626,9 @@ En parallèle, le mode gauche creux concorde avec l’oracle SVD sur les quatre 
 - **#1194, `899abd7f`** : trois compteurs négatifs étaient convertis en entiers non signés. Le correctif local, combiné au contrôle de présence de `p_low` et `mdot`, passe 24/24 en Release et 24/24 avec ASan/UBSan. DAT5 et les seuils restent inchangés. Pas de publication ni de qualification BFS.
 - **#1267, `dca74f47`** : deux variantes de réutilisation des distances de coupe, comparées au même opérateur sur un plan manufacturé (grille 96³, CPU épinglé, résultats contrôlés bit à bit). La meilleure variante sur les seules cellules coupées gagne 14 % (2,242 → 1,926 ms) mais coûte 52 % de plus sur l’ensemble des lignes (21,302 → 32,312 ms, sept paires). Variantes écartées ; aucun gain global ni résolution du blocage N128.
 - **#1240** : la [campagne TH-01](https://github.com/stevendaix/cfdx_dev/actions/runs/49230859898) n’a toujours pas de comparaison DNS qualifiée. 20 PR ouvertes, dont 10 brouillons ; aucune fusion.
+
+
+### 18 décembre, 16 h (Paris) : cohérence géométrique des coupes
+
+- **#1267, `dca74f47`** : 288 lignes sur paroi plane de pente et échelle variables, même diffusion adimensionnelle. Sur les 264 coupes hors plancher de distance, résidus advection–diffusion et Eikonal < 1,9e−14. Sur les 24 cas où le plancher est actif, maxima 0,782 et 0,723. Neutraliser le plancher uniquement dans le témoin local rend les deux résidus < 9e−14 ; aucun réglage ni code de production modifié. Trois lemmes Lean isolent le biais sur le modèle réduit à un lien. Ni stabilité globale ni échec N128 expliqués par ce test.
+- **#1194** : pré-commit du dépôt et 2/2 CTest ciblés sur le candidat DAT6 ; correctif toujours local. 20 PR ouvertes, aucune fusion.
