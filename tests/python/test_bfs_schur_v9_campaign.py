@@ -735,3 +735,113 @@ def test_hilo_cli_rejected_first_state_does_not_publish_legacy_dat(tmp_path):
     assert process.returncode != 0
     assert not (output / "restart.dat").exists()
     assert not strict_load(output / "execution.json")["artifacts"]["restart_dat"]
+
+
+def test_pcd_direct_kp_capture_preserves_nested_certificate(tmp_path):
+    """Optional UMFPACK path, rejects unsupported builds instead of falling back."""
+    import os
+    import re
+    import struct
+    import subprocess
+
+    solver = os.environ.get("CFDX_PRODUCTION_SOLVER")
+    if not solver:
+        pytest.skip("set CFDX_PRODUCTION_SOLVER for native PCD replay checks")
+    case = tmp_path / "direct.cfdx.h5"
+    write_case(
+        case, iterations=1, algorithm="coupled", schur="pcd", preconditioner="auto"
+    )
+    with h5py.File(case, "r+") as data:
+        setup = json.loads(data.attrs["case_setup_json"])
+        setup["numerics"]["raw_settings"].update(
+            campaign.PCD_RESTART_EXPERIMENTS["pcd_commutator_inflow_384"]
+        )
+        setup["numerics"]["raw_settings"].update(
+            campaign.COUPLED_OUTER_EXPERIMENTS["pcd_commutator_beta05"]
+        )
+        setup["numerics"]["raw_settings"].update(
+            pcd_kp_direct_umfpack_experimental="true",
+        )
+        data.attrs["case_setup_json"] = json.dumps(setup)
+    command = [
+        solver,
+        "--mesh",
+        str(case),
+        "--experimental-sst",
+        "--iterations",
+        "1",
+        "--output-dir",
+        str(tmp_path / "run"),
+    ]
+    env = {
+        **os.environ,
+        "CFDX_BFS_PCD_INNER_TRACE": "1",
+        "CFDX_COUPLED_LINEAR_TOL": "1e-13",
+        "CFDX_PCD_KP_CAPTURE_PREFIX": str(tmp_path / "kp"),
+    }
+    run = subprocess.run(
+        command, env=env, capture_output=True, text=True, timeout=90, check=False
+    )
+    if "direct Kp requires CFDX_WITH_UMFPACK" in run.stderr:
+        assert run.returncode != 0
+        assert not list(tmp_path.glob("kp_rhs*.cfp"))
+        return
+    assert run.returncode == 1, run.stderr[-2500:]
+    matches = [
+        dict(re.findall(r"(\w+)=([^\s]+)", line))
+        for line in run.stderr.splitlines()
+        if line.startswith("COUPLED_NESTED_PCD_KP ")
+    ]
+    assert len(matches) >= 3, run.stderr[-2500:]
+    assert all(
+        m["direct_umfpack"] == "1"
+        and m["status"] == "0"
+        and m["accepted"] == "1"
+        and float(m["effective_tolerance"]) == 1e-10
+        and float(m["independent_true_relative_rhs"]) <= 1e-10
+        for m in matches
+    )
+    captures = sorted(tmp_path.glob("kp_rhs*.cfp"))
+    assert [p.name for p in captures] == [f"kp_rhs{i}.cfp" for i in range(1, 4)]
+    for path in captures:
+        payload = path.read_bytes()
+        assert payload[:8] == b"CFDXFP01"
+        rows, nnz = struct.unpack_from("<QQ", payload, 8)
+        offset = 24 + 4 * (rows + 1 + nnz) + 8 * nnz
+        rhs = struct.unpack_from(f"<{rows}d", payload, offset)
+        # Unlike V38, these are actual nonzero operands of Kp^{-1}.
+        assert any(value != 0.0 for value in rhs)
+    assert not strict_load(tmp_path / "run" / "execution.json")["converged"]
+
+
+def test_pcd_direct_kp_rejects_legacy_action(tmp_path):
+    import os
+    import subprocess
+
+    solver = os.environ.get("CFDX_PRODUCTION_SOLVER")
+    if not solver:
+        pytest.skip("set CFDX_PRODUCTION_SOLVER for native PCD validation")
+    case = tmp_path / "legacy.cfdx.h5"
+    write_case(
+        case, iterations=1, algorithm="coupled", schur="pcd", preconditioner="auto"
+    )
+    with h5py.File(case, "r+") as data:
+        setup = json.loads(data.attrs["case_setup_json"])
+        setup["numerics"]["raw_settings"]["pcd_kp_direct_umfpack_experimental"] = "true"
+        data.attrs["case_setup_json"] = json.dumps(setup)
+    result = subprocess.run(
+        [
+            solver,
+            "--mesh",
+            str(case),
+            "--experimental-sst",
+            "--output-dir",
+            str(tmp_path / "run"),
+        ],
+        capture_output=True,
+        text=True,
+        timeout=30,
+        check=False,
+    )
+    assert result.returncode != 0
+    assert "direct Kp requires COUPLED/PCD with a commutator action" in result.stderr

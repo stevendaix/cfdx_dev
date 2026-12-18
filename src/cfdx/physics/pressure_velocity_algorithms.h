@@ -85,6 +85,10 @@ struct CouplingControls {
     // noncommuting reverse composition -Kp^-1 Fp Mp^-1. OFF by default.
     // Must not be combined with the original commutator flag.
     bool pcd_reverse_lumped_mass_v39_experimental = false;
+    // Opt-in bounded serial direct Kp inverse for the two commutator modes.
+    // Reuses numeric factors only for identical CSR values; Fp and all
+    // original-operator certificates remain unchanged.
+    bool pcd_kp_direct_umfpack_experimental = false;
     // Diagnostic A/B only: align the nested pressure operators' gauge column
     // with the monolithic eliminated gauge column. No production default change.
     bool pcd_consistent_gauge_experimental = false;

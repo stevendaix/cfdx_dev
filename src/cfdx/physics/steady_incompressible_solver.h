@@ -1098,6 +1098,17 @@ inline void validate_incompressible_controls(
         c.algorithm != PressureVelocityAlgorithm::PIMPLE)
         throw std::invalid_argument(
             "PISO neighbour correction requires PISO or PIMPLE algorithm");
+    if (c.coupling.pcd_kp_direct_umfpack_experimental) {
+        if (c.algorithm != PressureVelocityAlgorithm::COUPLED ||
+            c.coupling.schur_model != CoupledSchurModel::PCD ||
+            !(c.coupling.pcd_lumped_mass_commutator_experimental ||
+              c.coupling.pcd_reverse_lumped_mass_v39_experimental))
+            throw std::invalid_argument(
+                "direct Kp requires COUPLED/PCD with a commutator action");
+#ifndef CFDX_WITH_UMFPACK
+        throw std::invalid_argument("direct Kp requires CFDX_WITH_UMFPACK");
+#endif
+    }
     if (c.coupling.pcd_lumped_mass_commutator_experimental &&
         (c.algorithm != PressureVelocityAlgorithm::COUPLED ||
          c.coupling.schur_model != CoupledSchurModel::PCD))
@@ -5109,7 +5120,7 @@ inline cfdx::core::SolverResult solve_coupled_momentum_continuity(
         }
 
         const auto prepare_pcd_solver =
-            [](const cfdx::core::SparseMatrix& matrix,
+            [pcd_inner_trace](const cfdx::core::SparseMatrix& matrix,
                const cfdx::core::LinearSolverRequest& request,
                bool is_fp_operator) {
                 if (request.krylov == cfdx::core::KrylovModel::Auto ||
@@ -5138,14 +5149,41 @@ inline cfdx::core::SolverResult solve_coupled_momentum_continuity(
                     native->configure_max_coarsening_fraction(0.90);
                     native->configure_bounded_nonsymmetric_action(1e6);
                 }
-                if (!preconditioner || !preconditioner->setup(matrix))
+                if (pcd_inner_trace)
+                    std::cerr << "COUPLED_NESTED_PCD_SETUP_BEGIN operator="
+                              << (is_fp_operator ? "Fp" : "Kp")
+                              << " rows=" << matrix.n_rows()
+                              << " nnz=" << matrix.nnz() << "\n";
+                const auto started = pcd_inner_trace
+                    ? std::chrono::steady_clock::now()
+                    : std::chrono::steady_clock::time_point{};
+                const bool ready = preconditioner &&
+                    cfdx::core::timed_preconditioner_setup(*preconditioner, matrix);
+                if (pcd_inner_trace)
+                    std::cerr << "COUPLED_NESTED_PCD_SETUP_END operator="
+                              << (is_fp_operator ? "Fp" : "Kp")
+                              << " elapsed_us="
+                              << std::chrono::duration_cast<std::chrono::microseconds>(
+                                     std::chrono::steady_clock::now() - started).count()
+                              << " ready=" << (ready ? 1 : 0) << "\n";
+                if (!ready)
                     throw std::runtime_error(
                         "PCD nested pressure preconditioner setup failed");
                 return preconditioner;
             };
 
-        pcd_ops->laplacian_preconditioner =
-            prepare_pcd_solver(pcd_ops->laplacian, controls.pcd_laplacian_linear_solver, false);
+        // A direct inverse is experimental for bounded, serial auxiliary
+        // systems only. Never silently replace the requested nested method.
+        if (controls.coupling.pcd_kp_direct_umfpack_experimental && nc > 25000)
+            throw std::invalid_argument("direct Kp experiment is limited to 25000 cells");
+#ifdef CFDX_WITH_UMFPACK
+        std::shared_ptr<cfdx::core::UmfpackPressure> direct_kp;
+        if (controls.coupling.pcd_kp_direct_umfpack_experimental)
+            direct_kp = std::make_shared<cfdx::core::UmfpackPressure>();
+#endif
+        if (!controls.coupling.pcd_kp_direct_umfpack_experimental)
+            pcd_ops->laplacian_preconditioner =
+                prepare_pcd_solver(pcd_ops->laplacian, controls.pcd_laplacian_linear_solver, false);
         if (controls.coupling.pcd_fp_recirculation_anchor_experimental &&
             controls.coupling.pcd_fp_row_equilibration_experimental)
             throw std::invalid_argument(
@@ -5230,9 +5268,24 @@ inline cfdx::core::SolverResult solve_coupled_momentum_continuity(
                       << "\n";
         }
 
-        const auto solve_kp = [pcd_ops, controls, pcd_inner_trace](
-            const Vector& rhs, Vector& x) {
+        const auto solve_kp = [pcd_ops, controls, pcd_inner_trace
+#ifdef CFDX_WITH_UMFPACK
+                               , direct_kp
+#endif
+                              ](const Vector& rhs, Vector& x) {
             const auto& matrix = pcd_ops->laplacian;
+            // Capture the real inner operand before the solve (V38 operator
+            // triplets contain placeholder vectors). Independent budget from
+            // Fp; never alter the vectors or invalidate the outer certificate.
+            if (const char* prefix = std::getenv("CFDX_PCD_KP_CAPTURE_PREFIX")) {
+                if (*prefix && matrix.n_rows() <= 25000) {
+                    const auto slot = reserve_pcd_kp_capture_slot();
+                    if (slot) write_pcd_fp_capture(
+                        std::string(prefix) + "_rhs" +
+                            std::to_string(slot) + ".cfp",
+                        matrix, rhs, x);
+                }
+            }
             // A complete PCD commutator validates Kp^{-1} against a separate
             // true-residual certificate at 1e-9 (+1e-12 absolute). A nested
             // solve configured at 1e-8 can legitimately return CONVERGED yet
@@ -5250,6 +5303,11 @@ inline cfdx::core::SolverResult solve_coupled_momentum_continuity(
                 static_cast<int>(matrix.n_rows()));
             const Vector kp_initial = x;
             cfdx::core::SolverResult result;
+#ifdef CFDX_WITH_UMFPACK
+            if (direct_kp) {
+                result = direct_kp->solve(matrix, rhs, x, kp_effective_tolerance);
+            } else
+#endif
             if (controls.pcd_laplacian_linear_solver.krylov ==
                 cfdx::core::KrylovModel::CG) {
                 result = solve_cg_prepared(
@@ -5280,6 +5338,7 @@ inline cfdx::core::SolverResult solve_coupled_momentum_continuity(
                 result, x, matrix.n_rows());
             if (controls.diagnostics.coupled_matrix_summary || pcd_inner_trace) {
                 std::cerr << "COUPLED_NESTED_PCD_KP"
+                          << " direct_umfpack=" << (controls.coupling.pcd_kp_direct_umfpack_experimental ? 1 : 0)
                           << " requested_tolerance=" << controls.pcd_laplacian_tolerance
                           << " effective_tolerance=" << kp_effective_tolerance
                           << " status=" << static_cast<int>(result.status)
