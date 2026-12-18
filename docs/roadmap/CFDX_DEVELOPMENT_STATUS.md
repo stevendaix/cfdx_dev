@@ -519,3 +519,7 @@ Pour chaque optimisation, garder **témoin + SHA → résultat de départ → ch
 ### 18 décembre, 04 h 30 (Paris) : projection du noyau constant AMG
 
 Sur le SHA `ea1f5f69` de #1283, un oracle rationnel indépendant couvre 5 050 vecteurs. Pour les 3 500 vecteurs translatés proches d'une constante, la version native échoue sur 2 986 vecteurs, le prototype étendu sur 1 089 et le nouveau candidat entier sous garde sur aucun. Les 1 500 témoins ordinaires restent identiques. Les 50 cas mixtes construits aux points milieux d'arrondi échouent encore d'un ULP ; la correction partielle ne certifie pas la projection générale. Résultats concordants en Release et ASan/UBSan. Pas de performance mesurée, de qualification CFD, de changement par défaut ni de modification des seuils. Branchement et intégration du prototype non retenus à ce stade.
+
+### 18 décembre, 05 h 00 (Paris) : lecture d’un restart pendant la purge
+
+Prototype isolé, 200 essais POSIX avec processus séparés. Une lecture en un seul essai échoue dans les 60 fenêtres où l’ancienne génération est supprimée avant ouverture complète. Relire le pointeur après disparition et vérifier les deux fichiers récupère 60/60 générations nouvelles cohérentes. Si les deux descripteurs sont déjà ouverts, 40/40 lectures terminent sur l’ancienne génération cohérente. Vingt corruptions stables sont refusées et vingt doubles bascules rendent une erreur explicite. Ce test ne simule pas de perte électrique et ne valide pas le restart natif de #1194. Aucun changement de production ni fusion.
