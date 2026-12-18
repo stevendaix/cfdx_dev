@@ -31,7 +31,7 @@ and check the manufactured solution independently.
 The tiny dense solve caches elimination multipliers and interleaved pivot
 indices, including the zero-mean augmented system. A numerical refresh stages
 fresh factors before committing. Matvec buffers are shared within a cycle.
-Some recursive workspace allocations remain.
+The follow-up below reuses recursive workspace buffers across native serial applications.
 
 Run test_petsc_hypre_native_port_anisotropy --benchmark 64 64.
 Modes 0–4 are Jacobi, polynomial, MIS-2 Jacobi, MIS-2 polynomial and normalized
@@ -41,3 +41,95 @@ Run test_mms_scalar_diffusion and test_coupled_block_schur_amg as well.
 
 Outstanding work includes same-host PETSc comparisons, real pressure sequences,
 PCD inner solve profiling, and full CFD qualification before any default change.
+
+## Latency investigation — cold versus warm
+
+The follow-up preserves the existing Schur/PCD operators. The native AMG
+inner cycle now reuses its per-level vectors across serial applications;
+the zero start skips the first Chebyshev SpMV, and validated CSR and
+contiguous vector kernels avoid repeated index checks. A separate workspace
+can be supplied to the matrix-free preconditioner for independent invocations.
+A NativeAMG instance remains a serial mutable context; do not share one
+instance among concurrent solves. The spectral bound is computed once for
+each hierarchy or refresh. The refreshed strength graph is compared row by
+row with reused buffers, not by building two entire adjacency structures.
+
+`SAOptions::coarse_direct_limit` (16 by default; 16–128 inclusive)
+allows a larger cached dense terminal factor as a separate experiment.
+The Neumann terminal still uses an augmented zero-mean system. Increasing
+the terminal size, changing smoothing degree, or enabling MIS-2 is not a
+general default recommendation.
+
+### Reproduce the reference
+
+Compile the standalone benchmark from the repository root:
+
+```sh
+g++ -std=c++20 -O3 -DNDEBUG -Isrc -Itests \
+  tools/benchmarks/benchmark_native_sa.cpp src/cfdx/core/linalg/hypre_amg.cpp \
+  -o /tmp/native-sa
+/tmp/native-sa 24 5 2 /tmp/native-sa-cases
+python tools/benchmarks/compare_native_sa_petsc.py /tmp/native-sa-cases --repeats 5
+```
+
+The Python driver requires SciPy and **real FP64** PETSc/petsc4py and one rank.
+It uses FGMRES(35), PCGAMG defaults and exactly the exported 3D CSR/RHS/oracle,
+not a separate Laplacian implementation. Both drivers use an initial zero,
+rtol 1e-10, max 250 iterations, physical CSR residual <= 1e-9 and relative
+algebraic error <= 1e-7 (modulo a constant for pure Neumann). Setup and solve
+are measured separately; input assembly, I/O and external oracles excluded.
+PETSc may perform lazy work on the first solve, so record both cold and warm.
+The CSR input to the conduction cases comes from the FV energy assembler
+on a sheared cube with a conductivity jump of 16, reversed in the second
+case, with manufactured algebraic RHS. This is not a flow-level qualification.
+
+| Mode | Fine aggregation | Strength threshold | Chebyshev degree | Dense limit |
+|---|---|---:|---:|---:|
+| 0 | Greedy | 0.25 | Jacobi | 16 |
+| 1 | Greedy | 0.25 | 3 | 16 |
+| 2 | MIS-2 | 0.25 | 3 | 16 |
+| 3 | Greedy, normalized | 0.08 | 3 | 16 |
+| 4 | MIS-2, normalized | 0.08 | 3 | 16 |
+| 5 / 6 | Greedy | 0.25 | 2 / 4 | 16 |
+| 7 / 8 / 9 | MIS-2 | 0.25 | 3 | 48 / 64 / 128 |
+| 10 / 11 | MIS-2 | 0.25 | 2 / 1 | 64 |
+| 12 | MIS-2 | 0.25 | 3 | 64 |
+
+Mode 12 also explicitly refreshes the hierarchy on 2A and solves 2b.
+Use -1 for all modes. Inspect operator complexity and iteration count before
+comparing total latency. In particular, normalized threshold 0.08 generated
+operator complexity 11.6–13.0 on the 24³ examples without MIS-2, compared
+with approximately 1.6–1.75 for mode 2. A threshold copied between strength
+definitions is not comparable; sparse interpolation is important.
+
+### Local A/B
+
+Serial GCC 14.2 -O3 -DNDEBUG, 5 alternations (3 repetitions per process,
+median of the process medians), pinned CPU; shared host subject to noise.
+Comparison between the #1285 starting point and the workspace/CSR/smoother
+kernel changes, mode 2 (identical hierarchy and iteration count):
+
+| Matrix | Unknowns | Setup before / after (ms) | Warm before / after (ms) | PC time before / after (ms) |
+|---|---:|---:|---:|---:|
+| Neumann pressure | 4096 | 12.48 / 11.83 | 12.80 / 12.30 | 8.07 / 7.70 |
+| Conduction A | 4096 | 15.24 / 18.70 | 10.93 / 9.35 | 7.27 / 6.20 |
+| Conduction B | 4096 | 12.10 / 15.03 | 13.65 / 9.50 | 8.36 / 5.64 |
+| Neumann pressure | 13824 | 49.67 / 49.29 | 53.00 / 36.84 | 35.52 / 25.76 |
+| Conduction A | 13824 | 62.49 / 53.47 | 50.04 / 34.61 | 33.26 / 23.30 |
+| Conduction B | 13824 | 50.93 / 51.72 | 56.15 / 36.02 | 32.53 / 23.39 |
+
+All 13824 cases had 11 iterations, same observed maximum true relative
+residual before and after (8.85e-11, 1.34e-11, 2.04e-11 in table order).
+The warm solve improvements are around 30–36% in this batch; setup
+improvement is not established across all cases. Smaller cases were noisy.
+Larger terminals shorten the hierarchy but did not consistently reduce
+latency. Degree 1/2 increased iteration counts, so there is no evidence for
+a universal shorter polynomial. No timing criterion is used as a correctness
+test. PETSc is not installed on this host; the alleged 5 ms is not verified.
+
+For mode 12 (24³, five repetitions), guarded refresh on the particularly
+favourable uniform scaling 2A took 27.1, 26.6 and 28.7 ms respectively,
+versus 54.3, 65.2 and 60.5 ms for full setup in the same batch. All refreshed
+systems passed the same independent residual/error gates. This is a
+controlled refresh oracle, not evidence that an actual evolving momentum
+or pressure matrix will retain its strength graph or achieve these savings.

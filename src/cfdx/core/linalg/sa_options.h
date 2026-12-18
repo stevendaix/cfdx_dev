@@ -10,9 +10,11 @@ struct SAOptions {
     bool mis2_finest = false;
     bool normalized_strength = false;
     bool reuse_interpolation = false;
+    std::size_t coarse_direct_limit = 16;
 
     bool active() const noexcept {
-        return chebyshev_degree || mis2_finest || normalized_strength || reuse_interpolation;
+        return chebyshev_degree || mis2_finest || normalized_strength || reuse_interpolation ||
+               coarse_direct_limit != 16;
     }
 };
 

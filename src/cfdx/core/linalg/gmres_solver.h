@@ -279,14 +279,14 @@ inline SolverResult solve_gmres(
                 const double h = krylov_dot_view(
                     vi, w.w.data(), n, SolverPrecision::FP64, controls.reduction);
                 w.H(static_cast<std::size_t>(i), static_cast<std::size_t>(j)) = h;
-                for (std::size_t k = 0; k < n; ++k) w.w(k) -= h * vi[k];
+                for (std::size_t k = 0; k < n; ++k) w.w.data()[k] -= h * vi[k];
             }
             for (std::size_t i = 0; i <= j; ++i) {
                 const double* vi = w.v(static_cast<std::size_t>(i));
                 const double correction = krylov_dot_view(
                     vi, w.w.data(), n, SolverPrecision::FP64, controls.reduction);
                 w.H(static_cast<std::size_t>(i), static_cast<std::size_t>(j)) += correction;
-                for (std::size_t k = 0; k < n; ++k) w.w(k) -= correction * vi[k];
+                for (std::size_t k = 0; k < n; ++k) w.w.data()[k] -= correction * vi[k];
             }
 
             // Scale the breakdown test with ||A z_j||, not with an arbitrary
@@ -319,7 +319,7 @@ inline SolverResult solve_gmres(
                 arnoldi_action_norm > 0.0;
             if (hnext > 0.0) {
                 double* vnext = w.v(static_cast<std::size_t>(j + 1));
-                for (std::size_t k = 0; k < n; ++k) vnext[k] = w.w(k) / hnext;
+                for (std::size_t k = 0; k < n; ++k) vnext[k] = w.w.data()[k] / hnext;
             }
 
             for (std::size_t i = 0; i < j; ++i) {

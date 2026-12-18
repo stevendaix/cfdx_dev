@@ -24,7 +24,7 @@ public:
             throw std::invalid_argument("NativeBoomerAMG input size mismatch");
         }
         if (output.size() != rows()) output.resize(rows());
-        matrix_.matvec_into(input, output);
+        matrix_.matvec_into_validated(input, output);
     }
 
     const SparseMatrix& matrix() const noexcept { return matrix_; }
@@ -65,6 +65,7 @@ struct NativeAMGPreconditioner::Impl {
     AMGMemoryPolicy policy = AMGMemoryPolicy::Balanced;
     std::unique_ptr<detail::OwnedSparseOperator> op;
     std::unique_ptr<MatrixFreeVcyclePreconditioner> amg;
+    MatrixFreeVcyclePreconditioner::CycleWorkspace cycle_workspace;
     std::string error;
     std::size_t hierarchy_builds = 0;
     std::size_t numeric_updates = 0;
@@ -99,13 +100,15 @@ void NativeAMGPreconditioner::configure(AMGMemoryPolicy policy) {
 void NativeAMGPreconditioner::configure_sa(SAOptions options) {
     if (options.active() && (impl_->method != NativeAMGMethod::SmoothedAggregation ||
         impl_->directional_semicoarsening || impl_->energy_minimizing ||
-        impl_->algebraic_line_smoother || options.chebyshev_degree > 4))
-        throw std::invalid_argument("SA options require scalar SA and degree <= 4");
+        impl_->algebraic_line_smoother || options.chebyshev_degree > 4 ||
+        options.coarse_direct_limit < 16 || options.coarse_direct_limit > 128))
+        throw std::invalid_argument("SA options require scalar SA, degree <= 4 and coarse limit in [16,128]");
     const auto& old = impl_->sa;
     if (old.chebyshev_degree == options.chebyshev_degree &&
         old.mis2_finest == options.mis2_finest &&
         old.normalized_strength == options.normalized_strength &&
-        old.reuse_interpolation == options.reuse_interpolation) return;
+        old.reuse_interpolation == options.reuse_interpolation &&
+        old.coarse_direct_limit == options.coarse_direct_limit) return;
     impl_->amg.reset();
     impl_->op.reset();
     impl_->sa = options;
@@ -327,7 +330,7 @@ bool NativeAMGPreconditioner::apply(
         impl_->error = "native AMG preconditioner has not been set up";
         return false;
     }
-    if (!impl_->amg->apply(residual, correction)) {
+    if (!impl_->amg->apply_with_workspace(residual, correction, impl_->cycle_workspace)) {
         impl_->error = "native AMG V-cycle failed";
         return false;
     }

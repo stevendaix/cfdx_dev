@@ -241,6 +241,29 @@ public:
         }
     }
 
+    // Only for a CSR that has passed is_consistent() and has not been
+    // structurally mutated since. Dimensions and aliasing are still checked.
+    void matvec_into_validated(const Vector& x, Vector& y) const {
+        if (x.size() != n_cols_ || y.size() != n_rows_)
+            throw std::runtime_error("SparseMatrix: validated matvec dimension mismatch");
+        if (&x == &y) {
+            const Vector copy = x;
+            matvec_into_validated(copy, y);
+            return;
+        }
+        const auto* input = x.data();
+        auto* output = y.data();
+        const auto* offsets = row_offsets_.data();
+        const auto* columns = columns_.data();
+        const auto* values = values_.data();
+        for (std::size_t i = 0; i < n_rows_; ++i) {
+            Value sum = 0.0;
+            for (Index k = offsets[i]; k < offsets[i+1]; ++k)
+                sum += values[k] * input[columns[k]];
+            output[i] = sum;
+        }
+    }
+
     // --- Accès bulk ---
 
     const Value* values_data() const noexcept { return values_.data(); }

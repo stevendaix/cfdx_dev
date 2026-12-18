@@ -86,11 +86,12 @@ inline double krylov_norm2(const Vector& a,
                            const KrylovReductionPolicy& policy = {}) {
     const std::size_t begin = std::min(policy.local_begin, a.size());
     const std::size_t end = policy.end_for(a.size());
+    const auto* values = a.data();
     double scale = 0.0;
     double invalid = 0.0;
     for (std::size_t i = begin; i < end; ++i) {
-        if (!std::isfinite(a(i))) invalid = 1.0;
-        scale = std::max(scale, std::abs(a(i)));
+        if (!std::isfinite(values[i])) invalid = 1.0;
+        scale = std::max(scale, std::abs(values[i]));
     }
     if (krylov_sum(invalid, policy) > 0.0)
         return std::numeric_limits<double>::quiet_NaN();
@@ -104,7 +105,7 @@ inline double krylov_norm2(const Vector& a,
     if (scale == 0.0) return 0.0;
     double local = 0.0;
     for (std::size_t i = begin; i < end; ++i) {
-        const double q = a(i) / scale;
+        const double q = values[i] / scale;
         local += reduction_precision == SolverPrecision::FP32
             ? static_cast<double>(static_cast<float>(q) * static_cast<float>(q))
             : q * q;

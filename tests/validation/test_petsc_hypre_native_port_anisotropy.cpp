@@ -254,6 +254,46 @@ int main(int argc, char** argv) {
         EXPECT_THROW(pc.configure_sa({5}), std::invalid_argument);
     });
 
+    run_case("sa_workspace_reuse_and_cached_coarse_factor", [] {
+        const auto A = laplacian(32, 24, 16., true);
+        auto scaled = A;
+        for (std::size_t k = 0; k < scaled.nnz(); ++k) scaled.values_data()[k] *= 2.;
+        const auto exact = exact_solution(32, 24);
+        const auto rhs = rhs_of(A, exact);
+        const auto scaled_rhs = rhs_of(scaled, exact);
+        NativeSmoothedAggregationAMGPreconditioner reused(false, false);
+        NativeSmoothedAggregationAMGPreconditioner fresh(false, false);
+        SAOptions options{3, true, false, true, 64};
+        for (auto* pc : {&reused, &fresh}) {
+            pc->configure_sa(options);
+            pc->configure_aggregation_strength_profile({0.25});
+            EXPECT_TRUE(pc->setup(A));
+            EXPECT_TRUE(pc->hierarchy_level_sizes().back() <= 64);
+        }
+        Vector applied(A.n_rows()), expected(A.n_rows());
+        Vector zero(A.n_rows(), 0.0);
+        EXPECT_TRUE(reused.apply(rhs, applied));
+        EXPECT_TRUE(reused.apply(zero, applied));
+        EXPECT_TRUE(applied.norm_inf() == 0.0);
+        auto alias = rhs;
+        EXPECT_TRUE(reused.apply(alias, alias));
+        EXPECT_TRUE(fresh.apply(rhs, expected));
+        EXPECT_TRUE(relative_error(alias, expected) <= 1e-13);
+        EXPECT_TRUE(reused.update_values(scaled));
+        EXPECT_TRUE(fresh.setup(scaled));
+        EXPECT_TRUE(reused.apply(scaled_rhs, applied));
+        EXPECT_TRUE(fresh.apply(scaled_rhs, expected));
+        EXPECT_TRUE(relative_error(applied, expected) <= 1e-12);
+        Vector solution(A.n_rows());
+        const auto result = solve_fgmres(scaled, scaled_rhs, solution, 35, 250, 1e-10,
+                                         &reused, PrecisionPolicy{}, false);
+        EXPECT_TRUE(result.status == SolverStatus::CONVERGED);
+        EXPECT_TRUE(physical_relative_residual(scaled, solution, scaled_rhs) <= 1e-9);
+        EXPECT_TRUE(relative_error(solution, exact) <= 1e-7);
+        options.coarse_direct_limit = 129;
+        EXPECT_THROW(reused.configure_sa(options), std::invalid_argument);
+    });
+
     run_case("native_sa_aggregation_profile_controls_levels_and_preserves_oracle", [&] {
         const auto A = laplacian(48, 32, 16., true);
         const auto known = exact_solution(48, 32);
