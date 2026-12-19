@@ -230,6 +230,12 @@ Photographie GitHub : master `773968906a3b0376588500c9f7b1e3701a3628b5`, 23 PR o
 - **#1267 / N128** : sur le champ final archivé et le sous-ensemble des cellules intérieures à une maille de deux bords (sans modèle de coupure dans le stencil évalué), une augmentation d'un seul voisin de 1e-6 h augmente le résidu signé non absolu pour 1 164/1 496 lignes, contre 612/1 304 sur N112. Au témoin N128 (126,1,69), la norme directionnelle vaut 0,00872 et la dérivée maximale vaut +91,61, confirmée par différences centrées. Ceci localise une forte sensibilité de la normalisation signée, distincte du maximum global de résidu ; pas encore une cause suffisante du blocage.
 - Aucun changement de production, aucun seuil assoupli et aucune fusion.
 
+### 19 décembre, essai WLS à l'échelle du solveur BFS/SST réduit
+
+- Compilation locale du solveur expérimental sur le support `23bbc0ca4f3b13c1fb61edca17727092b58008e4`, distinct du HEAD de #1194. Les deux binaires ne diffèrent que par la réutilisation des tampons WLS. À 768 cellules, trois itérations externes par passage, neuf paires alternées par maillage, même cœur.
+- **Maillage manufacturé légèrement cisaillé** (1 476/1 476 faces internes non orthogonales) : réduction médiane appariée de **11,6 %** en temps mur (plage 10,9–16,5 %, 9/9) et **12,1 %** en CPU. Sur la géométrie d'origine (0/1 476 faces internes non orthogonales), médianes de **7,5 %** en temps mur (8/9) et **9,0 %** en CPU. Ne pas attribuer l'écart de temps entre géométries uniquement à la correction non orthogonale.
+- Pour chaque paire, les traces comparées, les trois champs VTU, l'historique de convergence et le fichier de reprise sont identiques. Les deux binaires terminent non convergés après trois itérations (code 1, inchangé). Pas de qualification physique ou de fusion ; prochain témoin sur le BFS de 20 540 cellules.
+
 ## Priorités et file
 
 **P0 :** stabiliser master, développer la distance Eikonal robuste et auditer systématiquement les opérateurs. **Décision de Steven du 16 décembre 2026 :** BVH reste le défaut de production ; Eikonal devient le chantier EDP prioritaire ([#1278](https://github.com/stevendaix/cfdx_dev/pull/1278), suivi #946). AD signé reste une recherche distincte avec ses échecs et gates inchangés ; ne pas répéter le calcul stock. **P1 en parallèle :** solveurs, SST/physique et performance. **P2 :** Lean, RAG, modèles, ergonomie et industrialisation. Pas de nouvelle file ni d’attente séquentielle entre les phases, mais les fusions, elles, se font une par une.
