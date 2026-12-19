@@ -156,10 +156,18 @@ struct Stencil {
             for (std::size_t p=9;p<13;++p) {
                 if (!std::isfinite(a[p]) || a[p]>=result) continue;
                 result=std::min(result,a[p]+lengths[p]);
+                // Reuse the body slope while the incumbent is unchanged;
+                // a face at or beyond it cannot change the causal root.
+                double body_slope2=slope2(p);
                 for (const auto q:orthogonal[p-9]) {
-                    if (slope2(p)+slope2(q)>1.0)
-                        result=std::min(result,root({a[p],a[q],inf},
-                                                    {lengths[p],lengths[q],1.0}));
+                    if (!(a[q]<result) || !(body_slope2+slope2(q)>1.0))
+                        continue;
+                    const double candidate=root({a[p],a[q],inf},
+                                                {lengths[p],lengths[q],1.0});
+                    if (candidate<result) {
+                        result=candidate;
+                        body_slope2=slope2(p);
+                    }
                 }
             }
         }

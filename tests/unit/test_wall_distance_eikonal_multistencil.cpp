@@ -165,8 +165,23 @@ void check_pruning() {
     std::uniform_real_distribution<double> sample(0.0,4.0);
     std::vector<double> d(g.points.size());
     const auto id=g.index(1,1,1);
-    for (int trial=0;trial<4096;++trial) {
-        for (auto& v:d) v=rng()%4==0?inf:sample(rng);
+    for (int trial=0;trial<8192;++trial) {
+        for (auto& v:d) {
+            switch (trial<4096 ? 0 : 1+(trial-4096)%3) {
+                case 0:
+                    v=rng()%4==0?inf:sample(rng);
+                    break;
+                case 1:
+                    v=rng()%4==0?inf:static_cast<double>(rng()%5);
+                    break;
+                case 2:
+                    v=rng()%4==0?std::nextafter(1.0,inf):1.0;
+                    break;
+                default:
+                    v=rng()%4==0?std::nextafter(1.0,0.0):1.0;
+                    break;
+            }
+        }
         std::array<double,13> a{};
         for (std::size_t q=0;q<directions.size();++q)
             a[q]=std::min(d[static_cast<std::size_t>(static_cast<std::ptrdiff_t>(id)-stencil.offsets[q])],
@@ -217,5 +232,5 @@ int main() {
     check_separated_fronts();
     check_pruning();
     check_reciprocal_mask();
-    std::cout<<"PASS: causal roots, stretched plane, invalid/disconnected grid, aligned and rotated cubes, separated fronts 4096 stencil comparisons and reciprocal masks\n";
+    std::cout<<"PASS: causal roots, stretched plane, invalid/disconnected grid, aligned and rotated cubes, separated fronts 8192 stencil comparisons and reciprocal masks\n";
 }

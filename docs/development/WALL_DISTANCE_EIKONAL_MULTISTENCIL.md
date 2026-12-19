@@ -148,3 +148,20 @@ N64. Median setup times were 9.56 → 5.35 ms (N48) and 23.85 → 12.82 ms (N64)
 The full experimental distance calculation was 362 → 363 ms and 800 → 765 ms,
 respectively. This is a setup improvement, not a 40% improvement for wall
 distance or for a CFD solve. It does not change the production BVH selection.
+
+## Reusing the incumbent slope during sweeps
+
+For each body diagonal, the squared positive-part slope is evaluated once per
+incumbent value and refreshed when a face-diagonal pair lowers that value.
+A face at or beyond the incumbent cannot reduce the causal root: the
+one-body-direction candidate has already been considered. No relaxation,
+root formula, seed band, or convergence tolerance is changed.
+
+Exact local A/B against d8b29712: 2,627,008 identical sampled cell updates,
+including masks, missing neighbors and near ties (Release and ASan/UBSan).
+Full distance fields were bit-identical on the cylinder and the separated
+two-obstacle case at N24, N48 and N64. On N64, ten pinned alternating pairs give
+median standalone distance times of 789 → 715 ms (cylinder) and
+934 → 870 ms (cube). At N48 the cylinder went from 313 to 307 ms.
+Peak RSS was about 40 MiB on both builds in three N64 pairs. No general
+performance, production BVH, or complex N128 qualification is implied.
