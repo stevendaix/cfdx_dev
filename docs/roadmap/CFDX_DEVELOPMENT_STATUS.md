@@ -183,6 +183,12 @@ Photographie GitHub : master `773968906a3b0376588500c9f7b1e3701a3628b5`, 23 PR o
 - **BFS/SST.** À partir des dérivées mesurées, norme de l'inverse du bloc local appliqué au bloc d'un voisin (21 blocs) : jusqu'à 18,13, et 6,78 / 3,05 aux deux points chauds au dernier état contre 1,07 au témoin. Le bloc voisin ne pèse pourtant qu’environ 15 à 20 % du bloc local en norme aux points chauds. Cible suivante : inclure les cellules voisines dans le préconditionnement et mesurer le vrai résidu. Ce n'est pas le rayon spectral du système complet ni une preuve de convergence.
 - **#1278.** Rectangle fini sur grille à trois espacements distincts : 464 976 points hors projection sur six cas. Écart multi-stencil / Godunov axial ≤1,47e-13, Release et ASan/UBSan concordants (fuites non testées). Ici les diagonales ne s'activent pas : aucun bénéfice multi-stencil revendiqué, aucun changement N128.
 
+### 19 décembre, contrôle de 19 h Paris — invariance géométrique et oracle de blocs
+
+- **#1278, en-tête exact** `cdf7d4f4a6e4805707cb1ed6d3ae1aee6adb201c` : un rectangle fini sur N17/N33/N65 a été translaté et ses axes ont été permutés. En Release, 1 892 850 comparaisons, aucune graine changée, écart maximal 2,33e-10 pour une translation de 2²⁰. Cet essai ne qualifie ni la distance signée N128 ni un réglage de production.
+- **SST / Lean** : deux lemmes compilés, sur le défaut créé lorsqu'on omet un bloc de voisin et l'équivalence de l'élimination de Schur à deux blocs sous injectivité. Un oracle instrumenté à quatre inconnues est préparé sur le porteur BFS de 20 540 cellules ; ces lemmes ne démontrent pas la convergence globale.
+- Aucun seuil ou réglage par défaut modifié, aucune CI relancée et aucune fusion par cette mission.
+
 ## Priorités et file
 
 **P0 :** stabiliser master, développer la distance Eikonal robuste et auditer systématiquement les opérateurs. **Décision de Steven du 16 décembre 2026 :** BVH reste le défaut de production ; Eikonal devient le chantier EDP prioritaire ([#1278](https://github.com/stevendaix/cfdx_dev/pull/1278), suivi #946). AD signé reste une recherche distincte avec ses échecs et gates inchangés ; ne pas répéter le calcul stock. **P1 en parallèle :** solveurs, SST/physique et performance. **P2 :** Lean, RAG, modèles, ergonomie et industrialisation. Pas de nouvelle file ni d’attente séquentielle entre les phases, mais les fusions, elles, se font une par une.
