@@ -165,3 +165,28 @@ outer iterations, and accepted all 887 Kp actions; the iterative runs accepted
 890. Neither complete case declared physical convergence at the two-iteration
 cap. This is not a Release performance claim or a substitute for measuring the
 20,540-cell BFS case with the same configurations.
+
+
+#### Small exact-degree ordering experiment
+
+With the native backend already selected, `pcd_kp_direct_native_multifrontal_minimum_degree_experimental=true`
+uses a deterministic degree-bucket elimination order with bounded bitset
+scratch (at most 1,024 rows). RCM remains the default. Exceeding the size or
+symbolic work cap is a refusal, not an implicit change of ordering. Scaling,
+pivot thresholds, certificates and other solver options are unchanged.
+
+On the exact reduced BFS Kp matrices (192 and 768 rows), the factors contained
+3,966 → 2,740 and 29,588 → 15,768 entries, respectively, counting the shared
+diagonal once. In nine alternating single-CPU local runs the combined
+ordering, symbolic plan and numeric factorization medians were approximately
+0.165 → 0.174 ms and 1.072 → 0.781 ms in the run with captured nonzero inputs. The peak dense-front payload nevertheless
+increased from 4,104 → 21,440 and 14,472 → 105,008 bytes. The external UMFPACK
+reference on explicitly constructed CSC(A) had 2,450 and 14,894 entries.
+Residuals were checked against the original CSR for 34 right-hand sides per
+case and order, including a recorded nonzero right-hand side. The two
+production-entry-point runs on 192 cells each accepted all 2,000 nested Kp
+actions, but the outer solver stalled at the same reported relative residual
+(6.441945e-3). On 768 cells the new path also accepted all 2,000 nested Kp
+actions; the outer solve still did not converge. This is not a
+full-solve speedup, an overall peak-RSS comparison, or a qualification on
+the BFS mesh of 20,540 cells.

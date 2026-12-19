@@ -1099,6 +1099,9 @@ inline void validate_incompressible_controls(
         c.algorithm != PressureVelocityAlgorithm::PIMPLE)
         throw std::invalid_argument(
             "PISO neighbour correction requires PISO or PIMPLE algorithm");
+    if (c.coupling.pcd_kp_direct_native_multifrontal_minimum_degree_experimental &&
+        !c.coupling.pcd_kp_direct_native_multifrontal_experimental)
+        throw std::invalid_argument("minimum-degree ordering requires the experimental native Kp backend");
     if (c.coupling.pcd_kp_direct_native_multifrontal_experimental &&
         c.coupling.pcd_kp_direct_umfpack_experimental)
         throw std::invalid_argument("Select only one experimental direct Kp backend");
@@ -5186,6 +5189,9 @@ inline cfdx::core::SolverResult solve_coupled_momentum_continuity(
         if ((controls.coupling.pcd_kp_direct_umfpack_experimental ||
              use_native_direct_kp) && nc > cfdx::core::NativeMultifrontalKp::max_rows)
             throw std::invalid_argument("direct Kp experiment is limited to 25000 cells");
+        if (controls.coupling.pcd_kp_direct_native_multifrontal_minimum_degree_experimental &&
+            nc > cfdx::core::NativeMultifrontalKp::max_minimum_degree_rows)
+            throw std::invalid_argument("native Kp minimum-degree experiment is limited to 1024 cells");
 #ifdef CFDX_WITH_UMFPACK
         std::shared_ptr<cfdx::core::UmfpackPressure> direct_kp;
         if (controls.coupling.pcd_kp_direct_umfpack_experimental)
@@ -5193,7 +5199,8 @@ inline cfdx::core::SolverResult solve_coupled_momentum_continuity(
 #endif
         auto native_kp = use_native_direct_kp
             ? (persistent_native_kp ? std::move(persistent_native_kp)
-                                    : std::make_shared<cfdx::core::NativeMultifrontalKp>())
+                                    : std::make_shared<cfdx::core::NativeMultifrontalKp>(
+                                          controls.coupling.pcd_kp_direct_native_multifrontal_minimum_degree_experimental))
             : std::shared_ptr<cfdx::core::NativeMultifrontalKp>{};
         if (!controls.coupling.pcd_kp_direct_umfpack_experimental && !native_kp)
             pcd_ops->laplacian_preconditioner =
@@ -6995,7 +7002,8 @@ inline IncompressibleSolveResult solve_steady_incompressible(
     // The context itself validates exact CSR structure and coefficient keys.
     auto persistent_native_kp =
         controls.coupling.pcd_kp_direct_native_multifrontal_experimental
-            ? std::make_shared<cfdx::core::NativeMultifrontalKp>()
+            ? std::make_shared<cfdx::core::NativeMultifrontalKp>(
+                controls.coupling.pcd_kp_direct_native_multifrontal_minimum_degree_experimental)
             : std::shared_ptr<cfdx::core::NativeMultifrontalKp>{};
 
     for (std::size_t iter = 1; iter <= controls.convergence.max_iterations; ++iter) {

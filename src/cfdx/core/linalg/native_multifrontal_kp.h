@@ -10,6 +10,7 @@
 #include <chrono>
 #include <cmath>
 #include <cstddef>
+#include <cstdint>
 #include <cstring>
 #include <limits>
 #include <memory>
@@ -502,6 +503,68 @@ inline std::vector<Index> rcm_order(const CSR& A) {
     }
     return result;
 }
+inline constexpr Index small_exact_degree_max_rows=1024;
+// Bounded dense-bit symbolic scratch only; no numeric coefficients are inspected.
+inline std::vector<Index> small_exact_degree_order(const CSR& a) {
+    if(a.n==0||a.n>small_exact_degree_max_rows)return {};
+    const Index words=(a.n+63)/64;
+    std::vector<std::uint64_t> rows(a.n*words);
+    for(Index i=0;i<a.n;++i)
+        for(Index e=a.rows[i];e<a.rows[i+1];++e){
+            const auto j=a.cols[e];
+            if(i!=j){rows[i*words+j/64]|=std::uint64_t(1)<<(j%64);
+                     rows[j*words+i/64]|=std::uint64_t(1)<<(i%64);}
+        }
+    auto count=[](std::uint64_t x){
+#if defined(__GNUC__) || defined(__clang__)
+        return static_cast<Index>(__builtin_popcountll(x));
+#else
+        Index n=0;for(;x;x&=x-1)++n;return n;
+#endif
+    };
+    auto lowest=[](std::uint64_t x){
+#if defined(__GNUC__) || defined(__clang__)
+        return static_cast<Index>(__builtin_ctzll(x));
+#else
+        Index n=0;for(;!(x&1);x>>=1)++n;return n;
+#endif
+    };
+    std::vector<std::uint64_t> buckets(a.n*words);
+    std::vector<Index> degree(a.n,0),out;
+    out.reserve(a.n);
+    auto insert=[&](Index d,Index i){buckets[d*words+i/64]|=std::uint64_t(1)<<(i%64);};
+    auto erase=[&](Index d,Index i){buckets[d*words+i/64]&=~(std::uint64_t(1)<<(i%64));};
+    for(Index i=0;i<a.n;++i){
+        for(Index k=0;k<words;++k)degree[i]+=count(rows[i*words+k]);
+        insert(degree[i],i);
+    }
+    Index work=0,dmin=0;
+    const Index budget=std::min<Index>(2000000,64*a.cols.size()+a.n);
+    while(out.size()<a.n){
+        Index v=a.n;
+        while(v==a.n&&dmin<a.n){
+            for(Index w=0;w<words;++w)if(auto bits=buckets[dmin*words+w]){
+                v=w*64+lowest(bits);break;
+            }
+            if(v==a.n)++dmin;
+        }
+        if(v==a.n)return {};
+        if(dmin && words>(budget-work)/dmin)return {};
+        work+=dmin*words;
+        erase(dmin,v);out.push_back(v);
+        auto* pivot=&rows[v*words];
+        for(Index k=0;k<words;++k)for(auto bits=pivot[k];bits;bits&=bits-1){
+            auto u=k*64+lowest(bits);
+            auto* next=&rows[u*words]; Index added=0;
+            for(Index w=0;w<words;++w){added+=count(pivot[w]&~next[w]);next[w]|=pivot[w];}
+            next[u/64]&=~(std::uint64_t(1)<<(u%64));next[v/64]&=~(std::uint64_t(1)<<(v%64));
+            const auto nd=degree[u]+added-2; // union adds self; remove self and the eliminated neighbor
+            if(nd!=degree[u]){erase(degree[u],u);degree[u]=nd;insert(nd,u);dmin=std::min(dmin,nd);}
+        }
+    }
+    return out;
+}
+
 }  // namespace native_multifrontal_detail
 
 enum class NativeKpRefusal {
@@ -542,6 +605,7 @@ class NativeMultifrontalKp {
     using Plan=native_multifrontal_detail::PanelPlan;
     using StaticFactor=native_multifrontal_detail::PanelNumeric;
     using DynamicFactor=native_multifrontal_detail::DelayedNumeric;
+    const bool small_minimum_degree_;
     CSR cached_;
     std::unique_ptr<Plan> plan_;
     std::unique_ptr<StaticFactor> static_;
@@ -559,6 +623,10 @@ class NativeMultifrontalKp {
     }
 
 public:
+    explicit NativeMultifrontalKp(bool small_minimum_degree=false) noexcept
+        : small_minimum_degree_(small_minimum_degree) {}
+    static constexpr std::size_t max_minimum_degree_rows =
+        native_multifrontal_detail::small_exact_degree_max_rows;
     static constexpr std::size_t max_rows=25000;
     static constexpr std::size_t max_nnz=2000000;
     std::size_t symbolic_builds() const noexcept {return symbolic_builds_;}
@@ -574,7 +642,7 @@ public:
             return status;
         };
         const auto n=a.n_rows(),nz=a.nnz();
-        if(n>max_rows||nz>max_nnz) return refuse(NativeKpRefusal::RESOURCE_LIMIT);
+        if(n>max_rows||nz>max_nnz||(small_minimum_degree_&&n>max_minimum_degree_rows)) return refuse(NativeKpRefusal::RESOURCE_LIMIT);
         if(n==0||a.n_cols()!=n||nz==0||
            b.size()!=n||x.size()!=n||!b.is_valid()||!a.is_consistent()||
            !std::isfinite(tolerance)||tolerance<=0.0)
@@ -602,7 +670,10 @@ public:
                 cached_.v.assign(av,av+nz);
                 if(!plan_){
                     const auto started=Clock::now();
-                    auto order=native_multifrontal_detail::rcm_order(cached_);
+                    auto order=small_minimum_degree_
+                        ? native_multifrontal_detail::small_exact_degree_order(cached_)
+                        : native_multifrontal_detail::rcm_order(cached_);
+                    if(order.size()!=n) return refuse(NativeKpRefusal::RESOURCE_LIMIT);
                     plan_=std::make_unique<Plan>(cached_,std::move(order),16);
                     diagnostics_.symbolic_us=elapsed_us(started);
                     ++symbolic_builds_;

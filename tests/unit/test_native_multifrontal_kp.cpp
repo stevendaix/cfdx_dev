@@ -22,6 +22,37 @@ int main() {
     run_case("Kp certificate links across translation units", [] {
         EXPECT_TRUE(native_kp_certificate_links_across_translation_units());
     });
+    run_case("minimum degree is deterministic on a star and postpones the hub", [] {
+        using namespace native_multifrontal_detail;
+        CSR a{5,{0,5,7,9,11,13},{0,1,2,3,4,0,1,0,2,0,3,0,4},Vec(13,1)};
+        const auto order=small_exact_degree_order(a);
+        EXPECT_TRUE((order==std::vector<Index>{1,2,3,0,4}));
+        EXPECT_TRUE(small_exact_degree_order(a)==order);
+    });
+    run_case("opt-in minimum degree retains the exact Kp certificate and cache", [] {
+        NativeMultifrontalKp solver(true);
+        const auto a=fixture(4.0,true);
+        Vector rhs(4,1.0),x(4,-2.0);
+        for(int i=0;i<2;++i){
+            const auto result=solver.solve(a,rhs,x,1e-10);
+            EXPECT_TRUE(result.status==SolverStatus::CONVERGED);
+            EXPECT_TRUE(solver.diagnostics().relative_residual_upper<=1e-10L);
+            EXPECT_TRUE(solver.diagnostics().forward_bound<=1e-8L);
+        }
+        EXPECT_TRUE(solver.symbolic_builds()==1);
+        EXPECT_TRUE(solver.numeric_builds()==1);
+    });
+    run_case("minimum degree limit cannot publish or silently switch methods", [] {
+        NativeMultifrontalKp solver(true);
+        const auto n=NativeMultifrontalKp::max_minimum_degree_rows+1;
+        SparseMatrix a(n,n);
+        for(std::size_t i=0;i<n;++i)a.push_back(i,i,1.0);
+        a.finalize();
+        Vector rhs(n,1.0),x(n,-2.0);
+        solver.solve(a,rhs,x,1e-10);
+        EXPECT_TRUE(solver.diagnostics().refusal==NativeKpRefusal::RESOURCE_LIMIT);
+        for(std::size_t i=0;i<n;++i)EXPECT_NEAR(x(i),-2.0,0.0);
+    });
     run_case("Kp certified, symbolic and numeric reuse have distinct keys", [] {
         const auto first=fixture(4.0);
         const auto second=fixture(4.5);

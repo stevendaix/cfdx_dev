@@ -92,6 +92,8 @@ struct CouplingControls {
     // Independent opt-in native multifrontal backend for bounded PCD Kp.
     // Requires the unchanged inner residual and a forward-error certificate.
     bool pcd_kp_direct_native_multifrontal_experimental = false;
+    // Small native Kp ordering experiment; never selected implicitly.
+    bool pcd_kp_direct_native_multifrontal_minimum_degree_experimental = false;
     // Diagnostic A/B only: align the nested pressure operators' gauge column
     // with the monolithic eliminated gauge column. No production default change.
     bool pcd_consistent_gauge_experimental = false;
