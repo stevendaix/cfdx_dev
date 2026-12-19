@@ -19,6 +19,21 @@ static_assert(!std::is_constructible<WallDistanceBvh,const WallSurface&&>::value
               "BVH cannot retain a const temporary WallSurface");
 
 int main() {
+    // At a large distance-to-spacing ratio the absolute-coordinate
+    // discriminant loses the RHS. Solve the analytic isotropic root.
+    for (const int exponent : {-600, -500, 0, 500, 600}) {
+        const double h=std::ldexp(1.0,exponent);
+        const double origin=std::ldexp(h,28);
+        for (const double rhs : {0.5, 1.0, 2.0}) {
+            const double expected=origin+h*(rhs/std::sqrt(3.0));
+            const double computed=eikonal_update({origin,origin,origin},{h,h,h},rhs);
+            const double ulp=std::nextafter(expected, std::numeric_limits<double>::infinity())
+                             - expected;
+            demand(std::isfinite(computed) && std::abs(computed-expected)<=2.0*ulp,
+                   "Eikonal root lost scale or translation invariance");
+        }
+    }
+
     // A ray crosses the INTERIOR of a triangle whose size changes over ten
     // decades. The expected answer is analytic; nearest_distance() is only
     // checked to ensure the surface itself is geometrically well formed.
