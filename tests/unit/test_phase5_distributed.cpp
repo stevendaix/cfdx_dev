@@ -3,6 +3,7 @@
 #include <algorithm>
 #include <cmath>
 #include <cstdio>
+#include <limits>
 #include <string>
 #include <vector>
 
@@ -119,6 +120,24 @@ int main(int argc, char** argv) {
                 "rank-independent restart component-1 mismatch");
         require(std::abs(permuted(i, 2) + (gid + 1.0)) < 1e-14,
                 "rank-independent restart component-2 mismatch");
+    }
+
+    // A nonfinite value on a single target rank must be refused on both
+    // ranks before any component of the destination changes.
+    if (rank == 0) state(1, 2) = std::numeric_limits<double>::quiet_NaN();
+    write_distributed_checkpoint(path, state);
+    bool refused = false;
+    try {
+        read_distributed_checkpoint(path, permuted);
+    } catch (const std::runtime_error& error) {
+        refused = std::string(error.what()) == "distributed HDF5: nonfinite checkpoint field";
+    }
+    require(refused, "nonfinite checkpoint was not collectively refused");
+    for (std::size_t i = 0; i < permuted.local_size(); ++i) {
+        const double gid = static_cast<double>(permuted.global_ids()[i]);
+        require(permuted(i, 0) == gid + 1.0 && permuted(i, 1) == 100.0 + gid &&
+                permuted(i, 2) == -(gid + 1.0),
+                "refused restart changed a destination value");
     }
 
     MPI_Barrier(MPI_COMM_WORLD);
