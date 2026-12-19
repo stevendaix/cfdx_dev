@@ -737,8 +737,9 @@ def test_hilo_cli_rejected_first_state_does_not_publish_legacy_dat(tmp_path):
     assert not strict_load(output / "execution.json")["artifacts"]["restart_dat"]
 
 
-def test_pcd_direct_kp_capture_preserves_nested_certificate(tmp_path):
-    """Optional UMFPACK path, rejects unsupported builds instead of falling back."""
+@pytest.mark.parametrize("backend", ["umfpack", "native_multifrontal"])
+def test_pcd_direct_kp_capture_preserves_nested_certificate(tmp_path, backend):
+    """Both optional direct Kp paths preserve the independent RHS certificate."""
     import os
     import re
     import struct
@@ -747,9 +748,14 @@ def test_pcd_direct_kp_capture_preserves_nested_certificate(tmp_path):
     solver = os.environ.get("CFDX_PRODUCTION_SOLVER")
     if not solver:
         pytest.skip("set CFDX_PRODUCTION_SOLVER for native PCD replay checks")
+    iterations = 2 if backend == "native_multifrontal" else 1
     case = tmp_path / "direct.cfdx.h5"
     write_case(
-        case, iterations=1, algorithm="coupled", schur="pcd", preconditioner="auto"
+        case,
+        iterations=iterations,
+        algorithm="coupled",
+        schur="pcd",
+        preconditioner="auto",
     )
     with h5py.File(case, "r+") as data:
         setup = json.loads(data.attrs["case_setup_json"])
@@ -759,8 +765,8 @@ def test_pcd_direct_kp_capture_preserves_nested_certificate(tmp_path):
         setup["numerics"]["raw_settings"].update(
             campaign.COUPLED_OUTER_EXPERIMENTS["pcd_commutator_beta05"]
         )
-        setup["numerics"]["raw_settings"].update(
-            pcd_kp_direct_umfpack_experimental="true",
+        setup["numerics"]["raw_settings"][f"pcd_kp_direct_{backend}_experimental"] = (
+            "true"
         )
         data.attrs["case_setup_json"] = json.dumps(setup)
     command = [
@@ -769,20 +775,21 @@ def test_pcd_direct_kp_capture_preserves_nested_certificate(tmp_path):
         str(case),
         "--experimental-sst",
         "--iterations",
-        "1",
+        str(iterations),
         "--output-dir",
         str(tmp_path / "run"),
     ]
     env = {
         **os.environ,
         "CFDX_BFS_PCD_INNER_TRACE": "1",
+        "CFDX_BFS_STAGE_TRACE": "1",
         "CFDX_COUPLED_LINEAR_TOL": "1e-13",
         "CFDX_PCD_KP_CAPTURE_PREFIX": str(tmp_path / "kp"),
     }
     run = subprocess.run(
         command, env=env, capture_output=True, text=True, timeout=90, check=False
     )
-    if "direct Kp requires CFDX_WITH_UMFPACK" in run.stderr:
+    if backend == "umfpack" and "direct Kp requires CFDX_WITH_UMFPACK" in run.stderr:
         assert run.returncode != 0
         assert not list(tmp_path.glob("kp_rhs*.cfp"))
         return
@@ -794,13 +801,33 @@ def test_pcd_direct_kp_capture_preserves_nested_certificate(tmp_path):
     ]
     assert len(matches) >= 3, run.stderr[-2500:]
     assert all(
-        m["direct_umfpack"] == "1"
+        m["direct_umfpack"] == ("1" if backend == "umfpack" else "0")
+        and m.get("direct_native_multifrontal", "0")
+        == ("1" if backend == "native_multifrontal" else "0")
         and m["status"] == "0"
         and m["accepted"] == "1"
         and float(m["effective_tolerance"]) == 1e-10
         and float(m["independent_true_relative_rhs"]) <= 1e-10
         for m in matches
     )
+    if backend == "native_multifrontal":
+        assert all(
+            m["native_kp_refusal"] == "none"
+            and float(m["native_kp_forward_bound"]) <= 1e-8
+            and float(m["native_kp_residual_upper"]) <= 1e-10
+            and m["native_kp_symbolic_builds"] == "1"
+            and int(m["native_kp_front_payload_peak_bytes"]) > 0
+            and float(m["native_kp_certificate_us"]) > 0
+            for m in matches
+        )
+        outer_begin = "BFS_PHASE_V10 iteration=2 phase=COUPLED_LINEAR_BEGIN"
+        assert outer_begin in run.stderr, run.stderr[-2500:]
+        outer_log = run.stderr.split(outer_begin, 1)[1]
+        assert any(
+            "native_kp_reused_symbolic=1" in line
+            for line in outer_log.splitlines()
+            if line.startswith("COUPLED_NESTED_PCD_KP ")
+        ), outer_log[-2500:]
     captures = sorted(tmp_path.glob("kp_rhs*.cfp"))
     assert [p.name for p in captures] == [f"kp_rhs{i}.cfp" for i in range(1, 4)]
     for path in captures:
@@ -814,7 +841,8 @@ def test_pcd_direct_kp_capture_preserves_nested_certificate(tmp_path):
     assert not strict_load(tmp_path / "run" / "execution.json")["converged"]
 
 
-def test_pcd_direct_kp_rejects_legacy_action(tmp_path):
+@pytest.mark.parametrize("backend", ["umfpack", "native_multifrontal"])
+def test_pcd_direct_kp_rejects_legacy_action(tmp_path, backend):
     import os
     import subprocess
 
@@ -827,7 +855,9 @@ def test_pcd_direct_kp_rejects_legacy_action(tmp_path):
     )
     with h5py.File(case, "r+") as data:
         setup = json.loads(data.attrs["case_setup_json"])
-        setup["numerics"]["raw_settings"]["pcd_kp_direct_umfpack_experimental"] = "true"
+        setup["numerics"]["raw_settings"][f"pcd_kp_direct_{backend}_experimental"] = (
+            "true"
+        )
         data.attrs["case_setup_json"] = json.dumps(setup)
     result = subprocess.run(
         [

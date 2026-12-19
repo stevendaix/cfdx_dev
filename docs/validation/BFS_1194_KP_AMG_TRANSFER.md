@@ -118,3 +118,75 @@ Validation locale sur l'exécutable final : 677 tests Python ciblés
 réussis, 13 ignorés, 4 contrôles C++ du fichier de capture réussis,
 Ruff PASS. Aucune CI distante lourde relancée, aucun seuil numérique
 changé; la qualification physique, MPI et GPU restent ouvertes.
+
+### Optional native multifrontal Kp
+
+A separate research flag, `pcd_kp_direct_native_multifrontal_experimental=true`,
+selects the native backend for the nested Kp of either commutator action.
+It is off by default, mutually exclusive with the external UMFPACK option,
+and limited to a serial auxiliary CSR of at most 25,000 rows. The pre-existing
+Krylov and UMFPACK paths remain unchanged when this flag is off.
+
+The adapter rebuilds the symbolic analysis on any pattern change and the
+numeric factors on any coefficient change. It attempts bounded frontal panels
+first and uses the native delayed-pivot path only if that factorization rejects
+an unsafe pivot. An uncertain forward-error bound, an inapplicable operator,
+or a failure of the original inner residual target is a refusal: no candidate
+is published and no implicit switch to another backend takes place. The outer
+PCD certificate, momentum, SST and physical criteria remain unchanged.
+
+This is an experimental integration, not qualification of the native direct
+solver on the 20,540-cell BFS capture or promotion to the default configuration.
+
+#### Observability and explicit recovery
+
+The native Kp trace identifies input/FP-environment failures, a resource limit,
+no admissible pivot, nonfinite arithmetic, an absent forward certificate, and
+whether the forward-error or residual budget failed. A finite outward
+Euclidean residual bound checks the existing relative L2 target; it does not
+replace the independent outer PCD check. An inapplicable result never publishes
+the candidate. If the experiment refuses, retain the input capture and reason;
+to continue with the established backend, explicitly disable the experimental
+flag and replay the unchanged case. No automatic change of backend or tolerance.
+
+One context belongs to a serial nonlinear solve. A subsequent outer iteration
+can reuse the symbolic plan only with the same CSR pattern, and numeric factors
+only with byte-identical coefficients; the context is not shared across cases.
+Timings separate symbolic preparation, numeric factorization, witness,
+triangular solve and certification. The reported front payload counts only the
+dense numeric buffers, not overall process peak memory.
+
+Local paired observation on the 192-cell fixture, two nonlinear iterations,
+same tolerances and diagnostic flags, unoptimized functional binary: three
+alternating pairs gave median 5.37 s with the existing iterative Kp and 3.85 s
+with the experimental native Kp. Process peak RSS was 20,284 versus 20,328 KiB.
+The native runs performed one symbolic and one numeric preparation across both
+outer iterations, and accepted all 887 Kp actions; the iterative runs accepted
+890. Neither complete case declared physical convergence at the two-iteration
+cap. This is not a Release performance claim or a substitute for measuring the
+20,540-cell BFS case with the same configurations.
+
+
+#### Small exact-degree ordering experiment
+
+With the native backend already selected, `pcd_kp_direct_native_multifrontal_minimum_degree_experimental=true`
+uses a deterministic degree-bucket elimination order with bounded bitset
+scratch (at most 1,024 rows). RCM remains the default. Exceeding the size or
+symbolic work cap is a refusal, not an implicit change of ordering. Scaling,
+pivot thresholds, certificates and other solver options are unchanged.
+
+On the exact reduced BFS Kp matrices (192 and 768 rows), the factors contained
+3,966 → 2,740 and 29,588 → 15,768 entries, respectively, counting the shared
+diagonal once. In nine alternating single-CPU local runs the combined
+ordering, symbolic plan and numeric factorization medians were approximately
+0.165 → 0.174 ms and 1.072 → 0.781 ms in the run with captured nonzero inputs. The peak dense-front payload nevertheless
+increased from 4,104 → 21,440 and 14,472 → 105,008 bytes. The external UMFPACK
+reference on explicitly constructed CSC(A) had 2,450 and 14,894 entries.
+Residuals were checked against the original CSR for 34 right-hand sides per
+case and order, including a recorded nonzero right-hand side. The two
+production-entry-point runs on 192 cells each accepted all 2,000 nested Kp
+actions, but the outer solver stalled at the same reported relative residual
+(6.441945e-3). On 768 cells the new path also accepted all 2,000 nested Kp
+actions; the outer solve still did not converge. This is not a
+full-solve speedup, an overall peak-RSS comparison, or a qualification on
+the BFS mesh of 20,540 cells.
