@@ -129,6 +129,33 @@ void check_separated_fronts() {
             "separated fronts violate geometry ordering");
 }
 
+void check_reciprocal_mask() {
+    using namespace multistencil_eikonal_detail;
+    std::mt19937 rng(83527);
+    const std::array<WallDistanceVec3,5> spacings={{{1,1,1},{1,1,2},{1,2,1},
+                                                     {2,1,1},{1,2,3}}};
+    for (std::size_t trial=0;trial<512;++trial) {
+        const std::size_t nx=3+rng()%8,ny=3+rng()%8,nz=3+rng()%8;
+        const auto g=make_wall_distance_grid(nx,ny,nz,{0,0,0},
+            spacings[trial%spacings.size()],
+            [&](auto){return rng()%100<trial%101;});
+        const Stencil stencil(g);
+        for (std::size_t k=0;k<nz;++k) for (std::size_t j=0;j<ny;++j)
+            for (std::size_t i=0;i<nx;++i) {
+                const auto id=g.index(i,j,k);
+                std::uint32_t expected=0;
+                if (!g.solid[id]) for (std::size_t q=0;q<directions.size();++q)
+                    if (stencil.enabled(q)) {
+                        if (stencil.admissible(i,j,k,directions[q],-1))
+                            expected|=1u<<(2*q);
+                        if (stencil.admissible(i,j,k,directions[q],1))
+                            expected|=1u<<(2*q+1);
+                    }
+                require(stencil.allowed[id]==expected,"reciprocal mask changed a link");
+            }
+    }
+}
+
 void check_pruning() {
     using namespace multistencil_eikonal_detail;
     const auto g=make_wall_distance_grid(3,3,3,{0,0,0},{1,1,1},[](auto){return false;});
@@ -189,5 +216,6 @@ int main() {
     check_cube(true);
     check_separated_fronts();
     check_pruning();
-    std::cout<<"PASS: causal roots, stretched plane, invalid/disconnected grid, aligned and rotated cubes, separated fronts and 4096 stencil comparisons\n";
+    check_reciprocal_mask();
+    std::cout<<"PASS: causal roots, stretched plane, invalid/disconnected grid, aligned and rotated cubes, separated fronts 4096 stencil comparisons and reciprocal masks\n";
 }

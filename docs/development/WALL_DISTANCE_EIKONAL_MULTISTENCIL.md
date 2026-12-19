@@ -134,3 +134,17 @@ Next:
 4. Only after independent geometry accuracy is qualified, evaluate
    SST wall distance, y+, stresses and wall friction. Until then keep
    the production default unchanged.
+
+## Reciprocal link construction
+
+The stencil validates each Cartesian grid-box link once, then stores both
+orientations. Reversing the step visits the same set of corners; the current cell
+is already known to be fluid. The regression checks each bit against both old
+directional checks on 512 masked cubic and stretched grids.
+
+The pinned-CPU comparison on a faceted cylinder (ten alternating pairs) with the
+stabilized Eikonal header produced bit-identical distance fields at N24, N48 and
+N64. Median setup times were 9.56 → 5.35 ms (N48) and 23.85 → 12.82 ms (N64).
+The full experimental distance calculation was 362 → 363 ms and 800 → 765 ms,
+respectively. This is a setup improvement, not a 40% improvement for wall
+distance or for a CFD solve. It does not change the production BVH selection.

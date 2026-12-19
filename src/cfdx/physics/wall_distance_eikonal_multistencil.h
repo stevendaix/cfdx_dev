@@ -70,8 +70,15 @@ struct Stencil {
                     if (g.solid[id]) continue;
                     for (std::size_t q=0;q<directions.size();++q) {
                         if (!enabled(q)) continue;
-                        if (admissible(i,j,k,directions[q],-1)) allowed[id]|=1u<<(2*q);
-                        if (admissible(i,j,k,directions[q],1)) allowed[id]|=1u<<(2*q+1);
+                        if (admissible(i,j,k,directions[q],1)) {
+                            const auto neighbour=static_cast<std::size_t>(
+                                static_cast<std::ptrdiff_t>(id)+offsets[q]);
+                            // Reversing the step visits the same box corners.
+                            // The forward check already includes the endpoint;
+                            // the original cell passed the solid guard above.
+                            allowed[id]|=1u<<(2*q+1);
+                            allowed[neighbour]|=1u<<(2*q);
+                        }
                     }
                 }
     }
