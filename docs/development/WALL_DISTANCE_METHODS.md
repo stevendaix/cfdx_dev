@@ -66,3 +66,8 @@ residual does not establish correctness of the reconstructed distance.
 4. The production turbulence verification/validation campaign remains
    separate and is to be connected later through #118. This benchmark does
    not qualify SST/SA/DES/DDES/IDDES.
+## Experimental Eikonal development (2026-12-16)
+
+See [orthogonal multistencils and separated fronts](WALL_DISTANCE_EIKONAL_MULTISTENCIL.md).
+The new method is only an explicit standalone research API, not selected
+by the production dispatcher. SEARCH_BASED/BVH remains the default.
