@@ -39,6 +39,12 @@ Photographie GitHub : master `773968906a3b0376588500c9f7b1e3701a3628b5`, 23 PR o
 - **SST BFS, cellule 5850 près de la marche :** premier rejet retrouvé sans répéter la campagne de quatre essais. À l'itération 4, le pas complet réduit le résidu signé local de k de 5,51e−9 à 1,68e−9 (−69,5 %), mais son dénominateur de normalisation baisse davantage et le mérite passe de 0,82915 à 0,83165. Les bilans signés ferment pour les trois états inspectés ; destruction ≈77 % du résidu et diffusion quasiment égale au flux de paroi. Ce constat est local, pas une justification de modifier le critère de convergence.
 - **Intégration :** master inchangé, 24 PR ouvertes dont 14 brouillons. Aucune fusion. Release et Godunov verts pour #1289 ; qualification complète non acquise.
 
+### Point vérifié du 19 décembre, 12 h Paris
+
+- **Eikonal ordre 2 :** le balayage synchrone donne les mêmes champs bit à bit quand on inverse le parcours, sur quatre cylindres manufacturés, mais ne supprime pas l'asymétrie. Sur N48, huit paires CPU épinglé donnent 0,127 s en place contre 0,200 s en synchrone (ratio apparié médian ×1,54 ; 4 contre 7 balayages). Aucun des trois filtres locaux essayés ne rétablit la symétrie. Ne pas promouvoir cette variante.
+- **SST BFS 20 540 :** quatre essais réassemblés d'une correction couplée de trois cellules ne satisfont pas le critère à l'itération 4. Le pire défaut passe à la cellule voisine 5852 ; meilleur mérite 0,83151 contre 0,82915 avant le pas. Ne pas étendre le patch cellule par cellule ; chercher une direction de correction mieux adaptée et garder les critères existants.
+- **Intégration :** [#1289](https://github.com/stevendaix/cfdx_dev/pull/1289) passe Release et DebugSanitizers au SHA publié, reste en brouillon. Master inchangé, 24 PR ouvertes dont 14 brouillons ; aucune fusion.
+
 ## Priorités et file
 
 **P0 :** stabiliser master, développer la distance Eikonal robuste et auditer systématiquement les opérateurs. **Décision de Steven du 16 décembre 2026 :** BVH reste le défaut de production ; Eikonal devient le chantier EDP prioritaire ([#1278](https://github.com/stevendaix/cfdx_dev/pull/1278), suivi #946). AD signé reste une recherche distincte avec ses échecs et gates inchangés ; ne pas répéter le calcul stock. **P1 en parallèle :** solveurs, SST/physique et performance. **P2 :** Lean, RAG, modèles, ergonomie et industrialisation. Pas de nouvelle file ni d’attente séquentielle entre les phases, mais les fusions, elles, se font une par une.
