@@ -112,6 +112,36 @@ int main() {
         EXPECT_NEAR(coeff(q,0,0),4.,0.);
         EXPECT_NEAR(q.rhs(0),2.,0.);
     });
+    run_case("v29_full_owner_rhs_overflow_is_transactional",[]{
+        auto q=two_cell();
+        const auto original=q;
+        EXPECT_THROW(sst_apply_weighted_owner_matrix_v29(
+            q,{1,1},{std::numeric_limits<double>::max(),1.},{1.,1.}),
+            std::invalid_argument);
+        for (std::size_t row=0; row<2; ++row) {
+            EXPECT_NEAR(q.rhs(row),original.rhs(row),0.);
+            EXPECT_NEAR(q.diagonal[row],original.diagonal[row],0.);
+            for (std::size_t col=0; col<2; ++col)
+                EXPECT_NEAR(coeff(q,row,col),coeff(original,row,col),0.);
+        }
+    });
+    run_case("v29_partial_owner_diagonal_overflow_is_transactional",[]{
+        auto q=two_cell();
+        const double large=0.75*std::numeric_limits<double>::max();
+        const auto* columns=q.matrix.columns_data();
+        for (auto k=q.matrix.row_offsets_data()[0];k<q.matrix.row_offsets_data()[1];++k)
+            if (columns[k]==0) q.matrix.values_data()[k]=large;
+        q.diagonal[0]=large;
+        const auto original=q;
+        EXPECT_THROW(sst_apply_weighted_owner_matrix_v29(
+            q,{1,0},{0.125,0.},{.55,0.},false),std::invalid_argument);
+        for (std::size_t row=0; row<2; ++row) {
+            EXPECT_NEAR(q.rhs(row),original.rhs(row),0.);
+            EXPECT_NEAR(q.diagonal[row],original.diagonal[row],0.);
+            for (std::size_t col=0; col<2; ++col)
+                EXPECT_NEAR(coeff(q,row,col),coeff(original,row,col),0.);
+        }
+    });
     run_case("v29_options_off_by_default_and_independent",[]{
         TurbulenceTransportControls c;c.model=TurbulenceModel::SST;
         EXPECT_TRUE(!c.sst_pseudo_transient_v29_experimental);

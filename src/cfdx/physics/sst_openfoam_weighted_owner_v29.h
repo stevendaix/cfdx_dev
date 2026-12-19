@@ -83,17 +83,25 @@ inline SSTV29WallMatrixAudit sst_apply_weighted_owner_matrix_v29(
             for (auto j=offsets[row];j<offsets[row+1];++j)
                 if (columns[j]!=row) a[j]=0.;
             // Preserve the assembled diagonal as OpenFOAM setValue does.
-            staged.rhs(row)=staged.diagonal[row]*target[row];
+            const double fixed_rhs=staged.diagonal[row]*target[row];
+            if (!std::isfinite(fixed_rhs))
+                throw std::invalid_argument("V29 wall matrix: fixed owner RHS overflow");
+            staged.rhs(row)=fixed_rhs;
         } else {
             // Partial setValue in a STEADY equation without extra relaxation
             // or a ddt diagonal: coeff=f/(1-f)*diag, rhs+=coeff*target.
             const double delta=w[row]/(1.-w[row])*staged.diagonal[row];
-            if (!(delta>0.) || !std::isfinite(delta) ||
-                !std::isfinite(staged.rhs(row)+delta*target[row]))
+            if (!(delta>0.) || !std::isfinite(delta))
                 throw std::invalid_argument("V29 wall matrix: fractional overflow");
-            a[diag[row]]+=delta;
-            staged.diagonal[row]+=delta;
-            staged.rhs(row)+=delta*target[row];
+            const double matrix_diagonal=a[diag[row]]+delta;
+            const double stored_diagonal=staged.diagonal[row]+delta;
+            const double rhs=staged.rhs(row)+delta*target[row];
+            if (!std::isfinite(matrix_diagonal) || !std::isfinite(stored_diagonal) ||
+                !std::isfinite(rhs))
+                throw std::invalid_argument("V29 wall matrix: fractional overflow");
+            a[diag[row]]=matrix_diagonal;
+            staged.diagonal[row]=stored_diagonal;
+            staged.rhs(row)=rhs;
         }
     }
     equation=std::move(staged);
