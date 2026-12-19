@@ -17,6 +17,16 @@ Ce fichier donne la photographie et l’ordre de travail, pas un deuxième backl
 | CI interne | Préflight sur #1275 ; persistance et équivalence de couverture non démontrées | Niveaux 0–3 reproductibles sur environnement interne |
 | Performance | Pas de baseline commune validée | ×2 puis ×5, ×10 exploratoire ; précision physique et maillage constants |
 
+## Point vérifié du 19 décembre, 09 h Paris
+
+Photographie GitHub : master `773968906a3b0376588500c9f7b1e3701a3628b5`, 23 PR ouvertes dont 13 brouillons. Aucune fusion lors de ce contrôle.
+
+| Chantier | Comparaison contrôlée et résultat | Décision |
+|---|---|---|
+| BFS, premier FGMRES, [#1287](https://github.com/stevendaix/cfdx_dev/pull/1287) `978d5a8d2635a3a3fd6abdb8d602be351a077988` | Même maillage 20 540 cellules, état initial et critères, même binaire Release et cœur. Une à trois passes vitesse : **1 192 → 673 itérations**, **23,67 → 14,71 s** (−37,8 % sur cette phase), résidu vrai relatif 9,94e−13 → 9,92e−13. Les deux essais n'ont pas terminé SST au budget du comparatif. | Garder expérimental jusqu'à qualification du calcul couplé complet. |
+| SST, [#1288](https://github.com/stevendaix/cfdx_dev/pull/1288) `0fef103230e4435e87ca499d5be382eb01229ee1` | Comparaison à OpenFOAM v2606 : géométrie et entrées rapprochées, traitements de paroi distincts. Deux paires Release sur la fenêtre SST 1–50 : **24,10 → 22,74 s** (−5,7 %), traces échantillonnées identiques. Pré-commit et audit GitHub verts au SHA. | Pas de changement par défaut, pas de qualification physique ou de gain de bout en bout. |
+| Eikonal, [#1267](https://github.com/stevendaix/cfdx_dev/pull/1267) `dca74f47db40f3c0dd49c5735db9c31062cceebf`, distinct de [#1278](https://github.com/stevendaix/cfdx_dev/pull/1278) | Le polynôme évalué en distance absolue perd de la précision. Prototype local à différences autour du voisin actif : oracle par bissection longue précision, **13 128 → 0** résultats au-delà de 2 ULP sur 24 000 cas manufacturés, ASan/UBSan identiques (fuites non testées). Cube N32/64/128, mêmes 2 balayages ; N128 résidu discret 1,73e−12 → 6,22e−15, erreur géométrique RMS/h ≈ 0,64478 inchangée. | Correctif de robustesse local, pas une explication du blocage AD signé N128. Comparer au solveur de recherche #1278, mesurer le coût et conserver BVH par défaut. |
+
 ## Priorités et file
 
 **P0 :** stabiliser master, développer la distance Eikonal robuste et auditer systématiquement les opérateurs. **Décision de Steven du 16 décembre 2026 :** BVH reste le défaut de production ; Eikonal devient le chantier EDP prioritaire ([#1278](https://github.com/stevendaix/cfdx_dev/pull/1278), suivi #946). AD signé reste une recherche distincte avec ses échecs et gates inchangés ; ne pas répéter le calcul stock. **P1 en parallèle :** solveurs, SST/physique et performance. **P2 :** Lean, RAG, modèles, ergonomie et industrialisation. Pas de nouvelle file ni d’attente séquentielle entre les phases, mais les fusions, elles, se font une par une.
