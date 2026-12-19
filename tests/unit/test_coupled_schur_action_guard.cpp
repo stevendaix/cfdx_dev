@@ -71,6 +71,42 @@ int main() {
         CoupledBlockSchurAMGPreconditioner pre(2, options);
         EXPECT_TRUE(!pre.setup(A));
     });
+    run_case("three block Jacobi passes preserve the pressure operator and refine velocity", [] {
+        SparseMatrix a(8, 8);
+        for (std::size_t i = 0; i < 8; ++i) a.push_back(i, i, 2.0);
+        a.push_back(0, 1, -1.0);
+        a.push_back(1, 0, -1.0);
+        // The back-substitution uses the velocity sweeps, even with no D action.
+        a.push_back(0, 6, 1.0);
+        a.finalize();
+        CoupledBlockSchurOptions options;
+        CoupledBlockSchurAMGPreconditioner base(2, options);
+        options.three_velocity_sweeps_experimental = true;
+        CoupledBlockSchurAMGPreconditioner candidate(2, options);
+        EXPECT_TRUE(base.setup(a));
+        EXPECT_TRUE(candidate.setup(a));
+        const auto& s0 = base.schur_matrix();
+        const auto& s1 = candidate.schur_matrix();
+        EXPECT_TRUE(s0.nnz() == s1.nnz());
+        for (std::size_t i = 0; i < s0.nnz(); ++i)
+            EXPECT_TRUE(s0.values_data()[i] == s1.values_data()[i]);
+        const Vector rhs = [] { Vector r(8, 0.0); r(0) = 2.0; r(6) = 2.0; return r; }();
+        Vector x0(8, 0.0), x1(8, 0.0);
+        EXPECT_TRUE(base.apply(rhs, x0));
+        EXPECT_TRUE(candidate.apply(rhs, x1));
+        EXPECT_TRUE(x0(6) == x1(6));
+        EXPECT_NEAR(x0(0), 0.5, 1e-12);
+        EXPECT_NEAR(x0(1), 0.0, 1e-12);
+        EXPECT_NEAR(x1(0), 0.625, 1e-12);
+        EXPECT_NEAR(x1(1), 0.25, 1e-12);
+    });
+    run_case("three velocity sweeps reject untested factorizations", [&] {
+        CoupledBlockSchurOptions options;
+        options.three_velocity_sweeps_experimental = true;
+        options.factorization = CoupledSchurFactorization::Diagonal;
+        CoupledBlockSchurAMGPreconditioner candidate(2, options);
+        EXPECT_TRUE(!candidate.setup(A));
+    });
     run_case("nested_schur_guard_checks_actual_vector_even_if_converged", [&] {
         SolverResult reported{};
         reported.status = SolverStatus::CONVERGED;

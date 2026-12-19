@@ -4667,6 +4667,22 @@ inline cfdx::core::SolverResult solve_coupled_momentum_continuity(
                      controls.coupling.coupled_schwarz_experimental))
         throw std::invalid_argument(
             "V63 selfp is a separately named, experimental BlockLocal opt-in only");
+    const bool use_three_velocity_sweeps = [] {
+        const char* value = std::getenv("CFDX_COUPLED_VELOCITY_SWEEPS_V1");
+        if (!value || std::string(value) == "1") return false;
+        if (std::string(value) == "3") return true;
+        throw std::invalid_argument("CFDX_COUPLED_VELOCITY_SWEEPS_V1 must be 1 or 3");
+    }();
+    if (use_three_velocity_sweeps) {
+        if (!use_n8_block_schur || v63_selfp ||
+            controls.coupling.coupled_schwarz_experimental ||
+            solver_plan.preconditioner == PreconditionerModel::BraessSarazin ||
+            (schur_model != CoupledSchurModel::SIMPLE &&
+             schur_model != CoupledSchurModel::BlockLocal))
+            throw std::invalid_argument(
+                "three velocity sweeps require SIMPLE or BlockLocal with coupled block Schur AMG");
+        std::cerr << "COUPLED_VELOCITY_SWEEPS_V1 sweeps=3 pressure_schur_unchanged=1\n";
+    }
     const bool use_pcd =
         schur_model == CoupledSchurModel::PCD;
     const bool use_lsc_bfbt =
@@ -4808,6 +4824,7 @@ inline cfdx::core::SolverResult solve_coupled_momentum_continuity(
             controls.coupling.schur_action_growth_guard_experimental ? 1e10 : 0.0;
         options.factorization = CoupledSchurFactorization::Full;
         options.velocity_approximation = CoupledSchurVelocityApproximation::Block;
+        options.three_velocity_sweeps_experimental = use_three_velocity_sweeps;
         options.schur_approximation =
             schur_model == CoupledSchurModel::SIMPLE
                 ? CoupledSchurApproximationModel::SIMPLE
@@ -5516,6 +5533,7 @@ inline cfdx::core::SolverResult solve_coupled_momentum_continuity(
         coupled_preconditioner = std::move(schur);
     } else if (use_n8_block_schur) {
         CoupledBlockSchurOptions options;
+        options.three_velocity_sweeps_experimental = use_three_velocity_sweeps;
         options.max_action_amplification =
             controls.coupling.schur_action_growth_guard_experimental ? 1e10 : 0.0;
         if (solver_plan.preconditioner == PreconditionerModel::BraessSarazin) {

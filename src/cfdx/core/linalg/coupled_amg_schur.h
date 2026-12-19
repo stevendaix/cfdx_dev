@@ -61,6 +61,9 @@ struct CoupledBlockSchurOptions {
     // Store its inverse scale 1/alpha, shared by velocity and Schur actions.
     // A scale of one retains the historical Block-Schur behavior.
     double velocity_inverse_scale = 1.0;
+    // Research: use 3 block-Jacobi sweeps in the two velocity actions.
+    // The local inverse used to form the pressure Schur stays unchanged.
+    bool three_velocity_sweeps_experimental = false;
     // Optional, common to all six Schur families: reject a catastrophic
     // A*M^-1*r image BEFORE the outer FGMRES/Arnoldi basis is contaminated.
     // Zero keeps the existing production path exactly unchanged.
@@ -124,6 +127,12 @@ public:
             options_.velocity_inverse_scale > 4.0)
             return fail("invalid Braess-Sarazin velocity scale");
 
+        if (options_.three_velocity_sweeps_experimental &&
+            (options_.factorization != CoupledSchurFactorization::Full ||
+             options_.velocity_inverse_scale != 1.0 ||
+             (options_.schur_approximation != CoupledSchurApproximationModel::SIMPLE &&
+              options_.schur_approximation != CoupledSchurApproximationModel::BlockLocal)))
+            return fail("three velocity sweeps require full SIMPLE or BlockLocal");
         if (!prepare_numeric_state(A)) return false;
         if (options_.schur_approximation == CoupledSchurApproximationModel::PCD) {
             if (!pcd_schur_)
@@ -349,6 +358,18 @@ public:
 
         const auto solve_velocity = [&](const Vector& rhs_u, const Vector& pressure,
                                          Vector& out_u) {
+            if (options_.three_velocity_sweeps_experimental) {
+                Vector corrected(nv_);
+                for (std::size_t row = 0; row < nv_; ++row) {
+                    double value = rhs_u(row);
+                    for (std::size_t k = row_[row]; k < row_[row + 1]; ++k)
+                        if (col_[k] >= nv_)
+                            value -= val_[k] * pressure(col_[k] - nv_);
+                    corrected(row) = value;
+                }
+                apply_velocity_inverse(corrected, out_u);
+                return;
+            }
             for (std::size_t c = 0; c < n_cells_; ++c) {
                 double in[3] = {
                     rhs_u(c), rhs_u(n_cells_ + c), rhs_u(2 * n_cells_ + c)};
@@ -547,6 +568,25 @@ private:
     }
 
     void apply_velocity_inverse(const Vector& r, Vector& z) const {
+        apply_velocity_local_inverse(r, z);
+        if (!options_.three_velocity_sweeps_experimental)
+            return;
+        Vector defect(nv_), correction(nv_);
+        for (int pass = 1; pass < 3; ++pass) {
+            for (std::size_t row = 0; row < nv_; ++row) {
+                double value = r(row);
+                for (std::size_t k = row_[row]; k < row_[row + 1]; ++k)
+                    if (col_[k] < nv_)
+                        value -= val_[k] * z(col_[k]);
+                defect(row) = value;
+            }
+            apply_velocity_local_inverse(defect, correction);
+            for (std::size_t i = 0; i < nv_; ++i)
+                z(i) += correction(i);
+        }
+    }
+
+    void apply_velocity_local_inverse(const Vector& r, Vector& z) const {
         for (std::size_t c = 0; c < n_cells_; ++c) {
             const double in[3] = {r(c), r(n_cells_ + c), r(2*n_cells_ + c)};
             for (std::size_t i = 0; i < 3; ++i) {
