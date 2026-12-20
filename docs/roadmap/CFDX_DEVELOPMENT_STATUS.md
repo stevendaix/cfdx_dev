@@ -512,6 +512,12 @@ BFS 20 540 cellules, état figé de la deuxième transaction SST, troisième it�
 
 Restart parallèle, contrôle isolé : quatre reprises HDF5 4→2, 2→5, 5→4 et 1→5 préservent les bits des neuf valeurs sur un test de trois cellules et trois composantes, malgré des partitions vides. Comprend zéros signés et sous-normaux. Contrôle du chemin de reprise, pas d’une simulation complète.
 
+### 20 décembre, 18 h (Paris) : deuxième pas SST sous plafond omega
+
+Même état figé du BFS 20 540 cellules, #1194 HEAD `b2e8e32f6028d70a4067abeb99a26ed2881cb454`. Répéter le premier pas borné dégrade le pire défaut de k et celui d’omega. Réassembler les dérivées et recalculer la correction abaisse k au pas plein, mais augmente omega malgré son plafond linéarisé. À mi-pas, vérifié par réassemblage, k et omega diminuent tous deux : 0,177473 → 0,166834 → 0,161356 et 0,119324 → 0,113426 → 0,109315. C’est un rejeu, pas la trajectoire de production ; la transaction SST du calcul complet reste bloquée.
+
+Sur le premier état, réduire la base de 32 à 24 directions (même plafond linéarisé et même borne logarithmique) réduit de 64 à 48 le nombre d’assemblages pour les différences centrées ; le maximum prédit passe de 0,166704 à 0,166969. Ce sous-espace réduit n’a pas encore été rejoué non linéairement. Le calcul des 32 directions au deuxième état a pris 3,20 s sur un seul cœur dans ce rejeu ; ce n’est pas un gain mesuré sur la simulation.
+
 ## Priorités et file
 
 **P0 :** stabiliser master, développer la distance Eikonal robuste et auditer systématiquement les opérateurs. **Décision de Steven du 16 décembre 2026 :** BVH reste le défaut de production ; Eikonal devient le chantier EDP prioritaire ([#1278](https://github.com/stevendaix/cfdx_dev/pull/1278), suivi #946). AD signé reste une recherche distincte avec ses échecs et gates inchangés ; ne pas répéter le calcul stock. **P1 en parallèle :** solveurs, SST/physique et performance. **P2 :** Lean, RAG, modèles, ergonomie et industrialisation. Pas de nouvelle file ni d’attente séquentielle entre les phases, mais les fusions, elles, se font une par une.
