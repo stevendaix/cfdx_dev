@@ -38,7 +38,9 @@ cmake --build build --parallel --target cfdx_core cfdx_production_solver
 
 Some Python tests additionally require packages such as `meshio`,
 `h5py`, `numpy` and `pytest`; tests whose dependencies are missing are
-skipped at configure time.
+skipped at configure time. In particular, both meshio tests
+(`test_meshio_bridge`, `test_mesh_geometry_matrix`) require all of
+`meshio`, `numpy` and `h5py`.
 
 ## Repository layout
 
