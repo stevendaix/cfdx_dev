@@ -2332,18 +2332,15 @@ add_cfdx_test(test_n11_fw2_positivity_clamp_counter tests/unit/test_n11_fw2_posi
             set_tests_properties(test_production_solver_numerics_e2e PROPERTIES
                 ENVIRONMENT "CFDX_PRODUCTION_SOLVER=$<TARGET_FILE:cfdx_production_solver>;PYTHONPATH=${CMAKE_SOURCE_DIR}/src/cfdx/python")
         endif()
-        # These tests import meshio (and h5py/numpy for the bridge);
-        # registering them without the modules only produces
-        # ModuleNotFoundError failures unrelated to CFDX itself.
-        execute_process(
-            COMMAND ${Python3_EXECUTABLE} -c "import meshio, numpy"
-            RESULT_VARIABLE CFDX_MESHIO_TEST_DEPS_RESULT
-            OUTPUT_QUIET ERROR_QUIET)
+        # Both tests need meshio/numpy/h5py (the geometry matrix imports
+        # h5py itself and drives scripts/meshio_import.py, which imports
+        # h5py unconditionally); registering them without the modules only
+        # produces ModuleNotFoundError failures unrelated to CFDX itself.
         execute_process(
             COMMAND ${Python3_EXECUTABLE} -c "import meshio, numpy, h5py"
-            RESULT_VARIABLE CFDX_MESHIO_BRIDGE_DEPS_RESULT
+            RESULT_VARIABLE CFDX_MESHIO_TEST_DEPS_RESULT
             OUTPUT_QUIET ERROR_QUIET)
-        if(CFDX_MESHIO_BRIDGE_DEPS_RESULT EQUAL 0)
+        if(CFDX_MESHIO_TEST_DEPS_RESULT EQUAL 0)
             add_test(NAME test_meshio_bridge
                      COMMAND ${Python3_EXECUTABLE}
                              ${CMAKE_SOURCE_DIR}/tests/mesh/test_meshio_bridge.py
@@ -2359,7 +2356,7 @@ add_cfdx_test(test_n11_fw2_positivity_clamp_counter tests/unit/test_n11_fw2_posi
                              ${CMAKE_SOURCE_DIR}/scripts/meshio_import.py)
         else()
             message(STATUS
-                "Skipping test_mesh_geometry_matrix: meshio/numpy not available")
+                "Skipping test_mesh_geometry_matrix: meshio/numpy/h5py not available")
         endif()
     endif()
 
