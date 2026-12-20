@@ -524,6 +524,12 @@ Sur l’état BFS figé à 20 540 cellules (#1194, HEAD `b2e8e32f6028d70a4067abe
 
 Pour le premier programme linéaire à 24 directions, politique de pas et cap omega inchangés : un témoin primal faisable et une borne duale vérifiés en arithmétique rationnelle encadrent l’optimum des coefficients FP64 stockés avec une largeur de 2,85e−12. Cela certifie le problème linéarisé enregistré, pas la convergence SST.
 
+### 20 décembre, 20 h (Paris) : bilan du défaut SST après six pas
+
+BFS 20 540 cellules, état figé, #1194 HEAD `b2e8e32f6028d70a4067abeb99a26ed2881cb454`. Après six pas à 24 directions, les pires résidus locaux de k et omega diminuent respectivement de 17,4 % et 28,8 %. Le bilan réassemblé de la cellule limitante de k (572, à l’amont, sans face de paroi) montre que le défaut brut baisse de 41,2 %. La baisse vient du déséquilibre production-destruction ; les variations de convection et de diffusion compensent une partie du gain. Dans la cellule 3917, le résidu normalisé baisse alors que le défaut brut augmente de 6,1 %. Les deux mesures ne sont donc pas interchangeables. Fermeture des 35 bilans vérifiée à moins de 7e−19 dans les unités du résidu ; aucune cause physique ni convergence du calcul couplé démontrée.
+
+Les tests isolés de reprise MPI rejettent collectivement les fichiers de dimensions incompatibles (composantes ou nombre global de cellules) dans six essais, sans modifier les champs, avec jusqu’à deux rangs vides. Les trois reprises valides témoins restent exactes bit à bit.
+
 ## Priorités et file
 
 **P0 :** stabiliser master, développer la distance Eikonal robuste et auditer systématiquement les opérateurs. **Décision de Steven du 16 décembre 2026 :** BVH reste le défaut de production ; Eikonal devient le chantier EDP prioritaire ([#1278](https://github.com/stevendaix/cfdx_dev/pull/1278), suivi #946). AD signé reste une recherche distincte avec ses échecs et gates inchangés ; ne pas répéter le calcul stock. **P1 en parallèle :** solveurs, SST/physique et performance. **P2 :** Lean, RAG, modèles, ergonomie et industrialisation. Pas de nouvelle file ni d’attente séquentielle entre les phases, mais les fusions, elles, se font une par une.
