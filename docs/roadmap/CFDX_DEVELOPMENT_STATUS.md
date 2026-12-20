@@ -518,6 +518,12 @@ Même état figé du BFS 20 540 cellules, #1194 HEAD `b2e8e32f6028d70a4067abeb99
 
 Sur le premier état, réduire la base de 32 à 24 directions (même plafond linéarisé et même borne logarithmique) réduit de 64 à 48 le nombre d’assemblages pour les différences centrées ; le maximum prédit passe de 0,166704 à 0,166969. Ce sous-espace réduit n’a pas encore été rejoué non linéairement. Le calcul des 32 directions au deuxième état a pris 3,20 s sur un seul cœur dans ce rejeu ; ce n’est pas un gain mesuré sur la simulation.
 
+### 20 décembre, 19 h (Paris) : deux corrections à 24 directions
+
+Sur l’état BFS figé à 20 540 cellules (#1194, HEAD `b2e8e32f6028d70a4067abeb99a26ed2881cb454`), recalculer la deuxième correction depuis l’état produit par la première à 24 directions donne les défauts maximaux k 0,177473 → 0,167541 → 0,157200 et omega 0,119324 → 0,113553 → 0,107847. Répéter la première correction aggrave les deux. Au deuxième état, les 48 réassemblages des différences centrées prennent 2,70 s dans ce rejeu ; 3,20 s pour 64 dans l’essai précédent à 32 directions, sur un autre état après le premier pas. Ce ne sont ni un benchmark apparié du temps ni une qualification du calcul complet, qui reste non convergé.
+
+Pour le premier programme linéaire à 24 directions, politique de pas et cap omega inchangés : un témoin primal faisable et une borne duale vérifiés en arithmétique rationnelle encadrent l’optimum des coefficients FP64 stockés avec une largeur de 2,85e−12. Cela certifie le problème linéarisé enregistré, pas la convergence SST.
+
 ## Priorités et file
 
 **P0 :** stabiliser master, développer la distance Eikonal robuste et auditer systématiquement les opérateurs. **Décision de Steven du 16 décembre 2026 :** BVH reste le défaut de production ; Eikonal devient le chantier EDP prioritaire ([#1278](https://github.com/stevendaix/cfdx_dev/pull/1278), suivi #946). AD signé reste une recherche distincte avec ses échecs et gates inchangés ; ne pas répéter le calcul stock. **P1 en parallèle :** solveurs, SST/physique et performance. **P2 :** Lean, RAG, modèles, ergonomie et industrialisation. Pas de nouvelle file ni d’attente séquentielle entre les phases, mais les fusions, elles, se font une par une.
