@@ -2947,7 +2947,7 @@ if(CFDX_BUILD_TESTS AND Python3_Interpreter_FOUND)
 endif()
 
 # V83 bounded inexact outer-progress policy: never a final convergence certificate.
-if(BUILD_TESTING)
+if(CFDX_BUILD_TESTS)
     add_executable(test_sst_outer_progress_v83 tests/unit/test_sst_outer_progress_v83.cpp)
     target_include_directories(test_sst_outer_progress_v83 PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}/src")
     target_compile_features(test_sst_outer_progress_v83 PRIVATE cxx_std_17)
@@ -2965,7 +2965,7 @@ if(CFDX_BUILD_TESTS AND Python3_Interpreter_FOUND)
 endif()
 
 # V84 bounded nonmonotone post-SST outer progress. V8 final gates unchanged.
-if(BUILD_TESTING)
+if(CFDX_BUILD_TESTS)
     add_executable(test_global_outer_progress_v84 tests/unit/test_global_outer_progress_v84.cpp)
     target_include_directories(test_global_outer_progress_v84 PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}/src")
     target_compile_features(test_global_outer_progress_v84 PRIVATE cxx_std_17)
@@ -2975,7 +2975,7 @@ if(BUILD_TESTING)
 endif()
 
 # V85 opt-in six-state progression. No changes to V8 final qualification.
-if(BUILD_TESTING)
+if(CFDX_BUILD_TESTS)
     add_executable(test_global_outer_progress_v85 tests/unit/test_global_outer_progress_v85.cpp)
     target_include_directories(test_global_outer_progress_v85 PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}/src")
     target_compile_features(test_global_outer_progress_v85 PRIVATE cxx_std_17)
@@ -2995,7 +2995,7 @@ if(CFDX_BUILD_TESTS AND Python3_Interpreter_FOUND)
 endif()
 
 # V86 BFS-only explicit opt-in trust-region guard: does NOT certify convergence.
-if(BUILD_TESTING)
+if(CFDX_BUILD_TESTS)
     add_executable(test_bfs_field_trust_guard_v86 tests/unit/test_bfs_field_trust_guard_v86.cpp)
     target_include_directories(test_bfs_field_trust_guard_v86 PRIVATE "${CMAKE_SOURCE_DIR}/src")
     target_compile_features(test_bfs_field_trust_guard_v86 PRIVATE cxx_std_17)
@@ -3005,7 +3005,7 @@ if(BUILD_TESTING)
 endif()
 
 # V87 necessary-only early velocity rejection: post-SST V86 gate remains mandatory.
-if(BUILD_TESTING)
+if(CFDX_BUILD_TESTS)
     add_executable(test_bfs_early_velocity_screen_v87 tests/unit/test_bfs_early_velocity_screen_v87.cpp)
     target_include_directories(test_bfs_early_velocity_screen_v87 PRIVATE "${CMAKE_SOURCE_DIR}/src")
     target_compile_features(test_bfs_early_velocity_screen_v87 PRIVATE cxx_std_17)
@@ -3014,7 +3014,7 @@ if(BUILD_TESTING)
         LABELS "bfs;v87;sst;early-reject;fail-closed" TIMEOUT 20)
 endif()
 
-if(BUILD_TESTING)
+if(CFDX_BUILD_TESTS)
     add_executable(test_bfs_local_step_trust_v88 tests/unit/test_bfs_local_step_trust_v88.cpp)
     target_include_directories(test_bfs_local_step_trust_v88 PRIVATE "${CMAKE_SOURCE_DIR}/src")
     target_compile_features(test_bfs_local_step_trust_v88 PRIVATE cxx_std_17)
@@ -3023,7 +3023,7 @@ if(BUILD_TESTING)
         LABELS "bfs;v88;sst;local-trust;fail-closed" TIMEOUT 20)
 endif()
 
-if(BUILD_TESTING)
+if(CFDX_BUILD_TESTS)
     if(CFDX_BUILD_TESTS AND Python3_Interpreter_FOUND)
         add_test(NAME test_bfs_pressure_regions_v90
             COMMAND ${Python3_EXECUTABLE} -m unittest -q tests.python.test_bfs_pressure_regions_v90)
@@ -3043,11 +3043,67 @@ if(BUILD_TESTING)
     set_tests_properties(test_bfs_pressure_transverse_v89 PROPERTIES
         LABELS "bfs;v89;pressure;transverse;fail-closed" TIMEOUT 20)
 endif()
-if(BUILD_TESTING)
+if(CFDX_BUILD_TESTS)
     add_executable(test_bfs_selective_retry_v89 tests/unit/test_bfs_selective_retry_v89.cpp)
     target_include_directories(test_bfs_selective_retry_v89 PRIVATE "${CMAKE_SOURCE_DIR}/src")
     target_compile_features(test_bfs_selective_retry_v89 PRIVATE cxx_std_17)
     add_test(NAME test_bfs_selective_retry_v89 COMMAND test_bfs_selective_retry_v89)
     set_tests_properties(test_bfs_selective_retry_v89 PROPERTIES
         LABELS "bfs;v89;pressure;transverse;retry;fail-closed" TIMEOUT 20)
+endif()
+
+# Optional Python test dependencies: the validation-mesh generators import
+# h5py/numpy unconditionally and a few tests run under pytest. Registering
+# them (and non-anchor tests consuming the generated meshes) on a machine without
+# those modules only produces ModuleNotFoundError failures unrelated to
+# CFDX itself, so disable them at configure time instead. CI installs the
+# modules, so the registered suite there is unchanged.
+if(CFDX_BUILD_TESTS AND Python3_Interpreter_FOUND)
+    execute_process(
+        COMMAND ${Python3_EXECUTABLE} -c "import h5py, numpy"
+        RESULT_VARIABLE CFDX_H5PY_TEST_DEPS_RESULT
+        OUTPUT_QUIET ERROR_QUIET)
+    if(NOT CFDX_H5PY_TEST_DEPS_RESULT EQUAL 0)
+        message(STATUS
+            "Disabling validation-mesh tests: h5py/numpy not available")
+        foreach(_cfdx_h5py_test IN ITEMS
+                test_generate_2d_validation_meshes
+                test_generate_quick_validation_meshes
+                test_generate_naca3d_mesh
+                test_naca_force_certificate_fail_closed
+                test_naca0012_wall_shear_audit_quick
+                test_cell_hotspots_native_hdf5_v36
+                test_naca0012_extruded_3d_quick
+                test_naca3d_linear_conduction_mms
+                test_naca3d_wall_quadratic_mesh
+                test_naca0012_wall_face_reconstruction_mms
+                test_naca_trailing_edge_gradient_mms
+                test_bfs_v83_case
+                test_bfs_v86_native_evidence
+                test_bfs_pressure_regions_v90)
+            if(TEST ${_cfdx_h5py_test})
+                set_tests_properties(${_cfdx_h5py_test}
+                    PROPERTIES DISABLED TRUE)
+            endif()
+        endforeach()
+    endif()
+    execute_process(
+        COMMAND ${Python3_EXECUTABLE} -c "import pytest"
+        RESULT_VARIABLE CFDX_PYTEST_DEPS_RESULT
+        OUTPUT_QUIET ERROR_QUIET)
+    if(NOT CFDX_PYTEST_DEPS_RESULT EQUAL 0)
+        message(STATUS "Disabling pytest tests: pytest not available")
+        foreach(_cfdx_pytest_test IN ITEMS
+                test_bfs_sst_wall_contract_v6
+                test_cell_hotspots_native_e2e
+                test_naca_farfield_face_flux_audit
+                test_naca_wall_radial_comparison
+                test_openfoam_results_cli_production_e2e
+                test_sst_persisted_cli_restart_e2e)
+            if(TEST ${_cfdx_pytest_test})
+                set_tests_properties(${_cfdx_pytest_test}
+                    PROPERTIES DISABLED TRUE)
+            endif()
+        endforeach()
+    endif()
 endif()
