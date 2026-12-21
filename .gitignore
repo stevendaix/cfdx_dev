@@ -37,3 +37,6 @@ prompt.mdbuild_san/
 
 # Executable documentation sources are plain Python/Jupytext; notebooks are generated locally only.
 *.ipynb
+
+# Compiled binaries at repository root
+/poisson_mms

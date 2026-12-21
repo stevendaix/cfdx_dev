@@ -71,16 +71,8 @@ if(HDF5_FOUND)
     if(CFDX_ENABLE_PARALLEL_HDF5 AND NOT HDF5_IS_PARALLEL)
         message(FATAL_ERROR "CFDX_ENABLE_PARALLEL_HDF5=ON but detected HDF5 is not parallel-enabled")
     endif()
-    # System HDF5 provides these via find_package
-    if(NOT HDF5_INCLUDE_DIRS)
-        set(HDF5_INCLUDE_DIRS ${HDF5_INCLUDE_DIRS})
-    endif()
-    if(NOT HDF5_C_LIBRARIES)
-        set(HDF5_C_LIBRARIES ${HDF5_C_LIBRARIES})
-    endif()
-    if(NOT HDF5_HL_LIBRARIES)
-        set(HDF5_HL_LIBRARIES ${HDF5_HL_LIBRARIES})
-    endif()
+    # System HDF5 provides HDF5_INCLUDE_DIRS / HDF5_C_LIBRARIES /
+    # HDF5_HL_LIBRARIES via find_package; nothing to fill in here.
 elseif(EXISTS "${CFDX_HDF5_DIR}/include/H5public.h")
     set(CFDX_HAS_HDF5 ON)
     message(STATUS "Using locally-built HDF5 (static) at ${CFDX_HDF5_DIR}")
@@ -409,6 +401,9 @@ if(CFDX_ENABLE_MPI)
         target_link_libraries(cfdx_core PUBLIC MPI::MPI_CXX)
         target_compile_definitions(cfdx_core PUBLIC CFDX_HAS_MPI=1)
     else()
+        message(WARNING
+            "CFDX_ENABLE_MPI=ON but MPI was not found. "
+            "MPI support disabled (CFDX_HAS_MPI=0).")
         target_compile_definitions(cfdx_core PUBLIC CFDX_HAS_MPI=0)
     endif()
 else()
@@ -2337,14 +2332,32 @@ add_cfdx_test(test_n11_fw2_positivity_clamp_counter tests/unit/test_n11_fw2_posi
             set_tests_properties(test_production_solver_numerics_e2e PROPERTIES
                 ENVIRONMENT "CFDX_PRODUCTION_SOLVER=$<TARGET_FILE:cfdx_production_solver>;PYTHONPATH=${CMAKE_SOURCE_DIR}/src/cfdx/python")
         endif()
-        add_test(NAME test_meshio_bridge
-                 COMMAND ${Python3_EXECUTABLE}
-                         ${CMAKE_SOURCE_DIR}/tests/mesh/test_meshio_bridge.py
-                         ${CMAKE_SOURCE_DIR}/scripts/meshio_import.py)
-        add_test(NAME test_mesh_geometry_matrix
-                 COMMAND ${Python3_EXECUTABLE}
-                         ${CMAKE_SOURCE_DIR}/tests/mesh/test_mesh_geometry_matrix.py
-                         ${CMAKE_SOURCE_DIR}/scripts/meshio_import.py)
+        # Both tests need meshio/numpy/h5py (the geometry matrix imports
+        # h5py itself and drives scripts/meshio_import.py, which imports
+        # h5py unconditionally); registering them without the modules only
+        # produces ModuleNotFoundError failures unrelated to CFDX itself.
+        execute_process(
+            COMMAND ${Python3_EXECUTABLE} -c "import meshio, numpy, h5py"
+            RESULT_VARIABLE CFDX_MESHIO_TEST_DEPS_RESULT
+            OUTPUT_QUIET ERROR_QUIET)
+        if(CFDX_MESHIO_TEST_DEPS_RESULT EQUAL 0)
+            add_test(NAME test_meshio_bridge
+                     COMMAND ${Python3_EXECUTABLE}
+                             ${CMAKE_SOURCE_DIR}/tests/mesh/test_meshio_bridge.py
+                             ${CMAKE_SOURCE_DIR}/scripts/meshio_import.py)
+        else()
+            message(STATUS
+                "Skipping test_meshio_bridge: meshio/numpy/h5py not available")
+        endif()
+        if(CFDX_MESHIO_TEST_DEPS_RESULT EQUAL 0)
+            add_test(NAME test_mesh_geometry_matrix
+                     COMMAND ${Python3_EXECUTABLE}
+                             ${CMAKE_SOURCE_DIR}/tests/mesh/test_mesh_geometry_matrix.py
+                             ${CMAKE_SOURCE_DIR}/scripts/meshio_import.py)
+        else()
+            message(STATUS
+                "Skipping test_mesh_geometry_matrix: meshio/numpy/h5py not available")
+        endif()
     endif()
 
     # I/O adapter tests (M0.10-T03)
