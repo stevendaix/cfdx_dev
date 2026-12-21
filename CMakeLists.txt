@@ -3054,7 +3054,7 @@ endif()
 
 # Optional Python test dependencies: the validation-mesh generators import
 # h5py/numpy unconditionally and a few tests run under pytest. Registering
-# them (and the tests consuming the generated meshes) on a machine without
+# them (and non-anchor tests consuming the generated meshes) on a machine without
 # those modules only produces ModuleNotFoundError failures unrelated to
 # CFDX itself, so disable them at configure time instead. CI installs the
 # modules, so the registered suite there is unchanged.
@@ -3071,20 +3071,12 @@ if(CFDX_BUILD_TESTS AND Python3_Interpreter_FOUND)
                 test_generate_quick_validation_meshes
                 test_generate_naca3d_mesh
                 test_naca_force_certificate_fail_closed
-                test_bfs_quick
-                test_naca0012_quick
                 test_naca0012_wall_shear_audit_quick
-                test_channel_quick
                 test_cell_hotspots_native_hdf5_v36
                 test_naca0012_extruded_3d_quick
-                test_naca3d_thermal_turbulence_smoke
                 test_naca3d_linear_conduction_mms
                 test_naca3d_wall_quadratic_mesh
-                test_bfs_qualification
-                test_naca0012_qualification
                 test_naca0012_wall_face_reconstruction_mms
-                test_naca0012_wall_shear_audit
-                test_channel_qualification
                 test_naca_trailing_edge_gradient_mms
                 test_bfs_v83_case
                 test_bfs_v86_native_evidence
