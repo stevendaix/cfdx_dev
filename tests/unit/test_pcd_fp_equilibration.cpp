@@ -37,6 +37,9 @@ int main() {
             EXPECT_TRUE(reserve_pcd_fp_capture_slot(false) == n);
         EXPECT_TRUE(reserve_pcd_fp_capture_slot(false) == 0);
         for (std::size_t n = 1; n <= 3; ++n)
+            EXPECT_TRUE(reserve_pcd_kp_capture_slot() == n);
+        EXPECT_TRUE(reserve_pcd_kp_capture_slot() == 0);
+        for (std::size_t n = 1; n <= 3; ++n)
             EXPECT_TRUE(reserve_pcd_fp_capture_slot(true) == n);
         EXPECT_TRUE(reserve_pcd_fp_capture_slot(true) == 0);
     });

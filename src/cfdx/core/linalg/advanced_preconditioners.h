@@ -206,25 +206,23 @@ public:
     bool apply(const Vector& r, Vector& z) const override {
         if (r.size() != n_ || z.size() != n_) return false;
 
-        std::vector<double> y(n_, 0.0);
+        // The backward pass consumes the forward solution in reverse order.
         for (std::size_t i = 0; i < n_; ++i) {
             double v = r(i);
             if (!std::isfinite(v)) return false;
-            for (std::size_t k = row_offsets_[i]; k < row_offsets_[i + 1]; ++k) {
+            for (std::size_t k = row_offsets_[i]; k < diag_pos_[i]; ++k) {
                 const std::size_t j = columns_[k];
-                if (j >= i) break;
-                v -= lu_[k] * y[j];
+                v -= lu_[k] * z(j);
             }
             if (!std::isfinite(v)) return false;
-            y[i] = v;
+            z(i) = v;
         }
 
         for (std::size_t ii = n_; ii-- > 0;) {
             const std::size_t i = ii;
-            double v = y[i];
-            for (std::size_t k = row_offsets_[i]; k < row_offsets_[i + 1]; ++k) {
+            double v = z(i);
+            for (std::size_t k = diag_pos_[i] + 1; k < row_offsets_[i + 1]; ++k) {
                 const std::size_t j = columns_[k];
-                if (j <= i) continue;
                 v -= lu_[k] * z(j);
             }
             z(i) = v / lu_[diag_pos_[i]];

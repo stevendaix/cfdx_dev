@@ -321,6 +321,8 @@ def _run(
     output: Path,
     iterations: int,
     restart: Path | None = None,
+    *,
+    rebuild_geometry: bool = False,
 ) -> subprocess.CompletedProcess[str]:
     command = [
         str(solver),
@@ -335,7 +337,16 @@ def _run(
     if restart is not None:
         command.extend(["--restart", str(restart)])
     return subprocess.run(
-        command, capture_output=True, text=True, timeout=120, check=False
+        command,
+        capture_output=True,
+        text=True,
+        timeout=120,
+        check=False,
+        env={
+            **os.environ,
+            "CFDX_TIMING": "1",
+            "CFDX_SST_REBUILD_GEOMETRY": "1" if rebuild_geometry else "0",
+        },
     )
 
 
@@ -370,6 +381,29 @@ def _assert_completed_run(
     # performed its full iteration budget so the field comparison below
     # compares equivalent iteration counts.
     assert summary["iterations"] == iterations
+    records = [
+        dict(token.split("=", 1) for token in line.split()[1:])
+        for line in run.stderr.splitlines()
+        if line.startswith("TIMING iter=")
+    ]
+    assert len(records) == iterations
+    phase_keys = ("mom_us", "pres_us", "sst_us", "audit_us")
+    for record in records:
+        assert int(record["attempts"]) >= 1
+        phases = [int(record[key]) for key in phase_keys]
+        assert min(phases) >= 0
+        assert sum(phases) <= int(record["total_us"])
+    sst_records = [
+        dict(token.split("=", 1) for token in line.split()[1:])
+        for line in run.stderr.splitlines()
+        if line.startswith("SST_TIMING ")
+    ]
+    assert len(sst_records) >= iterations
+    for record in sst_records:
+        assert all(
+            int(record[key]) >= 0
+            for key in ("geometry_us", "refresh_us", "transport_us")
+        )
     assert summary["artifacts"]["restart_dat"] is True
     assert summary["artifacts"]["convergence_json"] is True
     expected_converged = run.returncode == 0
@@ -475,14 +509,50 @@ ITER= 2
     continuous_dat = tmp_path / "continuous" / "restart.dat"
     assert continuous_dat.is_file()
     continuous_state = read_dat_restart(continuous_dat)
-    assert {"U", "p", "k", "omega"}.issubset(continuous_state.fields)
+    assert {"U", "p", "k", "omega", "sst_strain_rate", "sst_nu_t"}.issubset(
+        continuous_state.fields
+    )
+
+    # The cache must not alter any accepted field, including the face flux.
+    uncached_dir = tmp_path / "uncached"
+    uncached = _run(solver, production_case, uncached_dir, 2, rebuild_geometry=True)
+    _assert_completed_run(uncached, uncached_dir, 2)
+    uncached_state = read_dat_restart(uncached_dir / "restart.dat")
+    assert continuous_state.fields.keys() == uncached_state.fields.keys()
+    for name in continuous_state.fields:
+        np.testing.assert_array_equal(
+            continuous_state.fields[name].values,
+            uncached_state.fields[name].values,
+            err_msg=f"geometry cache changed {name}",
+        )
+    assert continuous_state.face_fields is not None
+    assert uncached_state.face_fields is not None
+    assert continuous_state.face_fields.keys() == uncached_state.face_fields.keys()
+    for name in continuous_state.face_fields:
+        np.testing.assert_array_equal(
+            continuous_state.face_fields[name].values,
+            uncached_state.face_fields[name].values,
+            err_msg=f"geometry cache changed face field {name}",
+        )
+    assert continuous.stderr.count("SST_CACHE_BUILD ") == 1
+    assert "SST_CACHE_BUILD " not in uncached.stderr
+    for run, expected in ((continuous, 1), (uncached, 0)):
+        records = [
+            dict(token.split("=", 1) for token in line.split()[1:])
+            for line in run.stderr.splitlines()
+            if line.startswith("SST_TIMING ")
+        ]
+        assert records
+        assert all(int(record["cached_geometry"]) == expected for record in records)
 
     first = _run(solver, production_case, tmp_path / "first_segment", 1)
     _assert_completed_run(first, tmp_path / "first_segment", 1)
     first_dat = tmp_path / "first_segment" / "restart.dat"
     assert first_dat.is_file()
     first_state = read_dat_restart(first_dat)
-    assert {"U", "p", "k", "omega"}.issubset(first_state.fields)
+    assert {"U", "p", "k", "omega", "sst_strain_rate", "sst_nu_t"}.issubset(
+        first_state.fields
+    )
 
     # --iterations is a per-invocation iteration budget, not a global target:
     # the resumed segment performs one more iteration after the first segment.
@@ -494,7 +564,192 @@ ITER= 2
     assert resumed_dat.is_file()
     resumed_state = read_dat_restart(resumed_dat)
     assert resumed_state.cells == continuous_state.cells
-    for name in ("U", "p", "k", "omega"):
-        _assert_close_field(
-            continuous_state.fields[name], resumed_state.fields[name], name
+    # Compare every persisted carrier/SST field before failing. Reporting
+    # only U used to hide whether p, k, or omega also diverged at the restart
+    # boundary, making the first failure insufficient to localize the defect.
+    # Each field keeps the original strict serialization-equivalence tolerance.
+    field_failures: list[str] = []
+    stage_diagnostics: list[str] = []
+    # Compare the exact inputs to the next momentum predictor, not only the
+    # final checkpoint. The continuous second predictor and restarted first
+    # predictor represent the same accepted iteration boundary.
+    continuous_predictor_path = (
+        tmp_path / "continuous" / "sst_momentum_predictor_states.json"
+    )
+    resumed_predictor_path = (
+        tmp_path / "resumed_segment" / "sst_momentum_predictor_states.json"
+    )
+    if continuous_predictor_path.is_file() and resumed_predictor_path.is_file():
+        continuous_predictors = json.loads(
+            continuous_predictor_path.read_text(encoding="utf-8")
         )
+        resumed_predictors = json.loads(
+            resumed_predictor_path.read_text(encoding="utf-8")
+        )
+        continuous_second = next(
+            (item for item in continuous_predictors if item["iteration"] == 2),
+            None,
+        )
+        resumed_first = next(
+            (item for item in resumed_predictors if item["iteration"] == 1),
+            None,
+        )
+        if continuous_second is None or resumed_first is None:
+            field_failures.append(
+                "predictor-state diagnostics do not contain continuous iteration 2 "
+                "and restarted iteration 1"
+            )
+        else:
+            for name in (
+                "U",
+                "p",
+                "mdot",
+                "mu_eff",
+                "k",
+                "omega",
+                "nu_t",
+                "strain_rate",
+                "wall_distance",
+            ):
+                a = np.asarray(continuous_second[name], dtype=float)
+                b = np.asarray(resumed_first[name], dtype=float)
+                if a.shape != b.shape:
+                    field_failures.append(
+                        f"first-predictor {name}: shape {a.shape} != {b.shape}"
+                    )
+                    continue
+                try:
+                    np.testing.assert_allclose(
+                        a,
+                        b,
+                        rtol=2e-10,
+                        atol=2e-12,
+                        err_msg=f"first-predictor {name}",
+                    )
+                except AssertionError:
+                    max_abs = float(np.max(np.abs(a - b)))
+                    max_rel = float(
+                        np.max(np.abs(a - b) / np.maximum(np.abs(b), 2e-12))
+                    )
+                    field_failures.append(
+                        f"first-predictor {name}: max_abs={max_abs:.9e}, "
+                        f"max_rel={max_rel:.9e}"
+                    )
+
+            # Diagnostic only: the solver's initialization callback observes
+            # the DAT-restored SST state before wall-distance/strain-rate/nu_t
+            # are recomputed. Report its transition to the first predictor
+            # without changing the strict predictor-equivalence gate.
+            pre_refresh_path = (
+                tmp_path / "resumed_segment" / "sst_pre_refresh_state.json"
+            )
+            if pre_refresh_path.is_file():
+                pre_refresh = json.loads(pre_refresh_path.read_text(encoding="utf-8"))
+                driver_state_path = (
+                    tmp_path / "resumed_segment" / "sst_driver_pre_solver_state.json"
+                )
+                if driver_state_path.is_file():
+                    driver_state = json.loads(
+                        driver_state_path.read_text(encoding="utf-8")
+                    )
+                    if driver_state.get("stage") != "after_driver_sst_dat_restore":
+                        field_failures.append(
+                            "driver SST diagnostic has an unexpected stage marker"
+                        )
+                    if pre_refresh.get("stage") != "after_dat_before_derived_refresh":
+                        field_failures.append(
+                            "solver SST diagnostic has an unexpected stage marker"
+                        )
+                    for name in (
+                        "U",
+                        "p",
+                        "k",
+                        "omega",
+                        "nu_t",
+                        "strain_rate",
+                        "wall_distance",
+                    ):
+                        before = np.asarray(driver_state[name], dtype=float)
+                        after = np.asarray(pre_refresh[name], dtype=float)
+                        if before.shape != after.shape:
+                            stage_diagnostics.append(
+                                f"driver-to-solver DAT diagnostic {name}: shape "
+                                f"{before.shape} != {after.shape}"
+                            )
+                            continue
+                        max_abs = float(np.max(np.abs(before - after)))
+                        relative_scale = np.maximum(np.abs(after), 2e-12)
+                        max_rel = float(np.max(np.abs(before - after) / relative_scale))
+                        stage_diagnostics.append(
+                            f"diagnostic driver-helper to solver-DAT {name}: "
+                            f"max_abs={max_abs:.9e}, max_rel={max_rel:.9e}"
+                        )
+                    if driver_state.get("fixed_velocity_values") != pre_refresh.get(
+                        "fixed_velocity_values"
+                    ):
+                        stage_diagnostics.append(
+                            "diagnostic fixed-velocity patch map differs between "
+                            "driver helper and solver DAT initialization"
+                        )
+                else:
+                    field_failures.append(
+                        "driver SST pre-solver diagnostic artifact missing"
+                    )
+                for name in (
+                    "U",
+                    "p",
+                    "k",
+                    "omega",
+                    "nu_t",
+                    "strain_rate",
+                    "wall_distance",
+                ):
+                    before = np.asarray(pre_refresh[name], dtype=float)
+                    after = np.asarray(resumed_first[name], dtype=float)
+                    if before.shape != after.shape:
+                        stage_diagnostics.append(
+                            f"pre-refresh diagnostic {name}: shape "
+                            f"{before.shape} != {after.shape}"
+                        )
+                        continue
+                    max_abs = float(np.max(np.abs(before - after)))
+                    relative_scale = np.maximum(np.abs(after), 2e-12)
+                    max_rel = float(np.max(np.abs(before - after) / relative_scale))
+                    stage_diagnostics.append(
+                        f"diagnostic DAT-before-refresh to predictor {name}: "
+                        f"max_abs={max_abs:.9e}, max_rel={max_rel:.9e}"
+                    )
+                if pre_refresh.get("fixed_velocity_values") != resumed_first.get(
+                    "fixed_velocity_values"
+                ):
+                    stage_diagnostics.append(
+                        "diagnostic fixed-velocity patch map changed between "
+                        "post-DAT initialization and predictor"
+                    )
+                if continuous_second.get("fixed_velocity_values") != resumed_first.get(
+                    "fixed_velocity_values"
+                ):
+                    stage_diagnostics.append(
+                        "diagnostic fixed-velocity patch map differs between "
+                        "continuous and restarted trajectories"
+                    )
+            else:
+                field_failures.append(
+                    "pre-refresh SST diagnostic artifact missing from restarted run"
+                )
+    else:
+        field_failures.append(
+            "first-predictor diagnostic artifact missing from one or both runs"
+        )
+
+    for name in ("U", "p", "k", "omega", "sst_strain_rate", "sst_nu_t"):
+        try:
+            _assert_close_field(
+                continuous_state.fields[name], resumed_state.fields[name], name
+            )
+        except AssertionError as exc:
+            field_failures.append(f"{name}: {exc}")
+    assert not field_failures, (
+        "continuous-versus-DAT-restarted SST fields differ:\n"
+        + "\n".join(field_failures + stage_diagnostics)
+    )

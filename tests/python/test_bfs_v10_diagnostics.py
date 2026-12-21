@@ -62,6 +62,22 @@ def test_first_failure_before_later_retry():
     assert r["linear_evidence"]["linear_iterations"] == 100
 
 
+def test_production_preflight_rejection_is_not_misclassified_as_unknown():
+    message = (
+        "Case under-relaxation alpha_u=0.7 alpha_p=0.3\n"
+        "CFDX production solver error: SST pressure outlet 'outlet' requires "
+        "fixed-value k: zero-gradient k evolves with the owner cell\n"
+    )
+    diagnostic = classify_log(message, execution="FAILED", exit_code=2)
+    assert diagnostic["first_blocker"] == "PRODUCTION_PREFLIGHT_REJECTED"
+    assert diagnostic["first_failure_message"].startswith(
+        "CFDX production solver error:"
+    )
+    assert "zero-gradient k" in diagnostic["linear_evidence"]["error_message"]
+    assert diagnostic["phase_marker_count"] == 0
+    assert diagnostic["proof_status"] == "NOT_QUALIFIED"
+
+
 def test_no_false_physical_result_when_not_converged(tmp_path):
     source = tmp_path / "bad_case.cfdx.h5"
     source.write_bytes(b"not physical")
@@ -170,3 +186,33 @@ def test_resolved_solver_is_observed_independently_of_requested_controls():
         "actual_preconditioner": "pcd",
         "resolved_schur": "pcd",
     }
+
+
+@pytest.mark.parametrize(
+    "tau, location",
+    [
+        ([-2, 0, -1, -2, -1], None),  # a touch is not a transition
+        ([-2, -1, -1, -1, 0], None),  # terminal zero has no evidence after it
+        ([-2, 0, -1, 1, 2], 2.5),  # skip touch and retain genuine later crossing
+        ([-2, -1, 0, 1, 2], 2.0),
+        ([-2, -1, 0, 0, 1], None),  # interval, not a unique point
+    ],
+)
+def test_reattachment_requires_a_confirmed_sign_transition(tmp_path, tau, location):
+    faces = tmp_path / "faces.csv"
+    faces.write_text(
+        "patch,x_m,area_y_m2,area_m2,wall_shear_x_Pa,wall_shear_method\n"
+        + "".join(
+            f"lowerWall,{i},-1,1,{shear},first_order_one_sided_diagnostic\n"
+            for i, shear in enumerate(tau)
+        )
+    )
+    r = cf_and_reattachment(faces, rho=1.0, u_ref=1.0, step_height=1.0)
+    if location is None:
+        assert r["reattachment_x_over_h_diagnostic"] is None
+        assert r["reattachment_error_vs_driver_seegmiller"] is None
+    else:
+        assert r["reattachment_x_over_h_diagnostic"] == pytest.approx(location)
+    if tau == [-2, -1, 0, 0, 1]:
+        assert r["reattachment_x_over_h_bracket"] == [2.0, 3.0]
+    assert r["physical_certification"].startswith("NOT_QUALIFIED")

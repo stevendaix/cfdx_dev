@@ -180,7 +180,7 @@ inline SolverResult solve_cg_impl(
     // supplied. This keeps the native solver behavior and API unchanged.
     std::vector<double> M(n, 0.0);
     if (preconditioner) {
-        if (setup_preconditioner && !preconditioner->setup(A)) {
+        if (setup_preconditioner && !timed_preconditioner_setup(*preconditioner, A)) {
             return not_applicable(0);
         }
     } else {

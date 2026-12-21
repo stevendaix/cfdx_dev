@@ -438,3 +438,47 @@ def test_hdf5_dat_preserves_binary64_face_precision(tmp_path: Path) -> None:
     assert [v.hex() for v in result.face_fields["mdot"].values] == [
         v.hex() for v in values
     ]
+
+
+def _native_dat6_payload() -> str:
+    return (
+        "CFDX-DAT 6\ncells 2\niteration 7\ntime 0\n"
+        "identity 8 3 2 1234\ntopology 18446744073709551615\n"
+        "field U 3\n1 2 3\n4 5 6\nfield p 1\n10\n20\n"
+        "optional_fields\nfield p_low 1\n1e-18\n-2e-18\n"
+        "face_fields 3\nfield mdot 1\n1e-10\n-2e-10\n3e-10\n"
+    )
+
+
+def test_native_dat6_preserves_atomic_pressure_flux_identity(tmp_path: Path) -> None:
+    path = tmp_path / "native.dat"
+    path.write_text(_native_dat6_payload())
+    restart = read_dat_restart(path)
+    assert restart.version == 6
+    assert restart.topology_checksum == 2**64 - 1
+    assert restart.fields["p_low"].values == [1e-18, -2e-18]
+    assert restart.face_fields["mdot"].values == [1e-10, -2e-10, 3e-10]
+    h5 = write_dat_hdf5(tmp_path / "native.h5", restart)
+    assert read_dat_restart(h5) == restart
+    with pytest.raises(ValueError, match="original ordered"):
+        remap_dat_restart(restart, [1, 0])
+
+
+@pytest.mark.parametrize(
+    ("old", "new", "message"),
+    [
+        ("topology 18446744073709551615\n", "", "requires 'topology'"),
+        ("topology 18446744073709551615", "topology -1", "ordered topology checksum"),
+        ("field p_low 1\n1e-18\n-2e-18\n", "", "scalar p_low"),
+        (
+            "face_fields 3\nfield mdot 1\n1e-10\n-2e-10\n3e-10\n",
+            "",
+            "authoritative mdot",
+        ),
+    ],
+)
+def test_native_dat6_rejects_partial_pair(tmp_path: Path, old, new, message) -> None:
+    path = tmp_path / "incomplete.dat"
+    path.write_text(_native_dat6_payload().replace(old, new))
+    with pytest.raises(ValueError, match=message):
+        read_dat_restart(path)

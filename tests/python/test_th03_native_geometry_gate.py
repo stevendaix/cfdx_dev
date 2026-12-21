@@ -1,6 +1,8 @@
 """Regression tests for the fail-closed TH-03 native geometry contract."""
 
 import importlib
+import os
+import subprocess
 import sys
 import tempfile
 import unittest
@@ -54,3 +56,21 @@ def test_boundary_patch_integrity_hash_covers_names_types_and_face_ownership():
     assert (
         _boundary_patch_integrity_hash(changed_metadata, face_ids, offsets) != original
     )
+
+
+def test_direct_geometry_cli_with_source_tree_already_on_pythonpath():
+    root = Path(__file__).resolve().parents[2]
+    pythonpath = [str(root), str(root / "src/cfdx/python")]
+    if inherited := os.environ.get("PYTHONPATH"):
+        pythonpath.append(inherited)
+    result = subprocess.run(
+        [sys.executable, "scripts/require_th03_native_geometry.py", "--help"],
+        cwd=root,
+        env={**os.environ, "PYTHONPATH": os.pathsep.join(pythonpath)},
+        capture_output=True,
+        text=True,
+        check=False,
+        timeout=30,
+    )
+    assert result.returncode == 0, result.stderr
+    assert "--case-h5" in result.stdout

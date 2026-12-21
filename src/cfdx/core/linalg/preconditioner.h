@@ -10,6 +10,9 @@
 #include <limits>
 #include <iostream>
 #include <cstdlib>
+#include <cstring>
+#include <chrono>
+#include <cstdio>
 #include <utility>
 #include <vector>
 
@@ -26,6 +29,92 @@ public:
     virtual bool apply(const Vector& r, Vector& z) const = 0;
     virtual const char* name() const = 0;
 };
+
+// Opt-in elapsed wall time, for diagnostic campaigns only. A scope is
+// reported even on rejection/unwinding; no numerical control is modified.
+// Individual setup/refresh scopes are nested inside linear solve scopes.
+class ScopedSolverTiming {
+public:
+    explicit ScopedSolverTiming(const char* phase) noexcept
+        : phase_(phase), mode_(mode()),
+          start_(mode_ != Mode::Disabled ? Clock::now() : Clock::time_point{}) {}
+    ScopedSolverTiming(const ScopedSolverTiming&) = delete;
+    ScopedSolverTiming& operator=(const ScopedSolverTiming&) = delete;
+    ~ScopedSolverTiming() noexcept { stop(); }
+    void stop() noexcept {
+        if (mode_ == Mode::Disabled) return;
+        const auto us = std::chrono::duration_cast<std::chrono::microseconds>(
+            Clock::now() - start_).count();
+        if (mode_ != Mode::Summary || !buffer().add(phase_, static_cast<unsigned long long>(us)))
+            std::fprintf(stderr, "TIMING_DETAIL kind=%s elapsed_us=%lld\n",
+                         phase_, static_cast<long long>(us));
+        mode_ = Mode::Disabled;
+    }
+    // A hard timeout can prevent destruction, so persist completed outer
+    // iterations. Each worker also emits bounded batches during long solves.
+    static void flush_summary() noexcept {
+        if (mode() == Mode::Summary) buffer().flush();
+    }
+
+private:
+    using Clock = std::chrono::steady_clock;
+    enum class Mode { Disabled, Detail, Summary };
+
+    static Mode mode() noexcept {
+        const char* setting = std::getenv("CFDX_TIMING");
+        if (!setting) return Mode::Disabled;
+        return std::strcmp(setting, "summary") == 0 ? Mode::Summary : Mode::Detail;
+    }
+
+    struct Buffer {
+        struct Entry {
+            const char* phase{};
+            unsigned long long calls{}, microseconds{};
+        };
+        std::array<Entry, 6> entries{{
+            {"scalar_assembly"}, {"pressure_assembly"}, {"scalar_linear"},
+            {"pressure_linear"}, {"preconditioner_setup"}, {"preconditioner_refresh"},
+        }};
+        static void emit(Entry& entry) noexcept {
+            if (entry.calls == 0) return;
+            std::fprintf(stderr, "TIMING_BATCH kind=%s calls=%llu elapsed_us=%llu\n",
+                         entry.phase, entry.calls, entry.microseconds);
+            entry.calls = entry.microseconds = 0;
+        }
+        bool add(const char* phase, unsigned long long us) noexcept {
+            for (auto& entry : entries) {
+                if (std::strcmp(entry.phase, phase) != 0) continue;
+                if (us > std::numeric_limits<unsigned long long>::max() - entry.microseconds)
+                    emit(entry);
+                entry.microseconds += us;
+                if (++entry.calls == 1024) emit(entry);
+                return true;
+            }
+            return false; // Preserve any newly introduced category in detail mode.
+        }
+        void flush() noexcept { for (auto& entry : entries) emit(entry); }
+        ~Buffer() noexcept { flush(); }
+    };
+
+    static Buffer& buffer() noexcept {
+        thread_local Buffer summary;
+        return summary;
+    }
+
+    const char* phase_;
+    Mode mode_;
+    Clock::time_point start_;
+};
+
+inline bool timed_preconditioner_setup(Preconditioner& pc, const SparseMatrix& A) {
+    ScopedSolverTiming timer("preconditioner_setup");
+    return pc.setup(A);
+}
+
+inline bool timed_preconditioner_refresh(Preconditioner& pc, const SparseMatrix& A) {
+    ScopedSolverTiming timer("preconditioner_refresh");
+    return pc.update_values(A);
+}
 
 class IdentityPreconditioner final : public Preconditioner {
 public:

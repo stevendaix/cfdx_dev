@@ -17,8 +17,10 @@ scheme and wall functions; numerical equivalence is not assumed.
 from __future__ import annotations
 
 import argparse
+import hashlib
 import json
 import math
+import re
 import sys
 from collections import OrderedDict
 from pathlib import Path
@@ -28,7 +30,11 @@ import numpy as np
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "src/cfdx/python"))
 
-from cfdx.io.hdf5_writer import _boundary_patch_metadata, _integrity_hashes
+from cfdx.io.hdf5_writer import (
+    _boundary_patch_integrity_hash,
+    _boundary_patch_metadata,
+    _integrity_hashes,
+)
 from cfdx.io.schema import (
     BCType,
     BCValueType,
@@ -407,7 +413,73 @@ def load_openfoam_polymesh(case: Path) -> dict:
         raise ValueError(
             f"polyMesh domain does not match OpenFOAM BFS: {bounds_min}, {bounds_max}"
         )
+    # Both patches are EMPTY: keep the original names and face membership.
+    # The v2606 tutorial calls z=H "front"; the analytical fixture calls it "back".
+    mesh["openfoam_empty_cap_names"] = True
     return mesh
+
+
+def read_native_initial_fields(case_dir: Path) -> dict:
+    """Read the supported uniform U/k/omega subset, rejecting unknown syntax.
+
+    This is not a general OpenFOAM dictionary parser or a wall-law certificate.
+    """
+
+    def uniform(entry: str, field: str) -> tuple[float, ...]:
+        vector = field == "U"
+        match = re.fullmatch(r"uniform\s+(.*)", entry.strip(), flags=re.DOTALL)
+        if match is None:
+            raise ValueError(f"{field}: expected uniform native field")
+        payload = match[1].strip()
+        if vector:
+            if not (payload.startswith("(") and payload.endswith(")")):
+                raise ValueError(f"{field}: expected native vector")
+            payload = payload[1:-1]
+        result = tuple(float(part) for part in payload.split())
+        if len(result) != (3 if vector else 1) or not all(
+            math.isfinite(part) for part in result
+        ):
+            raise ValueError(f"{field}: invalid native field")
+        return result
+
+    values = {}
+    hashes = {}
+    for field in ("U", "k", "omega"):
+        raw = (case_dir / "0.orig" / field).read_bytes()
+        hashes[field] = hashlib.sha256(raw).hexdigest()
+        source = re.sub(r"/\*.*?\*/|//[^\n]*", "", raw.decode("utf-8"), flags=re.DOTALL)
+        initial = re.findall(r"\binternalField\s+([^;]+);", source)
+        inlet = re.findall(r"\binlet\s*\{([^{}]*)\}", source, flags=re.DOTALL)
+        if len(initial) != 1 or len(inlet) != 1:
+            raise ValueError(f"{field}: unsupported native internal/inlet dictionary")
+        types = re.findall(r"\btype\s+([^;]+);", inlet[0])
+        entries = re.findall(r"\bvalue\s+([^;]+);", inlet[0])
+        if types != ["fixedValue"] or len(entries) != 1:
+            raise ValueError(f"{field}: expected native fixedValue inlet")
+
+        init = uniform(initial[0], field)
+        boundary = (
+            init
+            if entries[0].strip() == "$internalField"
+            else uniform(entries[0], field)
+        )
+        values[field] = (init, boundary)
+
+    u0, u_in = values["U"]
+    k0, k_in = values["k"]
+    omega0, omega_in = values["omega"]
+    if u_in != (VELOCITY, 0.0, 0.0) or u0[1:] != (0.0, 0.0):
+        raise ValueError("native U differs from supported streamwise inlet contract")
+    if k0 != (K_IN,) or k_in != (K_IN,):
+        raise ValueError("native k differs from supported k contract")
+    if min(omega0[0], omega_in[0]) <= 0.0:
+        raise ValueError("native omega must be strictly positive")
+    return {
+        "initial_velocity": u0[0],
+        "initial_omega": omega0[0],
+        "inlet_omega": omega_in[0],
+        "sha256": hashes,
+    }
 
 
 def make_case_setup(
@@ -422,9 +494,12 @@ def make_case_setup(
     inlet_omega: float = OMEGA_IN,
     initial_omega: float = OMEGA_INITIAL,
     sst_newton_sink: bool = False,
-    sst_omega_first: bool = False,
+    sst_omega_first: bool = True,
     sst_wall_factor: int = 6,
     sst_inner_iterations: int = 800,
+    sst_transport_tolerance: float = 1.0e-8,
+    sst_max_k_floor_events: int = 0,
+    sst_simple_relaxation: float = 1.0,
     openfoam_kqr_wall_v16: bool = False,
     *,
     sst_provisional: bool = False,
@@ -449,7 +524,12 @@ def make_case_setup(
     v19_full_pressure_flux_step: bool = False,
     v21_adaptive_relaxation: bool = False,
     convection_scheme: str = "upwind",
+    certificate_ready: bool = False,
+    consistent_inner_sst: bool = False,
+    direct_sst_progress: bool = False,
+    short_provisional_sst: bool = False,
     pressure_refinement_steps: int = 0,
+    initial_velocity: float = VELOCITY,
 ) -> CaseSetup:
     convection_keys = {
         "upwind": "numerics.convection.upwind",
@@ -458,16 +538,52 @@ def make_case_setup(
     }
     if convection_scheme not in convection_keys:
         raise ValueError("unsupported TH-03 convection scheme")
+    if certificate_ready and convection_scheme != "second_order_upwind":
+        raise ValueError(
+            "TH-03 certificate-ready mode requires explicit second_order_upwind"
+        )
+    if consistent_inner_sst and not (
+        certificate_ready
+        and sst_relative_gate
+        and sst_omega_first
+        and v17_active_wall_operator
+        and not v18_omega_owner_cells
+    ):
+        raise ValueError(
+            "consistent inner SST requires certificate-ready, scale-aware omega-first "
+            "and V17 face wall without V18 owner constraints"
+        )
     if not 1 <= pressure_restart <= 2048 or pressure_scaling not in (
         "none",
         "row_column",
         "symmetric_diagonal",
     ):
         raise ValueError("invalid pressure Krylov controls")
+    if (
+        not isinstance(pressure_refinement_steps, int)
+        or not 0 <= pressure_refinement_steps <= 8
+    ):
+        raise ValueError("pressure refinement steps must be an integer in [0,8]")
+    if pressure_refinement_steps and (
+        pressure_scaling not in ("none", "symmetric_diagonal")
+        or pressure_krylov not in ("auto", "fgmres", "gmres")
+        or (pressure_scaling == "symmetric_diagonal" and pressure_krylov == "auto")
+    ):
+        raise ValueError(
+            "pressure refinement requires GMRES/FGMRES with no or symmetric-diagonal scaling"
+        )
     if not (math.isfinite(pressure_tolerance) and pressure_tolerance > 0):
         raise ValueError("invalid pressure tolerance")
     if not isinstance(sst_inner_iterations, int) or sst_inner_iterations <= 0:
         raise ValueError("SST inner iterations must be a positive integer")
+    if not (math.isfinite(sst_transport_tolerance) and sst_transport_tolerance > 0):
+        raise ValueError("SST transport tolerance must be finite and positive")
+    if not isinstance(sst_max_k_floor_events, int) or sst_max_k_floor_events < 0:
+        raise ValueError("SST max k-floor events must be a non-negative integer")
+    if not (
+        math.isfinite(sst_simple_relaxation) and 0.0 < sst_simple_relaxation <= 1.0
+    ):
+        raise ValueError("SST simple relaxation must be in (0, 1]")
     if v19_full_pressure_flux_step and not (
         v18_sparse_flux_pressure_jacobian or v18_full_flux_pressure_oracle
     ):
@@ -594,9 +710,11 @@ def make_case_setup(
             )
         bcs.append(bc)
     setup.boundary_conditions = bcs
+    if not math.isfinite(initial_velocity):
+        raise ValueError("initial velocity must be finite")
     setup.initial_condition = InitialCondition(
-        velocity=VELOCITY,
-        velocity_vector=[VELOCITY, 0.0, 0.0],
+        velocity=initial_velocity,
+        velocity_vector=[initial_velocity, 0.0, 0.0],
         pressure=0.0,
         scalar_fields={"k": K_IN, "omega": initial_omega},
     )
@@ -606,6 +724,11 @@ def make_case_setup(
     setup.numerics.raw_settings["sst_transport_max_iterations"] = str(
         sst_inner_iterations
     )
+    setup.numerics.raw_settings["sst_transport_tolerance"] = str(
+        sst_transport_tolerance
+    )
+    setup.numerics.raw_settings["sst_max_k_floor_events"] = str(sst_max_k_floor_events)
+    setup.numerics.raw_settings["sst_simple_relaxation"] = str(sst_simple_relaxation)
     setup.numerics.raw_settings["sst_scale_aware_convergence"] = str(
         bool(sst_relative_gate)
     ).lower()
@@ -675,16 +798,43 @@ def make_case_setup(
     setup.numerics.raw_settings["pressure_krylov"] = pressure_krylov
     setup.numerics.raw_settings["pressure_preconditioner"] = pressure_preconditioner
     setup.numerics.raw_settings["pressure_linear_tolerance"] = str(pressure_tolerance)
-    if (
-        not isinstance(pressure_refinement_steps, int)
-        or not 0 <= pressure_refinement_steps <= 8
-    ):
-        raise ValueError("pressure refinement steps must be an integer in [0,8]")
     if pressure_refinement_steps:
         setup.numerics.raw_settings["pressure_iterative_refinement_steps"] = str(
             pressure_refinement_steps
         )
     setup.numerics.raw_settings["pressure_face_interpolation"] = "arithmetic"
+    if direct_sst_progress:
+        if not (
+            certificate_ready
+            and v18_sparse_flux_pressure_jacobian
+            and v19_full_pressure_flux_step
+            and sst_provisional
+            and convection_scheme == "second_order_upwind"
+        ):
+            raise ValueError(
+                "direct SST progress requires V18 sparse, V19 full flux, provisional SST and second-order certification"
+            )
+        setup.numerics.raw_settings.update(
+            pressure_high_low_production="true",
+            v18_umfpack_pressure="true",
+        )
+    if short_provisional_sst or direct_sst_progress:
+        if not (certificate_ready and sst_provisional):
+            raise ValueError(
+                "short provisional SST requires provisional SST and certification"
+            )
+        # Update the blending and wall state between sweeps. Only provisional
+        # transport is shortened. Keep the final transport budget and gates.
+        setup.numerics.raw_settings.update(
+            sst_bootstrap_iterations="1",
+            sst_transport_loose_iterations="1",
+            sst_frozen_blending_sweeps="1",
+        )
+    if consistent_inner_sst:
+        setup.numerics.raw_settings["sst_consistent_inner_picard_experimental"] = "true"
+    if certificate_ready:
+        setup.numerics.raw_settings["v7_post_sst_momentum_gate"] = "true"
+        setup.numerics.raw_settings["v8_global_nonlinear_residual"] = "true"
     setup.numerics.selection = NumericalSelectionConfig(
         entries=[
             NumericalSelection(
@@ -717,6 +867,8 @@ def count_invalid_extrusion_patch_faces(mesh: dict) -> int:
     vertices = np.asarray(mesh["face_vertices"], dtype=np.int64)
     nf = int(mesh["n_faces"])
     invalid = 0
+    misplaced_default = 0
+    misplaced_swapped = 0
     for patch in mesh["boundary_patch_assignment"]:
         name = patch["name"]
         if name not in PATCH_TYPES:
@@ -737,16 +889,18 @@ def count_invalid_extrusion_patch_faces(mesh: dict) -> int:
                 continue
             z = points[face_vertices, 2]
             cap = float(np.ptp(z)) <= 1e-10 * H
-            on_declared_plane = cap and (
-                abs(float(z[0])) <= 1e-10 * H
-                if name == "front"
-                else abs(float(z[0] - H)) <= 1e-10 * H
-                if name == "back"
-                else False
-            )
-            if (expects_cap and not on_declared_plane) or (not expects_cap and cap):
+            if expects_cap:
+                at_bottom = cap and abs(float(z[0])) <= 1e-10 * H
+                at_top = cap and abs(float(z[0] - H)) <= 1e-10 * H
+                misplaced_default += not (at_bottom if name == "front" else at_top)
+                misplaced_swapped += not (at_top if name == "front" else at_bottom)
+            elif cap:
                 invalid += 1
-    return invalid
+    # Accept a single naming permutation for the entire OpenFOAM mesh.
+    # Mixed caps, non-planar caps, and lateral faces in EMPTY still fail.
+    if mesh.get("openfoam_empty_cap_names", False):
+        return invalid + min(misplaced_default, misplaced_swapped)
+    return invalid + misplaced_default
 
 
 def write_case(
@@ -765,9 +919,12 @@ def write_case(
     inlet_omega: float = OMEGA_IN,
     initial_omega: float = OMEGA_INITIAL,
     sst_newton_sink: bool = False,
-    sst_omega_first: bool = False,
+    sst_omega_first: bool = True,
     sst_wall_factor: int = 6,
     sst_inner_iterations: int = 800,
+    sst_transport_tolerance: float = 1.0e-8,
+    sst_max_k_floor_events: int = 0,
+    sst_simple_relaxation: float = 1.0,
     openfoam_kqr_wall_v16: bool = False,
     sst_provisional: bool = False,
     sst_picard_damping: float = 1.0,
@@ -791,8 +948,16 @@ def write_case(
     v19_full_pressure_flux_step: bool = False,
     v21_adaptive_relaxation: bool = False,
     convection_scheme: str = "upwind",
+    certificate_ready: bool = False,
+    consistent_inner_sst: bool = False,
+    direct_sst_progress: bool = False,
+    short_provisional_sst: bool = False,
     pressure_refinement_steps: int = 0,
+    native_fields: dict | None = None,
 ) -> dict:
+    if native_fields is not None:
+        inlet_omega = native_fields["inlet_omega"]
+        initial_omega = native_fields["initial_omega"]
     # A mislabeled lateral wall must never reach the CFDX solver as EMPTY.
     # Audit and case writer intentionally use this single geometry contract.
     if count_invalid_extrusion_patch_faces(mesh):
@@ -813,6 +978,9 @@ def write_case(
         sst_omega_first,
         sst_wall_factor,
         sst_inner_iterations,
+        sst_transport_tolerance=sst_transport_tolerance,
+        sst_max_k_floor_events=sst_max_k_floor_events,
+        sst_simple_relaxation=sst_simple_relaxation,
         openfoam_kqr_wall_v16=openfoam_kqr_wall_v16,
         sst_provisional=sst_provisional,
         sst_picard_damping=sst_picard_damping,
@@ -836,7 +1004,14 @@ def write_case(
         v19_full_pressure_flux_step=v19_full_pressure_flux_step,
         v21_adaptive_relaxation=v21_adaptive_relaxation,
         convection_scheme=convection_scheme,
+        certificate_ready=certificate_ready,
+        consistent_inner_sst=consistent_inner_sst,
+        direct_sst_progress=direct_sst_progress,
+        short_provisional_sst=short_provisional_sst,
         pressure_refinement_steps=pressure_refinement_steps,
+        initial_velocity=(
+            VELOCITY if native_fields is None else native_fields["initial_velocity"]
+        ),
     )
     setup.source.case_path = mesh_source
     setup.source_metadata["physical_qualification"] = "NOT_QUALIFIED"
@@ -844,6 +1019,11 @@ def write_case(
         "derived from OpenFOAM documented inlet nut/nu=0.009; "
         "0.orig/omega has not been byte-verified"
     )
+    if native_fields is not None:
+        setup.source_metadata["inlet_omega_origin"] = "native 0.orig/omega"
+        setup.source_metadata["native_U_k_omega_sha256"] = json.dumps(
+            native_fields["sha256"], sort_keys=True
+        )
     setup.source_metadata["initial_omega_must_not_be_assumed_inlet"] = "true"
     setup.source_metadata["inlet_eddy_viscosity_ratio"] = str(K_IN / (NU * inlet_omega))
     setup.source_metadata["mesh_description"] = mesh_source
@@ -870,6 +1050,9 @@ def write_case(
             "geometry_hash": geometry_hash,
             "mesh_hash": mesh_hash,
             "boundary_patches": metadata,
+            "boundary_patch_hash": _boundary_patch_integrity_hash(
+                metadata, face_ids, face_offsets
+            ),
             "source_solver": "OpenFOAM",
             "source_format": "openfoam",
             "source_version": "v2606",
@@ -908,6 +1091,7 @@ def write_case(
         "pressure_krylov": pressure_krylov,
         "pressure_preconditioner": pressure_preconditioner,
         "pressure_linear_tolerance": pressure_tolerance,
+        "pressure_refinement_steps": pressure_refinement_steps,
         "reynolds_h": VELOCITY * H / NU,
         "inlet_omega_s_inverse": inlet_omega,
         "initial_omega_s_inverse": initial_omega,
@@ -924,7 +1108,11 @@ def write_case(
             "experimental SST opt-in",
             f"CFDX momentum convection={convection_scheme} (not yet physically qualified)",
             "wall treatment not equivalent to OpenFOAM tutorial",
-            "OpenFOAM omega inlet is derived from published nut/nu, not verified from raw file",
+            (
+                "OpenFOAM omega inlet is derived from published nut/nu, not verified from raw file"
+                if native_fields is None
+                else "Native uniform U/k/omega fields read; wall laws still unverified"
+            ),
             "initial profile and grid convergence not verified",
         ],
     }
@@ -946,6 +1134,21 @@ def main() -> int:
         choices=("upwind", "second_order_upwind", "tvd_minmod"),
         default="upwind",
         help="V22 opt-in bounded momentum convection; keep legacy upwind by default.",
+    )
+    parser.add_argument(
+        "--consistent-inner-sst",
+        action="store_true",
+        help="Experimental per-sweep SST closure refresh (not a certificate).",
+    )
+    parser.add_argument(
+        "--certificate-ready",
+        action="store_true",
+        help="Request CFDX V7/V8 checks; also set --convection-scheme second_order_upwind. Not a physical certificate.",
+    )
+    parser.add_argument(
+        "--native-reference-fields",
+        action="store_true",
+        help="Read and verify uniform U/k/omega from native 0.orig; no surrogate fallback",
     )
     parser.add_argument("--max-iterations", type=int, default=100)
     parser.add_argument("--alpha-u", type=float, default=0.25)
@@ -996,14 +1199,33 @@ def main() -> int:
         help="Inner SST Picard limit (default 800); diagnostic A/B only.",
     )
     parser.add_argument(
+        "--sst-transport-tolerance",
+        type=float,
+        default=1.0e-8,
+        help="Inner SST relative convergence tolerance (default 1e-8).",
+    )
+    parser.add_argument(
+        "--sst-max-k-floor-events",
+        type=int,
+        default=0,
+        help="Max k-floor activations per SST transport before provisional rejection.",
+    )
+    parser.add_argument(
+        "--sst-simple-relaxation",
+        type=float,
+        default=1.0,
+        help="OpenFOAM-style SIMPLE outer under-relaxation for k/omega (default 1.0).",
+    )
+    parser.add_argument(
         "--sst-newton-sink",
         action="store_true",
         help="Experimental Newton-linearized omega destruction (default off).",
     )
     parser.add_argument(
         "--sst-omega-first",
-        action="store_true",
-        help="Experimental omega-first k/omega Picard coupling (default off).",
+        action=argparse.BooleanOptionalAction,
+        default=True,
+        help="Omega-first k/omega Picard coupling (Gauss-Seidel, default on).",
     )
     parser.add_argument(
         "--sst-wall-factor",
@@ -1058,6 +1280,16 @@ def main() -> int:
         "--v18-omega-owner-cells",
         action="store_true",
         help="Experimental weighted owner-cell omega rows; requires --v17-active-wall-operator.",
+    )
+    parser.add_argument(
+        "--direct-sst-progress",
+        action="store_true",
+        help="Experimental UMFPACK high/low pressure with one frozen sweep per SST update",
+    )
+    parser.add_argument(
+        "--short-provisional-sst",
+        action="store_true",
+        help="One provisional SST update and one frozen sweep; compatible with coupled experiments; final gates unchanged",
     )
     parser.add_argument("--v19-sst-equilibrated-defect", action="store_true")
     parser.add_argument("--v19-omega-corner-equal-faces", action="store_true")
@@ -1118,6 +1350,11 @@ def main() -> int:
     )
     args = parser.parse_args()
     try:
+        native_fields = None
+        if args.native_reference_fields:
+            if args.openfoam_case is None:
+                raise ValueError("native reference fields require --openfoam-case")
+            native_fields = read_native_initial_fields(args.openfoam_case)
         if args.openfoam_case is not None:
             mesh = load_openfoam_polymesh(args.openfoam_case)
             source = f"OpenFOAM polyMesh, {args.openfoam_case}"
@@ -1128,6 +1365,7 @@ def main() -> int:
             args.output,
             mesh,
             mesh_source=source,
+            native_fields=native_fields,
             max_iterations=args.max_iterations,
             alpha_u=args.alpha_u,
             alpha_p=args.alpha_p,
@@ -1142,6 +1380,9 @@ def main() -> int:
             sst_omega_first=args.sst_omega_first,
             sst_wall_factor=args.sst_wall_factor,
             sst_inner_iterations=args.sst_inner_iterations,
+            sst_transport_tolerance=args.sst_transport_tolerance,
+            sst_max_k_floor_events=args.sst_max_k_floor_events,
+            sst_simple_relaxation=args.sst_simple_relaxation,
             openfoam_kqr_wall_v16=args.openfoam_kqr_wall_v16,
             sst_provisional=args.sst_provisional,
             sst_picard_damping=args.sst_picard_damping,
@@ -1165,6 +1406,10 @@ def main() -> int:
             v19_full_pressure_flux_step=args.v19_full_pressure_flux_step,
             v21_adaptive_relaxation=args.v21_adaptive_relaxation,
             convection_scheme=args.convection_scheme,
+            certificate_ready=args.certificate_ready,
+            consistent_inner_sst=args.consistent_inner_sst,
+            direct_sst_progress=args.direct_sst_progress,
+            short_provisional_sst=args.short_provisional_sst,
             pressure_refinement_steps=args.pressure_refinement_steps,
         )
     except (OSError, ValueError, RuntimeError) as exc:

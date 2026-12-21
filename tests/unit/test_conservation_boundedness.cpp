@@ -490,32 +490,34 @@ int main()
         const auto power=cfdx::physics::evaluate_momentum_raw_face_power(mesh,velocity,input);
         EXPECT_TRUE(std::isfinite(power.physical_residual));
 
-        // Independent cell-scatter route for each face contribution. This
-        // does not reuse the oracle's direct owner-neighbour velocity jump.
-        const auto independent_face_work = [&](const std::vector<V>& face_forces) {
-            std::vector<V> cell_force(2,V{0.0,0.0,0.0});
+        // Independent cell-scatter route for each face contribution. The
+        // raw-face API intentionally exposes aggregate face work, not a
+        // separate internal/boundary decomposition.
+        const auto scattered_face_work=[&](const std::vector<V>& face_forces) {
+            std::vector<V> force(2,V{0.0,0.0,0.0});
             for (std::size_t f=0; f<mesh.n_faces(); ++f) {
                 const auto owner=mesh.ownership().owner(f);
                 const auto neighbour=mesh.ownership().neighbour(f);
                 for (std::size_t d=0; d<3; ++d) {
-                    cell_force[owner][d]+=face_forces[f][d];
+                    force[owner][d]+=face_forces[f][d];
                     if (neighbour>=0)
-                        cell_force[static_cast<std::size_t>(neighbour)][d]-=face_forces[f][d];
+                        force[static_cast<std::size_t>(neighbour)][d]-=face_forces[f][d];
                 }
             }
             double work=0.0;
             for (std::size_t cell=0; cell<2; ++cell)
                 for (std::size_t d=0; d<3; ++d)
-                    work+=velocity(cell,d)*cell_force[cell][d];
+                    work+=velocity(cell,d)*force[cell][d];
             return work;
         };
         EXPECT_NEAR(power.convection,
-                    independent_face_work(input.convection_face_forces),1e-14);
+                    scattered_face_work(input.convection_face_forces),1e-14);
         EXPECT_NEAR(power.viscous,
-                    independent_face_work(input.viscous_face_forces),1e-14);
+                    scattered_face_work(input.viscous_face_forces),1e-14);
         EXPECT_NEAR(power.transpose_viscous,
-                    independent_face_work(input.transpose_viscous_face_forces),1e-14);
+                    scattered_face_work(input.transpose_viscous_face_forces),1e-14);
 
+        // Check each cell source separately to exclude cancellation between channels.
         const auto independent_source_work = [&](const std::vector<V>& cell_forces) {
             double work=0.0;
             for (std::size_t cell=0; cell<2; ++cell)
@@ -529,13 +531,34 @@ int main()
                     independent_source_work(input.body_force_cell_forces),1e-14);
         EXPECT_NEAR(power.temporal,
                     independent_source_work(input.temporal_cell_forces),1e-14);
-        const double scattered_work =
-            independent_face_work(input.convection_face_forces) +
-            independent_face_work(input.viscous_face_forces) +
-            independent_face_work(input.transpose_viscous_face_forces) +
-            independent_source_work(input.pressure_cell_forces) +
-            independent_source_work(input.body_force_cell_forces) +
-            independent_source_work(input.temporal_cell_forces);
+
+        // Independent cell-scatter route: assemble signed forces per cell,
+        // then pair with cell velocity. This is intentionally separate from
+        // the oracle's (U_owner-U_neighbour).F face-jump evaluation.
+        std::vector<V> cell_force(2,V{0.0,0.0,0.0});
+        const auto scatter=[&](const std::vector<V>& face_forces) {
+            for (std::size_t f=0; f<mesh.n_faces(); ++f) {
+                const auto owner=mesh.ownership().owner(f);
+                const auto neighbour=mesh.ownership().neighbour(f);
+                for (std::size_t d=0; d<3; ++d) {
+                    cell_force[owner][d]+=face_forces[f][d];
+                    if (neighbour>=0)
+                        cell_force[static_cast<std::size_t>(neighbour)][d]-=face_forces[f][d];
+                }
+            }
+        };
+        scatter(input.convection_face_forces);
+        scatter(input.viscous_face_forces);
+        scatter(input.transpose_viscous_face_forces);
+        for (std::size_t cell=0; cell<2; ++cell)
+            for (std::size_t d=0; d<3; ++d)
+                cell_force[cell][d]+=input.pressure_cell_forces[cell][d]
+                    +input.body_force_cell_forces[cell][d]
+                    +input.temporal_cell_forces[cell][d];
+        double scattered_work=0.0;
+        for (std::size_t cell=0; cell<2; ++cell)
+            for (std::size_t d=0; d<3; ++d)
+                scattered_work+=velocity(cell,d)*cell_force[cell][d];
         EXPECT_NEAR(power.physical_residual,scattered_work,2e-14);
 
         // Reversing an internal face orientation and its force must preserve work.

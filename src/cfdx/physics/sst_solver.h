@@ -19,6 +19,7 @@
 #include "cfdx/physics/sst_two_cycle_v41.h"
 #include "cfdx/physics/sst_branch_preconditioner_v34.h"
 #include "cfdx/physics/sst_openfoam_weighted_owner_v29.h"
+#include "cfdx/physics/sst_coupled_2x2_matrix_solver.h"
 #include "cfdx/physics/scalar_transport_gradient.h"
 #include <algorithm>
 #include <functional>
@@ -724,12 +725,28 @@ inline SSTWallOwnerSyncV21 sst_synchronize_wall_owner_v21(
 struct SSTCellSources {
     double sk=0.0, spk=0.0, sw=0.0, spw=0.0;
     double gamma_k=0.0, gamma_w=0.0, nut=0.0;
+    // Independent of the explicit/implicit split of the assembled k source.
+    double physical_k_production=0.0;
 };
+
+inline double sst_production_limiter_for_cell(
+    const TurbulenceTransportControls& controls, double wall_distance)
+{
+    if (!std::isfinite(wall_distance))
+        throw std::invalid_argument("SST wall distance is nonfinite");
+    const bool use_wall_limiter =
+        controls.sst_wall_production_limiter > 0.0 &&
+        wall_distance >= 0.0 &&
+        wall_distance < controls.sst_wall_limiter_distance;
+    return use_wall_limiter
+        ? controls.sst_wall_production_limiter
+        : controls.sst_production_limiter;
+}
 
 inline SSTCellSources sst_cell_sources(
     double k, double omega, double strain, double F1, double F2,
     double grad_k_dot_grad_omega, const TurbulenceTransportControls& c,
-    double wall_g_kinematic = -1.0)
+    double wall_g_kinematic = -1.0, double wall_distance = -1.0)
 {
     // std::clamp(NaN, 0, 1) returns NaN, while std::max(finite, NaN)
     // returns the finite argument on common C++ implementations. Thus a
@@ -749,10 +766,39 @@ inline SSTCellSources sst_cell_sources(
         throw std::invalid_argument("SST wall G is nonfinite");
     const double production_per_mass = wall_g_kinematic >= 0.0
         ? wall_g_kinematic : s.nut*S*S;
-    const double Pk=std::min(c.density*production_per_mass,
-                             c.sst_production_limiter*c.beta_star*c.density*ki*wi);
+    // Wall-local production limiter: cells near the wall (wall_distance <
+    // sst_wall_limiter_distance) use a tighter limiter to prevent the
+    // enormous cell-center strain rate on coarse meshes from producing
+    // unbounded k (observed k=150 at y+~625 with the global limiter=10).
+    const double local_limiter = sst_production_limiter_for_cell(c,wall_distance);
+    const double raw_production = c.density*production_per_mass;
+    const double limited_production = local_limiter*c.beta_star*c.density*ki*wi;
+    const double Pk=std::min(raw_production, limited_production);
+    s.physical_k_production=Pk;
     s.sk=Pk;
     s.spk=-c.density*c.beta_star*wi;
+
+    // Linearize the production branch actually assembled, holding omega,
+    // F2, strain and supplied wall production fixed for this scalar row.
+    // The wall override is independent of k here, but its local limiter
+    // remains proportional to k. At an exact tie use the right derivative
+    // of min(raw,limit), including for a state exactly at the k floor.
+    if (c.sst_implicit_production_experimental && k >= c.k_min) {
+        const double raw_tangent = wall_g_kinematic >= 0.0 ? 0.0 : raw_production/ki;
+        const double cap_tangent = limited_production/ki;
+        const double dPk_dk = raw_production < limited_production ? raw_tangent
+            : limited_production < raw_production ? cap_tangent
+            : std::min(raw_tangent,cap_tangent);
+        if (std::isfinite(dPk_dk) && dPk_dk > 0.0) {
+            // Keep the M-matrix diagonal negative: only move enough of the
+            // production derivative to the diagonal to keep spk < 0. The
+            // remainder stays as an explicit source (conservative, stable).
+            const double max_safe_implicit = std::max(0.0, c.density * c.beta_star * wi - 1e-12);
+            const double implicit_amount = std::min(dPk_dk, max_safe_implicit);
+            s.spk += implicit_amount;
+            s.sk = Pk - implicit_amount * ki;
+        }
+    }
     const double cross=2.0*(1.0-f1)*c.density*c.sst_sigma_w2/wi*grad_k_dot_grad_omega;
     // SST-2003 uses the limited k-production in the omega production term.
     // If nut is zero, the limited production is also zero; avoid a 0/0 path.
@@ -795,7 +841,9 @@ inline TurbulenceTransportResult solve_sst_transport(
     std::size_t max_iterations = 100,
     double tolerance = 1e-8,
     const ScalarBoundaryFaceValues* omega_face_values = nullptr,
-    const SSTWallProductionV17* wall_production = nullptr)
+    const SSTWallProductionV17* wall_production = nullptr,
+    const cfdx::core::Field<double,cfdx::core::Location::CELL>* wall_distance_ptr = nullptr,
+    const SSTWallRefreshV17* experimental_inner_wall_refresh = nullptr)
 {
     validate_turbulence_controls(controls);
     if (wall_production) wall_production->validate(mesh.n_cells());
@@ -813,6 +861,48 @@ inline TurbulenceTransportResult solve_sst_transport(
         validate_transport_boundary_face_values(mesh, geometry, *omega_face_values, true);
 
     TurbulenceTransportResult result;
+    result.coupled_2x2_applied = 0;
+    result.coupled_2x2_max_delta = 0.0;
+    // Adaptive linear relaxation for the segregated k/omega Picard loop.
+    double current_relaxation = controls.sst_linear_relaxation;
+    double prev_dk = std::numeric_limits<double>::quiet_NaN();
+    double prev_dw = std::numeric_limits<double>::quiet_NaN();
+    std::size_t relax_reductions = 0, relax_increases = 0;
+    const bool consistent_inner=controls.sst_consistent_inner_picard_experimental;
+    if (consistent_inner &&
+        (!wall_distance_ptr || wall_distance_ptr->size()!=n ||
+         !experimental_inner_wall_refresh || !*experimental_inner_wall_refresh ||
+         !omega_face_values || !wall_production || wall_production->has_owner_omega_constraints()))
+        throw std::invalid_argument("consistent inner SST Picard requires the dynamic V17 face wall operator");
+    ScalarBoundaryFaceValues inner_face_values;
+    SSTWallProductionV17 inner_wall_production;
+    const auto refresh_inner_wall_at_current_state=[&]() {
+        ScalarBoundaryFaceValues candidate_faces;
+        SSTWallProductionV17 candidate_production;
+        (*experimental_inner_wall_refresh)(k,omega,candidate_faces,candidate_production);
+        candidate_production.validate(n);
+        if (candidate_production.has_owner_omega_constraints())
+            throw std::invalid_argument("inner SST wall trial cannot replace owner rows");
+        validate_transport_boundary_face_values(mesh,geometry,candidate_faces,true);
+        inner_face_values=std::move(candidate_faces);
+        inner_wall_production=std::move(candidate_production);
+        omega_face_values=&inner_face_values;
+        wall_production=&inner_wall_production;
+    };
+    std::vector<std::pair<double,double>> frozen_sweep_blend;
+    if (consistent_inner) frozen_sweep_blend.resize(n);
+    const auto production_blend=[&](std::size_t row,double dot) {
+        return compute_sst_blending(k(row),omega(row),(*wall_distance_ptr)(row),
+            controls.molecular_viscosity,controls.beta_star,dot,controls.density,
+            controls.sst_sigma_w2);
+    };
+    const auto predictor_blend1=[&](std::size_t i) {
+        return consistent_inner ? frozen_sweep_blend[i].first : F1(i);
+    };
+    const auto predictor_blend2=[&](std::size_t i) {
+        return consistent_inner ? frozen_sweep_blend[i].second : F2(i);
+    };
+
     for(std::size_t iter=1;iter<=max_iterations;++iter) {
         // Keep the cross-diffusion source and outer blending on the same
         // gradient scheme. Previously opt-in WLS only affected F1/F2 in the
@@ -820,52 +910,101 @@ inline TurbulenceTransportResult solve_sst_transport(
         const auto cross = sst_boundary_gradient_dot(
             k, omega, mesh, geometry, k_bcs, omega_bcs, omega_face_values,
             controls.sst_use_wls_boundary_gradients, controls.sst_gradient_dimension);
+        if (consistent_inner)
+            for (std::size_t i=0;i<n;++i) frozen_sweep_blend[i]=production_blend(i,cross[i]);
         auto oldk=k;
         auto oldw=omega;
         cfdx::core::Field<double,cfdx::core::Location::CELL> sk(n,"Sk","W/m3",1),sw(n,"Sw","W/m3",1);
         cfdx::core::Field<double,cfdx::core::Location::CELL> spk(n,"Spk","kg/m3/s",1),spw(n,"Spw","kg/m3/s",1);
         std::vector<double> gamma_k(n),gamma_w(n);
         for(std::size_t i=0;i<n;++i) {
-            const auto q=sst_cell_sources(k(i),omega(i),strain_rate(i),F1(i),F2(i),cross[i],controls,
-                wall_production ? wall_production->for_cell(i) : -1.0);
+            const auto q=sst_cell_sources(k(i),omega(i),strain_rate(i),predictor_blend1(i),predictor_blend2(i),cross[i],controls,
+                wall_production ? wall_production->for_cell(i) : -1.0,
+                wall_distance_ptr ? (*wall_distance_ptr)(i) : -1.0);
             sk(i)=q.sk; spk(i)=q.spk; sw(i)=q.sw; spw(i)=q.spw;
             gamma_k[i]=q.gamma_k; gamma_w[i]=q.gamma_w;
         }
 
-        const auto k_wall_gamma = controls.sst_molecular_wall_diffusion
-            ? sst_face_diffusion_coefficients(mesh,geometry,gamma_k,k_bcs,nullptr,controls)
-            : std::vector<double>{};
+        // Only V19 consumes a frozen, unshifted omega operator. The
+        // convergence certificate below always assembles at the returned state.
+        cfdx::core::ScalarCellField sw_physical, spw_physical;
+        if (controls.sst_equilibrated_defect_correction_v19) {
+            sw_physical = sw;
+            spw_physical = spw;
+        }
+
+        // Pseudo-time stepping: add artificial mass term (k - k_old)/dt and
+        // (omega - omega_old)/dt as implicit diagonal + explicit source.
+        // This damps the stiff k<->omega source coupling on wall-resolved
+        // meshes by making the transport system diagonally dominant near walls.
+        const double inv_dt = controls.sst_pseudo_transient_dt > 0.0
+            ? 1.0 / controls.sst_pseudo_transient_dt
+            : 0.0;
+        if (inv_dt > 0.0) {
+            for (std::size_t i = 0; i < n; ++i) {
+                sk(i) += inv_dt * oldk(i);
+                // Scalar FV sources use S = Su + Sp*phi with the implicit
+                // coefficient assembled as -Sp on the matrix diagonal.
+                // The transient term (phi - phi_old)/dt therefore requires
+                // Sp = -1/dt, not +1/dt.
+                spk(i) -= inv_dt;
+                sw(i) += inv_dt * oldw(i);
+                spw(i) -= inv_dt;
+            }
+        }
+
+        const auto assemble_k_predictor = [&] {
+            const auto k_wall_gamma = controls.sst_molecular_wall_diffusion
+                ? sst_face_diffusion_coefficients(mesh,geometry,gamma_k,k_bcs,nullptr,controls)
+                : std::vector<double>{};
+            return assemble_scalar_equation(
+                mesh,geometry,mass_flux,0.0,sk,spk,k_bcs,true,
+                nullptr,nullptr,nullptr,&gamma_k,ConvectionScheme::UPWIND,&k,
+                nullptr,true,controls.sst_molecular_wall_diffusion ? &k_wall_gamma : nullptr,
+                1.0,current_relaxation);
+        };
+        // Omega-first rebuilds k's coefficients after solving omega. The
+        // old-state k predictor was overwritten without ever being used.
+        const bool omega_first = controls.sst_sequential_omega_first &&
+            !controls.sst_coupled_2x2_komega;
+        ScalarEquation eqk;
+        if (!omega_first) eqk=assemble_k_predictor();
         const auto omega_wall_gamma = controls.sst_molecular_wall_diffusion
             ? sst_face_diffusion_coefficients(mesh,geometry,gamma_w,omega_bcs,
                                               omega_face_values,controls)
             : std::vector<double>{};
-        auto eqk=assemble_scalar_equation(
-            mesh,geometry,mass_flux,0.0,sk,spk,k_bcs,true,
-            nullptr,nullptr,nullptr,&gamma_k, ConvectionScheme::UPWIND, &k,
-            nullptr,true,controls.sst_molecular_wall_diffusion ? &k_wall_gamma : nullptr);
-        auto eqw=assemble_scalar_equation(
-            mesh,geometry,mass_flux,0.0,sw,spw,omega_bcs,true,
-            omega_face_values,nullptr,nullptr,&gamma_w, ConvectionScheme::UPWIND, &omega,
-            nullptr,true,controls.sst_molecular_wall_diffusion ? &omega_wall_gamma : nullptr);
-        if (controls.sst_weighted_wall_matrix_v29_experimental)
-            sst_apply_omega_owner_constraints_v29(eqw,wall_production);
-        else
-            sst_apply_omega_owner_constraints_v18(eqw,wall_production);
+        const auto assemble_omega = [&](const auto& source, const auto& sink,
+                                        const auto& field, double relaxation) {
+            auto equation=assemble_scalar_equation(
+                mesh,geometry,mass_flux,0.0,source,sink,omega_bcs,true,
+                omega_face_values,nullptr,nullptr,&gamma_w,ConvectionScheme::UPWIND,&field,
+                nullptr,true,controls.sst_molecular_wall_diffusion ? &omega_wall_gamma : nullptr,
+                1.0,relaxation);
+            if (controls.sst_weighted_wall_matrix_v29_experimental)
+                sst_apply_omega_owner_constraints_v29(equation,wall_production);
+            else
+                sst_apply_omega_owner_constraints_v18(equation,wall_production);
+            return equation;
+        };
+        const auto eqw=assemble_omega(sw,spw,omega,current_relaxation);
 
         // Relative mode converts the requested dimensionless tolerance into
         // each field's physical solution units before the Krylov solve.
+        // With pseudo-transient mode, use a relaxed tolerance during the outer
+        // loop; full convergence is deferred to the certification step.
+        const double effective_tolerance = controls.sst_pseudo_transient_experimental
+            ? controls.sst_transport_tolerance_relaxed
+            : tolerance;
         const double k_scale = sst_field_update_diagnostic(
             oldk, oldk, controls.k_min).reference_scale;
         const double omega_scale = sst_field_update_diagnostic(
             oldw, oldw, controls.omega_min).reference_scale;
         const double k_linear_target = controls.sst_scale_aware_convergence
-            ? tolerance * k_scale : tolerance;
+            ? effective_tolerance * k_scale : effective_tolerance;
         const double omega_linear_target = controls.sst_scale_aware_convergence
-            ? tolerance * omega_scale : tolerance;
-        const ScalarSolveControls k_sc{
-            2000,sst_linear_tolerance_for_solution_defect(eqk,k_linear_target),controls.sst_linear_relaxation};
+            ? effective_tolerance * omega_scale : effective_tolerance;
         const ScalarSolveControls omega_sc{
-            2000,sst_linear_tolerance_for_solution_defect(eqw,omega_linear_target),controls.sst_linear_relaxation};
+            2000,sst_linear_tolerance_for_solution_defect(eqw,omega_linear_target),current_relaxation};
         cfdx::core::Vector k_solution(n, 0.0);
         cfdx::core::Vector omega_solution(n, 0.0);
         for (std::size_t i = 0; i < n; ++i) {
@@ -873,7 +1012,74 @@ inline TurbulenceTransportResult solve_sst_transport(
             omega_solution(i) = omega(i);
         }
         cfdx::core::SolverResult rk, rw;
-        if (controls.sst_sequential_omega_first) {
+        if (controls.sst_coupled_2x2_komega) {
+            // The block system is the tangent of the assembled FV equations.
+            // Use derivatives with respect to the dimensional fields. The
+            // negative sign moves the source derivative to the left-hand side;
+            // the solver adds the affine C*y0 term to the assembled RHS so the
+            // tangent preserves the original scalar residual at (k, omega).
+            std::vector<double> d_kw(n, 0.0), d_wk(n, 0.0);
+            const double eps_fd = 1e-4;
+            for (std::size_t i = 0; i < n; ++i) {
+                const double ki = k(i), wi = omega(i);
+                if (!(ki > 0.) || !(wi > 0.)) continue;
+                const double wall_g = wall_production ? wall_production->for_cell(i) : -1.0;
+
+                const auto q00 = sst_cell_sources(
+                    ki, wi, strain_rate(i), predictor_blend1(i), predictor_blend2(i), cross[i], controls, wall_g,
+                    wall_distance_ptr ? (*wall_distance_ptr)(i) : -1.0);
+                const double Sk00 = q00.sk;
+                const double Sw00 = q00.sw;
+
+                // Relative finite-difference perturbations, converted back to
+                // derivatives per unit omega and per unit k respectively.
+                const double wi_p = wi * (1.0 + eps_fd);
+                const auto q01 = sst_cell_sources(
+                    ki, wi_p, strain_rate(i), predictor_blend1(i), predictor_blend2(i), cross[i], controls, wall_g,
+                    wall_distance_ptr ? (*wall_distance_ptr)(i) : -1.0);
+                d_kw[i] = sst_negative_source_derivative_coefficient(
+                    Sk00,q01.sk,eps_fd,wi,geometry.cell_volumes.at(i));
+
+                const double ki_p = ki * (1.0 + eps_fd);
+                const auto q10 = sst_cell_sources(
+                    ki_p, wi, strain_rate(i), predictor_blend1(i), predictor_blend2(i), cross[i], controls, wall_g,
+                    wall_distance_ptr ? (*wall_distance_ptr)(i) : -1.0);
+                d_wk[i] = sst_negative_source_derivative_coefficient(
+                    Sw00,q10.sw,eps_fd,ki,geometry.cell_volumes.at(i));
+            }
+
+            // Vecteurs de travail.
+            std::vector<double> k_std(n), w_std(n);
+            for (std::size_t i = 0; i < n; ++i) {
+                k_std[i] = k(i);
+                w_std[i] = omega(i);
+            }
+
+            // Solveur matriciel couplé 2x2.
+            const auto cres = solve_coupled_2x2_matrix(
+                eqk, eqw, k_std, w_std, d_kw, d_wk,
+                current_relaxation, 5, // max 5 itérations Richardson par itération de transport
+                effective_tolerance,
+                controls.k_min, controls.omega_min);
+
+            // Copier le résultat dans k et omega (et k_solution/omega_solution
+            // pour compatibilité avec le code de diagnostic après le bloc).
+            for (std::size_t i = 0; i < n; ++i) {
+                k(i) = k_std[i];
+                omega(i) = w_std[i];
+                k_solution(i) = k_std[i];
+                omega_solution(i) = w_std[i];
+            }
+
+            // Diagnostics factices pour compatibilité avec le code après le bloc.
+            rk.status = cres.converged ? cfdx::core::SolverStatus::CONVERGED
+                                       : cfdx::core::SolverStatus::MAX_ITER_REACHED;
+            rw.status = rk.status;
+            rk.residual_relative_before_relaxation = cres.res_k_norm;
+            rk.residual_relative_after_relaxation = cres.res_k_norm;
+            rw.residual_relative_before_relaxation = cres.res_w_norm;
+            rw.residual_relative_after_relaxation = cres.res_w_norm;
+        } else if (omega_first) {
             // Reuse the existing scalar transport assembly: no second
             // discretization of gradients, wall values or mass fluxes.
             rw = solve_scalar_equation(eqw, omega_solution, omega_sc);
@@ -888,23 +1094,33 @@ inline TurbulenceTransportResult solve_sst_transport(
                 controls.sst_use_wls_boundary_gradients, controls.sst_gradient_dimension);
             for (std::size_t i=0;i<n;++i) {
                 const auto q=sst_cell_sources(k(i),omega(i),strain_rate(i),
-                    F1(i),F2(i),updated_cross[i],controls,
-                    wall_production ? wall_production->for_cell(i) : -1.0);
+                    predictor_blend1(i),predictor_blend2(i),updated_cross[i],controls,
+                    wall_production ? wall_production->for_cell(i) : -1.0,
+                    wall_distance_ptr ? (*wall_distance_ptr)(i) : -1.0);
                 sk(i)=q.sk;
                 spk(i)=q.spk;
                 gamma_k[i]=q.gamma_k;
             }
-            const auto updated_k_wall_gamma = controls.sst_molecular_wall_diffusion
-                ? sst_face_diffusion_coefficients(mesh,geometry,gamma_k,k_bcs,nullptr,controls)
-                : std::vector<double>{};
-            eqk=assemble_scalar_equation(
-                mesh,geometry,mass_flux,0.0,sk,spk,k_bcs,true,
-                nullptr,nullptr,nullptr,&gamma_k,ConvectionScheme::UPWIND,&k,
-                nullptr,true,controls.sst_molecular_wall_diffusion ? &updated_k_wall_gamma : nullptr);
+            // Keep the refreshed steady source separate from the artificial
+            // pseudo-time contribution. The sequential omega-first branch
+            // rebuilds k after updating omega; it must retain the same
+            // pseudo-time diagonal/source as the original k equation.
+            if (inv_dt > 0.0) {
+                for (std::size_t cell=0;cell<n;++cell) {
+                    sk(cell) += inv_dt * oldk(cell);
+                    // Match the source convention used by the initial k/omega
+                    // systems: the implicit pseudo-time mass is -Sp on the
+                    // diagonal, so Sp must be negative.
+                    spk(cell) -= inv_dt;
+                }
+            }
+            eqk=assemble_k_predictor();
             const ScalarSolveControls updated_k_sc{
-                2000,sst_linear_tolerance_for_solution_defect(eqk,k_linear_target),controls.sst_linear_relaxation};
+                2000,sst_linear_tolerance_for_solution_defect(eqk,k_linear_target),current_relaxation};
             rk=solve_scalar_equation(eqk,k_solution,updated_k_sc);
         } else {
+            const ScalarSolveControls k_sc{
+                2000,sst_linear_tolerance_for_solution_defect(eqk,k_linear_target),current_relaxation};
             rk=solve_scalar_equation(eqk,k_solution,k_sc);
             rw=solve_scalar_equation(eqw,omega_solution,omega_sc);
         }
@@ -913,9 +1129,12 @@ inline TurbulenceTransportResult solve_sst_transport(
             for (std::size_t i=0;i<n;++i)
                 omega_step=std::max(omega_step,std::abs(omega_solution(i)-oldw(i)));
             if (omega_step<=1e-5) {
+                // Recreate exactly the old-state steady operator, not the
+                // relaxed/shifted predictor, and only for this V19 trial.
+                const auto eqw_phys=assemble_omega(sw_physical,spw_physical,oldw,1.0);
                 const auto before=omega_solution;
                 const auto correction=sst_equilibrated_defect_correction_v19(
-                    eqw,omega_solution,tolerance);
+                    eqw_phys,omega_solution,tolerance);
                 if (correction.accepted) {
                     for (std::size_t i=0;i<n;++i) {
                         if (!(omega_solution(i)>=controls.omega_min) ||
@@ -928,9 +1147,9 @@ inline TurbulenceTransportResult solve_sst_transport(
                 if (std::getenv("CFDX_SST_DIAGNOSTICS") && correction.attempted)
                     std::cerr << "SST_EQUILIBRATED_DEFECT_V19"
                               << " before=" << correction.before
-                              << " after=" << sst_equation_solution_defect(eqw,omega_solution)
+                              << " after=" << sst_equation_solution_defect(eqw_phys,omega_solution)
                               << " accepted=" << (correction.accepted &&
-                                   sst_equation_solution_defect(eqw,omega_solution)<correction.before)
+                                   sst_equation_solution_defect(eqw_phys,omega_solution)<correction.before)
                               << " iterations=" << correction.iterations << '\n';
             }
         }
@@ -946,6 +1165,153 @@ inline TurbulenceTransportResult solve_sst_transport(
         }
         record_turbulence_bounds(result, enforce_turbulence_bounds(k,omega,controls));
 
+        // Coupled 2x2 k/omega Newton correction with FULL Jacobian (cross terms
+        // included: dFk/dlogomega and dFw/dlogk). Applied at EVERY transport
+        // iteration with adaptive damping and up to 3 inner passes to drive the
+        // local source residual toward zero. This stabilizes the stiff k<->omega
+        // source coupling on wall-resolved meshes.
+        if (controls.sst_coupled_2x2_komega) {
+            const double eps = 1e-4;
+            const double max_log_delta = 0.5; // tighter clamp for stability
+            double effective_damping = controls.sst_coupled_2x2_damping;
+
+            for (std::size_t pass = 0; pass < 3; ++pass) {
+                // Phase 1: compute full 2x2 Jacobian and residual for all cells
+                double baseline_max_res = 0.0;
+                std::size_t needs_correction = 0;
+                std::vector<double> delta_k_local(n, 0.0), delta_w_local(n, 0.0);
+                for (std::size_t i = 0; i < n; ++i) {
+                    const double ki = k(i), wi = omega(i);
+                    if (!(ki > 0.) || !(wi > 0.)) continue;
+                    const double wall_g = wall_production ? wall_production->for_cell(i) : -1.0;
+
+                    // Residuals at current state (source terms only)
+                    const auto q00 = sst_cell_sources(
+                        ki, wi, strain_rate(i), predictor_blend1(i), predictor_blend2(i), cross[i], controls,
+                        wall_g, wall_distance_ptr ? (*wall_distance_ptr)(i) : -1.0);
+                    const double Fk00 = q00.sk + q00.spk * ki;
+                    const double Fw00 = q00.sw + q00.spw * wi;
+
+                    // Skip cells that are already converged (small residual)
+                    if (std::abs(Fk00) < 1e-10 && std::abs(Fw00) < 1e-10) continue;
+
+                    const double cell_res = std::max(std::abs(Fk00), std::abs(Fw00));
+                    baseline_max_res = std::max(baseline_max_res, cell_res);
+                    needs_correction++;
+
+                    // Perturb log k
+                    const double ki_p = ki * (1.0 + eps);
+                    const auto q10 = sst_cell_sources(
+                        ki_p, wi, strain_rate(i), predictor_blend1(i), predictor_blend2(i), cross[i], controls,
+                        wall_g, wall_distance_ptr ? (*wall_distance_ptr)(i) : -1.0);
+                    const double Fk10 = q10.sk + q10.spk * ki_p;
+                    const double Fw10 = q10.sw + q10.spw * wi;
+
+                    // Perturb log omega
+                    const double wi_p = wi * (1.0 + eps);
+                    const auto q01 = sst_cell_sources(
+                        ki, wi_p, strain_rate(i), predictor_blend1(i), predictor_blend2(i), cross[i], controls,
+                        wall_g, wall_distance_ptr ? (*wall_distance_ptr)(i) : -1.0);
+                    const double Fk01 = q01.sk + q01.spk * ki;
+                    const double Fw01 = q01.sw + q01.spw * wi_p;
+
+                    // Full 2x2 Jacobian on log variables:
+                    // J = [dFk/dlogk, dFk/dlogomega; dFw/dlogk, dFw/dlogomega]
+                    const double j11 = (Fk10 - Fk00) / eps;
+                    const double j12 = (Fk01 - Fk00) / eps;
+                    const double j21 = (Fw10 - Fw00) / eps;
+                    const double j22 = (Fw01 - Fw00) / eps;
+
+                    if (!std::isfinite(j11) || !std::isfinite(j12) ||
+                        !std::isfinite(j21) || !std::isfinite(j22)) continue;
+
+                    // Solve J * [dk, dw] = -[Fk, Fw] by direct 2x2 inversion
+                    const double det = j11 * j22 - j12 * j21;
+                    if (std::abs(det) < 1e-14) continue;
+
+                    double newton_delta_k = -(Fk00 * j22 - j12 * Fw00) / det;
+                    double newton_delta_w = -(j11 * Fw00 - Fk00 * j21) / det;
+
+                    if (!std::isfinite(newton_delta_k) || !std::isfinite(newton_delta_w)) continue;
+
+                    const double delta_k = std::clamp(
+                        effective_damping * newton_delta_k, -max_log_delta, max_log_delta);
+                    const double delta_w = std::clamp(
+                        effective_damping * newton_delta_w, -max_log_delta, max_log_delta);
+
+                    delta_k_local[i] = delta_k;
+                    delta_w_local[i] = delta_w;
+                }
+
+                if (needs_correction == 0 || baseline_max_res <= 0.0) break;
+
+                // Phase 2: backtracking line search on local source residual
+                bool accepted = false;
+                double accepted_alpha = 0.0;
+                for (double alpha : {1.0, 0.5, 0.25, 0.125}) {
+                    double trial_max_res = 0.0;
+                    bool trial_valid = true;
+                    for (std::size_t i = 0; i < n; ++i) {
+                        if (delta_k_local[i] == 0.0 && delta_w_local[i] == 0.0) continue;
+                        const double ki = k(i), wi = omega(i);
+                        const double wall_g = wall_production ? wall_production->for_cell(i) : -1.0;
+                        const double kt = ki * std::exp(alpha * delta_k_local[i]);
+                        const double wt = wi * std::exp(alpha * delta_w_local[i]);
+                        if (!(kt > 0.) || !(wt > 0.)) { trial_valid = false; break; }
+                        const auto qt = sst_cell_sources(
+                            kt, wt, strain_rate(i), predictor_blend1(i), predictor_blend2(i), cross[i], controls,
+                            wall_g, wall_distance_ptr ? (*wall_distance_ptr)(i) : -1.0);
+                        const double Fk = qt.sk + qt.spk * kt;
+                        const double Fw = qt.sw + qt.spw * wt;
+                        trial_max_res = std::max(trial_max_res, std::max(std::abs(Fk), std::abs(Fw)));
+                    }
+                    if (trial_valid && trial_max_res < baseline_max_res * 0.9) {
+                        accepted = true;
+                        accepted_alpha = alpha;
+                        break;
+                    }
+                }
+
+                // Phase 3: apply accepted step or rollback
+                if (accepted) {
+                    double max_delta = 0.0;
+                    std::size_t applied = 0;
+                    for (std::size_t i = 0; i < n; ++i) {
+                        if (delta_k_local[i] == 0.0 && delta_w_local[i] == 0.0) continue;
+                        const double ki = k(i), wi = omega(i);
+                        k(i) = ki * std::exp(accepted_alpha * delta_k_local[i]);
+                        omega(i) = wi * std::exp(accepted_alpha * delta_w_local[i]);
+                        if (!(k(i) > controls.k_min)) k(i) = controls.k_min;
+                        if (!(omega(i) > controls.omega_min)) omega(i) = controls.omega_min;
+                        max_delta = std::max(max_delta, std::max(std::abs(accepted_alpha * delta_k_local[i]), std::abs(accepted_alpha * delta_w_local[i])));
+                        ++applied;
+                    }
+                    result.coupled_2x2_applied = applied;
+                    result.coupled_2x2_max_delta = max_delta;
+                } else {
+                    // No alpha improved the residual: reduce damping for next pass
+                    effective_damping *= 0.5;
+                    if (effective_damping < 1e-4) break;
+                    continue;
+                }
+
+                // Recompute residual to decide if another pass is needed
+                double post_res = 0.0;
+                for (std::size_t i = 0; i < n; ++i) {
+                    const double ki = k(i), wi = omega(i);
+                    if (!(ki > 0.) || !(wi > 0.)) continue;
+                    const double wall_g = wall_production ? wall_production->for_cell(i) : -1.0;
+                    const auto q = sst_cell_sources(
+                        ki, wi, strain_rate(i), predictor_blend1(i), predictor_blend2(i), cross[i], controls,
+                        wall_g, wall_distance_ptr ? (*wall_distance_ptr)(i) : -1.0);
+                    const double Fk = q.sk - q.spk * ki;
+                    const double Fw = q.sw - q.spw * wi;
+                    post_res = std::max(post_res, std::max(std::abs(Fk), std::abs(Fw)));
+                }
+                if (post_res < 1e-8 || pass == 2) break;
+            }
+        }
+
         double dk=0.0,dw=0.0;
         for(std::size_t i=0;i<n;++i) {
             dk=std::max(dk,std::abs(k(i)-oldk(i)));
@@ -955,21 +1321,96 @@ inline TurbulenceTransportResult solve_sst_transport(
             k_solution(i)=k(i);
             omega_solution(i)=omega(i);
         }
-        result.k_residual=scalar_equation_residual_inf(eqk,k_solution);
-        result.second_residual=scalar_equation_residual_inf(eqw,omega_solution);
+
+        // Adaptive linear relaxation: reduce when update norm grows
+        // (divergence risk), tighten when it contracts (convergence).
+        if (controls.sst_adaptive_relaxation) {
+            const double update_norm = std::max(dk, dw);
+            if (std::isfinite(prev_dk) && std::isfinite(prev_dw)) {
+                const double prev_update_norm = std::max(prev_dk, prev_dw);
+                if (prev_update_norm > 0.0) {
+                    const double ratio = update_norm / prev_update_norm;
+                    if (ratio > 1.10 && current_relaxation > controls.sst_relaxation_min) {
+                        current_relaxation = std::max(
+                            current_relaxation * controls.sst_relaxation_reduce_factor,
+                            controls.sst_relaxation_min);
+                        ++relax_reductions;
+                    } else if (ratio < 0.90 && current_relaxation < controls.sst_relaxation_max) {
+                        current_relaxation = std::min(
+                            current_relaxation * controls.sst_relaxation_increase_factor,
+                            controls.sst_relaxation_max);
+                        ++relax_increases;
+                    }
+                }
+            }
+            prev_dk = dk;
+            prev_dw = dw;
+        }
+        // Reassemble the unrelaxed STEADY operators at the returned
+        // nonlinear state. The matrices assembled at the start of this Picard
+        // iteration are frozen at old(k,omega,F1,F2); evaluating their residual
+        // after the update certifies only that frozen linear subproblem, not
+        // the nonlinear SST equations. Pseudo-time mass terms are deliberately
+        // absent from this returned-state certificate.
+        // Recompute the wall closure at the returned state before the
+        // physical audit; reuse this same snapshot for the next predictor.
+        if (consistent_inner) refresh_inner_wall_at_current_state();
+        const auto returned_cross = sst_boundary_gradient_dot(
+            k,omega,mesh,geometry,k_bcs,omega_bcs,omega_face_values,
+            controls.sst_use_wls_boundary_gradients,controls.sst_gradient_dimension);
+        cfdx::core::Field<double,cfdx::core::Location::CELL>
+            returned_sk(n,"Sk_returned","W/m3",1),
+            returned_sw(n,"Sw_returned","W/m3",1),
+            returned_spk(n,"Spk_returned","kg/m3/s",1),
+            returned_spw(n,"Spw_returned","kg/m3/s",1);
+        std::vector<double> returned_gamma_k(n),returned_gamma_w(n);
+        for(std::size_t i=0;i<n;++i) {
+            const auto returned_blend=consistent_inner ? production_blend(i,returned_cross[i])
+                : std::pair<double,double>{F1(i),F2(i)};
+            const auto q=sst_cell_sources(
+                k(i),omega(i),strain_rate(i),returned_blend.first,returned_blend.second,returned_cross[i],controls,
+                wall_production ? wall_production->for_cell(i) : -1.0,
+                wall_distance_ptr ? (*wall_distance_ptr)(i) : -1.0);
+            returned_sk(i)=q.sk; returned_spk(i)=q.spk;
+            returned_sw(i)=q.sw; returned_spw(i)=q.spw;
+            returned_gamma_k[i]=q.gamma_k; returned_gamma_w[i]=q.gamma_w;
+        }
+        const auto returned_k_wall_gamma = controls.sst_molecular_wall_diffusion
+            ? sst_face_diffusion_coefficients(
+                mesh,geometry,returned_gamma_k,k_bcs,nullptr,controls)
+            : std::vector<double>{};
+        const auto returned_omega_wall_gamma = controls.sst_molecular_wall_diffusion
+            ? sst_face_diffusion_coefficients(
+                mesh,geometry,returned_gamma_w,omega_bcs,omega_face_values,controls)
+            : std::vector<double>{};
+        const auto eqk_phys=assemble_scalar_equation(
+            mesh,geometry,mass_flux,0.0,returned_sk,returned_spk,k_bcs,true,
+            nullptr,nullptr,nullptr,&returned_gamma_k,ConvectionScheme::UPWIND,&k,
+            nullptr,true,controls.sst_molecular_wall_diffusion ? &returned_k_wall_gamma : nullptr);
+        auto eqw_phys=assemble_scalar_equation(
+            mesh,geometry,mass_flux,0.0,returned_sw,returned_spw,omega_bcs,true,
+            omega_face_values,nullptr,nullptr,&returned_gamma_w,ConvectionScheme::UPWIND,&omega,
+            nullptr,true,controls.sst_molecular_wall_diffusion ? &returned_omega_wall_gamma : nullptr);
+        if (controls.sst_weighted_wall_matrix_v29_experimental)
+            sst_apply_omega_owner_constraints_v29(eqw_phys,wall_production);
+        else
+            sst_apply_omega_owner_constraints_v18(eqw_phys,wall_production);
+
+        result.k_residual=scalar_equation_residual_inf(eqk_phys,k_solution);
+        result.second_residual=scalar_equation_residual_inf(eqw_phys,omega_solution);
         result.iterations=iter;
-        const double k_defect = sst_equation_solution_defect(eqk,k_solution);
-        const double omega_defect = sst_equation_solution_defect(eqw,omega_solution);
+        const double k_defect = sst_equation_solution_defect(eqk_phys,k_solution);
+        const double omega_defect = sst_equation_solution_defect(eqw_phys,omega_solution);
         const auto relative_certificate = sst_relative_convergence_certificate(
             sst_field_update_diagnostic(oldk,k,controls.k_min),
             sst_field_update_diagnostic(oldw,omega,controls.omega_min),
             k_defect, omega_defect, tolerance);
         const auto k_local = controls.sst_compensated_residual_gate
-            ? sst_local_residual_precision_audit(eqk,k_solution,controls.k_min).compensated
-            : sst_local_equation_defect(eqk,k_solution,controls.k_min);
+            ? sst_local_residual_precision_audit(eqk_phys,k_solution,controls.k_min).compensated
+            : sst_local_equation_defect(eqk_phys,k_solution,controls.k_min);
         const auto omega_local = controls.sst_compensated_residual_gate
-            ? sst_local_residual_precision_audit(eqw,omega_solution,controls.omega_min).compensated
-            : sst_local_equation_defect(eqw,omega_solution,controls.omega_min);
+            ? sst_local_residual_precision_audit(eqw_phys,omega_solution,controls.omega_min).compensated
+            : sst_local_equation_defect(eqw_phys,omega_solution,controls.omega_min);
         const bool local_equations_ok = !controls.sst_scale_aware_convergence ||
             (k_local.maximum_relative <= tolerance &&
              omega_local.maximum_relative <= tolerance);
@@ -985,6 +1426,9 @@ inline TurbulenceTransportResult solve_sst_transport(
             break;
         }
     }
+    result.relax_reductions = relax_reductions;
+    result.relax_increases = relax_increases;
+    result.final_relaxation = current_relaxation;
     return result;
 }
 
@@ -1042,7 +1486,8 @@ inline std::pair<ScalarEquation,ScalarEquation> sst_reassembled_equations_v22(
             controls.beta_star,cross[i],controls.density,controls.sst_sigma_w2);
         const auto q=sst_cell_sources(
             k(i),omega(i),strain_rate(i),f1,f2,cross[i],controls,
-            wall_production ? wall_production->for_cell(i) : -1.0);
+            wall_production ? wall_production->for_cell(i) : -1.0,
+            wall_distance(i));
         sk(i)=q.sk; sw(i)=q.sw; spk(i)=q.spk; spw(i)=q.spw;
         gamma_k[i]=q.gamma_k; gamma_w[i]=q.gamma_w;
     }
@@ -1053,6 +1498,11 @@ inline std::pair<ScalarEquation,ScalarEquation> sst_reassembled_equations_v22(
         ? sst_face_diffusion_coefficients(mesh,geometry,gamma_w,omega_bcs,
                                           omega_face_values,controls)
         : std::vector<double>{};
+    // Physical (unrelaxed) production assembly. Callers evaluate the residual
+    // AT the convected state itself, where the OpenFOAM implicit-relaxation
+    // compensation cancels algebraically; assembling with relaxation baked in
+    // would corrupt the row norms, the diagonal certificate and every
+    // row-scaled defect derived from this operator.
     auto eqk=assemble_scalar_equation(
         mesh,geometry,mass_flux,0.0,sk,spk,k_bcs,true,
         nullptr,nullptr,nullptr,&gamma_k,ConvectionScheme::UPWIND,&k,
@@ -1180,7 +1630,7 @@ inline SSTBlockPreconditionerV23 sst_local_source_blocks_v23(
                 controls.beta_star,cross[i],controls.density,controls.sst_sigma_w2);
             return sst_cell_sources(
                 kval,wval,strain_rate(i),blend.first,blend.second,cross[i],
-                controls,wall_production ? wall_production->for_cell(i) : -1.);
+                controls,wall_production ? wall_production->for_cell(i) : -1.,wall_distance(i));
         };
         // The caller has already established that Newton is away from floors.
         // A scale-relative perturbation avoids differentiating dimensional
@@ -1453,7 +1903,8 @@ sst_reassembled_discrete_cell_budgets(
             controls.beta_star,cross[i],controls.density,controls.sst_sigma_w2);
         const auto s=sst_cell_sources(
             k(i),omega(i),strain_rate(i),f1,f2,cross[i],controls,
-            wall_production ? wall_production->for_cell(i) : -1.0);
+            wall_production ? wall_production->for_cell(i) : -1.0,
+            wall_distance(i));
         sk(i)=s.sk;spk(i)=s.spk;sw(i)=s.sw;spw(i)=s.spw;
         gamma_k[i]=s.gamma_k;gamma_w[i]=s.gamma_w;
     }
@@ -1488,14 +1939,15 @@ sst_reassembled_discrete_cell_budgets(
         controls.sst_sigma_w2);
     const auto source=sst_cell_sources(
         k(row),omega(row),strain_rate(row),f1,f2,cross[row],controls,
-        wall_production ? wall_production->for_cell(row) : -1.0);
+        wall_production ? wall_production->for_cell(row) : -1.0,
+        wall_distance(row));
     const double volume=geometry.cell_volumes[row];
     const double blended_gamma=f1*controls.gamma1+(1.0-f1)*controls.gamma2;
     const double blended_beta=f1*controls.beta1+(1.0-f1)*controls.beta2;
-    const double omega_production=source.nut>0.0 ? source.sk/source.nut : 0.0;
+    const double omega_production=source.nut>0.0 ? source.physical_k_production/source.nut : 0.0;
     const double cross_source=2.0*(1.0-f1)*controls.density*controls.sst_sigma_w2/
                               omega(row)*cross[row];
-    k_budget.physical_production=-source.sk*volume;
+    k_budget.physical_production=-source.physical_k_production*volume;
     k_budget.physical_destruction=controls.density*controls.beta_star*
                                   omega(row)*k(row)*volume;
     k_budget.nonlinear_source_identity_error=
@@ -1651,7 +2103,8 @@ inline TurbulenceTransportResult solve_sst_transport_dynamic_blending(
         }
         const auto inner=solve_sst_transport(
             mesh,geometry,mass_flux,k,omega,strain_rate,F1,F2,controls,
-            k_bcs,omega_bcs,1,tolerance,face_values_now(),sources_now());
+            k_bcs,omega_bcs,controls.sst_frozen_blending_sweeps,tolerance,face_values_now(),sources_now(),
+            &wall_distance, wall_refresh);
         // Assemble a wall-consistent *raw Picard proposal* for Anderson and
         // line search. The old state remains untouched as the merit baseline.
         // Re-evaluation later uses the same refreshed omega/G operator.
@@ -2026,7 +2479,7 @@ inline TurbulenceTransportResult solve_sst_transport_dynamic_blending(
                                 k(cell),omega(cell),strain_rate(cell),blending.second,
                                 sources_now() ? sources_now()->for_cell(cell) : -1.,
                                 controls.density,controls.a1,controls.beta_star,
-                                controls.sst_production_limiter,controls.k_min,
+                                sst_production_limiter_for_cell(controls,wall_distance(cell)),controls.k_min,
                                 controls.omega_min));
                         }
                         const auto correction=sst_v34_correct_hotspot_blocks(
@@ -2751,22 +3204,29 @@ inline TurbulenceTransportResult solve_sst_transport_dynamic_blending(
         // residual of the undamped candidate that the inner solver returned.
         // Sampling is enabled when needed for physical acceptance or forensic
         // diagnostics; otherwise legacy non-diagnostic performance is intact.
-        const bool must_audit_returned = inner.converged ||
+        const bool enforce_returned_equations = inner.converged ||
             controls.sst_scale_aware_convergence ||
             picard_damping_v41 < 1.0 ||
             controls.sst_nonlinear_line_search ||
             controls.sst_anderson_m2_v20 ||
             controls.sst_jfnk_v22_experimental ||
-            controls.sst_implicit_spatial_rescue_v82_experimental ||
-            !v33_trace_cells.empty() ||
-            std::getenv("CFDX_SST_DIAGNOSTICS") != nullptr;
+            controls.sst_implicit_spatial_rescue_v82_experimental;
+        // Diagnostic sampling must not modify the physical acceptance
+        // predicate or the residuals published to the outer transaction.
+        const bool diagnostic_returned = !v33_trace_cells.empty() ||
+            std::getenv("CFDX_SST_DIAGNOSTICS") != nullptr ||
+            std::getenv("CFDX_SST_PROGRESS_V81") != nullptr;
+        const bool must_audit_returned =
+            enforce_returned_equations || diagnostic_returned;
         SSTNonlinearResidualSample returned;
         if (must_audit_returned) {
             returned = sst_reassembled_returned_state_residual(
                 mesh,geometry,mass_flux,k,omega,strain_rate,wall_distance,
                 controls,k_bcs,omega_bcs,face_values_now(),sources_now());
-            result.k_residual = returned.k_raw_inf;
-            result.second_residual = returned.omega_raw_inf;
+            if (enforce_returned_equations) {
+                result.k_residual = returned.k_raw_inf;
+                result.second_residual = returned.omega_raw_inf;
+            }
         }
         // V81 read-only SST large-BFS progress & signed row budgets. Staged
         // state only: this does not modify a gate, source, flux or solver field.
@@ -2820,13 +3280,14 @@ inline TurbulenceTransportResult solve_sst_transport_dynamic_blending(
                     const double wall_g=sources_now()?sources_now()->for_cell(row):-1.;
                     const auto branch=sst_v33_source_branches(
                         k(row),omega(row),strain_rate(row),f2,wall_g,controls.density,
-                        controls.a1,controls.beta_star,controls.sst_production_limiter,
+                        controls.a1,controls.beta_star,
+                        sst_production_limiter_for_cell(controls,wall_distance(row)),
                         controls.k_min,controls.omega_min);
                     const auto actual=sst_cell_sources(
                         k(row),omega(row),strain_rate(row),f1,f2,cross[row],
-                        controls,wall_g);
-                    if(std::abs(actual.sk-branch.limited_production)>
-                            1e-11*std::max(1.,std::abs(actual.sk)))
+                        controls,wall_g,wall_distance(row));
+                    if(std::abs(actual.physical_k_production-branch.limited_production)>
+                            1e-11*std::max(1.,std::abs(actual.physical_k_production)))
                         throw std::runtime_error("V81 source audit mismatch");
                     for (const auto& item : {
                         std::pair<const char*,SSTCellDiscreteBudget>{"k",budgets.first},
@@ -2941,18 +3402,18 @@ inline TurbulenceTransportResult solve_sst_transport_dynamic_blending(
                 const auto branches=sst_v33_source_branches(
                     k(row),omega(row),strain_rate(row),f2,wall_g,
                     controls.density,controls.a1,controls.beta_star,
-                    controls.sst_production_limiter,controls.k_min,
-                    controls.omega_min);
+                    sst_production_limiter_for_cell(controls,wall_distance(row)),
+                    controls.k_min,controls.omega_min);
                 const auto production=sst_cell_sources(
                     k(row),omega(row),strain_rate(row),f1,f2,
-                    trace_cross[row],controls,wall_g);
+                    trace_cross[row],controls,wall_g,wall_distance(row));
                 const double source_gap=std::abs(
-                    production.sk-branches.limited_production);
+                    production.physical_k_production-branches.limited_production);
                 const double nut_gap=std::abs(
                     production.nut-branches.turbulent_viscosity);
                 // Independent algebraic check. Fail closed if the diagnostic
                 // ceases to represent the actual CFDX source equations.
-                if (source_gap > 1e-11*std::max(1.,std::abs(production.sk)) ||
+                if (source_gap > 1e-11*std::max(1.,std::abs(production.physical_k_production)) ||
                     nut_gap > 1e-11*std::max(1.,std::abs(production.nut)))
                     throw std::runtime_error(
                         "V33 SST trace: source audit differs from production");
@@ -3177,7 +3638,7 @@ inline TurbulenceTransportResult solve_sst_transport_dynamic_blending(
             ? (k_change.relative_global_inf <= tolerance &&
                omega_change.relative_global_inf <= tolerance)
             : std::max(dk, dw) <= tolerance;
-        const bool returned_equations_ok = !must_audit_returned ||
+        const bool returned_equations_pass = !must_audit_returned ||
             (controls.sst_scale_aware_convergence
                 ? returned.k_row_scaled / k_change.reference_scale <= tolerance &&
                   returned.omega_row_scaled / omega_change.reference_scale <= tolerance &&
@@ -3185,6 +3646,8 @@ inline TurbulenceTransportResult solve_sst_transport_dynamic_blending(
                   returned.omega_local_relative <= tolerance
                 : returned.k_row_scaled <= tolerance &&
                   returned.omega_row_scaled <= tolerance);
+        const bool returned_equations_ok =
+            !enforce_returned_equations || returned_equations_pass;
         // With zero accepted step the old state is returned unchanged. A
         // continued repeat will reassemble the same operator indefinitely.
         // Exit early as UNCONVERGED; the carrier transaction will roll back.
@@ -3212,6 +3675,8 @@ inline TurbulenceTransportResult solve_sst_transport_dynamic_blending(
                       << " finite=" << (result.nonfinite_bound_events == 0)
                       << " outer_update_ok=" << outer_update_ok
                       << " returned_equations_ok=" << returned_equations_ok
+                      << " returned_equations_pass=" << returned_equations_pass
+                      << " returned_equations_enforced=" << enforce_returned_equations
                       << " dk_absolute=" << dk
                       << " domega_absolute=" << dw
                       << " k_returned_row_scaled=" << returned.k_row_scaled
@@ -3262,6 +3727,14 @@ inline TurbulenceTransportResult solve_sst_transport_dynamic_blending(
                       << " omega_worst_cell=" << returned.omega_worst_cell
                       << " k_compensated=" << returned.k_local_compensated
                       << " omega_compensated=" << returned.omega_local_compensated
+                      << " k_linear_status="
+                      << cfdx::core::to_string(inner.last_k_linear_status)
+                      << " omega_linear_status="
+                      << cfdx::core::to_string(inner.last_second_linear_status)
+                      << " k_linear_before=" << inner.last_k_linear_before
+                      << " k_linear_after=" << inner.last_k_linear_after
+                      << " omega_linear_before=" << inner.last_second_linear_before
+                      << " omega_linear_after=" << inner.last_second_linear_after
                       << " target=" << tolerance
                       << " accepted=0 qualified=0\n";
             // V42: resolve the exact failure row automatically, but only
@@ -3277,15 +3750,47 @@ inline TurbulenceTransportResult solve_sst_transport_dynamic_blending(
                     for (std::size_t i=0; i<n; ++i) omega_x(i)=omega(i);
                     const auto overview=sst_stall_overview_v42(
                         equations.second,omega_x,controls.omega_min);
+                    const auto cross_v42=sst_boundary_gradient_dot(
+                        k,omega,mesh,geometry,k_bcs,omega_bcs,face_values_now(),
+                        controls.sst_use_wls_boundary_gradients,
+                        controls.sst_gradient_dimension);
                     const auto emit=[&](const char* criterion, const SSTStallRowV42& r) {
                         const auto budget=sst_reassembled_discrete_cell_budgets(
                             mesh,geometry,mass_flux,k,omega,strain_rate,wall_distance,
                             controls,k_bcs,omega_bcs,face_values_now(),r.cell,sources_now());
                         const auto& w=budget.second;
+                        const auto blending=compute_sst_blending(
+                            k(r.cell),omega(r.cell),wall_distance(r.cell),
+                            controls.molecular_viscosity,controls.beta_star,
+                            cross_v42[r.cell],controls.density,controls.sst_sigma_w2);
+                        const double wall_g=sources_now()
+                            ? sources_now()->for_cell(r.cell) : -1.0;
+                        const auto source=sst_cell_sources(
+                            k(r.cell),omega(r.cell),strain_rate(r.cell),
+                            blending.first,blending.second,cross_v42[r.cell],
+                            controls,wall_g,wall_distance(r.cell));
+                        const bool omega_owner=sources_now() &&
+                            !sources_now()->has_omega_owner_cell.empty() &&
+                            sources_now()->has_omega_owner_cell[r.cell];
                         std::cerr << std::scientific << std::setprecision(17)
                                   << "SST_STALL_ROW_V42 iteration=" << iter
                                   << " criterion=" << criterion
                                   << " cell=" << r.cell
+                                  << " k_value=" << k(r.cell)
+                                  << " omega_value=" << omega(r.cell)
+                                  << " strain_rate=" << strain_rate(r.cell)
+                                  << " wall_distance=" << wall_distance(r.cell)
+                                  << " F1=" << blending.first
+                                  << " F2=" << blending.second
+                                  << " cross_gradient=" << cross_v42[r.cell]
+                                  << " nut=" << source.nut
+                                  << " omega_source_su=" << source.sw
+                                  << " omega_source_sp=" << source.spw
+                                  << " omega_gamma=" << source.gamma_w
+                                  << " wall_g=" << wall_g
+                                  << " omega_owner=" << (omega_owner ? 1 : 0)
+                                  << " omega_owner_target="
+                                  << (omega_owner ? sources_now()->omega_owner_by_cell[r.cell] : -1.0)
                                   << " rhs=" << r.rhs
                                   << " diag_term=" << r.diagonal_term
                                   << " offdiag_terms=" << r.off_diagonal_terms

@@ -51,6 +51,9 @@ class DatRestart:
     # face count of the writer's mesh, recorded in mesh_identity, not the
     # cell count. None when the checkpoint carries no facial section.
     face_fields: dict[str, DatField] | None = None
+    # DAT6 binds paired pressure and flux to the exact ordered mesh topology.
+    # Record the checksum; only a caller with the native mesh can verify it.
+    topology_checksum: int | None = None
 
 
 # DAT text versions understood by this reader.
@@ -59,15 +62,18 @@ class DatRestart:
 #   3 — adds the mesh identity the native restart reader validates.
 #   4 — adds the explicit SST omega field; optional fields remain name-based.
 #   5 — adds the optional authoritative face mass-flux section.
+#   6 — adds ordered topology identity and the low part of paired pressure.
 DAT_TEXT_IDENTITY_VERSION = 3
 DAT_TEXT_SST_VERSION = 4
 DAT_TEXT_FACE_FIELDS_VERSION = 5
+DAT_TEXT_COMPENSATED_PRESSURE_VERSION = 6
 _SUPPORTED_TEXT_VERSIONS = (
     1,
     2,
     DAT_TEXT_IDENTITY_VERSION,
     DAT_TEXT_SST_VERSION,
     DAT_TEXT_FACE_FIELDS_VERSION,
+    DAT_TEXT_COMPENSATED_PRESSURE_VERSION,
 )
 
 
@@ -115,6 +121,31 @@ def _validate(restart: DatRestart) -> DatRestart:
                 raise ValueError(f"facial field {name!r} has an invalid value count")
             if not all(math.isfinite(v) for v in field.values):
                 raise ValueError(f"facial field {name!r} contains non-finite values")
+    if restart.version == DAT_TEXT_COMPENSATED_PRESSURE_VERSION:
+        checksum = restart.topology_checksum
+        if (
+            restart.mesh_identity is None
+            or isinstance(checksum, bool)
+            or not isinstance(checksum, int)
+            or not 0 <= checksum < 2**64
+        ):
+            raise ValueError(
+                "DAT6 requires an ordered topology checksum and mesh identity"
+            )
+        required = (("U", 3), ("p", 1), ("p_low", 1))
+        if any(
+            name not in restart.fields or restart.fields[name].dimension != dim
+            for name, dim in required
+        ):
+            raise ValueError("DAT6 requires U, p and scalar p_low")
+        if (
+            not restart.face_fields
+            or "mdot" not in restart.face_fields
+            or restart.face_fields["mdot"].dimension != 1
+        ):
+            raise ValueError("DAT6 requires scalar authoritative mdot")
+    elif restart.topology_checksum is not None or "p_low" in restart.fields:
+        raise ValueError("paired pressure and ordered topology require DAT6")
     for name, field in restart.fields.items():
         if not name or field.dimension <= 0:
             raise ValueError(f"invalid field {name!r}")
@@ -193,6 +224,15 @@ def _read_text(path: Path) -> DatRestart:
             )
         mesh_identity = (components[0], components[1], components[2], components[3])
 
+    topology_checksum = None
+    if version == DAT_TEXT_COMPENSATED_PRESSURE_VERSION:
+        if take("topology key") != "topology":
+            raise ValueError("DAT6 requires 'topology'")
+        try:
+            topology_checksum = int(take("topology checksum"))
+        except ValueError as exc:
+            raise ValueError("invalid DAT6 topology checksum") from exc
+
     fields: dict[str, DatField] = {}
     face_fields: dict[str, DatField] | None = None
     while pos < len(tokens):
@@ -261,7 +301,15 @@ def _read_text(path: Path) -> DatRestart:
 
     return _validate(
         DatRestart(
-            version, cells, iteration, time, fields, None, mesh_identity, face_fields
+            version,
+            cells,
+            iteration,
+            time,
+            fields,
+            None,
+            mesh_identity,
+            face_fields,
+            topology_checksum,
         )
     )
 
@@ -291,6 +339,16 @@ def _read_hdf5(path: Path) -> DatRestart:
                 raise ValueError("DAT HDF5 mesh identity must contain four integers")
             points, faces, identity_cells, checksum = map(int, dataset[()])
             mesh_identity = (points, faces, identity_cells, checksum)
+        topology_checksum = None
+        if "topology_checksum" in h5:
+            dataset = h5["topology_checksum"]
+            if (
+                not isinstance(dataset, h5py.Dataset)
+                or dataset.shape != ()
+                or dataset.dtype.kind not in "iu"
+            ):
+                raise ValueError("DAT HDF5 topology checksum must be a scalar integer")
+            topology_checksum = int(dataset[()])
         if "fields" not in h5:
             raise ValueError("DAT HDF5 checkpoint has no fields group")
         fields = _read_hdf5_fields(h5["fields"], cells)
@@ -311,6 +369,7 @@ def _read_hdf5(path: Path) -> DatRestart:
             cell_ids,
             mesh_identity,
             face_fields,
+            topology_checksum,
         )
     )
 
@@ -384,6 +443,10 @@ def write_dat_hdf5(
             h5.create_dataset(
                 "mesh_identity", data=np.asarray(restart.mesh_identity, dtype=np.uint64)
             )
+        if restart.topology_checksum is not None:
+            h5.create_dataset(
+                "topology_checksum", data=np.uint64(restart.topology_checksum)
+            )
         _write_hdf5_fields(h5.create_group("fields"), restart.fields, restart.cells)
         if restart.face_fields is not None and restart.mesh_identity is not None:
             _write_hdf5_fields(
@@ -416,6 +479,10 @@ def remap_dat_restart(
     cell IDs are present.
     """
     _validate(restart)
+    if restart.version == DAT_TEXT_COMPENSATED_PRESSURE_VERSION:
+        # A cell-only reordering cannot maintain an exact face order or
+        # regenerate the native ordered topology checksum.
+        raise ValueError("DAT6 requires the original ordered cell/face topology")
     if restart.cell_ids is None:
         raise ValueError("checkpoint has no persistent cell ids")
     target = tuple(int(value) for value in target_cell_ids)

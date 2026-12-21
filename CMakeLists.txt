@@ -256,6 +256,7 @@ set(CFDX_CORE_HEADERS
     src/cfdx/physics/finite_volume_transport.h
     src/cfdx/physics/boundary_constraint_fvm.h
     src/cfdx/physics/steady_incompressible_solver.h
+    src/cfdx/physics/bfs_convergence_accelerator.h
     src/cfdx/physics/dual_time_driver.h
     src/cfdx/physics/dual_time_adaptive.h
     src/cfdx/physics/dual_time_field_driver.h
@@ -371,6 +372,19 @@ if(CMAKE_CXX_COMPILER_ID MATCHES "GNU|Clang")
 endif()
 
 add_library(cfdx_core STATIC ${CFDX_CORE_SOURCES})
+option(CFDX_WITH_UMFPACK "Enable SuiteSparse UMFPACK pressure solves" OFF)
+if(CFDX_WITH_UMFPACK)
+    find_path(UMFPACK_INCLUDE_DIR umfpack.h PATH_SUFFIXES suitesparse)
+    find_library(UMFPACK_LIBRARY NAMES umfpack)
+    if(NOT UMFPACK_INCLUDE_DIR OR NOT UMFPACK_LIBRARY)
+        message(FATAL_ERROR "CFDX_WITH_UMFPACK requires SuiteSparse UMFPACK headers and library")
+    endif()
+    target_include_directories(cfdx_core SYSTEM PUBLIC ${UMFPACK_INCLUDE_DIR})
+    target_compile_definitions(cfdx_core PUBLIC CFDX_WITH_UMFPACK=1)
+    target_link_libraries(cfdx_core PUBLIC ${UMFPACK_LIBRARY})
+endif()
+add_executable(cfdx_bfs_sst_ab EXCLUDE_FROM_ALL benchmarks/bfs_sst_ab.cpp)
+target_link_libraries(cfdx_bfs_sst_ab PRIVATE cfdx_core)
 target_include_directories(cfdx_core PUBLIC
     ${CMAKE_CURRENT_SOURCE_DIR}/src
 )
@@ -2158,6 +2172,11 @@ add_cfdx_test(test_n11_fw2_positivity_clamp_counter tests/unit/test_n11_fw2_posi
     add_cfdx_test(test_transport_field_contract tests/unit/test_transport_field_contract.cpp)
     add_cfdx_test(test_equation_of_state_consistency tests/unit/test_equation_of_state_consistency.cpp)
     add_cfdx_test(test_sst_blending tests/unit/test_sst_blending.cpp)
+    add_cfdx_test(test_bfs_reattachment tests/unit/test_bfs_reattachment.cpp)
+    add_cfdx_test(test_bfs_cmp32 tests/unit/test_bfs_cmp32.cpp)
+    if(CFDX_WITH_UMFPACK)
+        add_cfdx_test(test_umfpack_pressure tests/unit/test_umfpack_pressure.cpp)
+    endif()
     # Research-only scalar bridge: requires a wide long double oracle.
     option(CFDX_ENABLE_SST_FP64_RESEARCH "Enable independent SST FP64 research tests" OFF)
     if(CFDX_ENABLE_SST_FP64_RESEARCH)
@@ -2640,6 +2659,7 @@ if(CFDX_BUILD_TESTS)
     add_executable(test_bfs_v70_full_rollback
         tests/unit/test_bfs_v70_full_rollback.cpp)
     target_include_directories(test_bfs_v70_full_rollback PRIVATE ${CMAKE_SOURCE_DIR}/src)
+    target_link_libraries(test_bfs_v70_full_rollback PRIVATE cfdx_core)
     add_test(NAME test_bfs_v70_full_rollback COMMAND test_bfs_v70_full_rollback)
     set_tests_properties(test_bfs_v70_full_rollback PROPERTIES
         LABELS "bfs;sst;v70;rollback;atomic;fail_closed" TIMEOUT 30)

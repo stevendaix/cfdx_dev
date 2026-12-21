@@ -1,0 +1,1046 @@
+{
+  "scope": "REDUCED_NUMERICAL_CERTIFICATE_ONLY",
+  "date": "2026-12-18",
+  "iterations_budget": 340,
+  "physical_qualification": false,
+  "cases": [
+    {
+      "label": "SIMPLE V19",
+      "case": "bfs_simple_v19_full_flux",
+      "binary_sha256": "ae35f450d305775da4b245a89019850fa26b07b31085e16002872f4ff1c7d121",
+      "case_sha256": "f7a33c0893cdc3a7e8289c22d1f1a7dd7abee3f0d2ee0606597f6b10972a05e4",
+      "log_sha256": "00a2dd1efdc269b0c7f4a57dc324f381fbbbc5dc33215fb077fde265bab03548",
+      "iteration": 104,
+      "actual_preconditioner": null,
+      "actual_schur": null,
+      "v8": {
+        "evaluated": true,
+        "algorithm": "simple",
+        "schur": null,
+        "momentum_global_relative": 5.415717861199643e-08,
+        "momentum_max_active_component_relative": 9.373573294750023e-07,
+        "momentum_component_relative": [
+          1.7241744756760997e-08,
+          9.373573294750023e-07,
+          2.5820215613444412e-17
+        ],
+        "continuity": 4.5736314653412774e-17,
+        "k": 1.4215868184091248e-08,
+        "omega": 1.2793117729586204e-08,
+        "eddy_viscosity_closure": 0,
+        "merit": 9.373573294750023e-07,
+        "sst": true,
+        "sst_transport_committed": true,
+        "bounded": true,
+        "all_finite": true,
+        "converged": true
+      },
+      "mass": {
+        "passed": true,
+        "limit": 0.0001,
+        "global_relative": 0.0,
+        "worst_relative": {
+          "cell": 0,
+          "net_kg_s": 1.4094628242311558e-18,
+          "sum_abs_kg_s": 0.0005171041898082916,
+          "relative": 2.7256844017328353e-15
+        },
+        "worst_absolute": {
+          "cell": 36,
+          "net_kg_s": -1.734723475976807e-18,
+          "sum_abs_kg_s": 0.018564303397052433,
+          "relative": 9.344403821003268e-17
+        }
+      },
+      "mesh_identity": {
+        "topology_hash": "5a50d11449d57f20",
+        "geometry_hash": "b3809776c3f13ef2",
+        "n_cells": 192,
+        "n_faces": 798
+      },
+      "raw_settings": {
+        "v18_sparse_flux_pressure_jacobian": "true",
+        "v19_full_pressure_flux_step": "true"
+      },
+      "env": {
+        "CFDX_BFS_STAGE_TRACE": "1",
+        "CFDX_SST_STALL_FORENSICS_V42": "1",
+        "CFDX_TIMING": "summary"
+      },
+      "source_binary_correspondence_proven": false,
+      "pressure_flux_runtime_trace": {
+        "sparse_jacobian": true,
+        "full_face_step": true,
+        "verified": true
+      },
+      "artifact_sha256": {
+        "convergence.json": "2a5176d5b94bbbb6c06594c009fe58f965431fda65de1f001bbdd1ffc4056bc0",
+        "restart.dat": "b53ee66c63233ffef509373e84923274ed8feb5478f4de33f3255612118a6637",
+        "benchmark_observables/cell_fields.csv": "d75eaf9b319316584760ed89c96ce0d48e244d5f86ee58e4f3680f14e292439f",
+        "benchmark_observables/face_fluxes.csv": "4a46693d211bb343b0158ea4a292934d09a449278f3a18892f465ac329a07f98"
+      }
+    },
+    {
+      "label": "SIMPLEC",
+      "case": "bfs_simplec_full_pressure",
+      "binary_sha256": "ae35f450d305775da4b245a89019850fa26b07b31085e16002872f4ff1c7d121",
+      "case_sha256": "fc7ea6ed474f9e9900845b6ddb2800093889991cf60ddace911c77e5d1dd2ca8",
+      "log_sha256": "2fc86d55203f69afadd40b5a4d71b4ce6976928976f90d7ec74fd12aeef1e09a",
+      "iteration": 147,
+      "actual_preconditioner": null,
+      "actual_schur": null,
+      "v8": {
+        "evaluated": true,
+        "algorithm": "simplec",
+        "schur": null,
+        "momentum_global_relative": 8.515754182171277e-11,
+        "momentum_max_active_component_relative": 2.729264340210262e-10,
+        "momentum_component_relative": [
+          8.515754182171277e-11,
+          2.729264340210262e-10,
+          6.129570824731062e-20
+        ],
+        "continuity": 9.301958967224732e-13,
+        "k": 1.6393230229609403e-11,
+        "omega": 2.6924680720652926e-11,
+        "eddy_viscosity_closure": 0,
+        "merit": 2.729264340210262e-10,
+        "sst": true,
+        "sst_transport_committed": true,
+        "bounded": true,
+        "all_finite": true,
+        "converged": true
+      },
+      "mass": {
+        "passed": true,
+        "limit": 0.0001,
+        "global_relative": 8.209727962222393e-13,
+        "worst_relative": {
+          "cell": 0,
+          "net_kg_s": 1.3589823710802307e-14,
+          "sum_abs_kg_s": 0.0005917826504589505,
+          "relative": 2.296421448020294e-11
+        },
+        "worst_absolute": {
+          "cell": 15,
+          "net_kg_s": -7.674156449199998e-14,
+          "sum_abs_kg_s": 0.006091167824624135,
+          "relative": 1.2598826153133523e-11
+        }
+      },
+      "mesh_identity": {
+        "topology_hash": "5a50d11449d57f20",
+        "geometry_hash": "b3809776c3f13ef2",
+        "n_cells": 192,
+        "n_faces": 798
+      },
+      "raw_settings": {
+        "sst_frozen_blending_sweeps": "1"
+      },
+      "env": {
+        "CFDX_BFS_STAGE_TRACE": "1",
+        "CFDX_SST_STALL_FORENSICS_V42": "1",
+        "CFDX_TIMING": "summary"
+      },
+      "source_binary_correspondence_proven": false,
+      "segregated_runtime_trace": {
+        "frozen_sweeps_verified": true,
+        "initial_carrier_step_verified": true,
+        "verified": true,
+        "relaxation_verified": true
+      },
+      "bfs_variant_relaxation": {
+        "under_relaxation_momentum": 0.5,
+        "under_relaxation_pressure": 1.0
+      },
+      "artifact_sha256": {
+        "convergence.json": "fcda21af373eeb1813ca20db62864d7628b638b286efac004b4a8ac3e50d0e4d",
+        "restart.dat": "3a0271e2d445c20335ad12ceac482ef8307da28e1f05f8d49ee4062ac228042e",
+        "benchmark_observables/cell_fields.csv": "b7d83db8f89bff94d0cde47dd35e2d5c9afd391cf64c0d1216d7fd579508a133",
+        "benchmark_observables/face_fluxes.csv": "b55e8afd7898dfd305c53a7c3f45b884823b834435db217749c1c1351cd5ee30"
+      }
+    },
+    {
+      "label": "Schur PCD auto",
+      "case": "bfs_pcd_commutator_beta05",
+      "binary_sha256": "ae35f450d305775da4b245a89019850fa26b07b31085e16002872f4ff1c7d121",
+      "case_sha256": "bb83b1864fd23de05008a25ac439524f2a82eb3b37fb3b06691a1ae75a64ebca",
+      "log_sha256": "42bf2b08063f39b0e3319aea710e0588447c95e7ac777b37743368c4d2daa71f",
+      "iteration": 216,
+      "actual_preconditioner": "coupled_block_schur",
+      "actual_schur": "pcd",
+      "v8": {
+        "evaluated": true,
+        "algorithm": "coupled",
+        "schur": "pcd",
+        "momentum_global_relative": 7.881376921639369e-12,
+        "momentum_max_active_component_relative": 5.864893243524625e-11,
+        "momentum_component_relative": [
+          7.881376921639369e-12,
+          5.864893243524625e-11,
+          8.689762112690248e-07
+        ],
+        "continuity": 9.488226940938106e-13,
+        "k": 2.6212919022854633e-11,
+        "omega": 5.403885249172674e-12,
+        "eddy_viscosity_closure": 0,
+        "merit": 5.864893243524625e-11,
+        "sst": true,
+        "sst_transport_committed": true,
+        "bounded": true,
+        "all_finite": true,
+        "converged": true
+      },
+      "mass": {
+        "passed": true,
+        "limit": 0.0001,
+        "global_relative": 7.264930666869535e-13,
+        "worst_relative": {
+          "cell": 0,
+          "net_kg_s": -1.181137436120916e-13,
+          "sum_abs_kg_s": 0.00040198844726092983,
+          "relative": 2.938237265694957e-10
+        },
+        "worst_absolute": {
+          "cell": 2,
+          "net_kg_s": 1.3716892205417608e-13,
+          "sum_abs_kg_s": 0.004129143399297613,
+          "relative": 3.321970413464186e-11
+        }
+      },
+      "mesh_identity": {
+        "topology_hash": "5a50d11449d57f20",
+        "geometry_hash": "b3809776c3f13ef2",
+        "n_cells": 192,
+        "n_faces": 798
+      },
+      "raw_settings": {
+        "coupled_gmres_restart": "384",
+        "pcd_pressure_inflow_dirichlet_experimental": "1",
+        "pcd_lumped_mass_commutator_experimental": "true",
+        "sst_frozen_blending_sweeps": "1",
+        "coupled_outer_step_v43_experimental": "0.5"
+      },
+      "env": {
+        "CFDX_BFS_STAGE_TRACE": "1",
+        "CFDX_COUPLED_LINEAR_TOL": "1e-13",
+        "CFDX_SST_STALL_FORENSICS_V42": "1",
+        "CFDX_TIMING": "summary"
+      },
+      "source_binary_correspondence_proven": false,
+      "coupled_outer_runtime_trace": {
+        "frozen_sweeps_verified": true,
+        "initial_carrier_step_verified": true,
+        "verified": true
+      },
+      "pcd_action_runtime_trace": {
+        "expected": "LumpedMassCommutator",
+        "trace_present": true,
+        "trace_enabled": true,
+        "verified": true
+      },
+      "pcd_inflow_trace": {
+        "requested": true,
+        "observed": true
+      },
+      "artifact_sha256": {
+        "convergence.json": "245fc58b5884c5d22e4b94692d28d2a4d28b9062d3b8c1fec123fdd411ce254f",
+        "restart.dat": "20f138c4eb2bf888cd27187b4223afabbebee25da4b51bb484a04d3b190031ee",
+        "benchmark_observables/cell_fields.csv": "650b0f58fa55699fd996ba9db41addde3a838727c01d9a05417ba1bedcde9131",
+        "benchmark_observables/face_fluxes.csv": "4765e3c626d5f161228329a6519bd65209277a4ef8f246649e1ac635f79a5e9a"
+      },
+      "coupled_linear_trace": {
+        "solves": 216,
+        "max_true_relative": 9.99961e-14,
+        "total_iterations": 41915,
+        "statuses": [
+          0
+        ]
+      }
+    },
+    {
+      "label": "Schur BlockLocal",
+      "case": "bfs_block_local_beta05",
+      "binary_sha256": "ae35f450d305775da4b245a89019850fa26b07b31085e16002872f4ff1c7d121",
+      "case_sha256": "440b97b7c0053151d75edd8012e75406d9e4fc5ee5412a021fda2bb19a93f0b1",
+      "log_sha256": "626dec5353c12dfe0398dc21f069d146037527eb269483ffbc0d94a8cee6e25f",
+      "iteration": 212,
+      "actual_preconditioner": "coupled_block_schur",
+      "actual_schur": "block_local",
+      "v8": {
+        "evaluated": true,
+        "algorithm": "coupled",
+        "schur": "block_local",
+        "momentum_global_relative": 1.1396921870337353e-11,
+        "momentum_max_active_component_relative": 8.439571654042554e-11,
+        "momentum_component_relative": [
+          1.1396921870337353e-11,
+          8.439571654042554e-11,
+          3.332530129931382e-21
+        ],
+        "continuity": 9.949377634857062e-13,
+        "k": 2.1656814990584765e-11,
+        "omega": 7.561787466230227e-12,
+        "eddy_viscosity_closure": 0,
+        "merit": 8.439571654042554e-11,
+        "sst": true,
+        "sst_transport_committed": true,
+        "bounded": true,
+        "all_finite": true,
+        "converged": true
+      },
+      "mass": {
+        "passed": true,
+        "limit": 0.0001,
+        "global_relative": 3.066282192624937e-14,
+        "worst_relative": {
+          "cell": 0,
+          "net_kg_s": -1.714683083020585e-13,
+          "sum_abs_kg_s": 0.0004019884471204828,
+          "relative": 4.265503387729611e-10
+        },
+        "worst_absolute": {
+          "cell": 2,
+          "net_kg_s": 1.889777397068304e-13,
+          "sum_abs_kg_s": 0.004129143399649687,
+          "relative": 4.5766814425205754e-11
+        }
+      },
+      "mesh_identity": {
+        "topology_hash": "5a50d11449d57f20",
+        "geometry_hash": "b3809776c3f13ef2",
+        "n_cells": 192,
+        "n_faces": 798
+      },
+      "raw_settings": {
+        "sst_frozen_blending_sweeps": "1",
+        "coupled_outer_step_v43_experimental": "0.5"
+      },
+      "env": {
+        "CFDX_BFS_STAGE_TRACE": "1",
+        "CFDX_SST_STALL_FORENSICS_V42": "1",
+        "CFDX_TIMING": "summary"
+      },
+      "source_binary_correspondence_proven": false,
+      "coupled_outer_runtime_trace": {
+        "frozen_sweeps_verified": true,
+        "initial_carrier_step_verified": true,
+        "verified": true
+      },
+      "artifact_sha256": {
+        "convergence.json": "818daf4a9d98734c2b9294307aa4cdb9aec8a5ed6b77c09271445227357e967c",
+        "restart.dat": "9ef793368d410053d2c46205a6728188817dd662b0379aef39692288d4bcbab5",
+        "benchmark_observables/cell_fields.csv": "6d2e005a4f44501913802cdfb118328146ee77e7200f76f6a4567f91427b34e1",
+        "benchmark_observables/face_fluxes.csv": "29d9c089a3b11c54879261576c3a7b4619d7552ab66d05e25f2670259b3d5ab4"
+      },
+      "coupled_linear_trace": {
+        "solves": 212,
+        "max_true_relative": 9.92073e-13,
+        "total_iterations": 6274,
+        "statuses": [
+          0
+        ]
+      }
+    },
+    {
+      "label": "Schur LSC",
+      "case": "bfs_lsc_amg_beta05",
+      "binary_sha256": "ae35f450d305775da4b245a89019850fa26b07b31085e16002872f4ff1c7d121",
+      "case_sha256": "1defb8ebe7f7360866f27dd1229b2a31aaeff88392678dd782cc989815ba14e6",
+      "log_sha256": "1eeb1e7795d52705ba5cc957e9432863630b831abe0fa0a40bbe00779fa855f1",
+      "iteration": 212,
+      "actual_preconditioner": "coupled_block_schur",
+      "actual_schur": "lsc",
+      "v8": {
+        "evaluated": true,
+        "algorithm": "coupled",
+        "schur": "lsc",
+        "momentum_global_relative": 1.1398588233744327e-11,
+        "momentum_max_active_component_relative": 8.407970709863004e-11,
+        "momentum_component_relative": [
+          1.1398588233744327e-11,
+          8.407970709863004e-11,
+          3.2641368218559004e-21
+        ],
+        "continuity": 9.888885918649473e-13,
+        "k": 2.2373508825637e-11,
+        "omega": 7.53901358800937e-12,
+        "eddy_viscosity_closure": 0,
+        "merit": 8.407970709863004e-11,
+        "sst": true,
+        "sst_transport_committed": true,
+        "bounded": true,
+        "all_finite": true,
+        "converged": true
+      },
+      "mass": {
+        "passed": true,
+        "limit": 0.0001,
+        "global_relative": 2.3333871574486497e-14,
+        "worst_relative": {
+          "cell": 0,
+          "net_kg_s": -1.7337232994726892e-13,
+          "sum_abs_kg_s": 0.0004019884471200649,
+          "relative": 4.312868471453522e-10
+        },
+        "worst_absolute": {
+          "cell": 2,
+          "net_kg_s": 1.9360468089812954e-13,
+          "sum_abs_kg_s": 0.004129143399640784,
+          "relative": 4.688737158292256e-11
+        }
+      },
+      "mesh_identity": {
+        "topology_hash": "5a50d11449d57f20",
+        "geometry_hash": "b3809776c3f13ef2",
+        "n_cells": 192,
+        "n_faces": 798
+      },
+      "raw_settings": {
+        "sst_frozen_blending_sweeps": "1",
+        "coupled_outer_step_v43_experimental": "0.5"
+      },
+      "env": {
+        "CFDX_BFS_STAGE_TRACE": "1",
+        "CFDX_SST_STALL_FORENSICS_V42": "1",
+        "CFDX_TIMING": "summary"
+      },
+      "source_binary_correspondence_proven": false,
+      "coupled_outer_runtime_trace": {
+        "frozen_sweeps_verified": true,
+        "initial_carrier_step_verified": true,
+        "verified": true
+      },
+      "artifact_sha256": {
+        "convergence.json": "c3832ca1747e1583ef1efc88654c557a01233a429bbb875663a14d6e815d9de7",
+        "restart.dat": "c2730580db716cc18fa03b8d7d89508d46e4a265261882caa11ae75fe6b6fba2",
+        "benchmark_observables/cell_fields.csv": "e211bf46ad9f7fa2fd0784bd7c09dda53e3024b878a1f556ec3b14eb71f9b66c",
+        "benchmark_observables/face_fluxes.csv": "42c11a3b8523cd0a7f7f48f5a74f49c9ea227a191331ebb83059747c94f0a172"
+      },
+      "coupled_linear_trace": {
+        "solves": 212,
+        "max_true_relative": 9.99055e-13,
+        "total_iterations": 6067,
+        "statuses": [
+          0
+        ]
+      }
+    },
+    {
+      "label": "Schur BFBT",
+      "case": "bfs_bfbt_amg_beta05",
+      "binary_sha256": "ae35f450d305775da4b245a89019850fa26b07b31085e16002872f4ff1c7d121",
+      "case_sha256": "029ff31b0c740c03175b6ad113675347ed24d16dfd7f7b67a054d7615d08a010",
+      "log_sha256": "58d5fd9c315ba613c10dced906890a3af7b5154b8fbd430e9b71daf61e0579bc",
+      "iteration": 212,
+      "actual_preconditioner": "coupled_block_schur",
+      "actual_schur": "bfbt",
+      "v8": {
+        "evaluated": true,
+        "algorithm": "coupled",
+        "schur": "bfbt",
+        "momentum_global_relative": 1.1373050712615715e-11,
+        "momentum_max_active_component_relative": 8.471229712186177e-11,
+        "momentum_component_relative": [
+          1.1373050712615715e-11,
+          8.471229712186177e-11,
+          3.2714022667163788e-21
+        ],
+        "continuity": 9.74720787445975e-13,
+        "k": 2.1429293138148225e-11,
+        "omega": 7.312739320765917e-12,
+        "eddy_viscosity_closure": 0,
+        "merit": 8.471229712186177e-11,
+        "sst": true,
+        "sst_transport_committed": true,
+        "bounded": true,
+        "all_finite": true,
+        "converged": true
+      },
+      "mass": {
+        "passed": true,
+        "limit": 0.0001,
+        "global_relative": 5.0375670599666626e-14,
+        "worst_relative": {
+          "cell": 0,
+          "net_kg_s": -1.7023345623770614e-13,
+          "sum_abs_kg_s": 0.000401988447114582,
+          "relative": 4.234784791941623e-10
+        },
+        "worst_absolute": {
+          "cell": 2,
+          "net_kg_s": 1.8012067531936182e-13,
+          "sum_abs_kg_s": 0.00412914339966055,
+          "relative": 4.3621801881273785e-11
+        }
+      },
+      "mesh_identity": {
+        "topology_hash": "5a50d11449d57f20",
+        "geometry_hash": "b3809776c3f13ef2",
+        "n_cells": 192,
+        "n_faces": 798
+      },
+      "raw_settings": {
+        "sst_frozen_blending_sweeps": "1",
+        "coupled_outer_step_v43_experimental": "0.5"
+      },
+      "env": {
+        "CFDX_BFS_STAGE_TRACE": "1",
+        "CFDX_SST_STALL_FORENSICS_V42": "1",
+        "CFDX_TIMING": "summary"
+      },
+      "source_binary_correspondence_proven": false,
+      "coupled_outer_runtime_trace": {
+        "frozen_sweeps_verified": true,
+        "initial_carrier_step_verified": true,
+        "verified": true
+      },
+      "artifact_sha256": {
+        "convergence.json": "2c121f4a15968b2cc0a94276f95d23c507d33bcbc2e43cb751a06d24eec8bcbd",
+        "restart.dat": "d382e9b3e12be6fd88400bb0503385e737c4c86bedc4a9d1ba05f6fbb0fa2427",
+        "benchmark_observables/cell_fields.csv": "b4111cf0f308436c5a6deb57da731e1283d1352e8b2993cab9c3c9a29e12456b",
+        "benchmark_observables/face_fluxes.csv": "f3efccd393ba8ed9a1a6afa8b8bf22bf47f812ba3d8a746dfdf40f3810888cd0"
+      },
+      "coupled_linear_trace": {
+        "solves": 212,
+        "max_true_relative": 9.97375e-13,
+        "total_iterations": 7021,
+        "statuses": [
+          0
+        ]
+      }
+    },
+    {
+      "label": "Schur SIMPLE + bloc AMG",
+      "case": "bfs_simple_schur_amg_beta05",
+      "binary_sha256": "ae35f450d305775da4b245a89019850fa26b07b31085e16002872f4ff1c7d121",
+      "case_sha256": "cde7feffc51a9aa361e7f2c7bb25554bbf8b9a51c0cbc36a8352a4c5869c5cae",
+      "log_sha256": "0ccc4d9e365f552439fdadcf26e768298766e3246ff18f2d6af09604dceeb31a",
+      "iteration": 212,
+      "actual_preconditioner": "coupled_block_schur",
+      "actual_schur": "simple",
+      "v8": {
+        "evaluated": true,
+        "algorithm": "coupled",
+        "schur": "simple",
+        "momentum_global_relative": 1.1396520336986275e-11,
+        "momentum_max_active_component_relative": 8.439212047609226e-11,
+        "momentum_component_relative": [
+          1.1396520336986275e-11,
+          8.439212047609226e-11,
+          3.3324265182184698e-21
+        ],
+        "continuity": 9.949445598835074e-13,
+        "k": 2.1656793923746666e-11,
+        "omega": 7.56114254224542e-12,
+        "eddy_viscosity_closure": 0,
+        "merit": 8.439212047609226e-11,
+        "sst": true,
+        "sst_transport_committed": true,
+        "bounded": true,
+        "all_finite": true,
+        "converged": true
+      },
+      "mass": {
+        "passed": true,
+        "limit": 0.0001,
+        "global_relative": 3.050349691860235e-14,
+        "worst_relative": {
+          "cell": 0,
+          "net_kg_s": -1.714866313187735e-13,
+          "sum_abs_kg_s": 0.0004019884471204552,
+          "relative": 4.265959197264886e-10
+        },
+        "worst_absolute": {
+          "cell": 2,
+          "net_kg_s": 1.8896863240858153e-13,
+          "sum_abs_kg_s": 0.004129143399649691,
+          "relative": 4.576460881077981e-11
+        }
+      },
+      "mesh_identity": {
+        "topology_hash": "5a50d11449d57f20",
+        "geometry_hash": "b3809776c3f13ef2",
+        "n_cells": 192,
+        "n_faces": 798
+      },
+      "raw_settings": {
+        "sst_frozen_blending_sweeps": "1",
+        "coupled_outer_step_v43_experimental": "0.5"
+      },
+      "env": {
+        "CFDX_BFS_STAGE_TRACE": "1",
+        "CFDX_SST_STALL_FORENSICS_V42": "1",
+        "CFDX_TIMING": "summary"
+      },
+      "source_binary_correspondence_proven": false,
+      "coupled_outer_runtime_trace": {
+        "frozen_sweeps_verified": true,
+        "initial_carrier_step_verified": true,
+        "verified": true
+      },
+      "artifact_sha256": {
+        "convergence.json": "bdc9e242214208b73fe63191d9e6bd7b7c8612b81b3fcaee7cfa04f5f11c9918",
+        "restart.dat": "f946cddadb99cd0915fa1987719b7cec81cd300f285932d920f440d25544fcaa",
+        "benchmark_observables/cell_fields.csv": "d42dac426c0892f7dc7d11aff3d2c21e0c7777fd604904d963ad005676b31845",
+        "benchmark_observables/face_fluxes.csv": "8282bf049ba2a2befaa78bf0d34a212c4870ed37ec0588be902104af0a7804a8"
+      },
+      "coupled_linear_trace": {
+        "solves": 212,
+        "max_true_relative": 9.91969e-13,
+        "total_iterations": 6274,
+        "statuses": [
+          0
+        ]
+      }
+    },
+    {
+      "label": "Schur SIMPLEC + bloc AMG",
+      "case": "bfs_simplec_schur_amg_beta05",
+      "binary_sha256": "ae35f450d305775da4b245a89019850fa26b07b31085e16002872f4ff1c7d121",
+      "case_sha256": "fe8de61b3059cbb31bea3d4271027c7f528e7901db54882bd5a28591d288c28a",
+      "log_sha256": "bd8b1aeb63020b9a40b029d0cafff7dc59585764ca4e985f90e656c6771c123f",
+      "iteration": 213,
+      "actual_preconditioner": "coupled_block_schur",
+      "actual_schur": "simplec",
+      "v8": {
+        "evaluated": true,
+        "algorithm": "coupled",
+        "schur": "simplec",
+        "momentum_global_relative": 1.0463216292406878e-11,
+        "momentum_max_active_component_relative": 7.764245579843339e-11,
+        "momentum_component_relative": [
+          1.0463216292406878e-11,
+          7.764245579843339e-11,
+          3.1756585138353426e-21
+        ],
+        "continuity": 9.6617385572702e-13,
+        "k": 2.4414211308190543e-11,
+        "omega": 7.043134223326236e-12,
+        "eddy_viscosity_closure": 0,
+        "merit": 7.764245579843339e-11,
+        "sst": true,
+        "sst_transport_committed": true,
+        "bounded": true,
+        "all_finite": true,
+        "converged": true
+      },
+      "mass": {
+        "passed": true,
+        "limit": 0.0001,
+        "global_relative": 3.644197447635484e-14,
+        "worst_relative": {
+          "cell": 0,
+          "net_kg_s": -1.6340027204561625e-13,
+          "sum_abs_kg_s": 0.00040198844716031397,
+          "relative": 4.064800200102562e-10
+        },
+        "worst_absolute": {
+          "cell": 2,
+          "net_kg_s": 1.845659042265524e-13,
+          "sum_abs_kg_s": 0.004129143399560662,
+          "relative": 4.4698351780708335e-11
+        }
+      },
+      "mesh_identity": {
+        "topology_hash": "5a50d11449d57f20",
+        "geometry_hash": "b3809776c3f13ef2",
+        "n_cells": 192,
+        "n_faces": 798
+      },
+      "raw_settings": {
+        "sst_frozen_blending_sweeps": "1",
+        "coupled_outer_step_v43_experimental": "0.5"
+      },
+      "env": {
+        "CFDX_BFS_STAGE_TRACE": "1",
+        "CFDX_SST_STALL_FORENSICS_V42": "1",
+        "CFDX_TIMING": "summary"
+      },
+      "source_binary_correspondence_proven": false,
+      "coupled_outer_runtime_trace": {
+        "frozen_sweeps_verified": true,
+        "initial_carrier_step_verified": true,
+        "verified": true
+      },
+      "artifact_sha256": {
+        "convergence.json": "8e9f30bc5e68f9dffb65043bf4597908d9f28de4c41dc63b70bf7758f53a1ecc",
+        "restart.dat": "2430d55b5fa0d3008c1b97a68f9b9fcd32e15ccd94cee831bc5aacae984648a6",
+        "benchmark_observables/cell_fields.csv": "1e600845e5fed790b6c6a8add5351a879af0bb7f808a9239173dfb8adf0cdcb1",
+        "benchmark_observables/face_fluxes.csv": "b06f71849b77f7058958ed250bc4570a21ae5b4ed999a0f4a96ef05577c8f51c"
+      },
+      "coupled_linear_trace": {
+        "solves": 213,
+        "max_true_relative": 9.99763e-13,
+        "total_iterations": 6439,
+        "statuses": [
+          0
+        ]
+      }
+    },
+    {
+      "label": "PCD + PCD",
+      "case": "bfs_pcd_pcd_beta05",
+      "binary_sha256": "ae35f450d305775da4b245a89019850fa26b07b31085e16002872f4ff1c7d121",
+      "case_sha256": "52e727ad8b7766baf070e9917a594e9d8bd3e989d25dc5da1196deae5397400b",
+      "log_sha256": "9045e383745cb12976ab45a878445740e9b1fe0bb003c94c6daa986bd6bf68f9",
+      "iteration": 216,
+      "actual_preconditioner": "pcd",
+      "actual_schur": "pcd",
+      "v8": {
+        "evaluated": true,
+        "algorithm": "coupled",
+        "schur": "pcd",
+        "momentum_global_relative": 7.881376921639369e-12,
+        "momentum_max_active_component_relative": 5.864893243524625e-11,
+        "momentum_component_relative": [
+          7.881376921639369e-12,
+          5.864893243524625e-11,
+          8.689762112690248e-07
+        ],
+        "continuity": 9.488226940938106e-13,
+        "k": 2.6212919022854633e-11,
+        "omega": 5.403885249172674e-12,
+        "eddy_viscosity_closure": 0,
+        "merit": 5.864893243524625e-11,
+        "sst": true,
+        "sst_transport_committed": true,
+        "bounded": true,
+        "all_finite": true,
+        "converged": true
+      },
+      "mass": {
+        "passed": true,
+        "limit": 0.0001,
+        "global_relative": 7.264930666869535e-13,
+        "worst_relative": {
+          "cell": 0,
+          "net_kg_s": -1.181137436120916e-13,
+          "sum_abs_kg_s": 0.00040198844726092983,
+          "relative": 2.938237265694957e-10
+        },
+        "worst_absolute": {
+          "cell": 2,
+          "net_kg_s": 1.3716892205417608e-13,
+          "sum_abs_kg_s": 0.004129143399297613,
+          "relative": 3.321970413464186e-11
+        }
+      },
+      "mesh_identity": {
+        "topology_hash": "5a50d11449d57f20",
+        "geometry_hash": "b3809776c3f13ef2",
+        "n_cells": 192,
+        "n_faces": 798
+      },
+      "raw_settings": {
+        "coupled_gmres_restart": "384",
+        "pcd_pressure_inflow_dirichlet_experimental": "1",
+        "pcd_lumped_mass_commutator_experimental": "true",
+        "sst_frozen_blending_sweeps": "1",
+        "coupled_outer_step_v43_experimental": "0.5"
+      },
+      "env": {
+        "CFDX_BFS_STAGE_TRACE": "1",
+        "CFDX_COUPLED_LINEAR_TOL": "1e-13",
+        "CFDX_SST_STALL_FORENSICS_V42": "1",
+        "CFDX_TIMING": "summary"
+      },
+      "source_binary_correspondence_proven": false,
+      "coupled_outer_runtime_trace": {
+        "frozen_sweeps_verified": true,
+        "initial_carrier_step_verified": true,
+        "verified": true
+      },
+      "pcd_action_runtime_trace": {
+        "expected": "LumpedMassCommutator",
+        "trace_present": true,
+        "trace_enabled": true,
+        "verified": true
+      },
+      "pcd_inflow_trace": {
+        "requested": true,
+        "observed": true
+      },
+      "artifact_sha256": {
+        "convergence.json": "36af4d46981f4b6dd4e27d6a2db70730a0e6ca2d9828e99c5802cfa9e15e2ff7",
+        "restart.dat": "20f138c4eb2bf888cd27187b4223afabbebee25da4b51bb484a04d3b190031ee",
+        "benchmark_observables/cell_fields.csv": "650b0f58fa55699fd996ba9db41addde3a838727c01d9a05417ba1bedcde9131",
+        "benchmark_observables/face_fluxes.csv": "4765e3c626d5f161228329a6519bd65209277a4ef8f246649e1ac635f79a5e9a"
+      },
+      "coupled_linear_trace": {
+        "solves": 216,
+        "max_true_relative": 9.99961e-14,
+        "total_iterations": 41915,
+        "statuses": [
+          0
+        ]
+      }
+    },
+    {
+      "label": "PCD + bloc AMG",
+      "case": "bfs_pcd_amg_beta05",
+      "binary_sha256": "ae35f450d305775da4b245a89019850fa26b07b31085e16002872f4ff1c7d121",
+      "case_sha256": "8639cdde7fde03702e53941337fa9534b36fe0d1d9928d28eeddbddd1073cf50",
+      "log_sha256": "0fe37ac8c35ea8cb8446c71a5569b39effe82ce4c66126bdf5c717d97c236194",
+      "iteration": 216,
+      "actual_preconditioner": "coupled_block_schur",
+      "actual_schur": "pcd",
+      "v8": {
+        "evaluated": true,
+        "algorithm": "coupled",
+        "schur": "pcd",
+        "momentum_global_relative": 7.881376921639369e-12,
+        "momentum_max_active_component_relative": 5.864893243524625e-11,
+        "momentum_component_relative": [
+          7.881376921639369e-12,
+          5.864893243524625e-11,
+          8.689762112690248e-07
+        ],
+        "continuity": 9.488226940938106e-13,
+        "k": 2.6212919022854633e-11,
+        "omega": 5.403885249172674e-12,
+        "eddy_viscosity_closure": 0,
+        "merit": 5.864893243524625e-11,
+        "sst": true,
+        "sst_transport_committed": true,
+        "bounded": true,
+        "all_finite": true,
+        "converged": true
+      },
+      "mass": {
+        "passed": true,
+        "limit": 0.0001,
+        "global_relative": 7.264930666869535e-13,
+        "worst_relative": {
+          "cell": 0,
+          "net_kg_s": -1.181137436120916e-13,
+          "sum_abs_kg_s": 0.00040198844726092983,
+          "relative": 2.938237265694957e-10
+        },
+        "worst_absolute": {
+          "cell": 2,
+          "net_kg_s": 1.3716892205417608e-13,
+          "sum_abs_kg_s": 0.004129143399297613,
+          "relative": 3.321970413464186e-11
+        }
+      },
+      "mesh_identity": {
+        "topology_hash": "5a50d11449d57f20",
+        "geometry_hash": "b3809776c3f13ef2",
+        "n_cells": 192,
+        "n_faces": 798
+      },
+      "raw_settings": {
+        "coupled_gmres_restart": "384",
+        "pcd_pressure_inflow_dirichlet_experimental": "1",
+        "pcd_lumped_mass_commutator_experimental": "true",
+        "sst_frozen_blending_sweeps": "1",
+        "coupled_outer_step_v43_experimental": "0.5"
+      },
+      "env": {
+        "CFDX_BFS_STAGE_TRACE": "1",
+        "CFDX_COUPLED_LINEAR_TOL": "1e-13",
+        "CFDX_SST_STALL_FORENSICS_V42": "1",
+        "CFDX_TIMING": "summary"
+      },
+      "source_binary_correspondence_proven": false,
+      "coupled_outer_runtime_trace": {
+        "frozen_sweeps_verified": true,
+        "initial_carrier_step_verified": true,
+        "verified": true
+      },
+      "pcd_action_runtime_trace": {
+        "expected": "LumpedMassCommutator",
+        "trace_present": true,
+        "trace_enabled": true,
+        "verified": true
+      },
+      "pcd_inflow_trace": {
+        "requested": true,
+        "observed": true
+      },
+      "artifact_sha256": {
+        "convergence.json": "c99a5c4a2b7ddbd09beb90a650224a72ad9054a94e5aa1eebdb8f93e41b66e14",
+        "restart.dat": "20f138c4eb2bf888cd27187b4223afabbebee25da4b51bb484a04d3b190031ee",
+        "benchmark_observables/cell_fields.csv": "650b0f58fa55699fd996ba9db41addde3a838727c01d9a05417ba1bedcde9131",
+        "benchmark_observables/face_fluxes.csv": "4765e3c626d5f161228329a6519bd65209277a4ef8f246649e1ac635f79a5e9a"
+      },
+      "coupled_linear_trace": {
+        "solves": 216,
+        "max_true_relative": 9.99961e-14,
+        "total_iterations": 41915,
+        "statuses": [
+          0
+        ]
+      }
+    },
+    {
+      "label": "BlockLocal + MGR",
+      "case": "bfs_block_local_mgr_beta05",
+      "binary_sha256": "ae35f450d305775da4b245a89019850fa26b07b31085e16002872f4ff1c7d121",
+      "case_sha256": "bb9a4cbea08ce9cf3d03d4e490f1100522ea976ffd39fc8e6e1f5a6a620a0552",
+      "log_sha256": "8df930e3ed17b75fa8481ca834a00add4e962255cfec2a9d3f31ccc07e8b97e5",
+      "iteration": 212,
+      "actual_preconditioner": "mgr",
+      "actual_schur": "block_local",
+      "v8": {
+        "evaluated": true,
+        "algorithm": "coupled",
+        "schur": "block_local",
+        "momentum_global_relative": 1.1397082483677783e-11,
+        "momentum_max_active_component_relative": 8.43952088607553e-11,
+        "momentum_component_relative": [
+          1.1397082483677783e-11,
+          8.43952088607553e-11,
+          3.3326219873743418e-21
+        ],
+        "continuity": 9.949238350655208e-13,
+        "k": 2.1656288319630268e-11,
+        "omega": 7.561088798579995e-12,
+        "eddy_viscosity_closure": 0,
+        "merit": 8.43952088607553e-11,
+        "sst": true,
+        "sst_transport_committed": true,
+        "bounded": true,
+        "all_finite": true,
+        "converged": true
+      },
+      "mass": {
+        "passed": true,
+        "limit": 0.0001,
+        "global_relative": 3.0909051483522035e-14,
+        "worst_relative": {
+          "cell": 0,
+          "net_kg_s": -1.714539968333817e-13,
+          "sum_abs_kg_s": 0.0004019884471204941,
+          "relative": 4.265147370814594e-10
+        },
+        "worst_absolute": {
+          "cell": 2,
+          "net_kg_s": 1.889777397068304e-13,
+          "sum_abs_kg_s": 0.00412914339964968,
+          "relative": 4.576681442520583e-11
+        }
+      },
+      "mesh_identity": {
+        "topology_hash": "5a50d11449d57f20",
+        "geometry_hash": "b3809776c3f13ef2",
+        "n_cells": 192,
+        "n_faces": 798
+      },
+      "raw_settings": {
+        "sst_frozen_blending_sweeps": "1",
+        "coupled_outer_step_v43_experimental": "0.5"
+      },
+      "env": {
+        "CFDX_BFS_STAGE_TRACE": "1",
+        "CFDX_SST_STALL_FORENSICS_V42": "1",
+        "CFDX_TIMING": "summary"
+      },
+      "source_binary_correspondence_proven": false,
+      "coupled_outer_runtime_trace": {
+        "frozen_sweeps_verified": true,
+        "initial_carrier_step_verified": true,
+        "verified": true
+      },
+      "artifact_sha256": {
+        "convergence.json": "cbdfebbbd7cb30e674f1f9fd139de4c6f096e03d7784656ad37f685db921c494",
+        "restart.dat": "ce9b5db9ab25447bcc7c09faac151fb3b772c9bc6e4d70c095e7ad2e3ded7077",
+        "benchmark_observables/cell_fields.csv": "6fb51782044e3adfaa03b00da2431a4f7d0f6a1ad9353fbddfc61934fed82ed7",
+        "benchmark_observables/face_fluxes.csv": "011b6807db204d275787c785db20153c12914cbf7f7173ef829ffbf189123989"
+      },
+      "coupled_linear_trace": {
+        "solves": 212,
+        "max_true_relative": 9.91989e-13,
+        "total_iterations": 6274,
+        "statuses": [
+          0
+        ]
+      }
+    },
+    {
+      "label": "BlockLocal + Braess–Sarazin",
+      "case": "bfs_block_local_braess_beta05",
+      "binary_sha256": "ae35f450d305775da4b245a89019850fa26b07b31085e16002872f4ff1c7d121",
+      "case_sha256": "d2ecff2ba3719390935c664a6d8f6e9ffbda032cb53b44f1d0708119ceaaf116",
+      "log_sha256": "86ea83912b0c2dc339c82d531195624f2423bc84bd434ca6df0fde37f75a452f",
+      "iteration": 212,
+      "actual_preconditioner": "braess_sarazin",
+      "actual_schur": "block_local",
+      "v8": {
+        "evaluated": true,
+        "algorithm": "coupled",
+        "schur": "block_local",
+        "momentum_global_relative": 1.1396901793669799e-11,
+        "momentum_max_active_component_relative": 8.439205701613396e-11,
+        "momentum_component_relative": [
+          1.1396901793669799e-11,
+          8.439205701613396e-11,
+          3.3321666182495254e-21
+        ],
+        "continuity": 9.9490319415368e-13,
+        "k": 2.165700459212871e-11,
+        "omega": 7.560443874595179e-12,
+        "eddy_viscosity_closure": 0,
+        "merit": 8.439205701613396e-11,
+        "sst": true,
+        "sst_transport_committed": true,
+        "bounded": true,
+        "all_finite": true,
+        "converged": true
+      },
+      "mass": {
+        "passed": true,
+        "limit": 0.0001,
+        "global_relative": 3.0677306017853646e-14,
+        "worst_relative": {
+          "cell": 0,
+          "net_kg_s": -1.7146592305727903e-13,
+          "sum_abs_kg_s": 0.00040198844712048087,
+          "relative": 4.265444051577149e-10
+        },
+        "worst_absolute": {
+          "cell": 2,
+          "net_kg_s": 1.8897643866422342e-13,
+          "sum_abs_kg_s": 0.0041291433996496615,
+          "relative": 4.5766499337430904e-11
+        }
+      },
+      "mesh_identity": {
+        "topology_hash": "5a50d11449d57f20",
+        "geometry_hash": "b3809776c3f13ef2",
+        "n_cells": 192,
+        "n_faces": 798
+      },
+      "raw_settings": {
+        "sst_frozen_blending_sweeps": "1",
+        "coupled_outer_step_v43_experimental": "0.5"
+      },
+      "env": {
+        "CFDX_BFS_STAGE_TRACE": "1",
+        "CFDX_SST_STALL_FORENSICS_V42": "1",
+        "CFDX_TIMING": "summary"
+      },
+      "source_binary_correspondence_proven": false,
+      "coupled_outer_runtime_trace": {
+        "frozen_sweeps_verified": true,
+        "initial_carrier_step_verified": true,
+        "verified": true
+      },
+      "artifact_sha256": {
+        "convergence.json": "c1139633f66a04a8594069e37e82bd2dbd4f27aa5b7fdd4ab9bdc57adb18cfb0",
+        "restart.dat": "30edda5b5686405fc2b84fde925700abe20c1ec95ac269e49dd0d430281b766e",
+        "benchmark_observables/cell_fields.csv": "d775dedbd371cf3cfcc0e6febf96d75a8feb103bea2f24662729d9d36c125247",
+        "benchmark_observables/face_fluxes.csv": "5923bbe67956d42a2932c313f114e877557efe3a22dffe185d022e00a795ffe9"
+      },
+      "coupled_linear_trace": {
+        "solves": 212,
+        "max_true_relative": 9.91988e-13,
+        "total_iterations": 6274,
+        "statuses": [
+          0
+        ]
+      }
+    }
+  ]
+}

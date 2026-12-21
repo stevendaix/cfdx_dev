@@ -35,6 +35,28 @@ int main() {
         EXPECT_THROW((void)parse_linear_capture_iterations("20,"), std::invalid_argument);
         EXPECT_THROW((void)parse_linear_capture_iterations(""), std::invalid_argument);
     });
+    run_case("pressure_replay_retains_distinct_retry_systems", [&] {
+        const auto prefix = fs::temp_directory_path() / "cfdx_capture_retry";
+        const auto initial = pressure_replay_capture_path(prefix.string(), 1, 0, 0);
+        const auto retry = pressure_replay_capture_path(prefix.string(), 1, 0, 1);
+        EXPECT_TRUE(initial == prefix.string() + "_i1_c0.cfdxlin");
+        EXPECT_TRUE(retry == prefix.string() + "_i1_c0_r1.cfdxlin");
+        const auto A = make_matrix();
+        Vector x(3, 0.0);
+        write_linear_system_capture(initial, A, Vector(3, 1.0), x,
+            LinearProblemKind::PressurePoisson, NullSpaceModel::None,
+            LinearScalingModel::SymmetricDiagonal, 130, 1e-11);
+        write_linear_system_capture(retry, A, Vector(3, 2.0), x,
+            LinearProblemKind::PressurePoisson, NullSpaceModel::None,
+            LinearScalingModel::SymmetricDiagonal, 130, 1e-11);
+        const auto first_system = read_linear_system_capture(initial);
+        const auto retry_system = read_linear_system_capture(retry);
+        fs::remove(initial);
+        fs::remove(retry);
+        EXPECT_NEAR(first_system.rhs(0), 1.0, 0.0);
+        EXPECT_NEAR(retry_system.rhs(0), 2.0, 0.0);
+        EXPECT_TRUE(first_system.checksum != retry_system.checksum);
+    });
     run_case("capture_exact_fp64_and_replay_initial_guess", [&] {
         const auto A = make_matrix();
         Vector b(3), x(3);
