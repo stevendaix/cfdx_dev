@@ -80,15 +80,14 @@ La famille reste un petit bloc 3D régulier transformé/rotaté (8×8×10), 64 o
 ## 6. Reproduction et options
 
 ```sh
-# Sans longs travaux (ports V57 + oracles négatifs) :
-sh scripts/run_radiation_v57_qualification.sh /tmp/cfdx-v57 --quick
-# Ajout V53/V54/V55/V56 :
-sh scripts/run_radiation_v57_qualification.sh /tmp/cfdx-v57 --extended
-# La campagne V57 de 5 profondeurs doit être activée volontairement :
-sh scripts/run_radiation_v57_qualification.sh /tmp/cfdx-v57 --long
-# Refus explicite code 3 (pas une fausse simulation parallèle):
-sh scripts/run_radiation_v57_qualification.sh /tmp/cfdx-v57 --mpi
-sh scripts/run_radiation_v57_qualification.sh /tmp/cfdx-v57 --gpu
+# Configuration opt-in V57 (inclut les comparateurs V53/V54/V55/V56) :
+cmake -S . -B /tmp/cfdx-v57 -DCMAKE_BUILD_TYPE=Release \
+  -DCFDX_BUILD_TESTS=ON -DCFDX_ENABLE_RADIATION_RESEARCH_V57=ON
+cmake --build /tmp/cfdx-v57 -j2 --target \
+  test_dom_angular_hilo_v57 test_dom_holo_hilo_v57
+ctest --test-dir /tmp/cfdx-v57 --output-on-failure -L radiation
+# La campagne longue doit être activée volontairement :
+#   -DCFDX_ENABLE_LONG_VALIDATION=ON
 ```
 
 Une compilation à `-O1` des deux unités V57 est un compromis de diagnostic reproductible ; elle **ne modifie pas** l'optimisation habituelle du noyau de production.
