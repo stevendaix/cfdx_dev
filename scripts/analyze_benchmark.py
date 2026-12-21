@@ -9,7 +9,9 @@ for n in sizes:
     msh = f"/tmp/mms_meshes/mms_square_{n}x{n}_numpy.msh"
     # Régénérer le maillage NumPy
     subprocess.run([
-        sys.executable, "/home/steven/cfdx_dev/scripts/generate_mms_mesh_numpy.py",
+        sys.executable,
+        os.path.join(os.path.dirname(os.path.abspath(__file__)),
+                     "generate_mms_mesh_numpy.py"),
         "--n", str(n), "--output", msh
     ], check=True, capture_output=True)
 
