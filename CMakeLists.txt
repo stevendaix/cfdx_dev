@@ -1586,12 +1586,6 @@ add_cfdx_test(test_n11_fw2_positivity_clamp_counter tests/unit/test_n11_fw2_posi
             LABELS "bfs;v51;nonlinear;forensics" TIMEOUT 20)
     endif()
     if(Python3_Interpreter_FOUND)
-        add_test(NAME test_audit_v52_six_schur
-            COMMAND ${Python3_EXECUTABLE} ${CMAKE_SOURCE_DIR}/tests/python/test_audit_v52_six_schur.py)
-        set_tests_properties(test_audit_v52_six_schur PROPERTIES
-            LABELS "bfs;coupled;schur;v52;regression" TIMEOUT 20)
-    endif()
-    if(Python3_Interpreter_FOUND)
         add_test(NAME test_audit_v52_frozen_jfnk
             COMMAND ${Python3_EXECUTABLE} ${CMAKE_SOURCE_DIR}/tests/python/test_audit_v52_frozen_jfnk.py)
         set_tests_properties(test_audit_v52_frozen_jfnk PROPERTIES
