@@ -3080,7 +3080,14 @@ if(CFDX_BUILD_TESTS AND Python3_Interpreter_FOUND)
                 test_naca_trailing_edge_gradient_mms
                 test_bfs_v83_case
                 test_bfs_v86_native_evidence
-                test_bfs_pressure_regions_v90)
+                test_bfs_pressure_regions_v90
+                test_bfs_six_schur_common_input_v37
+                test_naca_mesh_symmetry_extrusion
+                test_naca_radial_sweep
+                test_naca_split_farfield_generator
+                test_bfs_two_grids_v40
+                test_bfs_schur_fingerprint_v40
+                test_n9_s8_naca0012_contract)
             if(TEST ${_cfdx_h5py_test})
                 set_tests_properties(${_cfdx_h5py_test}
                     PROPERTIES DISABLED TRUE)
