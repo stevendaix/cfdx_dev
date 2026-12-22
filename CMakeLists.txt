@@ -3071,9 +3071,11 @@ if(CFDX_BUILD_TESTS AND Python3_Interpreter_FOUND)
                 test_generate_quick_validation_meshes
                 test_generate_naca3d_mesh
                 test_naca_force_certificate_fail_closed
+                test_channel_quick
                 test_naca0012_wall_shear_audit_quick
                 test_cell_hotspots_native_hdf5_v36
                 test_naca0012_extruded_3d_quick
+                test_naca3d_thermal_turbulence_smoke
                 test_naca3d_linear_conduction_mms
                 test_naca3d_wall_quadratic_mesh
                 test_naca0012_wall_face_reconstruction_mms
