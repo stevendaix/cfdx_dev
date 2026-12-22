@@ -40,3 +40,10 @@ prompt.mdbuild_san/
 
 # Compiled binaries at repository root
 /poisson_mms
+
+# Generated experiment/CI outputs under artifacts/; only the experiment
+# READMEs documenting how to regenerate them stay tracked.
+/artifacts/*
+!/artifacts/*/
+/artifacts/*/*
+!/artifacts/*/README.md
