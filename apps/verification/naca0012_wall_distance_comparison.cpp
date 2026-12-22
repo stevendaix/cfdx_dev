@@ -203,7 +203,17 @@ int main(int argc,char** argv) {
         }
         const std::string mesh_path=argv[1];
         const std::string output_path=argc>=3 ? argv[2] : "naca0012_wall_distance_comparison.csv";
-        const std::size_t nx=argc>=4 ? static_cast<std::size_t>(std::stoull(argv[3])) : 61;
+        // std::stoull alone wraps "-1" to a huge nx and ignores trailing
+        // junk ("61abc" -> 61); require plain decimal digits.
+        const std::string nx_raw=argc>=4 ? argv[3] : "61";
+        if(nx_raw.empty() ||
+           nx_raw.find_first_not_of("0123456789")!=std::string::npos)
+            throw std::invalid_argument("nx must be a non-negative integer");
+        std::size_t nx=0;
+        try { nx=static_cast<std::size_t>(std::stoull(nx_raw)); }
+        catch(const std::exception&) {
+            throw std::invalid_argument("nx must be a non-negative integer");
+        }
         if(nx<9) throw std::invalid_argument("nx must be >= 9");
 
         const NacaMesh mesh=read_su2_airfoil_mesh(mesh_path);
