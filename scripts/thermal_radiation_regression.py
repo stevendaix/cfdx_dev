@@ -21,8 +21,9 @@ SUITES = [
 RESULT_RE = re.compile(
     r"^[ \t]*Results:[ \t]+([0-9]+) passed, ([0-9]+) failed[ \t]*$", re.MULTILINE
 )
-PASS_RE = re.compile(r"^\s*PASS:\s+(.+)$", re.MULTILINE)
-FAIL_RE = re.compile(r"^\s*FAIL:\s+(.+)$", re.MULTILINE)
+CASE_RE = re.compile(r"^[ \t]*(PASS|FAIL):[ \t]+(\S[^\r\n]*)$", re.MULTILINE)
+CASE_PREFIX_RE = re.compile(r"^[ \t]*(?:PASS|FAIL):", re.MULTILINE)
+RESULT_PREFIX_RE = re.compile(r"^[ \t]*Results:", re.MULTILINE)
 MARKER_RE = re.compile(
     r"^(?:THERMAL_RESIDUAL|RADIATION_RESIDUAL|THERMAL_RADIATION_RESIDUAL|"
     r"THERMAL_CHALLENGE|THERMAL_POWER_STUDY|RADIATION_EQUILIBRIUM):.*$",
@@ -71,15 +72,19 @@ def run_suite(build_dir, name, executable, log_dir):
         check=False,
     )
     log.write_text(p.stdout, encoding="utf-8")
-    summaries = RESULT_RE.findall(p.stdout)
-    pass_cases = PASS_RE.findall(p.stdout)
-    fail_cases = FAIL_RE.findall(p.stdout)
+    summaries = list(RESULT_RE.finditer(p.stdout))
+    cases = list(CASE_RE.finditer(p.stdout))
+    pass_cases = [m.group(2) for m in cases if m.group(1) == "PASS"]
+    fail_cases = [m.group(2) for m in cases if m.group(1) == "FAIL"]
     passed = len(pass_cases)
     failed = len(fail_cases)
     summary_verified = (
         len(summaries) == 1
+        and len(RESULT_PREFIX_RE.findall(p.stdout)) == 1
+        and len(CASE_PREFIX_RE.findall(p.stdout)) == len(cases)
         and passed > 0
-        and tuple(map(int, summaries[0])) == (passed, failed)
+        and all(m.end() <= summaries[0].start() for m in cases)
+        and tuple(map(int, summaries[0].groups())) == (passed, failed)
     )
     return {
         "suite": name,

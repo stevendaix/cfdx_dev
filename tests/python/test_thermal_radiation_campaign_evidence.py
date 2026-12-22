@@ -15,6 +15,14 @@ import thermal_radiation_regression as campaign
 @pytest.mark.parametrize(
     "report",
     [
+        "PASS:\nResults: 1 passed, 0 failed",
+        "PASS:    \nResults: 1 passed, 0 failed",
+        "PASS: ok\nFAIL:\nResults: 1 passed, 0 failed",
+        "PASS: ok\nFAIL:   \nResults: 1 passed, 0 failed",
+        "Results: 1 passed, 0 failed\nPASS: ok",
+        "PASS: ok\nResults: 1 passed, 0 failed\nResults: malformed",
+        "PASS: ok\nPASS:\nResults: 2 passed, 0 failed",
+        "PASS:\nPASS: ok\nResults: 1 passed, 0 failed",
         "  PASS: oracle",
         "Results: 0 passed, 0 failed",
         "  PASS: oracle\nResults: 1 passed, 0 failed\nResults: 1 passed, 0 failed",
