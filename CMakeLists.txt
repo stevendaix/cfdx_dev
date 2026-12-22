@@ -1585,6 +1585,18 @@ add_cfdx_test(test_n11_fw2_positivity_clamp_counter tests/unit/test_n11_fw2_posi
         set_tests_properties(test_bfs_fphys_v51_forensics PROPERTIES
             LABELS "bfs;v51;nonlinear;forensics" TIMEOUT 20)
     endif()
+    # Lightweight, independent radiation research oracles; neither exercises
+    # nor certifies the production DOM solve.
+    add_cfdx_test(test_dom_v51_anderson_math tests/validation/test_dom_v51_anderson_math.cpp)
+    add_cfdx_test(test_dom_layered_oracle_v52 tests/validation/test_dom_layered_oracle_v52.cpp)
+    set_tests_properties(test_dom_v51_anderson_math test_dom_layered_oracle_v52
+        PROPERTIES LABELS "radiation;research;oracle;quick" TIMEOUT 20)
+    if(Python3_Interpreter_FOUND)
+        add_test(NAME test_audit_v52_six_schur
+            COMMAND ${Python3_EXECUTABLE} ${CMAKE_SOURCE_DIR}/tests/python/test_audit_v52_six_schur.py)
+        set_tests_properties(test_audit_v52_six_schur PROPERTIES
+            LABELS "bfs;coupled;schur;v52;regression" TIMEOUT 20)
+    endif()
     if(Python3_Interpreter_FOUND)
         add_test(NAME test_audit_v52_frozen_jfnk
             COMMAND ${Python3_EXECUTABLE} ${CMAKE_SOURCE_DIR}/tests/python/test_audit_v52_frozen_jfnk.py)
@@ -3078,6 +3090,7 @@ if(CFDX_BUILD_TESTS AND Python3_Interpreter_FOUND)
                 test_bfs_v86_native_evidence
                 test_bfs_pressure_regions_v90
                 test_bfs_six_schur_common_input_v37
+                test_audit_v52_six_schur
                 test_naca_mesh_symmetry_extrusion
                 test_naca_radial_sweep
                 test_naca_split_farfield_generator

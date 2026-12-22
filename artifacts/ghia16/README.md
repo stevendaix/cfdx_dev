@@ -25,7 +25,7 @@ Les opérateurs augmentés diffèrent bien de l’original (norme relative de pe
 
 ### Répétabilité et diagnostic des résidus
 
-Trois exécutions indépendantes du protocole avec `OPENBLAS_NUM_THREADS=1` et `OMP_NUM_THREADS=1` donnent exactement les mêmes nombres d’itérations pour chaque configuration : 147 pour la baseline et γ≤0.5, 151 pour γ=1. Les médianes observées du temps préconditionnement + FGMRES sont de 0.468 s (baseline), 0.530–0.534 s (γ≤0.5) et 0.539 s (γ=1). Ces temps proviennent d’un sandbox et ne sont pas une qualification de performance; ils excluent l’assemblage et les calculs SVD de conditionnement. Voir le [résumé des répétitions](al_repeat_summary.json).
+Trois exécutions indépendantes du protocole avec `OPENBLAS_NUM_THREADS=1` et `OMP_NUM_THREADS=1` donnent exactement les mêmes nombres d’itérations pour chaque configuration : 147 pour la baseline et γ≤0.5, 151 pour γ=1. Les médianes observées du temps préconditionnement + FGMRES sont de 0.468 s (baseline), 0.530–0.534 s (γ≤0.5) et 0.539 s (γ=1). Ces temps proviennent d’un sandbox et ne sont pas une qualification de performance; ils excluent l’assemblage et les calculs SVD de conditionnement. Voir le [résumé des répétitions](https://github.com/stevendaix/cfdx_dev/blob/fbe59ca7dc644caddc1589b456a90518916a7655/artifacts/ghia16/al_repeat_summary.json).
 
 Les historiques montrent que les résidus relatifs du système original et du système transformé restent très proches tout au long de FGMRES (par exemple, à l’itération 10 : 0.083053 baseline contre 0.083056 pour γ=0.01 et 0.086473 pour γ=1). Avec cette transformation et ce préconditionneur, l’augmentation n’améliore donc pas la trajectoire de convergence observée; pour γ=1 elle la ralentit légèrement en nombre d’itérations.
 
@@ -48,3 +48,5 @@ OPENBLAS_NUM_THREADS=1 OMP_NUM_THREADS=1 python3 scripts/prototype_augmented_lag
 ```
 
 Le rapport conserve l’empreinte de l’entrée, l’environnement et les historiques de résidus. La version reste dense : une grille 32×32 produirait 3 072 inconnues vitesse et 1 024 pressions (4 096 au total). Le prototype actuel et son préconditionneur ne sont pas conçus pour cette taille; le passage à 32×32 est donc reporté jusqu’à l’implémentation creuse, afin d’éviter une campagne dense coûteuse et non représentative.
+
+Les preuves générées supprimées du répertoire courant restent consultables dans le [commit source archivé](https://github.com/stevendaix/cfdx_dev/tree/fbe59ca7dc644caddc1589b456a90518916a7655/artifacts/ghia16). Les liens externes ci-dessus pointent vers ces données exactes, pas vers des résultats recalculés.
