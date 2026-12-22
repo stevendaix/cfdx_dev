@@ -3115,4 +3115,18 @@ if(CFDX_BUILD_TESTS AND Python3_Interpreter_FOUND)
             endif()
         endforeach()
     endif()
+    execute_process(
+        COMMAND ${Python3_EXECUTABLE} -c "import numpy, scipy"
+        RESULT_VARIABLE CFDX_SCIPY_DEPS_RESULT
+        OUTPUT_QUIET ERROR_QUIET)
+    if(NOT CFDX_SCIPY_DEPS_RESULT EQUAL 0)
+        message(STATUS "Disabling scipy tests: numpy/scipy not available")
+        foreach(_cfdx_scipy_test IN ITEMS
+                test_pcd_v62_selfp_reference)
+            if(TEST ${_cfdx_scipy_test})
+                set_tests_properties(${_cfdx_scipy_test}
+                    PROPERTIES DISABLED TRUE)
+            endif()
+        endforeach()
+    endif()
 endif()
