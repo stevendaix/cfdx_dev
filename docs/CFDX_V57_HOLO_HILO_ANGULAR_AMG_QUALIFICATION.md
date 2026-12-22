@@ -84,8 +84,10 @@ La famille reste un petit bloc 3D régulier transformé/rotaté (8×8×10), 64 o
 cmake -S . -B /tmp/cfdx-v57 -DCMAKE_BUILD_TYPE=Release \
   -DCFDX_BUILD_TESTS=ON -DCFDX_ENABLE_RADIATION_RESEARCH_V57=ON
 cmake --build /tmp/cfdx-v57 -j2 --target \
-  test_dom_angular_hilo_v57 test_dom_holo_hilo_v57
-ctest --test-dir /tmp/cfdx-v57 --output-on-failure -L radiation
+  test_dom_angular_hilo_v57 test_dom_holo_hilo_v57 \
+  test_dom_hilo_arithmetic_v55 test_dom_holo_hilo_v56 \
+  test_dom_independent_angular_v54 test_dom_holo_amg_v53
+ctest --test-dir /tmp/cfdx-v57 --output-on-failure --no-tests=error -L radiation
 # La campagne longue doit être activée volontairement :
 #   -DCFDX_ENABLE_LONG_VALIDATION=ON
 ```
