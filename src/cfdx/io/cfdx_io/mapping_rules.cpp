@@ -97,7 +97,13 @@ MappingRules MappingRules::load_from_file(const std::string& path) {
             rules.add_scheme_mapping(key, val);
         } else if (section == "patches") {
             try {
-                rules.add_patch_mapping(key, std::stoi(val));
+                // Full consumption and non-negative: std::stoi alone
+                // accepted "3abc" as 3 and "-5" as a patch type, while
+                // -1 is the UNKNOWN sentinel of map_patch_type().
+                std::size_t parsed = 0;
+                const int patch_type = std::stoi(val, &parsed);
+                if (parsed == val.size() && patch_type >= 0)
+                    rules.add_patch_mapping(key, patch_type);
             } catch (...) {}
         }
     }

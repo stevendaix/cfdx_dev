@@ -63,14 +63,32 @@ def run_suite(build_dir, name, executable, log_dir):
             "log": str(log),
             "error": "missing executable",
         }
-    p = subprocess.run(
-        [str(exe)],
-        cwd=build_dir.parent,
-        text=True,
-        stdout=subprocess.PIPE,
-        stderr=subprocess.STDOUT,
-        check=False,
-    )
+    try:
+        # Keep the existing working-directory convention, but make the
+        # executable path independent of that directory for nested builds.
+        p = subprocess.run(
+            [str(exe.absolute())],
+            cwd=build_dir.parent,
+            text=True,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.STDOUT,
+            check=False,
+        )
+    except OSError as exc:
+        # A failed launch is evidence of a failed suite, not a reason to
+        # discard the report for the other suites.
+        log.write_text(f"ERROR: cannot launch {exe}: {exc}\n", encoding="utf-8")
+        return {
+            "suite": name,
+            "returncode": 126,
+            "passed": 0,
+            "failed": 1,
+            "summary_verified": False,
+            "cases": [],
+            "markers": [],
+            "log": str(log),
+            "error": "cannot launch executable",
+        }
     log.write_text(p.stdout, encoding="utf-8")
     summaries = list(RESULT_RE.finditer(p.stdout))
     cases = list(CASE_RE.finditer(p.stdout))
