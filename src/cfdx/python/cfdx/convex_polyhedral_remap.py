@@ -67,7 +67,31 @@ def _safe_data(h5: h5py.File, key: str, rank: int, kind: str) -> np.ndarray:
     return np.asarray(ds[:], dtype=np.float64 if key == "points" else np.int64)
 
 
-def _read_cells(h5: h5py.File) -> list[_Cell]:
+def _common_scale_exponent(hs: h5py.File, ht: h5py.File) -> int:
+    """Power-of-two exponent normalising both domains to a unit extent.
+
+    Scaling by a power of two is exact, so geometry, tolerances and Qhull
+    behave identically whatever the physical coordinate magnitude (a mesh
+    expressed in nanometres must remap like the same mesh in metres).
+    Absolute tolerance floors previously rejected such meshes outright and
+    made the coverage checks vacuous at small scales.
+    """
+    extent = 0.0
+    for h5 in (hs, ht):
+        points = _safe_data(h5, "points", 2, "f")
+        if points.size == 0 or not np.isfinite(points).all():
+            raise IncompatibleSimulations(
+                "invalid convex polyhedral topology or coordinate array"
+            )
+        extent = max(extent, float(np.max(np.ptp(points, axis=0))))
+    if extent <= 0 or not math.isfinite(extent):
+        raise IncompatibleSimulations(
+            "invalid convex polyhedral topology or coordinate array"
+        )
+    return math.frexp(extent)[1]
+
+
+def _read_cells(h5: h5py.File, scale_exponent: int) -> list[_Cell]:
     if ConvexHull is None:
         raise IncompatibleSimulations(
             "convex polyhedral remapping requires scipy (install cfdx[remap])"
@@ -85,6 +109,11 @@ def _read_cells(h5: h5py.File) -> list[_Cell]:
         for k in _TOPOLOGY
     }
     p, fo, fv, co, cf = (raw[k] for k in _TOPOLOGY)
+    if p.size and np.isfinite(p).all():
+        # Exact binary scaling into the common normalised frame; cell
+        # volumes below are in normalised units and converted back by
+        # the caller. Malformed coordinates are rejected just below.
+        p = np.ldexp(p, -scale_exponent)
     n = len(co) - 1
     if (
         p.ndim != 2
@@ -137,7 +166,7 @@ def _read_cells(h5: h5py.File) -> list[_Cell]:
         if hull.volume <= (size**3) * 1e-13 or len(hull.vertices) != len(xyz):
             raise IncompatibleSimulations("zero-volume or nonconvex cell vertices")
         center = np.mean(xyz, axis=0)
-        eps = max(1e-13, size * 1e-9)
+        eps = size * 1e-9
         directed_edges: dict[tuple[int, int], list[int]] = {}
         signed_volume = 0.0
         for face in faces:
@@ -167,7 +196,7 @@ def _read_cells(h5: h5py.File) -> list[_Cell]:
                     ),
                     outward,
                 )
-                if turn < -(eps * size):
+                if turn < -(eps * size**2):
                     raise IncompatibleSimulations(
                         "nonconvex or self-intersecting polygonal face"
                     )
@@ -220,7 +249,7 @@ def _intersection_volume(a: _Cell, b: _Cell) -> float:
     magnitude = max(
         float(np.max(np.abs(a.vertices))), float(np.max(np.abs(b.vertices)))
     )
-    tol = max(1e-13, size * 1e-9, 32 * np.finfo(float).eps * magnitude)
+    tol = max(size * 1e-9, 32 * np.finfo(float).eps * magnitude)
     if tol >= size * 1e-6:
         raise IncompatibleSimulations(
             "convex intersection coordinate precision insufficient"
@@ -293,7 +322,9 @@ def conservative_convex_remap(
 
     before = (signature(source), signature(target))
     with h5py.File(source, "r") as hs, h5py.File(target, "r") as ht:
-        donors, receivers = _read_cells(hs), _read_cells(ht)
+        scale_exponent = _common_scale_exponent(hs, ht)
+        donors = _read_cells(hs, scale_exponent)
+        receivers = _read_cells(ht, scale_exponent)
         if len(donors) * len(receivers) > _MAX_PAIRS:
             raise IncompatibleSimulations("convex remap pair budget exceeded")
         a, b = _field(hs, field), _field(ht, field)
@@ -333,13 +364,35 @@ def conservative_convex_remap(
             raise IncompatibleSimulations(
                 "convex donor cells overlap or target partition incomplete"
             )
-        source_int = math.fsum(float(x * y) for x, y in zip(av, va))
-        mapped_int = math.fsum(float(x * y) for x, y in zip(bv, mapped))
-        target_int = math.fsum(float(x * y) for x, y in zip(bv, vb))
+        # Integrals are accumulated in the normalised frame (the ratio
+        # below is scale invariant) and converted back to physical
+        # volume units for the report.
+        normalised = [
+            math.fsum(float(x * y) for x, y in zip(av, va)),
+            math.fsum(float(x * y) for x, y in zip(bv, vb)),
+            math.fsum(float(x * y) for x, y in zip(bv, mapped)),
+        ]
         denom = max(math.fsum(float(x * abs(y)) for x, y in zip(av, va)), 1e-300)
-        err = abs(source_int - mapped_int) / denom
+        err = abs(normalised[0] - normalised[2]) / denom
         if not math.isfinite(err) or err > 1e-7:
             raise IncompatibleSimulations("convex remap integral not conserved")
+        try:
+            source_int, target_int, mapped_int = (
+                math.ldexp(value, 3 * scale_exponent) for value in normalised
+            )
+        except OverflowError as exc:
+            raise IncompatibleSimulations(
+                "convex remap domain volume is not representable"
+            ) from exc
+        if any(
+            (value != 0.0 and converted == 0.0) or not math.isfinite(converted)
+            for value, converted in zip(
+                normalised, (source_int, target_int, mapped_int)
+            )
+        ):
+            raise IncompatibleSimulations(
+                "convex remap domain volume is not representable"
+            )
         difference = mapped - vb
         if before != (signature(source), signature(target)):
             raise IncompatibleSimulations("convex remap HDF5 changed during evaluation")
