@@ -165,7 +165,8 @@ class SaturneAdapter(SolverAdapter):
 
         for cand in candidates:
             try:
-                head = cand.read_text(errors="replace")[:512]
+                with cand.open("rb") as f:
+                    head = f.read(512).decode(errors="replace")
             except OSError:
                 continue
             if (

@@ -8,6 +8,7 @@ runs conversion, and exports GapAnalysis reports.
 from __future__ import annotations
 
 import json
+import re
 from pathlib import Path
 
 from cfdx.io.adapters.fluent import FluentAdapter
@@ -32,8 +33,10 @@ def detect_adapter(path: str | Path) -> str | None:
     """Detect solver type from file extension and content."""
     p = Path(str(path))
 
-    # Check for OpenFOAM case directory first
-    if p.is_dir() and (p / "constant" / "polyMesh").exists():
+    # Check for OpenFOAM case directory first. polyMesh must be a
+    # directory: a regular file there is not a mesh, and claiming
+    # OpenFOAM only defers the failure to a confusing parse error.
+    if p.is_dir() and (p / "constant" / "polyMesh").is_dir():
         return "openfoam"
 
     ext = p.suffix.lower()
@@ -63,29 +66,64 @@ def detect_adapter(path: str | Path) -> str | None:
     if ext == ".cfg":
         return "su2"
 
-    # Content-based detection
+    # Content-based detection. Read only the head: read_text() would
+    # load a whole (possibly multi-GB) results file to inspect 2 KiB.
     try:
-        head = p.read_text(errors="replace")[:2048]
+        with p.open("rb") as f:
+            head = f.read(2048).decode(errors="replace")
     except OSError:
         return None
 
-    if head.startswith("(") and "COMPILED" in head:
+    if head.lstrip("\ufeff \t\r\n").startswith("(") and "COMPILED" in head:
         return "fluent"
-    if "NDIME=" in head:
+    # NDIME only ever takes 2 or 3; requiring the value keeps prose
+    # mentioning the keyword ("NDIME= is a SU2 keyword") from matching.
+    if re.search(r"\bNDIME\s*=\s*[23]\b", head):
         return "su2"
     if p.is_file() and p.parent.name.lower() == "starccm":
         return "starccm"
-    if "<Case" in head or "<case" in head.lower():
+    # A <Case ...> element, not any tag starting with "case"
+    # (<casestudy>, <casefile>, ...).
+    if re.search(r"<[Cc]ase[\s>]", head):
         return "saturne"
-    if "case.set" in head:
+    if re.search(r"\bcase\.set\s*\(", head):
         return "saturne"
 
     return None
 
 
+# Neutral Code_Saturne result exports: the only Saturne case paths that are
+# themselves results files (mirrors the adapter's recognised export set).
+_SATURNE_RESULT_EXTS = frozenset(
+    {".med", ".cgns", ".vtk", ".vtu", ".case", ".geo", ".scl"}
+)
+
+
+def _case_path_is_results_path(solver: str, path: Path) -> bool:
+    """Whether ``import_results(case_path)`` is meaningful for this solver.
+
+    ``SolverAdapter.import_results`` takes a *results* path, not a case
+    path. Only OpenFOAM (the case directory holds the time directories)
+    and a Code_Saturne neutral export file satisfy that contract. For the
+    other adapters ``convert()`` already imports the adjacent results
+    file itself (SU2 ``solution.csv``, Fluent ``.dat``/``.dat.h5``) or
+    already reports results as unsupported (STAR-CCM+ ``.sim``); feeding
+    it the case file again only adds a spurious or duplicate gap finding
+    (e.g. "No valid fields parsed from SU2 solution.csv: mesh.su2").
+    """
+    name = solver.lower()
+    if name == "openfoam":
+        return True
+    if name == "saturne":
+        return path.suffix.lower() in _SATURNE_RESULT_EXTS
+    return False
+
+
 def create_adapter(solver_name: str):
     """Create an adapter instance by solver name."""
-    entry = _ADAPTER_REGISTRY.get(solver_name.lower())
+    if not isinstance(solver_name, str):
+        raise TypeError(f"solver name must be a string: {solver_name!r}")
+    entry = _ADAPTER_REGISTRY.get(solver_name.strip().lower())
     if entry is None:
         raise ValueError(f"Unknown solver: {solver_name}")
     adapter_cls = entry[0]
@@ -106,8 +144,10 @@ def convert(
         output_path: Optional directory to write GapAnalysis reports and mesh.
         solver: Force a specific solver (auto-detect if None).
         write_reports: Whether to write Markdown/JSON gap reports.
-        include_results: Import cell-centred fields from the latest result time
-            when the adapter supports result import.
+        include_results: Import result fields when the case path is itself
+            a results location (OpenFOAM latest time directory, Code_Saturne
+            neutral export). SU2 and Fluent adapters already import their
+            adjacent results file during conversion.
 
     Returns:
         ConversionResult with mesh, setup, fields, and gap_report.
@@ -126,7 +166,7 @@ def convert(
 
     result = ConversionResult(source=info)
     adapter.convert(str(path), result)
-    if include_results:
+    if include_results and _case_path_is_results_path(solver, path):
         importer = getattr(adapter, "import_results", None)
         if importer is not None:
             importer(str(path), result)  # The adapter records compatibility findings.

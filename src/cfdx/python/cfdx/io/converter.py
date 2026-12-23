@@ -814,7 +814,8 @@ def detect_solver(source: str | Path) -> str | None:
 
 def _sniff_content(path: Path) -> str | None:
     try:
-        head = path.read_text(errors="replace")[:4096]
+        with path.open("rb") as f:
+            head = f.read(4096).decode(errors="replace")
     except OSError:
         return None
     if "NDIME=" in head or head.lstrip().startswith("%"):

@@ -208,7 +208,8 @@ class FluentAdapter(SolverAdapter):
                     return True
             return False
         try:
-            first = cas_file.read_text(errors="replace")[:1024]
+            with cas_file.open("rb") as f:
+                first = f.read(1024).decode(errors="replace")
         except OSError:
             return False
         if first.startswith("(") or "COMPILED" in first or "cgns" in first.lower():

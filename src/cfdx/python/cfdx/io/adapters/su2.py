@@ -200,7 +200,8 @@ class Su2Adapter(SolverAdapter):
 
         for cand in candidates:
             try:
-                first = cand.read_text(errors="replace")[:2048]
+                with cand.open("rb") as f:
+                    first = f.read(2048).decode(errors="replace")
             except OSError:
                 continue
             if "NDIME=" in first or first.strip().startswith("%"):
