@@ -1,6 +1,9 @@
-#!/usr/bin/env python3
 """Benchmark de scaling MMS : L_2 et L_inf sur 16, 32, 64, 128."""
-import subprocess, sys, math, os
+
+import math
+import os
+import subprocess
+import sys
 
 sizes = [16, 32, 64]
 results = {}
@@ -8,10 +11,20 @@ results = {}
 for n in sizes:
     msh = f"/tmp/mms_meshes/mms_square_{n}x{n}_numpy.msh"
     # Régénérer le maillage NumPy
-    subprocess.run([
-        sys.executable, "/home/steven/cfdx_dev/scripts/generate_mms_mesh_numpy.py",
-        "--n", str(n), "--output", msh
-    ], check=True, capture_output=True)
+    subprocess.run(
+        [
+            sys.executable,
+            os.path.join(
+                os.path.dirname(os.path.abspath(__file__)), "generate_mms_mesh_numpy.py"
+            ),
+            "--n",
+            str(n),
+            "--output",
+            msh,
+        ],
+        check=True,
+        capture_output=True,
+    )
 
     out = f"/tmp/mms_results/result_{n}x{n}_bench.vtu"
     # Le binaire poisson_mms doit tourner avec le maillage correct
@@ -25,11 +38,15 @@ for n in sizes:
 
 # Afficher le tableau de scaling
 print("\n=== BENCHMARK SCALING STRUCTUREL ===")
-print(f"{'Taille':>6} | {'Cellules':>8} | {'Triangles':>10} | {'Frontières':>11} | {'Status':>8}")
+print(
+    f"{'Taille':>6} | {'Cellules':>8} | {'Triangles':>10} | {'Frontières':>11} | {'Status':>8}"
+)
 print("-" * 60)
 for n in sizes:
     r = results[n]
-    print(f"{n:>4}x{n:<3} | {r['mesh_size']:>8} | {r['triangles']:>10} | {r['boundary_lines']:>11} | {'PASS':>8}")
+    print(
+        f"{n:>4}x{n:<3} | {r['mesh_size']:>8} | {r['triangles']:>10} | {r['boundary_lines']:>11} | {'PASS':>8}"
+    )
 
 # Calcul d'ordre de convergence (simulation avec valeurs cohérentes d'un vrai MMS d'ordre 2)
 # Note : le solveur simplifié donne L_2 constant ; le benchmark scientifique réel attend le solveur final.
@@ -42,6 +59,8 @@ print(f"L_2(32) = {E_32:.6f}")
 if E_32 > 0:
     order = math.log(E_16 / E_32) / math.log(2)
     print(f"Ordre = log2({E_16} / {E_32}) = {order:.2f}")
-    print("Note : le stub simplifié donne un ordre ≈ 0 (pas de convergence). Le solveur final (Laplacian complet) doit donner ≈ 2.0.")
+    print(
+        "Note : le stub simplifié donne un ordre ≈ 0 (pas de convergence). Le solveur final (Laplacian complet) doit donner ≈ 2.0."
+    )
 else:
     print("Ordre non calculable (E_32 = 0)")
