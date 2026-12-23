@@ -16,7 +16,11 @@ import h5py
 import numpy as np
 
 from .progressive_fields import _field
-from .simulation_compare import IncompatibleSimulations
+from .simulation_compare import (
+    IncompatibleSimulations,
+    _validated_time,
+    _validated_units,
+)
 
 _MAX_CELLS = 4096
 _MAX_PAIRS = 2_000_000
@@ -58,6 +62,8 @@ def _safe_geometry(h5: h5py.File) -> tuple[np.ndarray, np.ndarray]:
             or dset.dtype.itemsize > 8
         ):
             raise IncompatibleSimulations(f"unsupported geometry type: {key}")
+        if dset.ndim != (2 if key == "points" else 1):
+            raise IncompatibleSimulations(f"unsupported geometry rank: {key}")
         if (
             dset.chunks is not None
             and math.prod(dset.chunks) * dset.dtype.itemsize > 8 * 1024 * 1024
@@ -154,24 +160,16 @@ def _safe_geometry(h5: h5py.File) -> tuple[np.ndarray, np.ndarray]:
 
 
 def _unit_and_time(a: h5py.File, b: h5py.File, da, db) -> tuple[str, float | None]:
-    u1, u2 = da.attrs.get("units"), db.attrs.get("units")
-    if isinstance(u1, bytes):
-        u1 = u1.decode("utf-8")
-    if isinstance(u2, bytes):
-        u2 = u2.decode("utf-8")
-    if not isinstance(u1, str) or not u1 or u1 != u2:
+    u1 = _validated_units(da.attrs.get("units"))
+    u2 = _validated_units(db.attrs.get("units"))
+    if u1 != u2:
         raise IncompatibleSimulations("field units missing or incompatible")
-    times = [h.attrs.get("physical_time") for h in (a, b)]
-    if any(
-        v is not None and (isinstance(v, (str, bytes, bool)) or not np.isfinite(v))
-        for v in times
-    ):
-        raise IncompatibleSimulations("physical time must be finite")
+    times = [_validated_time(h.attrs.get("physical_time")) for h in (a, b)]
     if (times[0] is None) != (times[1] is None) or (
-        times[0] is not None and float(times[0]) != float(times[1])
+        times[0] is not None and times[0] != times[1]
     ):
         raise IncompatibleSimulations("physical times incompatible")
-    return u1, float(times[0]) if times[0] is not None else None
+    return u1, times[0]
 
 
 def conservative_box_remap(

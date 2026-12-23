@@ -8,7 +8,7 @@ from __future__ import annotations
 
 import hashlib
 import json
-import shutil
+import operator
 from datetime import datetime, timezone
 from pathlib import Path
 
@@ -19,7 +19,6 @@ from .dat_io import read_dat_restart, remap_dat_restart, write_dat_hdf5
 from .probe import Probe
 from .session import CFDXSession
 
-
 _FORMAT = "CFDX"
 _SCHEMA_VERSION = 1
 _CASE_DATASET = "case/config"
@@ -27,11 +26,23 @@ _RUNTIME_ROOT = "runtime"
 # Top-level names that carry solver runtime state. Numerical iteration/time and
 # field state belongs exclusively to the paired DAT artifact, so their presence
 # in a .cfdx.h5 bundle means the two artifacts were not separated.
-_RUNTIME_STATE_NAMES = frozenset({
-    "checkpoint", "history", "iteration", "iterations", "monitor",
-    "monitor_series", "residual", "residuals", "restart", "solution",
-    "solution_history", "time", "times",
-})
+_RUNTIME_STATE_NAMES = frozenset(
+    {
+        "checkpoint",
+        "history",
+        "iteration",
+        "iterations",
+        "monitor",
+        "monitor_series",
+        "residual",
+        "residuals",
+        "restart",
+        "solution",
+        "solution_history",
+        "time",
+        "times",
+    }
+)
 
 
 def _sha256(path: Path) -> str:
@@ -45,8 +56,25 @@ def _sha256(path: Path) -> str:
 def _canonical_case_hash(case_data: dict, mesh_hash: str | None = None) -> str:
     """Hash normalized case configuration plus the persisted mesh identity."""
     payload = {"case": case_data, "mesh_hash": mesh_hash}
-    encoded = json.dumps(payload, sort_keys=True, separators=(",", ":"), ensure_ascii=True).encode("utf-8")
+    encoded = json.dumps(
+        payload, sort_keys=True, separators=(",", ":"), ensure_ascii=True
+    ).encode("utf-8")
     return hashlib.sha256(encoded).hexdigest()
+
+
+def _strict_int_attr(value: object, name: str) -> int:
+    """Return an HDF5 integer attribute without silent truncation.
+
+    ``int(7.9)`` is 7 and ``int(True)`` is 1, so a plain cast let a
+    fractional or boolean revision/schema masquerade as a valid one and
+    could bind a checkpoint to the wrong case identity.
+    """
+    if isinstance(value, bool):
+        raise ValueError(f"CFDX attribute {name!r} must be an integer")  # noqa: TRY004
+    try:
+        return operator.index(value)  # type: ignore[arg-type]
+    except TypeError as exc:
+        raise ValueError(f"CFDX attribute {name!r} must be an integer") from exc
 
 
 def _validate_path(path: Path) -> Path:
@@ -60,7 +88,7 @@ def _paired_dat_path(case_path: Path) -> Path:
     """Return the canonical DAT sibling for case.cfdx.h5."""
     name = case_path.name
     if name.lower().endswith(".cfdx.h5"):
-        name = name[:-len(".cfdx.h5")]
+        name = name[: -len(".cfdx.h5")]
     else:
         name = case_path.stem
     return case_path.with_name(f"{name}.dat.h5")
@@ -110,7 +138,12 @@ def save_case(session: CFDXSession, path: Path) -> Path:
     return path
 
 
-_CHECKPOINT_REVISION_NAMES = ("case_revision", "mesh_revision", "physics_revision", "numerics_revision")
+_CHECKPOINT_REVISION_NAMES = (
+    "case_revision",
+    "mesh_revision",
+    "physics_revision",
+    "numerics_revision",
+)
 _CHECKPOINT_SCHEMA_VERSION = 1
 
 
@@ -120,7 +153,7 @@ def _checkpoint_revision_attributes(session: CFDXSession) -> dict[str, int]:
     for name in _CHECKPOINT_REVISION_NAMES:
         value = getattr(session, name)
         if isinstance(value, bool) or not isinstance(value, int):
-            raise ValueError(f"checkpoint field {name!r} must be an integer")
+            raise ValueError(f"checkpoint field {name!r} must be an integer")  # noqa: TRY004
         if value < 0:
             raise ValueError(f"checkpoint field {name!r} must be non-negative")
         attributes[name] = value
@@ -136,29 +169,39 @@ def _validate_checkpoint_revisions(path: Path, session: CFDXSession) -> None:
     """
     expected = _checkpoint_revision_attributes(session)
     with h5py.File(path, "r") as h5:
-        schema = h5.attrs.get("checkpoint_schema_version", -1)
         try:
-            schema = int(schema)
-        except (TypeError, ValueError) as exc:
+            schema = _strict_int_attr(
+                h5.attrs.get("checkpoint_schema_version", -1),
+                "checkpoint_schema_version",
+            )
+        except ValueError as exc:
             raise ValueError("unsupported CFDX DAT checkpoint schema") from exc
         if schema != _CHECKPOINT_SCHEMA_VERSION:
             raise ValueError("unsupported CFDX DAT checkpoint schema")
         missing = [name for name in _CHECKPOINT_REVISION_NAMES if name not in h5.attrs]
         if missing:
             raise ValueError(
-                "DAT checkpoint is missing compatibility metadata: " + ", ".join(missing)
+                "DAT checkpoint is missing compatibility metadata: "
+                + ", ".join(missing)
             )
         actual = {}
         for name in _CHECKPOINT_REVISION_NAMES:
             try:
-                actual[name] = int(h5.attrs[name])
-            except (TypeError, ValueError) as exc:
+                actual[name] = _strict_int_attr(h5.attrs[name], name)
+            except ValueError as exc:
                 raise ValueError(
                     f"DAT checkpoint has a non-integer {name!r} binding"
                 ) from exc
-        mismatches = [name for name in _CHECKPOINT_REVISION_NAMES if actual[name] != expected[name]]
+        mismatches = [
+            name
+            for name in _CHECKPOINT_REVISION_NAMES
+            if actual[name] != expected[name]
+        ]
         if mismatches:
-            details = ", ".join(f"{name}={actual[name]} expected={expected[name]}" for name in mismatches)
+            details = ", ".join(
+                f"{name}={actual[name]} expected={expected[name]}"
+                for name in mismatches
+            )
             raise ValueError("incompatible DAT checkpoint revisions: " + details)
 
 
@@ -191,7 +234,10 @@ def _read_session(path: Path) -> CFDXSession:
             file_format = file_format.decode("utf-8")
         if file_format != _FORMAT:
             raise ValueError("not a CFDX HDF5 case")
-        if int(h5.attrs.get("schema_version", -1)) != _SCHEMA_VERSION:
+        if (
+            _strict_int_attr(h5.attrs.get("schema_version", -1), "schema_version")
+            != _SCHEMA_VERSION
+        ):
             raise ValueError("unsupported CFDX HDF5 case schema")
 
         try:
@@ -210,13 +256,13 @@ def _read_session(path: Path) -> CFDXSession:
                 probes=[Probe.from_dict(item) for item in data.get("probes", [])],
             )
             # Loading a case never consumes numerical restart state.
-            session = CFDXSession(
-                case=case,
-                case_revision=int(h5.attrs["case_revision"]),
-                mesh_revision=int(h5.attrs["mesh_revision"]),
-                physics_revision=int(h5.attrs["physics_revision"]),
-                numerics_revision=int(h5.attrs["numerics_revision"]),
-            )
+            revisions = {
+                name: _strict_int_attr(h5.attrs[name], name)
+                for name in _CHECKPOINT_REVISION_NAMES
+            }
+            if any(value < 0 for value in revisions.values()):
+                raise ValueError("case revisions must be non-negative")
+            session = CFDXSession(case=case, **revisions)
         except (KeyError, TypeError, ValueError, json.JSONDecodeError) as exc:
             raise ValueError("invalid CFDX HDF5 case content") from exc
 
@@ -235,11 +281,25 @@ def validate_case_bundle(path: Path) -> dict[str, bool]:
     case_path = _validate_path(path)
     if not case_path.is_file():
         raise FileNotFoundError(case_path)
-    required_mesh = ("points", "face_vertices", "face_offsets", "owner", "neighbour", "cell_faces", "cell_offsets")
+    required_mesh = (
+        "points",
+        "face_vertices",
+        "face_offsets",
+        "owner",
+        "neighbour",
+        "cell_faces",
+        "cell_offsets",
+    )
     with h5py.File(case_path, "r") as h5:
-        if h5.attrs.get("format") != _FORMAT:
+        file_format = h5.attrs.get("format")
+        if isinstance(file_format, bytes):
+            file_format = file_format.decode("utf-8")
+        if file_format != _FORMAT:
             raise ValueError("not a CFDX HDF5 case")
-        if int(h5.attrs.get("schema_version", -1)) != _SCHEMA_VERSION:
+        if (
+            _strict_int_attr(h5.attrs.get("schema_version", -1), "schema_version")
+            != _SCHEMA_VERSION
+        ):
             raise ValueError("unsupported CFDX HDF5 case schema")
         if _CASE_DATASET not in h5:
             raise ValueError("case configuration is missing")
@@ -263,9 +323,9 @@ def validate_case_bundle(path: Path) -> dict[str, bool]:
         if "fields" not in h5 or "values" not in h5["fields"]:
             raise ValueError("fields data is missing from the self-contained case")
         if not isinstance(data.get("physics"), dict):
-            raise ValueError("physics configuration is missing")
+            raise ValueError("physics configuration is missing")  # noqa: TRY004
         if not isinstance(data.get("numerics"), dict):
-            raise ValueError("numerics configuration is missing")
+            raise ValueError("numerics configuration is missing")  # noqa: TRY004
         # Numerical iteration/time/field state belongs exclusively to the
         # paired DAT artifact, so a well-formed case never carries runtime
         # state. Checking the two historical checkpoint/restart paths alone only
@@ -274,16 +334,22 @@ def validate_case_bundle(path: Path) -> dict[str, bool]:
         # Any runtime subtree is therefore rejected outright, as is any
         # top-level member named after solver runtime state.
         unexpected_runtime = [
-            name for name in h5
-            if name == _RUNTIME_ROOT
-            or name.rsplit("/", 1)[-1] in _RUNTIME_STATE_NAMES
+            name
+            for name in h5
+            if name == _RUNTIME_ROOT or name.rsplit("/", 1)[-1] in _RUNTIME_STATE_NAMES
         ]
         runtime_separated = (
             "case" in h5
             and _CASE_DATASET.rsplit("/", 1)[-1] in h5["case"]
             and not unexpected_runtime
         )
-    return {"mesh": True, "fields": True, "physics": True, "numerics": True, "runtime_separated": runtime_separated}
+    return {
+        "mesh": True,
+        "fields": True,
+        "physics": True,
+        "numerics": True,
+        "runtime_separated": runtime_separated,
+    }
 
 
 def read_case(path: Path) -> CFDXSession:
@@ -300,7 +366,9 @@ def _read_case_cell_ids(path: Path) -> tuple[int, ...] | None:
     try:
         ids = tuple(int(value) for value in raw_ids)
     except (TypeError, ValueError) as exc:
-        raise ValueError("case cell_ids must contain integer IDs for DAT restart") from exc
+        raise ValueError(
+            "case cell_ids must contain integer IDs for DAT restart"
+        ) from exc
     if len(set(ids)) != len(ids):
         raise ValueError("case contains duplicate cell ids")
     if any(value < 0 for value in ids):
@@ -343,7 +411,9 @@ def read_case_with_dat(
         if missing:
             raise ValueError(f"target cell id missing from checkpoint: {min(missing)}")
         if extra:
-            raise ValueError(f"checkpoint cell id is absent from target mesh: {min(extra)}")
+            raise ValueError(
+                f"checkpoint cell id is absent from target mesh: {min(extra)}"
+            )
         restart = remap_dat_restart(restart, case_cell_ids)
     elif restart.cell_ids is not None:
         # Preserve the DAT's explicit ordering when the case does not carry a
