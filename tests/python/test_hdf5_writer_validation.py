@@ -60,6 +60,24 @@ def test_named_patch_type_survives_meshio_conversion():
     assert ";inlet:3:1:1" in metadata
 
 
+def test_path_field_data_source_written_as_string(tmp_path):
+    # The Fluent adapter used to assign a Path here; h5py then crashed
+    # with "Object dtype dtype('O') has no native HDF5 equivalent".
+    from pathlib import Path
+
+    import h5py
+    from cfdx.io.hdf5_writer import write_case_cfdx_h5
+    from cfdx.io.interfaces import ConversionResult
+    from cfdx.io.schema import SourceInfo
+
+    result = ConversionResult(source=SourceInfo(solver="Fluent"))
+    result.field_data_source = Path("/tmp/mixing_elbow.dat.h5")
+    out = tmp_path / "case.cfdx.h5"
+    write_case_cfdx_h5(result, out)
+    with h5py.File(out) as f:
+        assert f.attrs["field_data_source"] == "/tmp/mixing_elbow.dat.h5"
+
+
 @pytest.mark.parametrize("name", ["inlet:west", "inlet;west", ""])
 def test_patch_name_with_separator_rejected(name):
     mesh = {

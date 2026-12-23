@@ -12,6 +12,9 @@
 #include <stdexcept>
 #include <sstream>
 #include <cstdint>
+#include <cmath>
+#include <cstdio>
+#include <cstdlib>
 #include <utility>
 
 namespace cfdx {
@@ -164,10 +167,23 @@ public:
             case value_type::null_t:   ss << "null"; break;
             case value_type::boolean:  ss << (boolean ? "true" : "false"); break;
             case value_type::number:   {
-                if (number == static_cast<double>(static_cast<std::int64_t>(number))) {
+                if (!std::isfinite(number)) {
+                    // "nan"/"inf" are not valid JSON numbers.
+                    throw std::runtime_error("mini_json: cannot serialize non-finite number");
+                }
+                if (number == std::trunc(number) &&
+                    number >= -9223372036854775808.0 && number < 9223372036854775808.0) {
                     ss << static_cast<std::int64_t>(number);
                 } else {
-                    ss << number;
+                    // Shortest %g precision that round-trips exactly; the
+                    // stream default (6 significant digits) silently lost
+                    // precision in stored case setups.
+                    char buf[64];
+                    for (int prec = 15; prec <= 17; ++prec) {
+                        std::snprintf(buf, sizeof(buf), "%.*g", prec, number);
+                        if (std::strtod(buf, nullptr) == number) break;
+                    }
+                    ss << buf;
                 }
                 break;
             }
@@ -197,16 +213,28 @@ public:
     }
 
     static std::string escape_string(const std::string& s) {
+        static const char* hex = "0123456789abcdef";
         std::string out;
         out.reserve(s.size() + 8);
-        for (char c : s) {
+        for (unsigned char c : s) {
             switch (c) {
                 case '"':  out += "\\\""; break;
                 case '\\': out += "\\\\"; break;
+                case '\b': out += "\\b";  break;
+                case '\f': out += "\\f";  break;
                 case '\n': out += "\\n";  break;
                 case '\r': out += "\\r";  break;
                 case '\t': out += "\\t";  break;
-                default:   out += c;      break;
+                default:
+                    if (c < 0x20) {
+                        // Raw control characters are invalid in JSON strings.
+                        out += "\\u00";
+                        out += hex[c >> 4];
+                        out += hex[c & 0x0f];
+                    } else {
+                        out += static_cast<char>(c);
+                    }
+                    break;
             }
         }
         return out;
