@@ -789,23 +789,28 @@ class Su2Adapter(SolverAdapter):
                 if not header:
                     return scalar_fields, vec_fields
 
-                # Normalize header names
+                # Normalize header names.  Duplicate or empty names make
+                # column mapping ambiguous, so reject the whole file
+                # (the caller records a non-blocking gap) instead of
+                # silently keeping the last duplicate.
                 header = [h.strip() for h in header]
+                if not all(header) or len(set(header)) != len(header):
+                    return scalar_fields, vec_fields
+                col_indices = {col: i for i, col in enumerate(header)}
 
-                # Identify column indices for known fields
-                col_indices: dict[str, int] = {}
-                for i, col in enumerate(header):
-                    col_indices[col] = i
-
-                # Read all data rows
+                # Read all data rows.  A malformed or non-finite row
+                # rejects the whole file: silently dropping it would
+                # shift every later value onto the wrong cell.
                 data_rows: list[list[float]] = []
                 for row in reader:
-                    if not row:
+                    if not row or all(not v.strip() for v in row):
                         continue
-                    try:
-                        data_rows.append([float(v) for v in row])
-                    except ValueError:
-                        continue
+                    if len(row) != len(header):
+                        return scalar_fields, vec_fields
+                    values = [float(v) for v in row]
+                    if not all(math.isfinite(v) for v in values):
+                        return scalar_fields, vec_fields
+                    data_rows.append(values)
 
                 if not data_rows:
                     return scalar_fields, vec_fields
@@ -834,10 +839,9 @@ class Su2Adapter(SolverAdapter):
                 vel_components = ["Velocity_x", "Velocity_y", "Velocity_z"]
                 vel_alt = ["Vel_x", "Vel_y", "Vel_z"]
                 vel_su2 = ["VEL_X", "VEL_Y", "VEL_Z"]
-                vel_su2_alt = ["Momentum_x", "Momentum_y", "Momentum_z"]
 
                 vel_cols = None
-                for comp_set in [vel_components, vel_alt, vel_su2, vel_su2_alt]:
+                for comp_set in [vel_components, vel_alt, vel_su2]:
                     if all(c in col_indices for c in comp_set):
                         vel_cols = [col_indices[c] for c in comp_set]
                         break
@@ -857,15 +861,15 @@ class Su2Adapter(SolverAdapter):
                             mom_cols = [col_indices[c] for c in comp_set]
                             break
                     if mom_cols is not None and "Density" in scalar_fields:
-                        mom_data = data[:, mom_cols]
                         rho = scalar_fields["Density"]
-                        # Avoid division by zero
-                        with np.errstate(divide="ignore", invalid="ignore"):
-                            vel_data = mom_data / rho[:, np.newaxis]
-                        vel_data = np.nan_to_num(
-                            vel_data, nan=0.0, posinf=0.0, neginf=0.0
-                        )
-                        vec_fields["Velocity"] = vel_data
+                        # Momentum is rho * velocity: only a strictly
+                        # positive density yields a velocity.  Masking a
+                        # zero/negative density to 0.0 would fabricate
+                        # a stagnant field, so omit Velocity instead.
+                        if np.all(rho > 0):
+                            vec_fields["Velocity"] = (
+                                data[:, mom_cols] / rho[:, np.newaxis]
+                            )
 
         except (OSError, ValueError):
             # A malformed SU2 solution CSV is a non-blocking gap: the caller
