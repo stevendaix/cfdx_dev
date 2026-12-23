@@ -27,17 +27,61 @@ std::string trim(const std::string& value) {
     return value.substr(first,last-first+1);
 }
 
+// std::stoull alone wraps "-1" to a huge count and ignores trailing junk
+// ("4abc" -> 4); require plain decimal digits.
+std::size_t parse_su2_count(const std::string& raw,const std::string& key) {
+    const std::string value=trim(raw);
+    if(value.empty() || value.find_first_not_of("0123456789")!=std::string::npos)
+        throw std::runtime_error("invalid SU2 count for "+key);
+    try {
+        return static_cast<std::size_t>(std::stoull(value));
+    } catch(const std::exception&) {
+        throw std::runtime_error("invalid SU2 count for "+key);
+    }
+}
+
+// Stream extraction stops at trailing junk ("0.1abc" -> 0.1) and std::stod
+// accepts nan/inf spellings; require whole finite tokens. Point and marker
+// records may carry one optional trailing index column, as SU2 writes.
+std::vector<std::string> tokens_of(const std::string& line) {
+    std::istringstream row(line);
+    std::vector<std::string> tokens;
+    for(std::string token;row>>token;) tokens.push_back(token);
+    return tokens;
+}
+
+double parse_su2_coordinate(const std::string& token) {
+    std::size_t consumed=0;
+    double value=0.0;
+    try {
+        value=std::stod(token,&consumed);
+    } catch(const std::exception&) {
+        throw std::runtime_error("invalid SU2 point record");
+    }
+    if(consumed!=token.size() || !std::isfinite(value))
+        throw std::runtime_error("invalid SU2 point record");
+    return value;
+}
+
+long long parse_su2_index(const std::string& token,const char* record) {
+    std::size_t consumed=0;
+    long long value=0;
+    try {
+        value=std::stoll(token,&consumed);
+    } catch(const std::exception&) {
+        throw std::runtime_error(record);
+    }
+    if(consumed!=token.size()) throw std::runtime_error(record);
+    return value;
+}
+
 std::pair<std::size_t,std::size_t> section(const std::vector<std::string>& lines,
                                            const std::string& key) {
     const std::string prefix=key+"=";
     for(std::size_t i=0;i<lines.size();++i) {
         const std::string line=trim(lines[i]);
         if(line.rfind(prefix,0)!=0) continue;
-        try {
-            return {i,static_cast<std::size_t>(std::stoull(trim(line.substr(prefix.size()))))};
-        } catch(const std::exception&) {
-            throw std::runtime_error("invalid SU2 count for "+key);
-        }
+        return {i,parse_su2_count(line.substr(prefix.size()),key)};
     }
     throw std::runtime_error("missing SU2 section "+key);
 }
@@ -73,9 +117,13 @@ NacaMesh read_su2_airfoil_mesh(const std::string& path) {
     std::size_t cursor=point_header+1;
     for(std::size_t i=0;i<npoints;++i) {
         cursor=next_data_line(lines,cursor);
-        std::istringstream row(lines[cursor++]);
-        double x=0.0,y=0.0;
-        if(!(row>>x>>y)) throw std::runtime_error("invalid SU2 point record");
+        const std::vector<std::string> tokens=tokens_of(lines[cursor++]);
+        if(tokens.size()<2 || tokens.size()>3)
+            throw std::runtime_error("invalid SU2 point record");
+        const double x=parse_su2_coordinate(tokens[0]);
+        const double y=parse_su2_coordinate(tokens[1]);
+        if(tokens.size()==3)
+            (void)parse_su2_index(tokens[2],"invalid SU2 point record");
         mesh.points.push_back({x,y,0.0});
     }
 
@@ -90,20 +138,21 @@ NacaMesh read_su2_airfoil_mesh(const std::string& path) {
               trim(lines[elems_header]).rfind("MARKER_ELEMS=",0)!=0) ++elems_header;
         if(elems_header>=lines.size())
             throw std::runtime_error("airfoil marker has no MARKER_ELEMS section");
-        std::size_t nelems=0;
-        try {
-            nelems=static_cast<std::size_t>(std::stoull(
-                trim(trim(lines[elems_header]).substr(std::string("MARKER_ELEMS=").size()))));
-        } catch(const std::exception&) {
-            throw std::runtime_error("invalid airfoil MARKER_ELEMS count");
-        }
+        const std::size_t nelems=parse_su2_count(
+            trim(lines[elems_header]).substr(std::string("MARKER_ELEMS=").size()),
+            "MARKER_ELEMS");
         cursor=elems_header+1;
         for(std::size_t j=0;j<nelems;++j) {
             cursor=next_data_line(lines,cursor);
-            std::istringstream row(lines[cursor++]);
-            int element_type=0;
-            long long a=-1,b=-1;
-            if(!(row>>element_type>>a>>b)) throw std::runtime_error("invalid airfoil marker element");
+            const std::vector<std::string> tokens=tokens_of(lines[cursor++]);
+            if(tokens.size()<3 || tokens.size()>4)
+                throw std::runtime_error("invalid airfoil marker element");
+            const long long element_type=
+                parse_su2_index(tokens[0],"invalid airfoil marker element");
+            const long long a=parse_su2_index(tokens[1],"invalid airfoil marker element");
+            const long long b=parse_su2_index(tokens[2],"invalid airfoil marker element");
+            if(tokens.size()==4)
+                (void)parse_su2_index(tokens[3],"invalid airfoil marker element");
             if(element_type!=3) throw std::runtime_error("expected SU2 line element type 3 on airfoil");
             if(a<0 || b<0 || static_cast<std::size_t>(a)>=mesh.points.size() ||
                static_cast<std::size_t>(b)>=mesh.points.size())
