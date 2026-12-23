@@ -260,6 +260,27 @@ def test_comparison_rejects_nonfinite_physical_time(tmp_path):
         compare_scalar_fields(a, b, "/fields/scalar/p")
 
 
+def test_comparison_rejects_malformed_time_and_units(tmp_path):
+    a = _h5(tmp_path / "a.h5")
+    for name, mutate in (
+        ("time_array", lambda h: h.attrs.__setitem__("physical_time", [2.0, 3.0])),
+        ("time_bool", lambda h: h.attrs.__setitem__("physical_time", True)),
+        (
+            "units_int",
+            lambda h: h["fields/scalar/p"].attrs.__setitem__("units", 42),
+        ),
+        (
+            "units_bytes",
+            lambda h: h["fields/scalar/p"].attrs.__setitem__("units", b"\xff"),
+        ),
+    ):
+        b = _h5(tmp_path / f"{name}.h5")
+        with h5py.File(b, "r+") as h:
+            mutate(h)
+        with pytest.raises(IncompatibleSimulations, match="physical time|units"):
+            compare_scalar_fields(a, b, "/fields/scalar/p")
+
+
 def _run_fixture(path, residual=0.2, force=1.0):
     path.mkdir()
     (path / "execution.json").write_text(
