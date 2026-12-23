@@ -210,3 +210,62 @@ class TestConversionResult:
         assert not result.gap_report.has_blocking()
         assert result.success
         assert not result.has_mesh
+
+
+class TestSchemaValidation:
+    """Non-finite floats serialised to JSON null and broke the round-trip;
+    negative counts, dimension 7 and 2-component vectors were accepted."""
+
+    def test_non_finite_floats_rejected(self):
+        import math
+
+        import pytest
+        from pydantic import ValidationError
+
+        for bad in (math.nan, math.inf, -math.inf):
+            with pytest.raises(ValidationError):
+                CaseSetup(time_step=bad)
+            with pytest.raises(ValidationError):
+                MaterialSpec(density=bad)
+            with pytest.raises(ValidationError):
+                BoundarySpec(velocity_vector=[bad, 0.0, 0.0])
+
+    def test_negative_counts_rejected(self):
+        import pytest
+        from cfdx.io.schema import MeshMetadata, NumericalScheme
+        from pydantic import ValidationError
+
+        with pytest.raises(ValidationError):
+            MeshMetadata(n_cells=-3)
+        with pytest.raises(ValidationError):
+            CaseSetup(max_time_steps=-1)
+        with pytest.raises(ValidationError):
+            NumericalScheme(max_iterations=-1)
+
+    def test_dimension_must_be_2_or_3(self):
+        import pytest
+        from cfdx.io.schema import MeshMetadata
+        from pydantic import ValidationError
+
+        assert MeshMetadata(dimension=2).dimension == 2
+        with pytest.raises(ValidationError):
+            MeshMetadata(dimension=7)
+
+    def test_vectors_empty_or_three_components(self):
+        import pytest
+        from pydantic import ValidationError
+
+        assert BoundarySpec().velocity_vector == []
+        assert BoundarySpec(velocity_vector=[1, 0, 0]).velocity_vector == [
+            1.0,
+            0.0,
+            0.0,
+        ]
+        with pytest.raises(ValidationError):
+            BoundarySpec(velocity_vector=[1, 2])
+        with pytest.raises(ValidationError):
+            CaseSetup(body_force=[0, -9.81])
+
+    def test_json_round_trip(self):
+        cs = CaseSetup()
+        assert CaseSetup.model_validate_json(cs.model_dump_json()) == cs
