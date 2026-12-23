@@ -84,13 +84,13 @@ def _atom(token: str) -> Any:
     if len(token) >= 2 and token[0] == token[-1] and token[0] in {'"', "'"}:
         return token[1:-1]
     if _NUMERIC_RE.match(token):
+        if not any(c in token.lower() for c in (".", "e")):
+            # Parse integers exactly; going through float would silently
+            # round values beyond 2**53.
+            return int(token)
         value = float(token)
-        if (
-            math.isfinite(value)
-            and value.is_integer()
-            and not any(c in token.lower() for c in (".", "e"))
-        ):
-            return int(value)
+        if not math.isfinite(value):
+            raise ValueError(f"Numeric value out of range: {token!r}")
         return value
     if token in {"true", "false"}:
         return token == "true"
@@ -108,7 +108,7 @@ def _parse_group(tokens: list[str], index: int) -> tuple[list[Any], int]:
         if tokens[index] in {"(", "["}:
             nested, index = _parse_group(tokens, index)
             values.append(nested)
-        elif tokens[index] in {"{", "}", ";"}:
+        elif tokens[index] in {"{", "}", ";", ")", "]"}:
             raise ValueError(f"Unexpected token {tokens[index]!r} in OpenFOAM list")
         else:
             values.append(_atom(tokens[index]))
@@ -223,6 +223,27 @@ def _time_directories(path: Path) -> list[tuple[float, Path]]:
     return sorted(times, key=lambda item: item[0])
 
 
+def _numeric_array(parsed: Any, path: Path) -> np.ndarray:
+    """Convert parsed field values, rejecting non-numeric or ragged data."""
+
+    def check(value: Any) -> None:
+        if isinstance(value, list):
+            for item in value:
+                check(item)
+        elif isinstance(value, bool) or not isinstance(value, (int, float)):
+            raise ValueError(  # noqa: TRY004 - malformed files are ValueError here
+                f"Non-numeric internalField value {value!r} in {path}"
+            )
+        elif not math.isfinite(value):
+            raise ValueError(f"Non-finite internalField value {value!r} in {path}")
+
+    check(parsed)
+    try:
+        return np.asarray(parsed, dtype=np.float64)
+    except ValueError as exc:
+        raise ValueError(f"Malformed internalField values in {path}: {exc}") from exc
+
+
 def _read_field_file(path: Path, *, cell_count: int | None = None) -> dict[str, Any]:
     with path.open("rb") as stream:
         prefix = stream.read(4096).decode("ascii", errors="ignore")
@@ -258,15 +279,28 @@ def _read_field_file(path: Path, *, cell_count: int | None = None) -> dict[str, 
     body = tokens[body_start:]
     entries, _ = _parse_dictionary_tokens(body)
     dimensions_raw = entries.get("dimensions")
-    dimensions = (
-        tuple(int(v) for v in dimensions_raw)
-        if isinstance(dimensions_raw, list)
-        else ()
-    )
+    if dimensions_raw is None:
+        dimensions = ()
+    elif isinstance(dimensions_raw, list) and all(
+        isinstance(v, int) and not isinstance(v, bool) for v in dimensions_raw
+    ):
+        dimensions = tuple(dimensions_raw)
+    else:
+        raise ValueError(f"Malformed dimensions in {path}: {dimensions_raw!r}")
 
+    # Only a top-level internalField counts; one nested in boundaryField
+    # must not be mistaken for the field values, and duplicates are an
+    # error rather than silently keeping the first.
     internal_tokens: list[str] | None = None
+    brace_depth = 0
     for i, token in enumerate(body):
-        if token == "internalField":
+        if token == "{":
+            brace_depth += 1
+        elif token == "}":
+            brace_depth -= 1
+        elif token == "internalField" and brace_depth == 0:
+            if internal_tokens is not None:
+                raise ValueError(f"Duplicate internalField in {path}")
             end = i + 1
             depth = 0
             while end < len(body):
@@ -278,7 +312,6 @@ def _read_field_file(path: Path, *, cell_count: int | None = None) -> dict[str, 
                     break
                 end += 1
             internal_tokens = body[i + 1 : end]
-            break
     if internal_tokens is None:
         raise ValueError(f"Missing internalField in {path}")
 
@@ -286,22 +319,39 @@ def _read_field_file(path: Path, *, cell_count: int | None = None) -> dict[str, 
     if uniform:
         values_tokens = internal_tokens[1:]
         if values_tokens and values_tokens[0] == "(":
-            parsed_values, _ = _parse_group(values_tokens, 0)
-            raw = np.asarray(parsed_values, dtype=np.float64)
-        elif values_tokens:
-            raw = np.asarray(float(_atom(values_tokens[0])), dtype=np.float64)
+            parsed_values, next_index = _parse_group(values_tokens, 0)
+            if next_index != len(values_tokens) or not parsed_values:
+                raise ValueError(f"Malformed uniform internalField in {path}")
+            raw = _numeric_array(parsed_values, path)
+        elif len(values_tokens) == 1:
+            raw = _numeric_array(_atom(values_tokens[0]), path)
         else:
             raise ValueError(f"Malformed uniform internalField in {path}")
         if cell_count is not None:
             raw = np.broadcast_to(raw, (cell_count,) + raw.shape).copy()
-    else:
-        list_start = next(
-            (i for i, token in enumerate(internal_tokens) if token == "("), None
-        )
-        if list_start is None:
+    elif internal_tokens and internal_tokens[0] == "nonuniform":
+        # nonuniform List<type> <count> ( ... ), with nothing before the
+        # declared count or after the closing parenthesis, and the count
+        # must match the number of entries actually present.
+        rest = internal_tokens[1:]
+        if rest and re.fullmatch(r"List<[^<>]+>", rest[0]):
+            rest = rest[1:]
+        if len(rest) < 2 or rest[1] != "(":
             raise ValueError(f"Unsupported internalField encoding in {path}")
-        parsed_values, _ = _parse_group(internal_tokens, list_start)
-        raw = np.asarray(parsed_values, dtype=np.float64)
+        declared = _atom(rest[0])
+        if isinstance(declared, bool) or not isinstance(declared, int) or declared < 0:
+            raise ValueError(f"Malformed nonuniform count in {path}: {rest[0]!r}")
+        parsed_values, next_index = _parse_group(rest, 1)
+        if next_index != len(rest):
+            raise ValueError(f"Malformed nonuniform internalField in {path}")
+        if len(parsed_values) != declared:
+            raise ValueError(
+                f"nonuniform internalField in {path} declares {declared} "
+                f"values but contains {len(parsed_values)}"
+            )
+        raw = _numeric_array(parsed_values, path)
+    else:
+        raise ValueError(f"Unsupported internalField encoding in {path}")
 
     if (
         cell_count is not None

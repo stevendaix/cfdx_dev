@@ -172,6 +172,15 @@ def _boundary_patch_metadata(m: dict) -> tuple[str | None, np.ndarray, np.ndarra
         patch_types = {}
         for entry in assignment:
             name = entry.get("name", "boundary")
+            # The metadata is ``name:start:count:type`` entries joined by
+            # ``;``; a separator inside a name would make the C++ reader
+            # reject (or misread) the whole patch table, so fail here with
+            # the offending name instead of writing an unreadable file.
+            if not isinstance(name, str) or not name or ":" in name or ";" in name:
+                raise ValueError(
+                    f"boundary patch name {name!r} is empty or contains "
+                    "':'/';', which the boundary_patches metadata cannot encode"
+                )
             patch_types[name] = str(entry.get("type", "wall")).lower()
             for fid in entry.get("face_ids", []):
                 face_to_patch[int(fid)] = name
@@ -214,9 +223,26 @@ def _meshio_to_cfdx(mesh: dict) -> dict | None:
     if not mesh or mesh.get("points") is None:
         return None
 
-    points = np.asarray(mesh["points"], dtype=np.float64)
+    # Validate instead of crashing on a shape mismatch or silently writing
+    # a corrupt CSR: a negative node used to wrap to uint64 max, an
+    # out-of-range or fractional node was truncated/stored as-is, and a
+    # short connectivity raised a bare IndexError.
+    try:
+        points = np.asarray(mesh["points"], dtype=np.float64)
+    except (TypeError, ValueError) as exc:
+        raise ValueError(f"mesh points are not a numeric array: {exc}") from exc
     if points.ndim == 1:
+        if points.size % 3:
+            raise ValueError(
+                f"flat mesh points have {points.size} values, not a multiple of 3"
+            )
         points = points.reshape(-1, 3)
+    if points.ndim != 2 or points.shape[1] != 3:
+        raise ValueError(
+            f"mesh points must have shape (n_points, 3), got {points.shape}"
+        )
+    if not np.all(np.isfinite(points)):
+        raise ValueError("mesh points contain non-finite coordinates")
     n_points = points.shape[0]
 
     cells = mesh.get("cells", {})
@@ -228,8 +254,37 @@ def _meshio_to_cfdx(mesh: dict) -> dict | None:
         cfdx_type = _TYPE_ALIASES.get(cell_type, cell_type)
         if cfdx_type not in _ELEMENT_FACES:
             continue
-        for i in range(len(conn)):
-            cell_list.append((cfdx_type, np.asarray(conn[i], dtype=np.uint64)))
+        n_nodes = max(i for face in _ELEMENT_FACES[cfdx_type] for i in face) + 1
+        try:
+            conn_arr = np.asarray(conn, dtype=np.float64)
+        except (TypeError, ValueError) as exc:
+            raise ValueError(
+                f"{cell_type} connectivity is not a numeric array: {exc}"
+            ) from exc
+        if conn_arr.size == 0:
+            continue
+        if conn_arr.ndim != 2 or conn_arr.shape[1] != n_nodes:
+            raise ValueError(
+                f"{cell_type} connectivity must have shape (n_cells, {n_nodes}), "
+                f"got {conn_arr.shape}"
+            )
+        if (
+            not np.all(np.isfinite(conn_arr))
+            or not np.all(conn_arr == np.floor(conn_arr))
+            or conn_arr.min() < 0
+            or conn_arr.max() >= n_points
+        ):
+            raise ValueError(
+                f"{cell_type} connectivity contains a non-integer node index "
+                f"or one outside [0, {n_points})"
+            )
+        for row in conn_arr:
+            if len(set(row.tolist())) != n_nodes:
+                raise ValueError(
+                    f"{cell_type} cell {row.astype(np.int64).tolist()} repeats a "
+                    "node and would collapse its faces"
+                )
+            cell_list.append((cfdx_type, row.astype(np.uint64)))
 
     if not cell_list:
         return None
@@ -350,11 +405,16 @@ def _meshio_to_cfdx(mesh: dict) -> dict | None:
         # (2 vertices) while CSR faces are triangles (3 vertices). Build a
         # vertex-set index so each boundary element resolves in O(1).
         face_to_name: dict[int, str] = {}
+        name_to_type: dict[str, str] = {}
         face_index: dict[frozenset, int] = {}
         for i, fv in enumerate(face_vertices):
             face_index[frozenset(int(v) for v in fv)] = i
         for entry in raw_assignment:
             name = entry.get("name") or "boundary"
+            # Keep the adapter-supplied patch type: dropping it here made
+            # every named patch a wall in the written metadata.
+            if entry.get("type"):
+                name_to_type[name] = str(entry["type"])
             for face in entry.get("faces", []):
                 if not face:
                     continue
@@ -383,7 +443,10 @@ def _meshio_to_cfdx(mesh: dict) -> dict | None:
                 order.append(name)
             by_name[name].append(int(face_index))
         for name in order:
-            assignment.append({"name": name, "face_ids": by_name[name]})
+            entry = {"name": name, "face_ids": by_name[name]}
+            if name in name_to_type:
+                entry["type"] = name_to_type[name]
+            assignment.append(entry)
         csr["boundary_patch_assignment"] = assignment
 
     return csr
@@ -437,7 +500,7 @@ def write_case_cfdx_h5(result: ConversionResult, output_path) -> None:
         f.attrs["source_case_path"] = source.case_path or ""
         f.attrs["source_case_name"] = source.case_name or ""
         if result.field_data_source:
-            f.attrs["field_data_source"] = result.field_data_source
+            f.attrs["field_data_source"] = str(result.field_data_source)
         if result.available_fields:
             f.attrs["available_fields_json"] = json.dumps(result.available_fields)
 
