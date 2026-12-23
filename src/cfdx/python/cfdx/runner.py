@@ -1,13 +1,14 @@
-""""Non-blocking local solver runner for CFDX orchestration."""
+"""Non-blocking local solver runner for CFDX orchestration."""
+
 from __future__ import annotations
 
-from dataclasses import dataclass
-from pathlib import Path
 import os
 import signal
 import subprocess
 import threading
-from typing import Callable, Sequence
+from collections.abc import Callable, Sequence
+from dataclasses import dataclass
+from pathlib import Path
 
 
 @dataclass(frozen=True)
@@ -31,8 +32,9 @@ class SolverRunner:
     """
 
     def __init__(self, command: Sequence[str], cwd: Path | None = None) -> None:
-        if not command:
-            raise ValueError("command must not be empty")
+        if isinstance(command, (str, bytes)) or not command:
+            # A bare string would otherwise be split into characters.
+            raise ValueError("command must be a non-empty sequence of arguments")
         self.command = tuple(str(item) for item in command)
         self.cwd = cwd
         self._process: subprocess.Popen[str] | None = None
@@ -80,6 +82,9 @@ class SolverRunner:
                 stdout=subprocess.PIPE,
                 stderr=subprocess.PIPE,
                 text=True,
+                # Solver output is not guaranteed UTF-8; a strict decode
+                # error would kill the reader thread and lose the line.
+                errors="replace",
                 bufsize=1,
                 **kwargs,
             )
@@ -96,8 +101,18 @@ class SolverRunner:
             assert process.stdout is not None
             assert process.stderr is not None
             readers = [
-                threading.Thread(target=consume, args=(process.stdout, False), name="cfdx-solver-stdout", daemon=True),
-                threading.Thread(target=consume, args=(process.stderr, True), name="cfdx-solver-stderr", daemon=True),
+                threading.Thread(
+                    target=consume,
+                    args=(process.stdout, False),
+                    name="cfdx-solver-stdout",
+                    daemon=True,
+                ),
+                threading.Thread(
+                    target=consume,
+                    args=(process.stderr, True),
+                    name="cfdx-solver-stderr",
+                    daemon=True,
+                ),
             ]
             for reader in readers:
                 reader.start()
@@ -107,7 +122,9 @@ class SolverRunner:
             if on_complete:
                 on_complete(ProcessResult(returncode, command, output_dir=output_dir))
 
-        self._thread = threading.Thread(target=monitor, name="cfdx-solver-monitor", daemon=True)
+        self._thread = threading.Thread(
+            target=monitor, name="cfdx-solver-monitor", daemon=True
+        )
         self._thread.start()
 
     def _send_group_signal(self, sig: int) -> None:
@@ -139,6 +156,9 @@ class SolverRunner:
             return
         if os.name == "posix":
             os.killpg(process.pid, signal.SIGTERM)
+            if self._paused:
+                # A stopped process cannot act on SIGTERM until continued.
+                os.killpg(process.pid, signal.SIGCONT)
         else:
             process.terminate()
         try:

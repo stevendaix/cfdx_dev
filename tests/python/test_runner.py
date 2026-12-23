@@ -96,3 +96,26 @@ def test_runner_pause_and_resume() -> None:
         time.sleep(0.01)
     assert len(output) > paused_count
     runner.stop()
+
+
+def test_runner_rejects_bare_string_command() -> None:
+    with pytest.raises(ValueError):
+        SolverRunner("echo hi")  # type: ignore[arg-type]
+
+
+def test_runner_streams_non_utf8_output() -> None:
+    command = [
+        sys.executable,
+        "-u",
+        "-c",
+        "import sys; sys.stdout.buffer.write(b'caf\\xe9\\n'); sys.stdout.buffer.flush()",
+    ]
+    output: list[str] = []
+    completion_event = threading.Event()
+    runner = SolverRunner(command)
+    runner.start(
+        on_output=lambda line, is_stderr: output.append(line),
+        on_complete=lambda result: completion_event.set(),
+    )
+    assert completion_event.wait(timeout=5.0)
+    assert output == ["caf�"]

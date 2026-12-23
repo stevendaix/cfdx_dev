@@ -80,3 +80,21 @@ def test_parse_production_trace_does_not_capture_non_convergence_tokens() -> Non
     assert metrics.residual("continuity_normalized") == 1e-8
     assert metrics.residual("alpha_u") is None
     assert metrics.residual("pressure_linear_iterations") is None
+
+
+def test_parser_drops_nonfinite_overflow_values():
+    parser = SolverMetricsParser()
+    metrics = parser.parse("Iteration 10 time=1e999 CFL=1e999 residual(p)=1e999")
+    assert metrics is not None
+    assert metrics.iteration == 10
+    assert metrics.time is None
+    assert metrics.cfl is None
+    assert metrics.residuals == ()
+    assert parser.parse("iter=3 continuity_normalized=1e999").residuals == ()
+
+
+def test_parser_unnamed_residual_is_not_misparsed():
+    parser = SolverMetricsParser()
+    # "res" inside "residual" used to capture the name "idual".
+    assert parser.parse("residual: 1e-5") is None
+    assert parser.parse("residual(p)=1e-5").residuals == (("p", 1e-05),)

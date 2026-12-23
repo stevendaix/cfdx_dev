@@ -11,14 +11,15 @@ It is a deliberately leaf module: only the standard library is imported, so it
 can be used by :mod:`cfdx.case` and :mod:`cfdx.application.commands` without
 introducing import cycles.
 """
+
 from __future__ import annotations
 
+import math
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass, field
 from enum import Enum
 from pathlib import Path
 from typing import Any
-import math
 
 
 def nearest_probe(
@@ -36,7 +37,9 @@ def nearest_probe(
         raise ValueError("coordinate dimensions must match the probe")
     index = min(
         range(len(coordinates)),
-        key=lambda i: sum((coordinates[i][j] - point[j]) ** 2 for j in range(dimensions)),
+        key=lambda i: sum(
+            (coordinates[i][j] - point[j]) ** 2 for j in range(dimensions)
+        ),
     )
     return float(values[index])
 
@@ -61,7 +64,7 @@ class ProbeField(Enum):
         self.unit = unit
 
     @classmethod
-    def from_cli(cls, token: str) -> "ProbeField":
+    def from_cli(cls, token: str) -> ProbeField:
         token = (token or "").strip()
         for member in cls:
             if member.cli == token:
@@ -82,15 +85,23 @@ class Probe:
     field: ProbeField = ProbeField.PRESSURE
 
     def __post_init__(self) -> None:
-        if not self.name or any(
-            character in self.name for character in ",\r\n"
+        if (
+            not isinstance(self.name, str)
+            or not self.name
+            or any(character in self.name for character in ",:\t\r\n")
         ):
+            # ':' and ',' are the --probe spec separators, tab/newline
+            # would break the CSV/stream framing.
             raise ValueError(
-                "probe name must be non-empty and free of commas/newlines: "
-                f"{self.name!r}"
+                "probe name must be non-empty and free of commas, colons, "
+                f"tabs and newlines: {self.name!r}"
             )
         for axis_name, coordinate in (("x", self.x), ("y", self.y), ("z", self.z)):
-            if not math.isfinite(coordinate):
+            if (
+                isinstance(coordinate, bool)
+                or not isinstance(coordinate, (int, float))
+                or not math.isfinite(coordinate)
+            ):
                 raise ValueError(
                     f"probe {self.name!r} has a non-finite {axis_name} coordinate"
                 )
@@ -110,7 +121,7 @@ class Probe:
         }
 
     @classmethod
-    def from_dict(cls, data: Mapping[str, Any]) -> "Probe":
+    def from_dict(cls, data: Mapping[str, Any]) -> Probe:
         """Rebuild a probe from its case-file representation."""
         return cls(
             name=data["name"],
