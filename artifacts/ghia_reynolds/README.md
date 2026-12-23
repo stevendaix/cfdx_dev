@@ -69,7 +69,7 @@ Les entrées JSON denses intermédiaires (`cfdx_al_re*.json`, de plusieurs Mo po
 | 400 | `3bb2fb17c410e62821114ca2dac846dffb7dce2972dc21e9d5b37e156ebdc658` | `65c3f2c0e509ad048fa7e566de8c098a051ed42afe4ab8e5bb8d32a06e44022f` | `4e05afbae38cde8c09f50ac8a6496177ede877d72da3af1b2d6a76da19e69c70` |
 | 1000 | `84eb2dc1998303480b4dd970c5b42819fa309bf4d916f052fecf8b72f9fb1b18` | `ff8f8dc9e0e311a345575627cac06bf76e8d0dcf21a492fdde75bf034fac9dd3` | `7141002cb742352ece259ecafd72bffc87e423b8cad7008f9836a06ee6fb2697` |
 
-Les empreintes des entrées JSON de comparaison figurent aussi dans [`repeat_summary.json`](https://github.com/stevendaix/cfdx_dev/blob/fbe59ca7dc644caddc1589b456a90518916a7655/artifacts/ghia_reynolds/repeat_summary.json) et les rapports. Les captures Re=400 et Re=1000 sont archivées dans les sous-dossiers correspondants; Re=100 réutilise [`artifacts/ghia16`](../ghia16/). Les fichiers `cavity_export.log` volumineux ont été omis/nettoyés après conservation des métriques pertinentes ci-dessus; ils ne sont pas nécessaires pour régénérer les entrées linéaires depuis les captures Matrix-Market.
+Les empreintes des entrées JSON de comparaison figurent aussi dans [`repeat_summary.json`](https://github.com/stevendaix/cfdx_dev/blob/fbe59ca7dc644caddc1589b456a90518916a7655/artifacts/ghia_reynolds/repeat_summary.json) et les rapports. Les captures Re=400 et Re=1000 peuvent être régénérées dans les sous-dossiers correspondants (données non suivies dans l’arbre courant) et sont archivées au commit indiqué ci-dessous; Re=100 réutilise [`artifacts/ghia16`](../ghia16/). Les fichiers `cavity_export.log` volumineux ont été omis/nettoyés après conservation des métriques pertinentes ci-dessus; ils ne sont pas nécessaires pour régénérer les entrées linéaires depuis les captures Matrix-Market.
 
 Commandes de reproduction depuis la racine du dépôt :
 
@@ -107,6 +107,8 @@ set -e
 Le prototype peut renvoyer le code `2` lorsque certaines variantes atteignent le plafond; il écrit tout de même le rapport et les résidus finaux. Il faut conserver ces cas négatifs dans l’analyse, pas modifier la tolérance. Les nombres récapitulatifs de la campagne à trois répétitions sont dans [`repeat_summary.json`](https://github.com/stevendaix/cfdx_dev/blob/fbe59ca7dc644caddc1589b456a90518916a7655/artifacts/ghia_reynolds/repeat_summary.json).
 
 ## Artefacts de données
+
+Fichiers générés, non suivis dans l’arbre Git courant (voir `.gitignore`), régénérables par les commandes ci-dessus. Les liens versionnés ci-dessous conservent les preuves historiques et non des résultats recalculés.
 
 - [Rapport détaillé FGMRES Re=100](https://github.com/stevendaix/cfdx_dev/blob/fbe59ca7dc644caddc1589b456a90518916a7655/artifacts/ghia_reynolds/re100_fgmres_report.json)
 - [Rapport détaillé FGMRES Re=400](https://github.com/stevendaix/cfdx_dev/blob/fbe59ca7dc644caddc1589b456a90518916a7655/artifacts/ghia_reynolds/re400_fgmres_report.json)
