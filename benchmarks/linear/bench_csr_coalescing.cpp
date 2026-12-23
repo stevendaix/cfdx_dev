@@ -11,14 +11,34 @@
 #include <iomanip>
 #include <iostream>
 #include <stdexcept>
+#include <string>
 #include <vector>
 
 using cfdx::core::SparseMatrix;
 using cfdx::core::Vector;
+namespace {
+
+std::size_t parse_count(const std::string& raw, const char* name) {
+    // std::stoul alone wraps "-1" to a huge count and ignores trailing
+    // junk ("10abc" -> 10); require plain decimal digits, fully consumed.
+    if (raw.empty() ||
+        raw.find_first_not_of("0123456789") != std::string::npos)
+        throw std::invalid_argument(std::string(name) +
+                                    " must be a non-negative integer");
+    try {
+        return static_cast<std::size_t>(std::stoull(raw));
+    } catch (const std::exception&) {
+        throw std::invalid_argument(std::string(name) +
+                                    " must be a non-negative integer");
+    }
+}
+}  // namespace
 
 int main(int argc, char** argv) {
-    const std::size_t side = argc > 1 ? std::stoul(argv[1]) : 192;
-    const std::size_t repeats = argc > 2 ? std::stoul(argv[2]) : 150;
+  try {
+    const std::size_t side = argc > 1 ? parse_count(argv[1], "grid_side") : 192;
+    const std::size_t repeats =
+        argc > 2 ? parse_count(argv[2], "matvec_repetitions") : 150;
     if (side < 4 || side > 512 || repeats < 1 || repeats > 10000)
         throw std::invalid_argument("invalid CSR benchmark dimensions");
     const std::size_t cells = side * side;
@@ -66,4 +86,8 @@ int main(int argc, char** argv) {
               << " assembly_ms=" << ms(after - before)
               << " matvec_us=" << 1e3 * ms(solve_stop - solve_start) / repeats
               << " checksum=" << checksum << '\n';
+  } catch (const std::exception& error) {
+    std::cerr << "bench_csr: " << error.what() << '\n';
+    return 2;
+  }
 }
