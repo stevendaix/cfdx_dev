@@ -13,7 +13,7 @@ Corresponds to the C++ header:
 from __future__ import annotations
 
 import os
-from pathlib import Path
+from typing import ClassVar
 
 from cfdx.io.schema import BCType, BCValueType
 
@@ -26,7 +26,7 @@ class MappingRules:
     """
 
     # Default mappings (same as the C++ load_default)
-    _DEFAULT_BC: dict[str, str] = {
+    _DEFAULT_BC: ClassVar[dict[str, str]] = {
         # Fluent
         "velocity-inlet": "INLET",
         "mass-flow-inlet": "INLET",
@@ -40,6 +40,9 @@ class MappingRules:
         "degenerate": "EMPTY",
         "internal": "INTERNAL",
         "slip-wall": "WALL",
+        "porous-jump": "WALL",
+        "radial-inlet": "INLET",
+        "vacuum-pressure": "PRESSURE_OUTLET",
         # OpenFOAM
         "fixedValue": "INLET",
         "fixedValueOutlet": "OUTLET",
@@ -48,17 +51,13 @@ class MappingRules:
         "outlet": "OUTLET",
         "mappedWall": "WALL",
         "symmetryPlane": "SYMMETRY",
-        "symmetry": "SYMMETRY",
         "empty": "EMPTY",
         "processor": "INTERFACE",
         "overset": "INTERFACE",
-        # SU2
+        # SU2 ("outlet"/"wall"/"symmetry"/"periodic"/"interface" already
+        # mapped above; the C++ load_default final value for "outlet" is
+        # OUTLET, coherent with its ZERO_GRADIENT value type and patch 2)
         " inlet": "INLET",
-        "outlet": "PRESSURE_OUTLET",
-        "wall": "WALL",
-        "symmetry": "SYMMETRY",
-        "periodic": "PERIODIC",
-        "interface": "INTERFACE",
         "far": "OUTLET",
         "neumann": "OUTLET",
         # STAR-CCM+
@@ -76,7 +75,7 @@ class MappingRules:
         "opening": "PRESSURE_OUTLET",
     }
 
-    _DEFAULT_BCVT: dict[str, str] = {
+    _DEFAULT_BCVT: ClassVar[dict[str, str]] = {
         "velocity-inlet": "FIXED",
         "mass-flow-inlet": "FIXED",
         "pressure-inlet": "FIXED",
@@ -104,7 +103,7 @@ class MappingRules:
         "opening": "OUTLET_PRESSURE",
     }
 
-    _DEFAULT_TURBULENCE: dict[str, str] = {
+    _DEFAULT_TURBULENCE: ClassVar[dict[str, str]] = {
         # Fluent
         "ke-realizable-viscous": "realizable_ke",
         "ke-standard-viscous": "k_epsilon",
@@ -114,6 +113,7 @@ class MappingRules:
         "transition-to-turbulence": "transition",
         "sst-ko-transport": "k_omega_sst",
         "sst-ko-Transport": "k_omega_sst",
+        "sST-ko-Transport": "k_omega_sst",
         # OpenFOAM
         "kEpsilon": "k_epsilon",
         "kOmegaSST": "k_omega_sst",
@@ -140,9 +140,10 @@ class MappingRules:
         "SPALART-ALLMARAS": "spalart_allmaras",
         "LES": "LES",
         "RANS": "RANS",
+        "laminar": "laminar",
     }
 
-    _DEFAULT_SCHEMES: dict[str, str] = {
+    _DEFAULT_SCHEMES: ClassVar[dict[str, str]] = {
         # Fluent
         "first-order": "first_order",
         "second-order-upwind": "second_order_upwind",
@@ -163,7 +164,7 @@ class MappingRules:
         "LEAST_CONSERVATIVE": "least_squares",
     }
 
-    _DEFAULT_PATCHES: dict[str, int] = {
+    _DEFAULT_PATCHES: ClassVar[dict[str, int]] = {
         # WALL=0, INLET=1, OUTLET=2, SYMMETRY=3,
         # PERIODIC=4, INTERFACE=5, EMPTY=6, UNKNOWN=7
         "wall": 0,
@@ -205,7 +206,7 @@ class MappingRules:
         self._patch_map: dict[str, int] = {}
 
     @classmethod
-    def load_default(cls) -> "MappingRules":
+    def load_default(cls) -> MappingRules:
         rules = cls()
         for vendor, cfdx_name in cls._DEFAULT_BC.items():
             rules.add_bc_mapping(vendor, BCType[cfdx_name])
@@ -220,7 +221,7 @@ class MappingRules:
         return rules
 
     @classmethod
-    def load_from_file(cls, path: str) -> "MappingRules":
+    def load_from_file(cls, path: str) -> MappingRules:
         rules = cls.load_default()
 
         if not os.path.exists(path):
@@ -235,21 +236,50 @@ class MappingRules:
         with open(path, "r") as f:
             data = yaml.safe_load(f)
 
-        for vendor, cfdx_name in (data.get("bc") or {}).items():
-            rules.add_bc_mapping(vendor, BCType[cfdx_name])
-        for vendor, cfdx_name in (data.get("bcvt") or {}).items():
-            rules.add_bcvt_mapping(vendor, BCValueType[cfdx_name])
-        for vendor, cfdx_name in (data.get("turbulence") or {}).items():
-            rules.add_turbulence_mapping(vendor, cfdx_name)
-        for vendor, cfdx_name in (data.get("schemes") or {}).items():
-            rules.add_scheme_mapping(vendor, cfdx_name)
-        for vendor, cfdx_type in (data.get("patches") or {}).items():
-            rules.add_patch_mapping(vendor, int(cfdx_type))
+        # Same policy as the C++ loader: malformed sections or entries are
+        # ignored, never fatal. An empty file loads as the defaults.
+        if not isinstance(data, dict):
+            return rules
+
+        def section(name: str) -> dict:
+            value = data.get(name)
+            return value if isinstance(value, dict) else {}
+
+        for vendor, cfdx_name in section("bc").items():
+            if (
+                isinstance(vendor, str)
+                and isinstance(cfdx_name, str)
+                and cfdx_name in BCType.__members__
+            ):
+                rules.add_bc_mapping(vendor, BCType[cfdx_name])
+        for vendor, cfdx_name in section("bcvt").items():
+            if (
+                isinstance(vendor, str)
+                and isinstance(cfdx_name, str)
+                and cfdx_name in BCValueType.__members__
+            ):
+                rules.add_bcvt_mapping(vendor, BCValueType[cfdx_name])
+        for vendor, cfdx_name in section("turbulence").items():
+            if isinstance(vendor, str) and isinstance(cfdx_name, str):
+                rules.add_turbulence_mapping(vendor, cfdx_name)
+        for vendor, cfdx_name in section("schemes").items():
+            if isinstance(vendor, str) and isinstance(cfdx_name, str):
+                rules.add_scheme_mapping(vendor, cfdx_name)
+        for vendor, cfdx_type in section("patches").items():
+            # bool is an int subclass; -1 is the UNKNOWN sentinel of
+            # map_patch_type(), so only non-negative ints are accepted.
+            if (
+                isinstance(vendor, str)
+                and isinstance(cfdx_type, int)
+                and not isinstance(cfdx_type, bool)
+                and cfdx_type >= 0
+            ):
+                rules.add_patch_mapping(vendor, cfdx_type)
 
         return rules
 
     @classmethod
-    def _load_from_simple_yaml(cls, path: str, rules: "MappingRules") -> "MappingRules":
+    def _load_from_simple_yaml(cls, path: str, rules: MappingRules) -> MappingRules:
         """Minimal YAML parser for the simple key:value format in mapping_rules.yaml."""
         section = ""
         with open(path, "r") as f:
@@ -268,6 +298,8 @@ class MappingRules:
                 # Strip quotes
                 if len(key) >= 2 and key[0] in "\"'" and key[-1] == key[0]:
                     key = key[1:-1]
+                if len(val) >= 2 and val[0] in "\"'" and val[-1] == val[0]:
+                    val = val[1:-1]
 
                 if section == "bc" and val in BCType.__members__:
                     rules.add_bc_mapping(key, BCType[val])
@@ -279,9 +311,12 @@ class MappingRules:
                     rules.add_scheme_mapping(key, val)
                 elif section == "patches":
                     try:
-                        rules.add_patch_mapping(key, int(val))
+                        patch_type = int(val)
                     except ValueError:
-                        pass
+                        continue
+                    # -1 is the UNKNOWN sentinel of map_patch_type().
+                    if patch_type >= 0:
+                        rules.add_patch_mapping(key, patch_type)
         return rules
 
     def map_boundary_type(self, vendor_type: str) -> BCType:

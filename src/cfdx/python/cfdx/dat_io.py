@@ -276,9 +276,14 @@ def _read_hdf5(path: Path) -> DatRestart:
         time = float(h5.attrs["time"])
         cell_ids: tuple[int, ...] | None = None
         if "cell_ids" in h5:
-            ids = np.asarray(h5["cell_ids"][()], dtype=np.uint64)
-            if ids.ndim != 1:
-                raise ValueError("DAT HDF5 cell_ids must be one-dimensional")
+            dataset = h5["cell_ids"]
+            if not isinstance(dataset, h5py.Dataset) or dataset.ndim != 1:
+                raise ValueError("DAT HDF5 cell_ids must be a one-dimensional dataset")
+            if dataset.dtype.kind not in "iu":
+                raise ValueError("DAT HDF5 cell_ids must contain non-negative integers")
+            ids = dataset[()]
+            if dataset.dtype.kind == "i" and np.any(ids < 0):
+                raise ValueError("DAT HDF5 cell_ids must contain non-negative integers")
             cell_ids = tuple(int(value) for value in ids)
         mesh_identity = None
         if "mesh_identity" in h5:

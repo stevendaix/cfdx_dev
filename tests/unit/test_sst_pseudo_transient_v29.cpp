@@ -64,6 +64,39 @@ int main() {
         EXPECT_NEAR(eq.rhs(0),original.rhs(0),0.);
         EXPECT_THROW(sst_add_local_pseudo_time_v29(eq,old,0.),std::invalid_argument);
     });
+    run_case("v29_pseudo_mass_cached_diagonal_overflow_is_transactional",[]{
+        auto q=two_cell();
+        const double max=std::numeric_limits<double>::max();
+        const auto* columns=q.matrix.columns_data();
+        for (auto k=q.matrix.row_offsets_data()[1];k<q.matrix.row_offsets_data()[2];++k)
+            if (columns[k]==1) q.matrix.values_data()[k]=0.25*max;
+        // The two stored diagonal representations are finite but the
+        // cached diagonal update alone would overflow.
+        q.diagonal[1]=0.9*max;
+        const auto original=q;
+        cfdx::core::Vector old(2,0.);
+        EXPECT_THROW(sst_add_local_pseudo_time_v29(q,old,1.),std::invalid_argument);
+        for (std::size_t row=0; row<2; ++row) {
+            EXPECT_NEAR(q.rhs(row),original.rhs(row),0.);
+            EXPECT_NEAR(q.diagonal[row],original.diagonal[row],0.);
+            for (std::size_t col=0; col<2; ++col)
+                EXPECT_NEAR(coeff(q,row,col),coeff(original,row,col),0.);
+        }
+    });
+    run_case("v29_pseudo_mass_large_finite_diagonals_remain_valid",[]{
+        auto q=two_cell();
+        const double max=std::numeric_limits<double>::max();
+        const auto* columns=q.matrix.columns_data();
+        for (auto k=q.matrix.row_offsets_data()[1];k<q.matrix.row_offsets_data()[2];++k)
+            if (columns[k]==1) q.matrix.values_data()[k]=0.25*max;
+        q.diagonal[1]=0.25*max;
+        cfdx::core::Vector old(2,0.);
+        auto a=sst_add_local_pseudo_time_v29(q,old,1.);
+        EXPECT_TRUE(a.shifted_rows==2);
+        EXPECT_NEAR(q.diagonal[1],0.5*max,0.);
+        EXPECT_NEAR(coeff(q,1,1),0.5*max,0.);
+        EXPECT_NEAR(q.rhs(1),8.,0.);
+    });
     run_case("v29_cfl_changes_only_after_physical_selection",[]{
         SSTV29PseudoTimeState a;
         EXPECT_NEAR(a.cfl,0.5,0.);

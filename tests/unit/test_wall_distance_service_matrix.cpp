@@ -25,12 +25,13 @@ int main() {
         {1.0/6,1.0/6,1.0/6},[](WallDistanceVec3 p) {
             return p.x>0 && p.x<1 && p.y>0 && p.y<1 && p.z>0 && p.z<1;
         });
-    constexpr std::array<WallDistanceMethod,10> methods={{
+    constexpr std::array<WallDistanceMethod,11> methods={{
         WallDistanceMethod::EXACT_GEOMETRIC,WallDistanceMethod::SEARCH_BASED,
         WallDistanceMethod::MESH_WAVE,WallDistanceMethod::DIRECTIONAL_MESH_WAVE,
         WallDistanceMethod::POISSON,WallDistanceMethod::EIKONAL,
         WallDistanceMethod::EIKONAL_SECOND_ORDER,WallDistanceMethod::HAMILTON_JACOBI,
         WallDistanceMethod::ADVECTION_DIFFUSION,
+        WallDistanceMethod::ADVECTION_DIFFUSION_GODUNOV,
         WallDistanceMethod::HYBRID_POISSON_EIKONAL
     }};
     std::cout<<"method,family,pde_active,solver_converged,checked_nodes,"

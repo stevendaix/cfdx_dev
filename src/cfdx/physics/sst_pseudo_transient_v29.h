@@ -75,7 +75,8 @@ inline SSTV29PseudoTimeAudit sst_add_local_pseudo_time_v29(
         if (!(mass[i]>0.) || !std::isfinite(mass[i]) ||
             !std::isfinite(mass[i]*previous(i)) ||
             !std::isfinite(equation.rhs(i)+mass[i]*previous(i)) ||
-            !std::isfinite(diagonal+mass[i]))
+            !std::isfinite(diagonal+mass[i]) ||
+            !std::isfinite(equation.diagonal[i]+mass[i]))
             throw std::invalid_argument("V29 pseudo-time: unsafe pseudo-mass");
         ++audit.shifted_rows;
         audit.added_diagonal_sum+=mass[i];
