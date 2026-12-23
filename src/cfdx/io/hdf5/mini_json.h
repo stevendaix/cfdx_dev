@@ -322,25 +322,55 @@ private:
                     case 'b':  result += '\b'; break;
                     case 'f':  result += '\f'; break;
                     case 'u': {
-                        if (pos + 4 >= text.size()) throw std::runtime_error("mini_json: invalid unicode escape");
-                        std::string hex = text.substr(pos + 1, 4);
-                        unsigned int codepoint = static_cast<unsigned int>(std::stoul(hex, nullptr, 16));
+                        auto read_hex4 = [&](std::size_t at) -> unsigned int {
+                            if (at + 4 > text.size())
+                                throw std::runtime_error("mini_json: invalid unicode escape");
+                            unsigned int cp = 0;
+                            for (std::size_t k = 0; k < 4; ++k) {
+                                const char h = text[at + k];
+                                cp <<= 4;
+                                if (h >= '0' && h <= '9') cp |= static_cast<unsigned int>(h - '0');
+                                else if (h >= 'a' && h <= 'f') cp |= static_cast<unsigned int>(h - 'a' + 10);
+                                else if (h >= 'A' && h <= 'F') cp |= static_cast<unsigned int>(h - 'A' + 10);
+                                else throw std::runtime_error("mini_json: invalid unicode escape");
+                            }
+                            return cp;
+                        };
+                        unsigned int codepoint = read_hex4(pos + 1);
+                        pos += 4;
+                        if (codepoint >= 0xD800 && codepoint <= 0xDBFF) {
+                            // High surrogate: a low surrogate must follow.
+                            if (pos + 2 >= text.size() || text[pos + 1] != '\\' ||
+                                text[pos + 2] != 'u')
+                                throw std::runtime_error("mini_json: unpaired surrogate");
+                            const unsigned int low = read_hex4(pos + 3);
+                            if (low < 0xDC00 || low > 0xDFFF)
+                                throw std::runtime_error("mini_json: unpaired surrogate");
+                            codepoint = 0x10000 + ((codepoint - 0xD800) << 10) +
+                                        (low - 0xDC00);
+                            pos += 6;
+                        } else if (codepoint >= 0xDC00 && codepoint <= 0xDFFF) {
+                            throw std::runtime_error("mini_json: unpaired surrogate");
+                        }
                         if (codepoint < 0x80) {
                             result += static_cast<char>(codepoint);
                         } else if (codepoint < 0x800) {
                             result += static_cast<char>(0xC0 | (codepoint >> 6));
                             result += static_cast<char>(0x80 | (codepoint & 0x3F));
-                        } else {
+                        } else if (codepoint < 0x10000) {
                             result += static_cast<char>(0xE0 | (codepoint >> 12));
                             result += static_cast<char>(0x80 | ((codepoint >> 6) & 0x3F));
                             result += static_cast<char>(0x80 | (codepoint & 0x3F));
+                        } else {
+                            result += static_cast<char>(0xF0 | (codepoint >> 18));
+                            result += static_cast<char>(0x80 | ((codepoint >> 12) & 0x3F));
+                            result += static_cast<char>(0x80 | ((codepoint >> 6) & 0x3F));
+                            result += static_cast<char>(0x80 | (codepoint & 0x3F));
                         }
-                        pos += 4;
                         break;
                     }
                     default:
-                        result += esc;
-                        break;
+                        throw std::runtime_error("mini_json: invalid escape sequence");
                 }
                 ++pos;
             } else {
@@ -380,23 +410,39 @@ private:
     }
 
     static value parse_number(const std::string& text, std::size_t& pos) {
-        std::size_t start = pos;
+        // Strict JSON number grammar: -?(0|[1-9][0-9]*)(\.[0-9]+)?([eE][+-]?[0-9]+)?
+        // The previous scanner accepted "-", "1.", "1e" and "01", and a
+        // failed stod (e.g. overflow in "1e999") silently became 0.0.
+        const std::size_t start = pos;
+        auto fail = [&]() {
+            throw std::runtime_error("mini_json: invalid number at position " +
+                                     std::to_string(start));
+        };
         if (pos < text.size() && text[pos] == '-') ++pos;
-        while (pos < text.size() && text[pos] >= '0' && text[pos] <= '9') ++pos;
+        if (pos >= text.size()) fail();
+        if (text[pos] == '0') {
+            ++pos;
+        } else if (text[pos] >= '1' && text[pos] <= '9') {
+            while (pos < text.size() && text[pos] >= '0' && text[pos] <= '9') ++pos;
+        } else {
+            fail();
+        }
         if (pos < text.size() && text[pos] == '.') {
             ++pos;
+            if (pos >= text.size() || text[pos] < '0' || text[pos] > '9') fail();
             while (pos < text.size() && text[pos] >= '0' && text[pos] <= '9') ++pos;
         }
         if (pos < text.size() && (text[pos] == 'e' || text[pos] == 'E')) {
             ++pos;
             if (pos < text.size() && (text[pos] == '+' || text[pos] == '-')) ++pos;
+            if (pos >= text.size() || text[pos] < '0' || text[pos] > '9') fail();
             while (pos < text.size() && text[pos] >= '0' && text[pos] <= '9') ++pos;
         }
         value v(value_type::number);
         try {
             v.number = std::stod(text.substr(start, pos - start));
-        } catch (...) {
-            v.number = 0.0;
+        } catch (const std::exception&) {
+            fail();
         }
         return v;
     }

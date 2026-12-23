@@ -66,6 +66,15 @@ def json_object(value, *, optional=False):
     return value
 
 
+def provider_rows(value, limit=None):
+    """Require a list of objects and honor the requested result-page bound."""
+    if not isinstance(value, list):
+        raise TypeError("expected provider JSON array")
+    if limit is not None and len(value) > limit:
+        raise ValueError("provider page exceeds requested limit")
+    return [json_object(row) for row in value]
+
+
 def openalex(query, limit, fetch=get_json):
     key = os.environ.get("OPENALEX_API_KEY")
     headers = {"Authorization": "Bearer " + key} if key else {}
@@ -91,7 +100,7 @@ def openalex(query, limit, fetch=get_json):
             or w["id"],
             "evidence_kind": "bibliographic_metadata",
         }
-        for w in data["results"]
+        for w in provider_rows(data["results"], limit)
     ]
 
 
@@ -119,7 +128,7 @@ def semantic_scholar(query, limit, fetch=get_json):
             "abstract": w.get("abstract"),
             "evidence_kind": "abstract_and_metadata",
         }
-        for w in data["data"]
+        for w in provider_rows(data["data"], limit)
     ]
 
 
@@ -139,7 +148,10 @@ def arxiv(query, limit, fetch=get_bytes):
     if root.tag != atom + "feed":
         raise ValueError("expected Atom feed")
     records = []
-    for entry in root.findall(atom + "entry"):
+    entries = root.findall(atom + "entry")
+    if len(entries) > limit:
+        raise ValueError("provider page exceeds requested limit")
+    for entry in entries:
         identifier = entry.findtext(atom + "id")
         title = entry.findtext(atom + "title", "")
         if not identifier or not identifier.startswith(
@@ -180,7 +192,7 @@ def hf_search(query, limit, dataset, fetch=get_json):
     if dataset not in HF_DATASETS:
         raise ValueError("dataset not registered")
     splits = fetch(BASE["hf"] + "/splits", {"dataset": dataset})
-    choices = splits["splits"]
+    choices = provider_rows(splits["splits"])
     if not choices:
         raise ValueError("no searchable split reported")
     # Explicit bounded probe, not a claim of exhaustive coverage.
@@ -204,7 +216,7 @@ def hf_search(query, limit, dataset, fetch=get_json):
             "evidence_kind": "dataset_row_unverified",
             "row": json_object(row["row"]),
         }
-        for row in data["rows"]
+        for row in provider_rows(data["rows"], limit)
     ]
     return records, {
         "config": split["config"],

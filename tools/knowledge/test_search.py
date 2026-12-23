@@ -84,6 +84,43 @@ class KnowledgeTests(unittest.TestCase):
                 )
                 self.assertEqual(len(result["records"]), 2)
 
+    def test_provider_page_contract_is_enforced(self):
+        for provider in ("openalex", "semantic_scholar", HF_DATASETS[0]):
+            for bad_shape in ({}, "", [None], None, "[]", [1], "overflow"):
+                with self.subTest(provider=provider, shape=bad_shape):
+
+                    def rows(name, valid, *, provider=provider, bad_shape=bad_shape):
+                        if provider != name:
+                            return [valid]
+                        if bad_shape == "overflow":
+                            return [valid, valid]
+                        return bad_shape
+
+                    def fetch(url, params, headers=None):
+                        if url == BASE["openalex"]:
+                            return {"results": rows("openalex", {"id": "W1"})}
+                        if url == BASE["semantic_scholar"]:
+                            return {"data": rows("semantic_scholar", {"paperId": "p1"})}
+                        if url.endswith("/splits"):
+                            return {"splits": [{"config": "default", "split": "train"}]}
+                        return {"rows": rows(HF_DATASETS[0], {"row_idx": 7, "row": {}})}
+
+                    result = search("finite volume", 1, [HF_DATASETS[0]], fetch)
+                    failures = [
+                        v["name"] for v in result["sources"] if v["status"] == "error"
+                    ]
+                    self.assertEqual(failures, [provider])
+                    self.assertEqual(len(result["records"]), 2)
+
+    def test_arxiv_rejects_overlong_page(self):
+        body = (
+            b'<feed xmlns="http://www.w3.org/2005/Atom">'
+            + (b"<entry><id>https://arxiv.org/abs/2501.12345</id></entry>" * 2)
+            + b"</feed>"
+        )
+        with self.assertRaises(ValueError):
+            arxiv("finite volume", 1, lambda *args: body)
+
     def test_truncated_response_is_a_provider_failure(self):
         def fetch(url, params, headers=None):
             if url == BASE["openalex"]:

@@ -1,9 +1,11 @@
 """Exercise the Knowledge MCP permission and evidence contracts."""
 
 import asyncio
+from unittest.mock import patch
 
 from knowledge_server import HF_DATASETS, create_server
 from mcp import Client
+from search import BASE, search
 
 
 async def exercise():
@@ -80,5 +82,35 @@ async def exercise():
         assert calls[-1] == ("finite volume", 2, HF_DATASETS[0])
 
 
+async def exercise_provider_contract():
+    """Use the real retrieval pipeline through the MCP entry point, offline."""
+
+    def fetch(url, params, headers=None):
+        if url == BASE["openalex"]:
+            return {"results": {}}  # Not an empty result page.
+        if url == BASE["semantic_scholar"]:
+            return {"data": [{"paperId": "valid", "abstract": "witness"}]}
+        raise AssertionError("unexpected provider")
+
+    def scientific_search(query, limit, *, include_arxiv):
+        # ArXiv transport is independently tested; never touch the network.
+        with patch("search.arxiv", return_value=[]):
+            return search(query, limit, fetch=fetch, include_arxiv=include_arxiv)
+
+    async with Client(create_server(True, scientific_search)) as client:
+        response = await client.call_tool(
+            "knowledge.search", {"query": "finite volume", "public_query": True}
+        )
+        result = response.structured_content
+        assert result["ok"] is True
+        assert [source["status"] for source in result["sources"]] == [
+            "error",
+            "ok",
+            "ok",
+        ]
+        assert [record["id"] for record in result["records"]] == ["valid"]
+
+
 if __name__ == "__main__":
     asyncio.run(exercise())
+    asyncio.run(exercise_provider_contract())

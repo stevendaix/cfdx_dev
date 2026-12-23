@@ -79,7 +79,9 @@ public:
             const auto per_row_limit = std::max<std::size_t>(8,row_entries*max_fill_factor_);
             const auto trim=[&](std::vector<Entry>& rows) {
                 if (rows.size()>per_row_limit) {
-                    std::nth_element(rows.begin(),rows.begin()+per_row_limit,rows.end(),
+                    std::nth_element(rows.begin(),
+                        rows.begin()+static_cast<std::ptrdiff_t>(per_row_limit),
+                        rows.end(),
                         [](const Entry& a,const Entry& b) {
                             return std::abs(a.second)>std::abs(b.second);
                         });

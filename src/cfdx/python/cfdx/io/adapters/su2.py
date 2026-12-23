@@ -22,6 +22,7 @@ Corresponds to the C++ header:
 from __future__ import annotations
 
 import csv
+import math
 from pathlib import Path
 
 import numpy as np
@@ -137,6 +138,39 @@ def _canonical_convection_scheme(params: dict[str, str]) -> str:
     return ""
 
 
+def _cfg_number(
+    params: dict[str, str],
+    key: str,
+    *,
+    minimum: float | None = None,
+    exclusive_minimum: bool = False,
+    maximum: float | None = None,
+) -> float | None:
+    """Parse a numeric .cfg value, or return None when the key is absent.
+
+    A present value must be a finite number within the given bounds:
+    ``float()`` alone accepts ``nan``/``inf`` and overflows such as
+    ``1e999`` to ``inf`` without raising, which used to flow straight
+    into the case setup (NaN velocity, infinite pressure, ...).
+    """
+    if key not in params:
+        return None
+    raw = params[key].strip()
+    try:
+        value = float(raw)
+    except ValueError:
+        raise ValueError(f"invalid SU2 config {key}: {raw!r}") from None
+    if not math.isfinite(value):
+        raise ValueError(f"invalid SU2 config {key}: {raw!r}")
+    if minimum is not None and (
+        value <= minimum if exclusive_minimum else value < minimum
+    ):
+        raise ValueError(f"invalid SU2 config {key}: {raw!r}")
+    if maximum is not None and value > maximum:
+        raise ValueError(f"invalid SU2 config {key}: {raw!r}")
+    return value
+
+
 class Su2Adapter(SolverAdapter):
     solver_name = "SU2"
     format_name = "su2"
@@ -148,6 +182,7 @@ class Su2Adapter(SolverAdapter):
         self._elements: list[tuple[str, list[int]]] = []
         self._boundaries: list[dict] = []
         self._cfg_params: dict[str, str] = {}
+        self._cfg_material: MaterialSpec | None = None
         self._mesh: dict | None = None
 
     def detect_source(self, case_path: str, info: SourceInfo) -> bool:
@@ -254,10 +289,14 @@ class Su2Adapter(SolverAdapter):
 
             if upper.startswith("NDIME="):
                 n_dim = int(line.split("=")[1].strip())
+                if n_dim not in (2, 3):
+                    raise ValueError(f"invalid SU2 NDIME: {n_dim}")
                 self.setup.mesh_info.dimension = n_dim
                 idx += 1
             elif upper.startswith("NELEM="):
                 n_elem = int(line.split("=")[1].strip())
+                if n_elem < 0:
+                    raise ValueError(f"invalid SU2 NELEM: {n_elem}")
                 idx += 1
                 for _ in range(n_elem):
                     if idx >= len(lines):
@@ -265,51 +304,106 @@ class Su2Adapter(SolverAdapter):
                     tokens = lines[idx].split()
                     idx += 1
                     if not tokens:
-                        continue
-                    try:
-                        elem_type = int(tokens[0])
-                    except ValueError:
-                        continue
+                        raise ValueError("empty SU2 element record")
+                    # A non-integer type used to drop the element silently,
+                    # leaving fewer cells than NELEM declares.
+                    elem_type = int(tokens[0])
                     name = _SU2_ELEM_TYPES.get(elem_type, ("UNKNOWN", 0))[0]
                     n_nodes = _SU2_ELEM_TYPES.get(elem_type, ("UNKNOWN", 0))[1]
+                    if len(tokens) < 1 + n_nodes:
+                        raise ValueError(
+                            f"truncated SU2 element record: {lines[idx - 1].strip()!r}"
+                        )
+                    # Known types carry an optional trailing cell id;
+                    # anything beyond it is malformed.  Unknown types
+                    # (e.g. 305) keep their record verbatim as before.
+                    if name != "UNKNOWN" and len(tokens) > 2 + n_nodes:
+                        raise ValueError(
+                            f"malformed SU2 element record: {lines[idx - 1].strip()!r}"
+                        )
+                    if (
+                        name != "UNKNOWN"
+                        and len(tokens) == 2 + n_nodes
+                        and int(tokens[1 + n_nodes]) < 0
+                    ):
+                        raise ValueError(
+                            f"negative SU2 element cell id: {lines[idx - 1].strip()!r}"
+                        )
                     node_ids = [int(t) for t in tokens[1 : 1 + n_nodes]]
+                    if any(n < 0 for n in node_ids):
+                        raise ValueError(f"negative SU2 element node id: {node_ids}")
                     elements.append((name, node_ids))
+                if len(elements) != n_elem:
+                    raise ValueError(
+                        f"truncated SU2 element section: {len(elements)} of "
+                        f"{n_elem} elements parsed"
+                    )
                 self._elements = elements
             elif upper.startswith("NPOIN="):
                 n_points = int(line.split("=")[1].strip())
+                if n_points < 0:
+                    raise ValueError(f"invalid SU2 NPOIN: {n_points}")
                 idx += 1
                 for _ in range(n_points):
                     if idx >= len(lines):
                         break
                     tokens = lines[idx].split()
                     idx += 1
-                    if len(tokens) < n_dim + 1:
-                        continue
+                    # The trailing point index is optional in SU2 files
+                    # (some writers omit it); dropping such records would
+                    # silently shift every later point index.
+                    if len(tokens) not in (n_dim, n_dim + 1):
+                        raise ValueError(
+                            f"malformed SU2 point record: {lines[idx - 1].strip()!r}"
+                        )
+                    if len(tokens) == n_dim + 1 and int(tokens[n_dim]) < 0:
+                        raise ValueError(
+                            f"negative SU2 point index: {lines[idx - 1].strip()!r}"
+                        )
                     coords = [float(t) for t in tokens[:n_dim]]
+                    if not all(math.isfinite(c) for c in coords):
+                        raise ValueError(
+                            f"non-finite SU2 point coordinate: {tokens[:n_dim]}"
+                        )
                     if n_dim == 2:
                         coords.append(0.0)
                     points.append(coords)
+                if len(points) != n_points:
+                    raise ValueError(
+                        f"truncated SU2 point section: {len(points)} of "
+                        f"{n_points} points parsed"
+                    )
                 self._points = [np.array(p) for p in points]
                 self.setup.mesh_info.n_vertices = len(points)
             elif upper.startswith("NMARK="):
                 n_mark = int(line.split("=")[1].strip())
+                if n_mark < 0:
+                    raise ValueError(f"invalid SU2 NMARK: {n_mark}")
                 idx += 1
                 for _ in range(n_mark):
                     if idx >= len(lines):
                         break
                     tag_line = lines[idx].strip()
                     idx += 1
-                    if not tag_line.upper().startswith("MARKER_TAG"):
-                        continue
+                    # A missing/malformed tag used to drop the whole marker
+                    # silently (or raise IndexError without '=').
+                    if not tag_line.upper().startswith("MARKER_TAG="):
+                        raise ValueError(f"malformed SU2 marker tag: {tag_line!r}")
                     marker_name = tag_line.split("=", 1)[1].strip()
+                    if not marker_name:
+                        raise ValueError(f"empty SU2 marker tag: {tag_line!r}")
 
                     if idx < len(lines) and lines[idx].strip().upper().startswith(
                         "MARKER_ELEMS="
                     ):
                         n_elems = int(lines[idx].split("=")[1].strip())
+                        if n_elems < 0:
+                            raise ValueError(f"invalid SU2 MARKER_ELEMS: {n_elems}")
                         idx += 1
                     else:
-                        n_elems = 0
+                        raise ValueError(
+                            f"SU2 marker {marker_name!r} has no MARKER_ELEMS section"
+                        )
 
                     face_nodes: list[list[int]] = []
                     for _ in range(n_elems):
@@ -318,21 +412,54 @@ class Su2Adapter(SolverAdapter):
                         ftokens = lines[idx].split()
                         idx += 1
                         if not ftokens:
-                            continue
-                        try:
-                            ftype = int(ftokens[0])
-                        except ValueError:
-                            continue
+                            raise ValueError(
+                                f"empty SU2 marker record for {marker_name!r}"
+                            )
+                        ftype = int(ftokens[0])
+                        fname = _SU2_ELEM_TYPES.get(ftype, ("UNKNOWN", 0))[0]
                         fn_nodes = _SU2_ELEM_TYPES.get(ftype, ("UNKNOWN", 0))[1]
-                        face_nodes.append([int(t) for t in ftokens[1 : 1 + fn_nodes]])
+                        if len(ftokens) < 1 + fn_nodes:
+                            raise ValueError(
+                                f"truncated SU2 marker record: {lines[idx - 1].strip()!r}"
+                            )
+                        # Optional trailing face id, as for elements;
+                        # unknown types keep their record verbatim.
+                        if fname != "UNKNOWN" and len(ftokens) > 2 + fn_nodes:
+                            raise ValueError(
+                                "malformed SU2 marker record: "
+                                f"{lines[idx - 1].strip()!r}"
+                            )
+                        if (
+                            fname != "UNKNOWN"
+                            and len(ftokens) == 2 + fn_nodes
+                            and int(ftokens[1 + fn_nodes]) < 0
+                        ):
+                            raise ValueError(
+                                "negative SU2 marker face id: "
+                                f"{lines[idx - 1].strip()!r}"
+                            )
+                        face_ids = [int(t) for t in ftokens[1 : 1 + fn_nodes]]
+                        if any(n < 0 for n in face_ids):
+                            raise ValueError(f"negative SU2 marker node id: {face_ids}")
+                        face_nodes.append(face_ids)
+                    if len(face_nodes) != n_elems:
+                        raise ValueError(
+                            f"truncated SU2 marker section {marker_name!r}: "
+                            f"{len(face_nodes)} of {n_elems} faces parsed"
+                        )
 
                     boundaries.append(
                         {
                             "name": marker_name,
-                            "n_elements": n_elems,
+                            "n_elements": len(face_nodes),
                             "node_ids": [n for face in face_nodes for n in face],
                             "face_nodes": face_nodes,
                         }
+                    )
+                if len(boundaries) != n_mark:
+                    raise ValueError(
+                        f"truncated SU2 marker section: {len(boundaries)} of "
+                        f"{n_mark} markers parsed"
                     )
                 self._boundaries = boundaries
 
@@ -370,6 +497,25 @@ class Su2Adapter(SolverAdapter):
                     self.setup.boundary_conditions.append(bc)
             else:
                 idx += 1
+
+        # Node ids are only meaningful against the parsed point count
+        # (NELEM usually precedes NPOIN, so this cannot be checked inline).
+        # A negative id would silently wrap when indexing points downstream
+        # and an out-of-range id would fail far from the malformed record.
+        n_parsed_points = len(self._points)
+        for elem_name, node_ids in self._elements:
+            if node_ids and max(node_ids) >= n_parsed_points:
+                raise ValueError(
+                    f"SU2 {elem_name} node id out of range "
+                    f"({max(node_ids)} >= {n_parsed_points} points): {node_ids}"
+                )
+        for bnd in self._boundaries:
+            for face_ids in bnd["face_nodes"]:
+                if face_ids and max(face_ids) >= n_parsed_points:
+                    raise ValueError(
+                        f"SU2 marker {bnd['name']!r} node id out of range "
+                        f"({max(face_ids)} >= {n_parsed_points} points): {face_ids}"
+                    )
 
         # Build mesh dict (meshio-style)
         cell_data = {}
@@ -419,54 +565,102 @@ class Su2Adapter(SolverAdapter):
 
     def parse_config(self, cfg_file: str) -> bool:
         text = Path(cfg_file).read_text(errors="replace")
+        # A fresh parse replaces the previous file's parameters instead
+        # of merging into them, and drops the material a previous parse
+        # added so reusing the adapter cannot duplicate it.
+        self._cfg_params = {}
+        if self._cfg_material is not None:
+            if self._cfg_material in self.setup.materials:
+                self.setup.materials.remove(self._cfg_material)
+            self._cfg_material = None
         for line in text.splitlines():
-            stripped = line.strip()
-            if not stripped or stripped.startswith("%"):
+            # SU2 comments start with '%', anywhere on the line.  ';' is
+            # not a comment character: it separates list entries such as
+            # DEFINITION_DV, and cutting values there truncated them.
+            stripped = line.split("%", 1)[0].strip()
+            if not stripped:
                 continue
             eq = stripped.find("=")
             if eq == -1:
                 continue
             key = stripped[:eq].strip()
             val = stripped[eq + 1 :].strip()
-            # Remove inline comments
-            if ";" in val:
-                val = val[: val.find(";")]
-            val = val.strip()
-            self._cfg_params[key] = val
+            if key:
+                self._cfg_params[key] = val
 
         self.setup.source.case_path = cfg_file
         self.setup.source.case_name = Path(cfg_file).stem
 
-        # Map known keys
+        # Validate every known numeric value before applying any of
+        # them: a present-but-invalid value (nan/inf/overflow, negative
+        # pressure/density/viscosity, fractional or negative ITER, ...)
+        # rejects the config instead of silently flowing into the setup
+        # or being dropped while the rest is applied.  convert() turns
+        # the False return into a gap report entry.
         p = self._cfg_params
-        if "MACH_NUMBER" in p:
-            try:
-                mach = float(p["MACH_NUMBER"])
-                self.setup.initial_condition.velocity = mach * 340.0
-            except ValueError:
-                pass
-        if "AOA" in p:
-            try:
-                alpha = float(p["AOA"]) * np.pi / 180.0
-                self.setup.initial_condition.velocity_vector = [
-                    float(np.cos(alpha)),
-                    float(np.sin(alpha)),
-                    0.0,
+        try:
+            mach = _cfg_number(p, "MACH_NUMBER", minimum=0.0)
+            aoa = _cfg_number(p, "AOA")
+            pressure = _cfg_number(
+                p, "FREESTREAM_PRESSURE", minimum=0.0, exclusive_minimum=True
+            )
+            temperature = _cfg_number(
+                p, "FREESTREAM_TEMPERATURE", minimum=0.0, exclusive_minimum=True
+            )
+            inc_density = _cfg_number(
+                p, "INC_DENSITY_INIT", minimum=0.0, exclusive_minimum=True
+            )
+            inc_velocity = None
+            if "INC_VELOCITY_INIT" in p:
+                raw = p["INC_VELOCITY_INIT"].strip()
+                if raw.startswith("(") and raw.endswith(")"):
+                    raw = raw[1:-1]
+                parts = [v.strip() for v in raw.split(",")]
+                if len(parts) != 3:
+                    raise ValueError(
+                        f"invalid SU2 config INC_VELOCITY_INIT: "
+                        f"{p['INC_VELOCITY_INIT']!r}"
+                    )
+                inc_velocity = [
+                    float(_cfg_number({"v": part}, "v"))  # type: ignore[arg-type]
+                    for part in parts
                 ]
-            except ValueError:
-                pass
-        if "FREESTREAM_PRESSURE" in p:
-            try:
-                self.setup.initial_condition.pressure = float(p["FREESTREAM_PRESSURE"])
-            except ValueError:
-                pass
-        if "FREESTREAM_TEMPERATURE" in p:
-            try:
-                self.setup.initial_condition.temperature = float(
-                    p["FREESTREAM_TEMPERATURE"]
-                )
-            except ValueError:
-                pass
+            ref_density = _cfg_number(
+                p, "INC_DENSITY_REF", minimum=0.0, exclusive_minimum=True
+            )
+            ref_velocity = _cfg_number(p, "INC_VELOCITY_REF", minimum=0.0)
+            mu = _cfg_number(p, "MU_CONSTANT", minimum=0.0)
+            iterations = _cfg_number(p, "ITER", minimum=0.0)
+            if iterations is not None and not float(iterations).is_integer():
+                raise ValueError(f"invalid SU2 config ITER: {p['ITER']!r}")
+            # CFL_NUMBER has no canonical field; it stays in
+            # raw_settings.  It used to be turned into a residual
+            # target ("1e-<CFL>"), which conflates two unrelated
+            # settings: the residual target is CONV_RESIDUAL_MINVAL,
+            # the log10 of the minimum residual.
+            _cfg_number(p, "CFL_NUMBER", minimum=0.0, exclusive_minimum=True)
+            residual_minval = _cfg_number(p, "CONV_RESIDUAL_MINVAL", maximum=0.0)
+            freestream_density = _cfg_number(
+                p, "FREESTREAM_DENSITY", minimum=0.0, exclusive_minimum=True
+            )
+            visc = _cfg_number(p, "VISC", minimum=0.0)
+        except ValueError:
+            return False
+
+        # Map known keys
+        if mach is not None:
+            self.setup.initial_condition.velocity = mach * 340.0
+        if aoa is not None:
+            alpha = aoa * np.pi / 180.0
+            self.setup.initial_condition.velocity_vector = [
+                float(np.cos(alpha)),
+                float(np.sin(alpha)),
+                0.0,
+            ]
+        if pressure is not None:
+            self.setup.initial_condition.pressure = pressure
+        if temperature is not None:
+            self.setup.initial_condition.temperature = temperature
         if "SOLVER" in p:
             solver_val = p["SOLVER"].strip().lower()
 
@@ -494,46 +688,27 @@ class Su2Adapter(SolverAdapter):
                 self.setup.energy_model = "buoyant"
 
         # Incompressible SU2 initial conditions.
-        if "INC_DENSITY_INIT" in p:
-            try:
-                rho = float(p["INC_DENSITY_INIT"])
-                self.setup.ref_density = rho
-                if self.setup.materials:
-                    self.setup.materials[0].density = rho
-                else:
-                    self.setup.materials.append(MaterialSpec(name="fluid", density=rho))
-            except ValueError:
-                pass
-        if "INC_VELOCITY_INIT" in p:
-            try:
-                raw = p["INC_VELOCITY_INIT"].strip().strip("()")
-                velocity = [float(v.strip()) for v in raw.split(",")]
-                self.setup.initial_condition.velocity_vector = velocity
-                self.setup.initial_condition.velocity = float(np.linalg.norm(velocity))
-                self.setup.ref_velocity = self.setup.initial_condition.velocity
-            except (ValueError, TypeError):
-                pass
-        if "INC_DENSITY_REF" in p:
-            try:
-                self.setup.ref_density = float(p["INC_DENSITY_REF"])
-            except ValueError:
-                pass
-        if "INC_VELOCITY_REF" in p:
-            try:
-                self.setup.ref_velocity = float(p["INC_VELOCITY_REF"])
-            except ValueError:
-                pass
-        if "MU_CONSTANT" in p:
-            try:
-                mu = float(p["MU_CONSTANT"])
-                if self.setup.materials:
-                    self.setup.materials[0].dynamic_viscosity = mu
-                else:
-                    self.setup.materials.append(
-                        MaterialSpec(name="fluid", dynamic_viscosity=mu)
-                    )
-            except ValueError:
-                pass
+        if inc_density is not None:
+            self.setup.ref_density = inc_density
+            if self.setup.materials:
+                self.setup.materials[0].density = inc_density
+            else:
+                self._cfg_material = MaterialSpec(name="fluid", density=inc_density)
+                self.setup.materials.append(self._cfg_material)
+        if inc_velocity is not None:
+            self.setup.initial_condition.velocity_vector = inc_velocity
+            self.setup.initial_condition.velocity = float(np.linalg.norm(inc_velocity))
+            self.setup.ref_velocity = self.setup.initial_condition.velocity
+        if ref_density is not None:
+            self.setup.ref_density = ref_density
+        if ref_velocity is not None:
+            self.setup.ref_velocity = ref_velocity
+        if mu is not None:
+            if self.setup.materials:
+                self.setup.materials[0].dynamic_viscosity = mu
+            else:
+                self._cfg_material = MaterialSpec(name="fluid", dynamic_viscosity=mu)
+                self.setup.materials.append(self._cfg_material)
 
         # Turbulence model
         if "KIND_TURB_MODEL" in p:
@@ -568,26 +743,25 @@ class Su2Adapter(SolverAdapter):
             if "runge" in td:
                 self.setup.transient = True
                 self.setup.solver_mode = "transient"
-        if "ITER" in p:
-            try:
-                self.setup.numerics.max_iterations = int(float(p["ITER"]))
-            except ValueError:
-                pass
-        if "CFL_NUMBER" in p:
-            try:
-                self.setup.numerics.residual_target = f"1e-{float(p['CFL_NUMBER'])}"
-            except ValueError:
-                pass
+        if iterations is not None:
+            self.setup.numerics.max_iterations = int(iterations)
+        if residual_minval is not None:
+            if float(residual_minval).is_integer():
+                self.setup.numerics.residual_target = f"1e{int(residual_minval)}"
+            else:
+                self.setup.numerics.residual_target = f"{10.0**residual_minval:.6e}"
 
         # Materials
-        if "FREESTREAM_DENSITY" in p:
-            try:
-                mat = MaterialSpec(name="fluid", density=float(p["FREESTREAM_DENSITY"]))
-                if "VISC" in p:
-                    mat.dynamic_viscosity = float(p["VISC"])
+        if freestream_density is not None:
+            if self._cfg_material is not None:
+                mat = self._cfg_material
+                mat.density = freestream_density
+            else:
+                mat = MaterialSpec(name="fluid", density=freestream_density)
+                self._cfg_material = mat
                 self.setup.materials.append(mat)
-            except ValueError:
-                pass
+            if visc is not None:
+                mat.dynamic_viscosity = visc
 
         self.setup.numerics.raw_settings = dict(p)
         return True
@@ -615,23 +789,28 @@ class Su2Adapter(SolverAdapter):
                 if not header:
                     return scalar_fields, vec_fields
 
-                # Normalize header names
+                # Normalize header names.  Duplicate or empty names make
+                # column mapping ambiguous, so reject the whole file
+                # (the caller records a non-blocking gap) instead of
+                # silently keeping the last duplicate.
                 header = [h.strip() for h in header]
+                if not all(header) or len(set(header)) != len(header):
+                    return scalar_fields, vec_fields
+                col_indices = {col: i for i, col in enumerate(header)}
 
-                # Identify column indices for known fields
-                col_indices: dict[str, int] = {}
-                for i, col in enumerate(header):
-                    col_indices[col] = i
-
-                # Read all data rows
+                # Read all data rows.  A malformed or non-finite row
+                # rejects the whole file: silently dropping it would
+                # shift every later value onto the wrong cell.
                 data_rows: list[list[float]] = []
                 for row in reader:
-                    if not row:
+                    if not row or all(not v.strip() for v in row):
                         continue
-                    try:
-                        data_rows.append([float(v) for v in row])
-                    except ValueError:
-                        continue
+                    if len(row) != len(header):
+                        return scalar_fields, vec_fields
+                    values = [float(v) for v in row]
+                    if not all(math.isfinite(v) for v in values):
+                        return scalar_fields, vec_fields
+                    data_rows.append(values)
 
                 if not data_rows:
                     return scalar_fields, vec_fields
@@ -660,10 +839,9 @@ class Su2Adapter(SolverAdapter):
                 vel_components = ["Velocity_x", "Velocity_y", "Velocity_z"]
                 vel_alt = ["Vel_x", "Vel_y", "Vel_z"]
                 vel_su2 = ["VEL_X", "VEL_Y", "VEL_Z"]
-                vel_su2_alt = ["Momentum_x", "Momentum_y", "Momentum_z"]
 
                 vel_cols = None
-                for comp_set in [vel_components, vel_alt, vel_su2, vel_su2_alt]:
+                for comp_set in [vel_components, vel_alt, vel_su2]:
                     if all(c in col_indices for c in comp_set):
                         vel_cols = [col_indices[c] for c in comp_set]
                         break
@@ -683,15 +861,15 @@ class Su2Adapter(SolverAdapter):
                             mom_cols = [col_indices[c] for c in comp_set]
                             break
                     if mom_cols is not None and "Density" in scalar_fields:
-                        mom_data = data[:, mom_cols]
                         rho = scalar_fields["Density"]
-                        # Avoid division by zero
-                        with np.errstate(divide="ignore", invalid="ignore"):
-                            vel_data = mom_data / rho[:, np.newaxis]
-                        vel_data = np.nan_to_num(
-                            vel_data, nan=0.0, posinf=0.0, neginf=0.0
-                        )
-                        vec_fields["Velocity"] = vel_data
+                        # Momentum is rho * velocity: only a strictly
+                        # positive density yields a velocity.  Masking a
+                        # zero/negative density to 0.0 would fabricate
+                        # a stagnant field, so omit Velocity instead.
+                        if np.all(rho > 0):
+                            vec_fields["Velocity"] = (
+                                data[:, mom_cols] / rho[:, np.newaxis]
+                            )
 
         except (OSError, ValueError):
             # A malformed SU2 solution CSV is a non-blocking gap: the caller

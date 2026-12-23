@@ -5,6 +5,7 @@ Krylov call point.  Never certifies a nonlinear or experimental CFD result.
 """
 
 import argparse
+import inspect
 import json
 import math
 from pathlib import Path
@@ -68,13 +69,19 @@ def qualify(prefix: Path) -> dict:
         ilu = spilu(A.tocsc(), drop_tol=1e-5, fill_factor=30)
         preconditioner = LinearOperator(A.shape, matvec=ilu.solve)
         history = []
+        # SciPy renamed gmres tol -> rtol in 1.12; CI allows scipy>=1.11.
+        tol_kwarg = (
+            {"rtol": 1e-12}
+            if "rtol" in inspect.signature(gmres).parameters
+            else {"tol": 1e-12}
+        )
         sol, flag = gmres(
             A,
             b,
             x0=x0,
             M=preconditioner,
             atol=0,
-            rtol=1e-12,
+            **tol_kwarg,
             restart=160,
             maxiter=10,
             callback=history.append,
