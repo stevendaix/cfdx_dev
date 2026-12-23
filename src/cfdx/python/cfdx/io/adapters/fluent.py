@@ -749,7 +749,7 @@ class FluentAdapter(SolverAdapter):
             "scalar": list(scalar_fields.keys()),
             "vector": list(vector_fields.keys()),
         }
-        result.field_data_source = dat_file
+        result.field_data_source = str(dat_file)
         result.gap_report.supported(
             "results",
             "fluent_dat_h5",
