@@ -75,6 +75,19 @@ def provider_rows(value, limit=None):
     return [json_object(row) for row in value]
 
 
+def provider_identifier(value):
+    """Retain source identifiers exactly; reject missing or lossy locators."""
+    if not isinstance(value, str) or not value.strip() or len(value) > 2000:
+        raise ValueError("invalid provider identifier")
+    return value
+
+
+def dataset_row_identifier(value):
+    if type(value) is not int or value < 0:
+        raise ValueError("invalid dataset row index")
+    return provider_identifier(str(value))
+
+
 def openalex(query, limit, fetch=get_json):
     key = os.environ.get("OPENALEX_API_KEY")
     headers = {"Authorization": "Bearer " + key} if key else {}
@@ -90,7 +103,7 @@ def openalex(query, limit, fetch=get_json):
     return [
         {
             "source": "openalex",
-            "id": w["id"],
+            "id": provider_identifier(w["id"]),
             "doi": w.get("doi"),
             "title": w.get("title"),
             "year": w.get("publication_year"),
@@ -119,7 +132,7 @@ def semantic_scholar(query, limit, fetch=get_json):
     return [
         {
             "source": "semantic_scholar",
-            "id": w["paperId"],
+            "id": provider_identifier(w["paperId"]),
             "doi": json_object(w.get("externalIds"), optional=True).get("DOI"),
             "title": w.get("title"),
             "year": w.get("year"),
@@ -199,8 +212,8 @@ def hf_search(query, limit, dataset, fetch=get_json):
     split = choices[0]
     params = {
         "dataset": dataset,
-        "config": split["config"],
-        "split": split["split"],
+        "config": provider_identifier(split["config"]),
+        "split": provider_identifier(split["split"]),
         "query": query,
         "offset": 0,
         "length": limit,
@@ -209,18 +222,18 @@ def hf_search(query, limit, dataset, fetch=get_json):
     records = [
         {
             "source": dataset,
-            "id": str(row["row_idx"]),
+            "id": dataset_row_identifier(row["row_idx"]),
             "url": "https://huggingface.co/datasets/" + dataset,
-            "config": split["config"],
-            "split": split["split"],
+            "config": provider_identifier(split["config"]),
+            "split": provider_identifier(split["split"]),
             "evidence_kind": "dataset_row_unverified",
             "row": json_object(row["row"]),
         }
         for row in provider_rows(data["rows"], limit)
     ]
     return records, {
-        "config": split["config"],
-        "split": split["split"],
+        "config": provider_identifier(split["config"]),
+        "split": provider_identifier(split["split"]),
         "partial": data.get("partial"),
         "reported_matches": data.get("num_rows_total"),
         "scope": "first_listed_split_first_page",

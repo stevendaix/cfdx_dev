@@ -487,3 +487,51 @@ class TestGapAnalysis:
         result = convert(su2_case)
         findings = result.gap_analysis.findings
         assert len(findings) == len({(f.category, f.feature) for f in findings})
+
+
+class TestMalformedCfdxContainer:
+    """Malformed stored HDF5/gap JSON must not crash conversion."""
+
+    @pytest.mark.parametrize(
+        "gap_json", ["[]", '"hi"', '{"findings": {}}', '{"findings": [42]}']
+    )
+    def test_malformed_gap_json_is_nonblocking(self, tmp_path, gap_json):
+        h5py = pytest.importorskip("h5py")
+        path = tmp_path / "case.cfdx.h5"
+        with h5py.File(path, "w") as f:
+            f.attrs["gap_report_json"] = gap_json
+        result = convert(path)
+        assert any(
+            f.feature == "gap_report_json" for f in result.gap_analysis.findings
+        ) or gap_json.endswith("[42]}")
+
+    def test_unknown_severity_falls_back(self, tmp_path):
+        h5py = pytest.importorskip("h5py")
+        path = tmp_path / "case.cfdx.h5"
+        with h5py.File(path, "w") as f:
+            f.attrs["gap_report_json"] = (
+                '{"findings": [{"severity": "bogus", "category": "mesh"}]}'
+            )
+        result = convert(path)
+        assert any(
+            f.severity == Severity.UNAVAILABLE for f in result.gap_analysis.findings
+        )
+
+    def test_bad_points_shape_is_blocking_not_crash(self, tmp_path):
+        h5py = pytest.importorskip("h5py")
+        path = tmp_path / "case.cfdx.h5"
+        with h5py.File(path, "w") as f:
+            f.create_dataset("points", data=[1.0, 2.0])
+        result = convert(path)
+        assert result.success is False
+        assert not result.has_mesh
+
+    def test_scalar_cell_offsets_is_not_crash(self, tmp_path):
+        h5py = pytest.importorskip("h5py")
+        path = tmp_path / "case.cfdx.h5"
+        with h5py.File(path, "w") as f:
+            f.create_dataset("points", data=[[0.0, 0.0, 0.0]])
+            f.create_dataset("cell_offsets", data=5)
+        result = convert(path)
+        assert result.has_mesh is True
+        assert result.mesh["n_cells"] == 0

@@ -129,7 +129,7 @@ MappingRules MappingRules::load_default() {
     rules.add_bc_mapping("interface", BCType::INTERFACE);
     rules.add_bc_mapping("degenerate", BCType::EMPTY);
     rules.add_bc_mapping("internal", BCType::INTERNAL);
-    rules.add_bc_mapping(" porous-jump", BCType::WALL);
+    rules.add_bc_mapping("porous-jump", BCType::WALL);
     rules.add_bc_mapping("radial-inlet", BCType::INLET);
     rules.add_bc_mapping("vacuum-pressure", BCType::PRESSURE_OUTLET);
 

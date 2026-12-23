@@ -112,6 +112,53 @@ class KnowledgeTests(unittest.TestCase):
                     self.assertEqual(failures, [provider])
                     self.assertEqual(len(result["records"]), 2)
 
+    def test_invalid_provider_identifiers_do_not_poison_other_sources(self):
+        for provider in ("openalex", "semantic_scholar", HF_DATASETS[0]):
+            bad_values = (None, True, 1, [], "", " ", "x" * 2001)
+            if provider == HF_DATASETS[0]:
+                bad_values = (None, True, -1, 1.5, "7", [], "")
+            for bad in bad_values:
+                with self.subTest(provider=provider, bad_type=type(bad).__name__):
+
+                    def fetch(url, params, headers=None, *, bad=bad, provider=provider):
+                        if url == BASE["openalex"]:
+                            return {
+                                "results": [
+                                    {"id": bad if provider == "openalex" else "W1"}
+                                ]
+                            }
+                        if url == BASE["semantic_scholar"]:
+                            return {
+                                "data": [
+                                    {
+                                        "paperId": bad
+                                        if provider == "semantic_scholar"
+                                        else "p1"
+                                    }
+                                ]
+                            }
+                        if url.endswith("/splits"):
+                            return {"splits": [{"config": "default", "split": "train"}]}
+                        return {
+                            "rows": [
+                                {
+                                    "row_idx": bad if provider == HF_DATASETS[0] else 7,
+                                    "row": {},
+                                }
+                            ]
+                        }
+
+                    result = search("finite volume", 1, [HF_DATASETS[0]], fetch)
+                    self.assertEqual(
+                        [
+                            x["name"]
+                            for x in result["sources"]
+                            if x["status"] == "error"
+                        ],
+                        [provider],
+                    )
+                    self.assertEqual(len(result["records"]), 2)
+
     def test_arxiv_rejects_overlong_page(self):
         body = (
             b'<feed xmlns="http://www.w3.org/2005/Atom">'
