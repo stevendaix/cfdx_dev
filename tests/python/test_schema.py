@@ -1,24 +1,20 @@
 """Unit tests for the CFDX I/O schema, interfaces, and GapAnalysis."""
-import pytest
-import numpy as np
 
-from cfdx.io.schema import (
-    CaseSetup,
-    BoundarySpec,
-    MaterialSpec,
-    SourceInfo,
-    MeshMetadata,
-    BCType,
-    BCValueType,
-    CFDX_SCHEMA_VERSION,
-    Severity,
-)
+from cfdx.io.gap_analysis import Finding, GapAnalysis, GapAnalysisReport
 from cfdx.io.interfaces import (
-    SolverAdapter,
     ConversionResult,
 )
-from cfdx.io.gap_analysis import GapAnalysis, GapAnalysisReport, Finding
 from cfdx.io.mapping_rules import MappingRules
+from cfdx.io.schema import (
+    CFDX_SCHEMA_VERSION,
+    BCType,
+    BCValueType,
+    BoundarySpec,
+    CaseSetup,
+    MaterialSpec,
+    Severity,
+    SourceInfo,
+)
 
 
 class TestSchema:
@@ -92,6 +88,48 @@ class TestMappingRules:
         rules = MappingRules()
         rules.add_bc_mapping("my_bc", BCType.INLET)
         assert rules.map_boundary_type("my_bc") == BCType.INLET
+
+    def test_outlet_mapping_is_coherent(self):
+        # "outlet" must agree across the three maps, as in the C++
+        # load_default final values (OUTLET / ZERO_GRADIENT / patch 2).
+        rules = MappingRules.load_default()
+        assert rules.map_boundary_type("outlet") == BCType.OUTLET
+        assert rules.map_bc_value_type("outlet") == BCValueType.ZERO_GRADIENT
+        assert rules.map_patch_type("outlet") == 2
+
+    def test_fluent_types_present_in_cpp_defaults(self):
+        rules = MappingRules.load_default()
+        assert rules.map_boundary_type("porous-jump") == BCType.WALL
+        assert rules.map_boundary_type("radial-inlet") == BCType.INLET
+        assert rules.map_boundary_type("vacuum-pressure") == BCType.PRESSURE_OUTLET
+        assert rules.map_turbulence("laminar") == "laminar"
+        assert rules.map_turbulence("sST-ko-Transport") == "k_omega_sst"
+
+    def test_load_from_file_ignores_malformed_entries(self, tmp_path):
+        cases = [
+            "",
+            "- a\n- b\n",
+            "bc: 42\n",
+            'bc:\n  "x": NOPE\n',
+            'bc:\n  "x": [WALL]\n',
+            'patches:\n  "x": abc\n',
+            'patches:\n  "x": -5\n',
+            'patches:\n  "x": 2.9\n',
+            'patches:\n  "x": true\n',
+        ]
+        for content in cases:
+            path = tmp_path / "rules.yaml"
+            path.write_text(content)
+            rules = MappingRules.load_from_file(str(path))
+            assert rules.map_patch_type("x") == -1
+            assert rules.map_boundary_type("wall") == BCType.WALL
+
+    def test_load_from_file_applies_valid_entries(self, tmp_path):
+        path = tmp_path / "rules.yaml"
+        path.write_text('bc:\n  "mywall": WALL\npatches:\n  "mywall": 0\n')
+        rules = MappingRules.load_from_file(str(path))
+        assert rules.map_boundary_type("mywall") == BCType.WALL
+        assert rules.map_patch_type("mywall") == 0
 
 
 class TestGapAnalysis:
