@@ -138,6 +138,39 @@ def _canonical_convection_scheme(params: dict[str, str]) -> str:
     return ""
 
 
+def _cfg_number(
+    params: dict[str, str],
+    key: str,
+    *,
+    minimum: float | None = None,
+    exclusive_minimum: bool = False,
+    maximum: float | None = None,
+) -> float | None:
+    """Parse a numeric .cfg value, or return None when the key is absent.
+
+    A present value must be a finite number within the given bounds:
+    ``float()`` alone accepts ``nan``/``inf`` and overflows such as
+    ``1e999`` to ``inf`` without raising, which used to flow straight
+    into the case setup (NaN velocity, infinite pressure, ...).
+    """
+    if key not in params:
+        return None
+    raw = params[key].strip()
+    try:
+        value = float(raw)
+    except ValueError:
+        raise ValueError(f"invalid SU2 config {key}: {raw!r}") from None
+    if not math.isfinite(value):
+        raise ValueError(f"invalid SU2 config {key}: {raw!r}")
+    if minimum is not None and (
+        value <= minimum if exclusive_minimum else value < minimum
+    ):
+        raise ValueError(f"invalid SU2 config {key}: {raw!r}")
+    if maximum is not None and value > maximum:
+        raise ValueError(f"invalid SU2 config {key}: {raw!r}")
+    return value
+
+
 class Su2Adapter(SolverAdapter):
     solver_name = "SU2"
     format_name = "su2"
@@ -149,6 +182,7 @@ class Su2Adapter(SolverAdapter):
         self._elements: list[tuple[str, list[int]]] = []
         self._boundaries: list[dict] = []
         self._cfg_params: dict[str, str] = {}
+        self._cfg_material: MaterialSpec | None = None
         self._mesh: dict | None = None
 
     def detect_source(self, case_path: str, info: SourceInfo) -> bool:
@@ -526,54 +560,102 @@ class Su2Adapter(SolverAdapter):
 
     def parse_config(self, cfg_file: str) -> bool:
         text = Path(cfg_file).read_text(errors="replace")
+        # A fresh parse replaces the previous file's parameters instead
+        # of merging into them, and drops the material a previous parse
+        # added so reusing the adapter cannot duplicate it.
+        self._cfg_params = {}
+        if self._cfg_material is not None:
+            if self._cfg_material in self.setup.materials:
+                self.setup.materials.remove(self._cfg_material)
+            self._cfg_material = None
         for line in text.splitlines():
-            stripped = line.strip()
-            if not stripped or stripped.startswith("%"):
+            # SU2 comments start with '%', anywhere on the line.  ';' is
+            # not a comment character: it separates list entries such as
+            # DEFINITION_DV, and cutting values there truncated them.
+            stripped = line.split("%", 1)[0].strip()
+            if not stripped:
                 continue
             eq = stripped.find("=")
             if eq == -1:
                 continue
             key = stripped[:eq].strip()
             val = stripped[eq + 1 :].strip()
-            # Remove inline comments
-            if ";" in val:
-                val = val[: val.find(";")]
-            val = val.strip()
-            self._cfg_params[key] = val
+            if key:
+                self._cfg_params[key] = val
 
         self.setup.source.case_path = cfg_file
         self.setup.source.case_name = Path(cfg_file).stem
 
-        # Map known keys
+        # Validate every known numeric value before applying any of
+        # them: a present-but-invalid value (nan/inf/overflow, negative
+        # pressure/density/viscosity, fractional or negative ITER, ...)
+        # rejects the config instead of silently flowing into the setup
+        # or being dropped while the rest is applied.  convert() turns
+        # the False return into a gap report entry.
         p = self._cfg_params
-        if "MACH_NUMBER" in p:
-            try:
-                mach = float(p["MACH_NUMBER"])
-                self.setup.initial_condition.velocity = mach * 340.0
-            except ValueError:
-                pass
-        if "AOA" in p:
-            try:
-                alpha = float(p["AOA"]) * np.pi / 180.0
-                self.setup.initial_condition.velocity_vector = [
-                    float(np.cos(alpha)),
-                    float(np.sin(alpha)),
-                    0.0,
+        try:
+            mach = _cfg_number(p, "MACH_NUMBER", minimum=0.0)
+            aoa = _cfg_number(p, "AOA")
+            pressure = _cfg_number(
+                p, "FREESTREAM_PRESSURE", minimum=0.0, exclusive_minimum=True
+            )
+            temperature = _cfg_number(
+                p, "FREESTREAM_TEMPERATURE", minimum=0.0, exclusive_minimum=True
+            )
+            inc_density = _cfg_number(
+                p, "INC_DENSITY_INIT", minimum=0.0, exclusive_minimum=True
+            )
+            inc_velocity = None
+            if "INC_VELOCITY_INIT" in p:
+                raw = p["INC_VELOCITY_INIT"].strip()
+                if raw.startswith("(") and raw.endswith(")"):
+                    raw = raw[1:-1]
+                parts = [v.strip() for v in raw.split(",")]
+                if len(parts) != 3:
+                    raise ValueError(
+                        f"invalid SU2 config INC_VELOCITY_INIT: "
+                        f"{p['INC_VELOCITY_INIT']!r}"
+                    )
+                inc_velocity = [
+                    float(_cfg_number({"v": part}, "v"))  # type: ignore[arg-type]
+                    for part in parts
                 ]
-            except ValueError:
-                pass
-        if "FREESTREAM_PRESSURE" in p:
-            try:
-                self.setup.initial_condition.pressure = float(p["FREESTREAM_PRESSURE"])
-            except ValueError:
-                pass
-        if "FREESTREAM_TEMPERATURE" in p:
-            try:
-                self.setup.initial_condition.temperature = float(
-                    p["FREESTREAM_TEMPERATURE"]
-                )
-            except ValueError:
-                pass
+            ref_density = _cfg_number(
+                p, "INC_DENSITY_REF", minimum=0.0, exclusive_minimum=True
+            )
+            ref_velocity = _cfg_number(p, "INC_VELOCITY_REF", minimum=0.0)
+            mu = _cfg_number(p, "MU_CONSTANT", minimum=0.0)
+            iterations = _cfg_number(p, "ITER", minimum=0.0)
+            if iterations is not None and not float(iterations).is_integer():
+                raise ValueError(f"invalid SU2 config ITER: {p['ITER']!r}")
+            # CFL_NUMBER has no canonical field; it stays in
+            # raw_settings.  It used to be turned into a residual
+            # target ("1e-<CFL>"), which conflates two unrelated
+            # settings: the residual target is CONV_RESIDUAL_MINVAL,
+            # the log10 of the minimum residual.
+            _cfg_number(p, "CFL_NUMBER", minimum=0.0, exclusive_minimum=True)
+            residual_minval = _cfg_number(p, "CONV_RESIDUAL_MINVAL", maximum=0.0)
+            freestream_density = _cfg_number(
+                p, "FREESTREAM_DENSITY", minimum=0.0, exclusive_minimum=True
+            )
+            visc = _cfg_number(p, "VISC", minimum=0.0)
+        except ValueError:
+            return False
+
+        # Map known keys
+        if mach is not None:
+            self.setup.initial_condition.velocity = mach * 340.0
+        if aoa is not None:
+            alpha = aoa * np.pi / 180.0
+            self.setup.initial_condition.velocity_vector = [
+                float(np.cos(alpha)),
+                float(np.sin(alpha)),
+                0.0,
+            ]
+        if pressure is not None:
+            self.setup.initial_condition.pressure = pressure
+        if temperature is not None:
+            self.setup.initial_condition.temperature = temperature
         if "SOLVER" in p:
             solver_val = p["SOLVER"].strip().lower()
 
@@ -601,46 +683,33 @@ class Su2Adapter(SolverAdapter):
                 self.setup.energy_model = "buoyant"
 
         # Incompressible SU2 initial conditions.
-        if "INC_DENSITY_INIT" in p:
-            try:
-                rho = float(p["INC_DENSITY_INIT"])
-                self.setup.ref_density = rho
-                if self.setup.materials:
-                    self.setup.materials[0].density = rho
-                else:
-                    self.setup.materials.append(MaterialSpec(name="fluid", density=rho))
-            except ValueError:
-                pass
-        if "INC_VELOCITY_INIT" in p:
-            try:
-                raw = p["INC_VELOCITY_INIT"].strip().strip("()")
-                velocity = [float(v.strip()) for v in raw.split(",")]
-                self.setup.initial_condition.velocity_vector = velocity
-                self.setup.initial_condition.velocity = float(np.linalg.norm(velocity))
-                self.setup.ref_velocity = self.setup.initial_condition.velocity
-            except (ValueError, TypeError):
-                pass
-        if "INC_DENSITY_REF" in p:
-            try:
-                self.setup.ref_density = float(p["INC_DENSITY_REF"])
-            except ValueError:
-                pass
-        if "INC_VELOCITY_REF" in p:
-            try:
-                self.setup.ref_velocity = float(p["INC_VELOCITY_REF"])
-            except ValueError:
-                pass
-        if "MU_CONSTANT" in p:
-            try:
-                mu = float(p["MU_CONSTANT"])
-                if self.setup.materials:
-                    self.setup.materials[0].dynamic_viscosity = mu
-                else:
-                    self.setup.materials.append(
-                        MaterialSpec(name="fluid", dynamic_viscosity=mu)
-                    )
-            except ValueError:
-                pass
+        if inc_density is not None:
+            self.setup.ref_density = inc_density
+            if self.setup.materials:
+                self.setup.materials[0].density = inc_density
+            else:
+                self._cfg_material = MaterialSpec(
+                    name="fluid", density=inc_density
+                )
+                self.setup.materials.append(self._cfg_material)
+        if inc_velocity is not None:
+            self.setup.initial_condition.velocity_vector = inc_velocity
+            self.setup.initial_condition.velocity = float(
+                np.linalg.norm(inc_velocity)
+            )
+            self.setup.ref_velocity = self.setup.initial_condition.velocity
+        if ref_density is not None:
+            self.setup.ref_density = ref_density
+        if ref_velocity is not None:
+            self.setup.ref_velocity = ref_velocity
+        if mu is not None:
+            if self.setup.materials:
+                self.setup.materials[0].dynamic_viscosity = mu
+            else:
+                self._cfg_material = MaterialSpec(
+                    name="fluid", dynamic_viscosity=mu
+                )
+                self.setup.materials.append(self._cfg_material)
 
         # Turbulence model
         if "KIND_TURB_MODEL" in p:
@@ -675,26 +744,29 @@ class Su2Adapter(SolverAdapter):
             if "runge" in td:
                 self.setup.transient = True
                 self.setup.solver_mode = "transient"
-        if "ITER" in p:
-            try:
-                self.setup.numerics.max_iterations = int(float(p["ITER"]))
-            except ValueError:
-                pass
-        if "CFL_NUMBER" in p:
-            try:
-                self.setup.numerics.residual_target = f"1e-{float(p['CFL_NUMBER'])}"
-            except ValueError:
-                pass
+        if iterations is not None:
+            self.setup.numerics.max_iterations = int(iterations)
+        if residual_minval is not None:
+            if float(residual_minval).is_integer():
+                self.setup.numerics.residual_target = (
+                    f"1e{int(residual_minval)}"
+                )
+            else:
+                self.setup.numerics.residual_target = (
+                    f"{10.0**residual_minval:.6e}"
+                )
 
         # Materials
-        if "FREESTREAM_DENSITY" in p:
-            try:
-                mat = MaterialSpec(name="fluid", density=float(p["FREESTREAM_DENSITY"]))
-                if "VISC" in p:
-                    mat.dynamic_viscosity = float(p["VISC"])
+        if freestream_density is not None:
+            if self._cfg_material is not None:
+                mat = self._cfg_material
+                mat.density = freestream_density
+            else:
+                mat = MaterialSpec(name="fluid", density=freestream_density)
+                self._cfg_material = mat
                 self.setup.materials.append(mat)
-            except ValueError:
-                pass
+            if visc is not None:
+                mat.dynamic_viscosity = visc
 
         self.setup.numerics.raw_settings = dict(p)
         return True
