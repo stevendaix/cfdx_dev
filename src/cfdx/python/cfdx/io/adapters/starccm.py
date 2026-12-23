@@ -28,27 +28,22 @@ Corresponds to the C++ header:
 from __future__ import annotations
 
 import re
-import struct
 from pathlib import Path
-from typing import Optional, Union
 
-import numpy as np
-
+from cfdx.io.gap_analysis import GapAnalysis
 from cfdx.io.interfaces import (
-    SolverAdapter,
     ConversionResult,
+    SolverAdapter,
     SourceInfo,
 )
+from cfdx.io.mapping_rules import MappingRules
 from cfdx.io.schema import (
-    CaseSetup,
-    MaterialSpec,
-    BoundarySpec,
     BCType,
     BCValueType,
+    BoundarySpec,
+    CaseSetup,
+    MaterialSpec,
 )
-from cfdx.io.mapping_rules import MappingRules
-from cfdx.io.gap_analysis import GapAnalysis
-
 
 # ASCII string patterns for physics detection. Matching is on word
 # boundaries, never substrings: "unsteady" must not read as "steady",
@@ -100,9 +95,8 @@ _TURBULENCE_PATTERNS: tuple[str, ...] = (
 
 def _physics_pattern_re(pattern: str) -> re.Pattern:
     flags = 0 if pattern in _CASE_SENSITIVE_PATTERNS else re.IGNORECASE
-    return re.compile(
-        r"(?<![A-Za-z])" + re.escape(pattern) + r"(?![A-Za-z])", flags
-    )
+    return re.compile(r"(?<![A-Za-z])" + re.escape(pattern) + r"(?![A-Za-z])", flags)
+
 
 _BOUNDARY_TYPE_PATTERNS: list[tuple[str, BCType, BCValueType]] = [
     (r"velocity\s*inlet", BCType.INLET, BCValueType.FIXED),
@@ -123,7 +117,7 @@ class StarCCMAdapter(SolverAdapter):
     solver_name = "STAR-CCM+"
     format_name = "sim"
 
-    def __init__(self, rules: Optional[MappingRules] = None) -> None:
+    def __init__(self, rules: MappingRules | None = None) -> None:
         self.rules = rules or MappingRules.load_default()
         self.setup = CaseSetup(source=SourceInfo(solver="STAR-CCM+", format="sim"))
         self._zones: list[dict] = []
@@ -148,7 +142,7 @@ class StarCCMAdapter(SolverAdapter):
         info.version = "unknown"
         return True
 
-    def convert(self, case_path: Union[str, Path], result: ConversionResult) -> bool:
+    def convert(self, case_path: str | Path, result: ConversionResult) -> bool:
         base = Path(str(case_path))
         sim_file = base
         if base.is_file():
@@ -159,7 +153,8 @@ class StarCCMAdapter(SolverAdapter):
                 sim_file = sim_candidates[0]
             elif sim_candidates:
                 result.gap_report.unsupported_blocking(
-                    "mesh", "starccm_sim",
+                    "mesh",
+                    "starccm_sim",
                     f"Multiple STAR-CCM+ .sim files in {base}: "
                     + ", ".join(p.name for p in sim_candidates),
                     "Pass the intended .sim file explicitly",
@@ -167,7 +162,8 @@ class StarCCMAdapter(SolverAdapter):
                 return False
             else:
                 result.gap_report.unsupported_blocking(
-                    "mesh", "starccm_sim",
+                    "mesh",
+                    "starccm_sim",
                     f"No STAR-CCM+ .sim file found at: {base}",
                     "Provide a valid .sim file path",
                 )
@@ -175,7 +171,8 @@ class StarCCMAdapter(SolverAdapter):
 
         if sim_file.suffix != ".sim":
             result.gap_report.unsupported_blocking(
-                "mesh", "starccm_sim",
+                "mesh",
+                "starccm_sim",
                 f"Not a STAR-CCM+ .sim file: {sim_file}",
                 "Provide a valid .sim file path",
             )
@@ -183,7 +180,8 @@ class StarCCMAdapter(SolverAdapter):
 
         if not sim_file.exists():
             result.gap_report.unsupported_blocking(
-                "mesh", "starccm_sim",
+                "mesh",
+                "starccm_sim",
                 f"STAR-CCM+ .sim file not found: {sim_file}",
                 "Provide a valid .sim file path",
             )
@@ -193,7 +191,8 @@ class StarCCMAdapter(SolverAdapter):
         ok = self._scan_sim(str(sim_file))
         if not ok:
             result.gap_report.unsupported_blocking(
-                "mesh", "starccm_sim",
+                "mesh",
+                "starccm_sim",
                 f"Cannot read STAR-CCM+ .sim file: {sim_file} (binary corruption or permissions)",
                 "Verify file integrity and try again",
             )
@@ -204,7 +203,8 @@ class StarCCMAdapter(SolverAdapter):
 
         # No mesh is populated — .sim binary topology is NOT reconstructed
         result.gap_report.unsupported_blocking(
-            "mesh", "sim_topology",
+            "mesh",
+            "sim_topology",
             "STAR-CCM+ .sim binary mesh topology (faces, cells, owner/neighbour) not reconstructed",
             "Export the mesh via STAR-CCM+ File → Export → Mesh: use .plt (EnSight), .cgns, .vtk, or .msh (Gmsh)",
         )
@@ -231,18 +231,11 @@ class StarCCMAdapter(SolverAdapter):
 
         self._header_info["file_size"] = len(raw)
 
-        # Detect endianness and version from header
-        if len(raw) >= 4:
-            magic_le = struct.unpack("<I", raw[:4])[0]
-            magic_be = struct.unpack(">I", raw[:4])[0]
-            # STAR-CCM+ files often start with a version marker
-            if len(raw) >= 8:
-                try:
-                    header_str = raw[:64].decode("ascii", errors="replace")
-                    if "STAR" in header_str or "star" in header_str:
-                        self.setup.source.version = header_str.strip("\x00")
-                except Exception:
-                    pass
+        # STAR-CCM+ files often start with a version marker
+        if len(raw) >= 8:
+            header_str = raw[:64].decode("ascii", errors="replace")
+            if "STAR" in header_str or "star" in header_str:
+                self.setup.source.version = header_str.strip("\x00")
 
         # Safe ASCII string extraction (min_len=3 to catch short material names like "air")
         self._all_strings = _extract_ascii_strings(raw, min_len=3)
@@ -256,9 +249,17 @@ class StarCCMAdapter(SolverAdapter):
                 # boundary-type table below already maps it.
                 tokens = re.split(r"[^a-z]+", zone_name.lower())
                 is_boundary_candidate = any(
-                    token in {
-                        "wall", "inlet", "outlet", "far", "farfield",
-                        "symmetry", "interface", "periodic", "opening",
+                    token
+                    in {
+                        "wall",
+                        "inlet",
+                        "outlet",
+                        "far",
+                        "farfield",
+                        "symmetry",
+                        "interface",
+                        "periodic",
+                        "opening",
                         "overset",
                     }
                     for token in tokens
@@ -303,9 +304,7 @@ class StarCCMAdapter(SolverAdapter):
         ]
         for s in self._all_strings:
             matched = {
-                pattern
-                for pattern, _mapped, regex in compiled
-                if regex.search(s)
+                pattern for pattern, _mapped, regex in compiled if regex.search(s)
             }
             if "k-omega sst" in matched:
                 matched.discard("k-omega")
@@ -350,44 +349,61 @@ class StarCCMAdapter(SolverAdapter):
 
     def import_results(self, results_path: str, result: ConversionResult) -> bool:
         result.gap_report.unsupported_blocking(
-            "results", "sim_results",
+            "results",
+            "sim_results",
             "STAR-CCM+ .sim results cannot be directly parsed",
             "Export results via: Tools → Export → Results File (.enc, .plt, .vtk)",
         )
         return False
 
     def _populate_gap_report(self, gap: GapAnalysis) -> None:
-        gap.supported("mesh", "header", f"Scanned STAR-CCM+ .sim header ({self._header_info.get('file_size', 0)} bytes)")
+        gap.supported(
+            "mesh",
+            "header",
+            f"Scanned STAR-CCM+ .sim header ({self._header_info.get('file_size', 0)} bytes)",
+        )
 
         for z in self._zones:
-            gap.supported("boundary_zone", z["name"], f"Detected boundary zone '{z['name']}'")
+            gap.supported(
+                "boundary_zone", z["name"], f"Detected boundary zone '{z['name']}'"
+            )
 
         for m in self._materials:
             gap.supported("material", m["name"], f"Detected material '{m['name']}'")
 
         for pattern, mapped in self._physics.items():
-            gap.supported("physics", pattern, f"Detected physics model '{pattern}' → '{mapped}'")
+            gap.supported(
+                "physics", pattern, f"Detected physics model '{pattern}' → '{mapped}'"
+            )
 
         for bc in self.setup.boundary_conditions:
-            gap.supported("boundary_condition", bc.patch_name, f"Mapped STAR-CCM+ zone '{bc.source_zone_name}' to {bc.type.value}")
+            gap.supported(
+                "boundary_condition",
+                bc.patch_name,
+                f"Mapped STAR-CCM+ zone '{bc.source_zone_name}' to {bc.type.value}",
+            )
 
         gap.unsupported_blocking(
-            "mesh", "sim_topology",
+            "mesh",
+            "sim_topology",
             "STAR-CCM+ .sim binary mesh topology (faces, cells, owner/neighbour) not reconstructed",
             "Export mesh via: File → Export → Mesh (.plt, .cgns, .vtk, or .msh)",
         )
         gap.unsupported_blocking(
-            "results", "field_data",
+            "results",
+            "field_data",
             "STAR-CCM+ .sim field results cannot be directly parsed",
             "Export results via: Tools → Export → Results File (.enc, .plt, .vtk)",
         )
         gap.unsupported_nonblocking(
-            "features", "udfs",
+            "features",
+            "udfs",
             "User-Defined Functions (UDFs) and custom models not detectable",
             "Document UDFs manually and verify in CFDX setup",
         )
         gap.unsupported_nonblocking(
-            "features", "overset",
+            "features",
+            "overset",
             "Overset (chimera) mesh information not extractable from .sim",
             "Export overset mesh via documented EnSight or VTK export",
         )

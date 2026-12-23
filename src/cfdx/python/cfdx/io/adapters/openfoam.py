@@ -554,9 +554,7 @@ class OpenFOAMAdapter(SolverAdapter):
                     f"OpenFOAM face {len(faces)} has a negative vertex index"
                 )
             if len(set(indices)) != len(indices):
-                raise ValueError(
-                    f"OpenFOAM face {len(faces)} repeats a vertex index"
-                )
+                raise ValueError(f"OpenFOAM face {len(faces)} repeats a vertex index")
             faces.append(indices)
 
         _check_declared_count("faces list", count, len(faces))
@@ -715,9 +713,7 @@ class OpenFOAMAdapter(SolverAdapter):
         seen_patch_names = set()
         for patch in patches:
             if patch["name"] in seen_patch_names:
-                raise ValueError(
-                    f"Duplicate OpenFOAM boundary patch {patch['name']!r}"
-                )
+                raise ValueError(f"Duplicate OpenFOAM boundary patch {patch['name']!r}")
             seen_patch_names.add(patch["name"])
             first = int(patch["start_face"])
             count = int(patch["n_faces"])
@@ -915,9 +911,7 @@ class OpenFOAMAdapter(SolverAdapter):
             except ValueError:
                 return None
             # Only scalar/vector volume fields reach this parser.
-            if len(values) not in (1, 3) or not all(
-                math.isfinite(v) for v in values
-            ):
+            if len(values) not in (1, 3) or not all(math.isfinite(v) for v in values):
                 return None
             arr = np.array(values, dtype=np.float64)
             return arr

@@ -321,12 +321,14 @@ class Su2Adapter(SolverAdapter):
                         raise ValueError(
                             f"malformed SU2 element record: {lines[idx - 1].strip()!r}"
                         )
-                    if name != "UNKNOWN" and len(tokens) == 2 + n_nodes:
-                        if int(tokens[1 + n_nodes]) < 0:
-                            raise ValueError(
-                                "negative SU2 element cell id: "
-                                f"{lines[idx - 1].strip()!r}"
-                            )
+                    if (
+                        name != "UNKNOWN"
+                        and len(tokens) == 2 + n_nodes
+                        and int(tokens[1 + n_nodes]) < 0
+                    ):
+                        raise ValueError(
+                            f"negative SU2 element cell id: {lines[idx - 1].strip()!r}"
+                        )
                     node_ids = [int(t) for t in tokens[1 : 1 + n_nodes]]
                     if any(n < 0 for n in node_ids):
                         raise ValueError(f"negative SU2 element node id: {node_ids}")
@@ -360,7 +362,9 @@ class Su2Adapter(SolverAdapter):
                         )
                     coords = [float(t) for t in tokens[:n_dim]]
                     if not all(math.isfinite(c) for c in coords):
-                        raise ValueError(f"non-finite SU2 point coordinate: {tokens[:n_dim]}")
+                        raise ValueError(
+                            f"non-finite SU2 point coordinate: {tokens[:n_dim]}"
+                        )
                     if n_dim == 2:
                         coords.append(0.0)
                     points.append(coords)
@@ -425,17 +429,18 @@ class Su2Adapter(SolverAdapter):
                                 "malformed SU2 marker record: "
                                 f"{lines[idx - 1].strip()!r}"
                             )
-                        if fname != "UNKNOWN" and len(ftokens) == 2 + fn_nodes:
-                            if int(ftokens[1 + fn_nodes]) < 0:
-                                raise ValueError(
-                                    "negative SU2 marker face id: "
-                                    f"{lines[idx - 1].strip()!r}"
-                                )
+                        if (
+                            fname != "UNKNOWN"
+                            and len(ftokens) == 2 + fn_nodes
+                            and int(ftokens[1 + fn_nodes]) < 0
+                        ):
+                            raise ValueError(
+                                "negative SU2 marker face id: "
+                                f"{lines[idx - 1].strip()!r}"
+                            )
                         face_ids = [int(t) for t in ftokens[1 : 1 + fn_nodes]]
                         if any(n < 0 for n in face_ids):
-                            raise ValueError(
-                                f"negative SU2 marker node id: {face_ids}"
-                            )
+                            raise ValueError(f"negative SU2 marker node id: {face_ids}")
                         face_nodes.append(face_ids)
                     if len(face_nodes) != n_elems:
                         raise ValueError(
@@ -688,15 +693,11 @@ class Su2Adapter(SolverAdapter):
             if self.setup.materials:
                 self.setup.materials[0].density = inc_density
             else:
-                self._cfg_material = MaterialSpec(
-                    name="fluid", density=inc_density
-                )
+                self._cfg_material = MaterialSpec(name="fluid", density=inc_density)
                 self.setup.materials.append(self._cfg_material)
         if inc_velocity is not None:
             self.setup.initial_condition.velocity_vector = inc_velocity
-            self.setup.initial_condition.velocity = float(
-                np.linalg.norm(inc_velocity)
-            )
+            self.setup.initial_condition.velocity = float(np.linalg.norm(inc_velocity))
             self.setup.ref_velocity = self.setup.initial_condition.velocity
         if ref_density is not None:
             self.setup.ref_density = ref_density
@@ -706,9 +707,7 @@ class Su2Adapter(SolverAdapter):
             if self.setup.materials:
                 self.setup.materials[0].dynamic_viscosity = mu
             else:
-                self._cfg_material = MaterialSpec(
-                    name="fluid", dynamic_viscosity=mu
-                )
+                self._cfg_material = MaterialSpec(name="fluid", dynamic_viscosity=mu)
                 self.setup.materials.append(self._cfg_material)
 
         # Turbulence model
@@ -748,13 +747,9 @@ class Su2Adapter(SolverAdapter):
             self.setup.numerics.max_iterations = int(iterations)
         if residual_minval is not None:
             if float(residual_minval).is_integer():
-                self.setup.numerics.residual_target = (
-                    f"1e{int(residual_minval)}"
-                )
+                self.setup.numerics.residual_target = f"1e{int(residual_minval)}"
             else:
-                self.setup.numerics.residual_target = (
-                    f"{10.0**residual_minval:.6e}"
-                )
+                self.setup.numerics.residual_target = f"{10.0**residual_minval:.6e}"
 
         # Materials
         if freestream_density is not None:
