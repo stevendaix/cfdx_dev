@@ -82,20 +82,80 @@ def test_include_results_starccm_no_duplicate_gap(tmp_path: Path) -> None:
     assert _findings(with_results) == _findings(without)
 
 
-def test_include_results_saturne_neutral_export_imports_fields(
-    tmp_path: Path,
-) -> None:
-    export = tmp_path / "results.vtk"
+def _write_vtk_export(path: Path) -> None:
     meshio.Mesh(
         points=np.array([[0.0, 0.0, 0.0], [1.0, 0.0, 0.0], [0.0, 1.0, 0.0]]),
         cells=[("triangle", np.array([[0, 1, 2]]))],
         point_data={"pressure": np.array([1.0, 2.0, 3.0])},
-    ).write(str(export))
+    ).write(str(path))
+
+
+def _write_saturne_case(tmp_path: Path) -> Path:
+    case = tmp_path / "case.xml"
+    case.write_text(
+        '<?xml version="1.0"?><Code_Saturne_GUI></Code_Saturne_GUI>',
+        encoding="utf-8",
+    )
+    return case
+
+
+def test_include_results_saturne_neutral_export_imports_fields(
+    tmp_path: Path,
+) -> None:
+    export = tmp_path / "results.vtk"
+    _write_vtk_export(export)
 
     result = convert(export, solver="saturne", include_results=True)
 
     assert [name for name, _ in result.scalar_fields] == ["pressure"]
     assert result.field_data_source == str(export)
+
+
+def test_include_results_saturne_adjacent_export_imports_fields(
+    tmp_path: Path,
+) -> None:
+    case = _write_saturne_case(tmp_path)
+    export = tmp_path / "results.VTK"
+    _write_vtk_export(export)
+    (tmp_path / "not_an_export.vtk").mkdir()
+
+    without = convert(case, solver="saturne")
+    # The adjacent export is detected: no false "no neutral export" block.
+    assert not any(feature == "neutral_mesh" for _, _, feature, _ in _findings(without))
+    assert without.scalar_fields == []
+
+    with_results = convert(case, solver="saturne", include_results=True)
+    assert [name for name, _ in with_results.scalar_fields] == ["pressure"]
+    assert with_results.field_data_source == str(export)
+
+
+def test_include_results_saturne_case_directory_imports_fields(
+    tmp_path: Path,
+) -> None:
+    _write_saturne_case(tmp_path)
+    export = tmp_path / "results.vtk"
+    _write_vtk_export(export)
+
+    result = convert(tmp_path, solver="saturne", include_results=True)
+
+    assert [name for name, _ in result.scalar_fields] == ["pressure"]
+    assert result.field_data_source == str(export)
+
+
+def test_include_results_saturne_ambiguous_exports_import_none(
+    tmp_path: Path,
+) -> None:
+    case = _write_saturne_case(tmp_path)
+    _write_vtk_export(tmp_path / "a.vtk")
+    _write_vtk_export(tmp_path / "b.vtu")
+
+    result = convert(case, solver="saturne", include_results=True)
+
+    assert result.scalar_fields == []
+    assert any(
+        "none was imported automatically" in detail
+        for _, _, _, detail in _findings(result)
+    )
 
 
 def test_detect_openfoam_requires_polymesh_directory(tmp_path: Path) -> None:

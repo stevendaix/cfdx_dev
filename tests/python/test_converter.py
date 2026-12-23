@@ -18,6 +18,7 @@ from cfdx.io.converter import (
     register_converter,
 )
 from cfdx.io.gap_analysis import GapAnalysis
+from cfdx.io.interfaces import ConversionResult as AdapterResult
 from cfdx.io.schema import CaseSetup, Severity, SourceInfo
 
 DATA_DIR = os.path.abspath(os.path.join(os.path.dirname(__file__), "..", "data"))
@@ -257,6 +258,23 @@ class TestConversionResult:
         assert np.array_equal(result.find_field("p"), [1.0, 2.0])
         assert result.find_field("missing") is None
         assert result.has_mesh is False
+
+    def test_has_mesh_requires_nonempty_points(self):
+        # An empty points array is not a readable mesh geometry and must
+        # not suppress the missing-mesh gap finding.
+        for mesh in (
+            None,
+            {},
+            {"points": None},
+            {"points": np.empty((0, 3))},
+            {"points": 3.5},
+        ):
+            assert ConversionResult(mesh=mesh).has_mesh is False
+            adapter = AdapterResult(source=SourceInfo(), mesh=mesh)
+            assert adapter.has_mesh is False
+        mesh = {"points": np.zeros((1, 3))}
+        assert ConversionResult(mesh=mesh).has_mesh is True
+        assert AdapterResult(source=SourceInfo(), mesh=mesh).has_mesh is True
 
     def test_summary_is_json_serialisable(self):
         result = ConversionResult(source=SourceInfo(solver="Fluent"))
