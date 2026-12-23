@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import math
 import re
 from dataclasses import dataclass
 
@@ -43,7 +44,7 @@ class SolverMetricsParser:
     )
     _CFL = re.compile(rf"\bCFL\s*(?:=|:)\s*({_NUMBER})\b", re.IGNORECASE)
     _RESIDUAL = re.compile(
-        rf"\b(?:residual|res)\s*[(:]?\s*([A-Za-z0-9_.-]+)\s*[)]?\s*(?:=|:)\s*({_NUMBER})\b",
+        rf"\b(?:residual|res)\b\s*[(:]?\s*([A-Za-z0-9_.-]+)\s*[)]?\s*(?:=|:)\s*({_NUMBER})\b",
         re.IGNORECASE,
     )
     # Production solver trace: every named quantity is a ``key=value`` token on
@@ -71,7 +72,9 @@ class SolverMetricsParser:
 
         residuals: list[tuple[str, float]] = []
         for match in self._RESIDUAL.finditer(line):
-            residuals.append((match.group(1), float(match.group(2))))
+            value = float(match.group(2))
+            if math.isfinite(value):
+                residuals.append((match.group(1), value))
 
         # The production solver's structured trace carries its own convergence
         # vocabulary (momentum_residual_relative, continuity_normalized, ...).
@@ -81,9 +84,9 @@ class SolverMetricsParser:
             if match.group("iteration") is not None:
                 iteration = int(match.group("iteration"))
             elif match.group("key") is not None:
-                residuals.append(
-                    (match.group("key").lower(), float(match.group("value")))
-                )
+                value = float(match.group("value"))
+                if math.isfinite(value):
+                    residuals.append((match.group("key").lower(), value))
 
         if iteration is None and time is None and cfl is None and not residuals:
             return None
@@ -97,4 +100,9 @@ class SolverMetricsParser:
     @staticmethod
     def _match_float(pattern: re.Pattern[str], line: str) -> float | None:
         match = pattern.search(line)
-        return float(match.group(1)) if match else None
+        if not match:
+            return None
+        value = float(match.group(1))
+        # Overflow such as 1e999 parses to inf; never propagate it as a
+        # physical time or CFL into the session/monitor state.
+        return value if math.isfinite(value) else None

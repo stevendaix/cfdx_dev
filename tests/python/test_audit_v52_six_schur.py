@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import copy
+import json
 import sys
 import tempfile
 import unittest
@@ -74,6 +75,105 @@ class TestSixSchurAudit(unittest.TestCase):
         self.assertEqual(result["status"], "COMPARABLE_4N_ONLY")
         self.assertFalse(result["physically_qualified"])
         self.assertFalse(result["globalized_6N_preconditioners_compared"])
+
+    def test_nonlinear_report_is_not_proof_without_returned_state(self):
+        item = self.campaign["results"][0]
+        item["nonlinear_convergence_proven"] = True
+        item["exit_code"] = 0
+        item["run_dir"] = str(self.folder / "empty-run")
+        result = audit(self.campaign)
+        row = next(r for r in result["methods"] if r["schur"] == item["schur"])
+        self.assertFalse(row["nonlinear_converged"])
+        self.assertTrue(row["nonlinear_convergence_reported"])
+        self.assertFalse(result["physically_qualified"])
+        self.assertEqual(result["status"], "COMPARABLE_4N_ONLY")
+
+    def test_nonlinear_report_without_run_dir_is_unverified(self):
+        item = self.campaign["results"][0]
+        item["nonlinear_convergence_proven"] = True
+        row = next(
+            r for r in audit(self.campaign)["methods"] if r["schur"] == item["schur"]
+        )
+        self.assertFalse(row["nonlinear_converged"])
+        self.assertTrue(row["nonlinear_convergence_reported"])
+
+    def test_nonlinear_report_rechecked_against_synthetic_returned_state(self):
+        item = self.campaign["results"][0]
+        method = item["schur"]
+        directory = self.folder / "returned-state"
+        directory.mkdir()
+        item.update(
+            nonlinear_convergence_proven=True, exit_code=0, run_dir=str(directory)
+        )
+        summary = {
+            "format": "CFDX-EXECUTION",
+            "process_exit_code": 0,
+            "converged": True,
+        }
+        certificate = {
+            "evaluated": True,
+            "algorithm": "coupled",
+            "schur": method,
+            **dict.fromkeys(
+                (
+                    "sst",
+                    "sst_transport_committed",
+                    "bounded",
+                    "all_finite",
+                    "converged",
+                ),
+                True,
+            ),
+            **dict.fromkeys(
+                (
+                    "momentum_global_relative",
+                    "momentum_max_active_component_relative",
+                    "continuity",
+                    "k",
+                    "omega",
+                    "eddy_viscosity_closure",
+                    "merit",
+                ),
+                0.0,
+            ),
+            "momentum_component_relative": [0.0, 0.0, 0.0],
+        }
+        history = {
+            "format": "CFDX-CONVERGENCE",
+            "converged": True,
+            "iterations": 1,
+            "linear_plan": {
+                "coupled": {
+                    "resolved": True,
+                    "krylov": "fgmres",
+                    "preconditioner": "coupled_block_schur",
+                },
+                "schur_resolved": True,
+                "requested_schur": method,
+                "resolved_schur": method,
+            },
+            "history": [
+                {
+                    "iteration": 1,
+                    "full_order_eligible": True,
+                    "high_order_fraction": 1,
+                    "global_nonlinear_v8": certificate,
+                    "mass_normalized_imbalance": 0.0,
+                }
+            ],
+        }
+        (directory / "execution.json").write_text(json.dumps(summary))
+        (directory / "convergence.json").write_text(json.dumps(history))
+        result = audit(self.campaign)
+        row = next(r for r in result["methods"] if r["schur"] == method)
+        self.assertTrue(row["nonlinear_converged"])
+        self.assertFalse(result["physically_qualified"])
+        # A stale successful summary does not mask an invalid returned-state certificate.
+        certificate["sst_transport_committed"] = False
+        (directory / "convergence.json").write_text(json.dumps(history))
+        row = next(r for r in audit(self.campaign)["methods"] if r["schur"] == method)
+        self.assertFalse(row["nonlinear_converged"])
+        self.assertTrue(row["nonlinear_convergence_reported"])
 
     def test_missing_physical_identity_refused(self):
         for case in self.campaign["cases"].values():

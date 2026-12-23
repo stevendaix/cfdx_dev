@@ -19,7 +19,8 @@ from pathlib import Path
 
 from bfs_schur_fingerprint_v40 import compare_six_fingerprints, parse_fingerprint
 from generate_th03_bfs_case import SCHUR_MODELS
-from run_bfs_six_schur_v37 import physical_input_identity
+from qualify_bfs_schur_evidence import validate_bfs_evidence
+from run_bfs_six_schur_v37 import PRECONDITIONER, physical_input_identity
 
 RESIDUAL = re.compile(r"COUPLED_BLOCK_TRUE_RESIDUAL_V16[^\n]*?full_relative=([^\s]+)")
 LINEAR = re.compile(
@@ -232,6 +233,27 @@ def audit(campaign: dict, require_captures: bool = True) -> dict:
             true_relative = values[-1] if values else None
             solver_iterations = None
             solver_converged = False
+        # A stored campaign summary is not a returned-state certificate.
+        reported_nonlinear = item.get("nonlinear_convergence_proven") is True
+        verified_nonlinear = False
+        run_dir = item.get("run_dir")
+        exit_code = item.get("exit_code")
+        if (
+            reported_nonlinear
+            and isinstance(run_dir, str)
+            and run_dir
+            and type(exit_code) is int
+        ):
+            evidence = validate_bfs_evidence(
+                Path(run_dir),
+                exit_code,
+                algorithm="coupled",
+                schur=method,
+                preconditioner=PRECONDITIONER,
+                case_sha256=identities[method]["case_sha256"],
+                case_path=Path(physical[method]["case"]),
+            )
+            verified_nonlinear = evidence["nonlinear_v8_proven"] is True
         table.append(
             {
                 "schur": method,
@@ -241,7 +263,8 @@ def audit(campaign: dict, require_captures: bool = True) -> dict:
                 "last_4n_true_relative": true_relative,
                 "4n_linear_iterations": solver_iterations,
                 "4n_linear_solver_converged": solver_converged,
-                "nonlinear_converged": item.get("nonlinear_convergence_proven") is True,
+                "nonlinear_convergence_reported": reported_nonlinear,
+                "nonlinear_converged": verified_nonlinear,
                 "6n_jfnk_preconditioner_qualified": False,
             }
         )

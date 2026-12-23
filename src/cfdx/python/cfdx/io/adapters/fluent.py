@@ -35,6 +35,7 @@ Corresponds to the C++ header:
 
 from __future__ import annotations
 
+import math
 import warnings
 from pathlib import Path
 
@@ -207,7 +208,8 @@ class FluentAdapter(SolverAdapter):
                     return True
             return False
         try:
-            first = cas_file.read_text(errors="replace")[:1024]
+            with cas_file.open("rb") as f:
+                first = f.read(1024).decode(errors="replace")
         except OSError:
             return False
         if first.startswith("(") or "COMPILED" in first or "cgns" in first.lower():
@@ -260,7 +262,16 @@ class FluentAdapter(SolverAdapter):
                 )
                 return False
         else:
-            mesh_ok = self.parse_cas(str(cas_file)) if cas_file.exists() else False
+            try:
+                mesh_ok = self.parse_cas(str(cas_file)) if cas_file.exists() else False
+            except ValueError as exc:
+                result.gap_report.unsupported_blocking(
+                    "mesh",
+                    "fluent_cas",
+                    f"Cannot parse Fluent .cas file: {cas_file}: {exc}",
+                    "Ensure the file is a legacy ASCII Fluent .cas (not binary .cas.h5)",
+                )
+                return False
             if not mesh_ok:
                 result.gap_report.unsupported_blocking(
                     "mesh",
@@ -348,8 +359,14 @@ class FluentAdapter(SolverAdapter):
                 self.setup.source_metadata = {"header_tags": list(data_tokens)}
             elif section_id == 2:
                 # Nodes: header is (n_nodes n_dims), then coords
+                if len(data_tokens) < 2:
+                    raise ValueError("truncated Fluent node section header")
                 n_nodes = int(data_tokens[0])
+                if n_nodes < 0:
+                    raise ValueError(f"invalid Fluent node count: {n_nodes}")
                 coords = [float(t) for t in data_tokens[2:]]
+                if not all(math.isfinite(c) for c in coords):
+                    raise ValueError("non-finite Fluent node coordinate")
                 dim = 3  # Fluent stores 3D coords (x y z) per node line
                 for i in range(n_nodes):
                     base = i * dim
@@ -359,15 +376,23 @@ class FluentAdapter(SolverAdapter):
                     self._points.append(pt)
             elif section_id == 3:
                 # Face nodes: header is (n_faces n_max), then var-length face records
+                if len(data_tokens) < 2:
+                    raise ValueError("truncated Fluent face-node section header")
                 i = 2  # skip header
                 while i < len(data_tokens):
                     n_fn = int(data_tokens[i])
                     i += 1
+                    if n_fn < 0 or i + n_fn > len(data_tokens):
+                        raise ValueError(
+                            f"invalid Fluent face-node record size: {n_fn}"
+                        )
                     face = [int(data_tokens[i + j]) - 1 for j in range(n_fn)]
                     i += n_fn
                     self._face_nodes.append(face)
             elif section_id == 4:
                 # Faces: header is (n_faces n_max), then var-length face data
+                if len(data_tokens) < 2:
+                    raise ValueError("truncated Fluent face section header")
                 i = 2  # skip header
                 while i < len(data_tokens):
                     n_cells = int(data_tokens[i])
@@ -386,24 +411,39 @@ class FluentAdapter(SolverAdapter):
                     self._face_neighbour.append(neighbour)
             elif section_id == 5:
                 # Cells: header is (n_cells n_total), then var-length cell records
+                if len(data_tokens) < 2:
+                    raise ValueError("truncated Fluent cell section header")
                 n_cells = int(data_tokens[0])
+                if n_cells < 0:
+                    raise ValueError(f"invalid Fluent cell count: {n_cells}")
                 i = 2  # skip header
                 for _ in range(n_cells):
                     if i >= len(data_tokens):
-                        break
+                        raise ValueError("truncated Fluent cell section")
                     n_cn = int(data_tokens[i])
                     i += 1
+                    if n_cn < 0 or i + n_cn > len(data_tokens):
+                        raise ValueError(
+                            f"invalid Fluent cell-node record size: {n_cn}"
+                        )
                     cell = [int(data_tokens[i + j]) - 1 for j in range(n_cn)]
                     i += n_cn
                     self._cell_nodes.append(cell)
             elif section_id == 31:
                 # Boundary zones: header is (n_zones n_fields_per_zone)
+                if len(data_tokens) < 2:
+                    raise ValueError("truncated Fluent boundary-zone header")
                 n_zones = int(data_tokens[0])
                 fields_per_zone = int(data_tokens[1])
+                if n_zones < 0 or fields_per_zone < 1:
+                    raise ValueError(
+                        f"invalid Fluent boundary-zone header: "
+                        f"{n_zones} zones, {fields_per_zone} fields"
+                    )
                 i = 2
                 for _ in range(n_zones):
-                    if i + fields_per_zone > len(data_tokens):
-                        break
+                    if i + max(fields_per_zone, 6) > len(data_tokens):
+                        raise ValueError("truncated Fluent boundary-zone record")
                     zone_id = int(data_tokens[i])
                     zone_name = data_tokens[i + 1].strip('"')
                     node_type = data_tokens[i + 2]
@@ -425,11 +465,15 @@ class FluentAdapter(SolverAdapter):
                     i += fields_per_zone
             elif section_id == 39:
                 # Materials: header is (n_materials n_fields_per_mat)
+                if len(data_tokens) < 2:
+                    raise ValueError("truncated Fluent material section header")
                 n_mats = int(data_tokens[0])
+                if n_mats < 0:
+                    raise ValueError(f"invalid Fluent material count: {n_mats}")
                 i = 2  # skip header
                 for _ in range(n_mats):
-                    if i + 6 > len(data_tokens):
-                        break
+                    if i + 6 >= len(data_tokens):
+                        raise ValueError("truncated Fluent material record")
                     mat_name = data_tokens[i].strip('"')
                     mat_type = data_tokens[i + 1].strip('"')
                     density = float(data_tokens[i + 2])
@@ -437,6 +481,13 @@ class FluentAdapter(SolverAdapter):
                     cond = float(data_tokens[i + 4])
                     cp = float(data_tokens[i + 5])
                     mw = float(data_tokens[i + 6])
+                    if not all(
+                        math.isfinite(v) and v >= 0
+                        for v in (density, viscosity, cond, cp, mw)
+                    ):
+                        raise ValueError(
+                            f"invalid Fluent material properties for {mat_name!r}"
+                        )
                     i += 7
                     self._materials.append(
                         {
@@ -451,12 +502,19 @@ class FluentAdapter(SolverAdapter):
                     )
             elif section_id == 45:
                 # Cell zone conditions: header is (n_zones n_fields)
+                if len(data_tokens) < 2:
+                    raise ValueError("truncated Fluent cell-zone header")
                 n_zones = int(data_tokens[0])
                 fields_per_zone = int(data_tokens[1])
+                if n_zones < 0 or fields_per_zone < 1:
+                    raise ValueError(
+                        f"invalid Fluent cell-zone header: "
+                        f"{n_zones} zones, {fields_per_zone} fields"
+                    )
                 i = 2
                 for _ in range(n_zones):
-                    if i + fields_per_zone > len(data_tokens):
-                        break
+                    if i + max(fields_per_zone, 5) > len(data_tokens):
+                        raise ValueError("truncated Fluent cell-zone record")
                     zone_id = int(data_tokens[i])
                     zone_name = data_tokens[i + 1].strip('"')
                     node_type = data_tokens[i + 2]
@@ -691,7 +749,7 @@ class FluentAdapter(SolverAdapter):
             "scalar": list(scalar_fields.keys()),
             "vector": list(vector_fields.keys()),
         }
-        result.field_data_source = dat_file
+        result.field_data_source = str(dat_file)
         result.gap_report.supported(
             "results",
             "fluent_dat_h5",
