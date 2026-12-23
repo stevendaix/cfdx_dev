@@ -44,6 +44,7 @@ Corresponds to the C++ header:
 
 from __future__ import annotations
 
+import math
 import re
 from pathlib import Path
 from typing import Optional, Union
@@ -109,6 +110,26 @@ _SATURNE_RESULT_EXTS: frozenset[str] = frozenset(
 # Subset of the above whose field data can ACTUALLY be read (via meshio).
 # The rest are detect-only: presence is recorded, contents are not parsed.
 _SATURNE_READABLE_RESULT_EXTS: frozenset[str] = frozenset({".vtk", ".vtu"})
+
+
+def _material_property(attrib: dict, name: str) -> float:
+    """Parse a material property attribute.
+
+    Missing/empty means unspecified (0.0, per the schema convention);
+    a present value must be a finite, non-negative number.
+    """
+    raw = (attrib.get(name) or "").strip()
+    if not raw:
+        return 0.0
+    try:
+        value = float(raw)
+    except ValueError:
+        raise ValueError(
+            f"invalid Code_Saturne material {name}: {raw!r}"
+        ) from None
+    if not math.isfinite(value) or value < 0.0:
+        raise ValueError(f"invalid Code_Saturne material {name}: {raw!r}")
+    return value
 
 
 class SaturneAdapter(SolverAdapter):
@@ -188,7 +209,16 @@ class SaturneAdapter(SolverAdapter):
 
         # Parse XML
         if xml_file and xml_file.exists():
-            self.parse_xml_setup(str(xml_file))
+            if not self.parse_xml_setup(str(xml_file)):
+                # A present-but-invalid XML setup must not silently degrade
+                # to invented physics/materials with a successful convert().
+                result.gap_report.unsupported_blocking(
+                    "config", "saturne_xml",
+                    f"Cannot parse Code_Saturne XML setup file: {xml_file}: "
+                    f"{self.setup.source_metadata.get('xml_parse_error', 'invalid XML')}",
+                    "Fix the XML setup file (well-formed XML, finite non-negative "
+                    "material density/viscosity) and re-run the conversion",
+                )
         else:
             result.gap_report.unsupported_nonblocking(
                 "config", "saturne_xml",
@@ -198,7 +228,12 @@ class SaturneAdapter(SolverAdapter):
 
         # Parse Python
         if py_file and py_file.exists():
-            self.parse_python_setup(str(py_file))
+            if not self.parse_python_setup(str(py_file)):
+                result.gap_report.unsupported_blocking(
+                    "config", "saturne_py",
+                    f"Cannot read Code_Saturne Python setup file: {py_file}",
+                    "Verify the case script is readable and re-run the conversion",
+                )
         else:
             result.gap_report.unsupported_nonblocking(
                 "config", "saturne_py",
@@ -234,8 +269,11 @@ class SaturneAdapter(SolverAdapter):
     def parse_xml_setup(self, xml_file: str) -> bool:
         try:
             tree = ET.parse(xml_file)
-        except ET.ParseError:
-            self.setup.source_metadata = {"xml_parse_error": "invalid XML structure"}
+        except (ET.ParseError, OSError) as exc:
+            self.setup.source_metadata = {
+                **self.setup.source_metadata,
+                "xml_parse_error": f"invalid XML structure: {exc}",
+            }
             return False
 
         root = tree.getroot()
@@ -288,19 +326,38 @@ class SaturneAdapter(SolverAdapter):
                     bc.value_type = BCValueType.FIXED
                 self.setup.boundary_conditions.append(bc)
 
-            # Handle materials
+            # Handle materials. A missing/empty property stays 0.0
+            # ("unspecified" in the schema) instead of inventing air; a
+            # present property must be finite and non-negative.
             if tag in ("material", "fluid"):
                 mat = MaterialSpec(
                     name=attrib.get("name", "fluid"),
-                    density=float(attrib.get("density", "1.225") or "1.225"),
-                    dynamic_viscosity=float(attrib.get("viscosity", "1.789e-5") or "1.789e-5"),
+                    density=_material_property(attrib, "density"),
+                    dynamic_viscosity=_material_property(attrib, "viscosity"),
                 )
                 self.setup.materials.append(mat)
 
             for child in elem:
                 _walk(child, section)
 
-        _walk(root)
+        # Roll back any partially-applied setup if a value is invalid, so a
+        # rejected file never leaves half-parsed materials/BCs behind.
+        snapshot = (
+            len(self._entries),
+            len(self.setup.boundary_conditions),
+            len(self.setup.materials),
+        )
+        try:
+            _walk(root)
+        except ValueError as exc:
+            del self._entries[snapshot[0]:]
+            del self.setup.boundary_conditions[snapshot[1]:]
+            del self.setup.materials[snapshot[2]:]
+            self.setup.source_metadata = {
+                **self.setup.source_metadata,
+                "xml_parse_error": str(exc),
+            }
+            return False
 
         # Apply detected physics
         for entry in self._entries:
@@ -334,7 +391,10 @@ class SaturneAdapter(SolverAdapter):
         See the module docstring for the full statement of the limitation and
         ``_PYTHON_UNRESOLVABLE_PATTERNS`` for what gets skipped.
         """
-        text = Path(py_file).read_text(errors="replace")
+        try:
+            text = Path(py_file).read_text(errors="replace")
+        except OSError:
+            return False
 
         # The ONLY shape understood: case.set('<literal key>', '<literal value>')
         set_pattern = re.compile(

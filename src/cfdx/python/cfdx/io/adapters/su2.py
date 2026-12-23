@@ -22,6 +22,7 @@ Corresponds to the C++ header:
 from __future__ import annotations
 
 import csv
+import math
 from pathlib import Path
 
 import numpy as np
@@ -254,10 +255,14 @@ class Su2Adapter(SolverAdapter):
 
             if upper.startswith("NDIME="):
                 n_dim = int(line.split("=")[1].strip())
+                if n_dim not in (2, 3):
+                    raise ValueError(f"invalid SU2 NDIME: {n_dim}")
                 self.setup.mesh_info.dimension = n_dim
                 idx += 1
             elif upper.startswith("NELEM="):
                 n_elem = int(line.split("=")[1].strip())
+                if n_elem < 0:
+                    raise ValueError(f"invalid SU2 NELEM: {n_elem}")
                 idx += 1
                 for _ in range(n_elem):
                     if idx >= len(lines):
@@ -265,51 +270,102 @@ class Su2Adapter(SolverAdapter):
                     tokens = lines[idx].split()
                     idx += 1
                     if not tokens:
-                        continue
-                    try:
-                        elem_type = int(tokens[0])
-                    except ValueError:
-                        continue
+                        raise ValueError("empty SU2 element record")
+                    # A non-integer type used to drop the element silently,
+                    # leaving fewer cells than NELEM declares.
+                    elem_type = int(tokens[0])
                     name = _SU2_ELEM_TYPES.get(elem_type, ("UNKNOWN", 0))[0]
                     n_nodes = _SU2_ELEM_TYPES.get(elem_type, ("UNKNOWN", 0))[1]
+                    if len(tokens) < 1 + n_nodes:
+                        raise ValueError(
+                            f"truncated SU2 element record: {lines[idx - 1].strip()!r}"
+                        )
+                    # Known types carry an optional trailing cell id;
+                    # anything beyond it is malformed.  Unknown types
+                    # (e.g. 305) keep their record verbatim as before.
+                    if name != "UNKNOWN" and len(tokens) > 2 + n_nodes:
+                        raise ValueError(
+                            f"malformed SU2 element record: {lines[idx - 1].strip()!r}"
+                        )
+                    if name != "UNKNOWN" and len(tokens) == 2 + n_nodes:
+                        if int(tokens[1 + n_nodes]) < 0:
+                            raise ValueError(
+                                "negative SU2 element cell id: "
+                                f"{lines[idx - 1].strip()!r}"
+                            )
                     node_ids = [int(t) for t in tokens[1 : 1 + n_nodes]]
+                    if any(n < 0 for n in node_ids):
+                        raise ValueError(f"negative SU2 element node id: {node_ids}")
                     elements.append((name, node_ids))
+                if len(elements) != n_elem:
+                    raise ValueError(
+                        f"truncated SU2 element section: {len(elements)} of "
+                        f"{n_elem} elements parsed"
+                    )
                 self._elements = elements
             elif upper.startswith("NPOIN="):
                 n_points = int(line.split("=")[1].strip())
+                if n_points < 0:
+                    raise ValueError(f"invalid SU2 NPOIN: {n_points}")
                 idx += 1
                 for _ in range(n_points):
                     if idx >= len(lines):
                         break
                     tokens = lines[idx].split()
                     idx += 1
-                    if len(tokens) < n_dim + 1:
-                        continue
+                    # The trailing point index is optional in SU2 files
+                    # (some writers omit it); dropping such records would
+                    # silently shift every later point index.
+                    if len(tokens) not in (n_dim, n_dim + 1):
+                        raise ValueError(
+                            f"malformed SU2 point record: {lines[idx - 1].strip()!r}"
+                        )
+                    if len(tokens) == n_dim + 1 and int(tokens[n_dim]) < 0:
+                        raise ValueError(
+                            f"negative SU2 point index: {lines[idx - 1].strip()!r}"
+                        )
                     coords = [float(t) for t in tokens[:n_dim]]
+                    if not all(math.isfinite(c) for c in coords):
+                        raise ValueError(f"non-finite SU2 point coordinate: {tokens[:n_dim]}")
                     if n_dim == 2:
                         coords.append(0.0)
                     points.append(coords)
+                if len(points) != n_points:
+                    raise ValueError(
+                        f"truncated SU2 point section: {len(points)} of "
+                        f"{n_points} points parsed"
+                    )
                 self._points = [np.array(p) for p in points]
                 self.setup.mesh_info.n_vertices = len(points)
             elif upper.startswith("NMARK="):
                 n_mark = int(line.split("=")[1].strip())
+                if n_mark < 0:
+                    raise ValueError(f"invalid SU2 NMARK: {n_mark}")
                 idx += 1
                 for _ in range(n_mark):
                     if idx >= len(lines):
                         break
                     tag_line = lines[idx].strip()
                     idx += 1
-                    if not tag_line.upper().startswith("MARKER_TAG"):
-                        continue
+                    # A missing/malformed tag used to drop the whole marker
+                    # silently (or raise IndexError without '=').
+                    if not tag_line.upper().startswith("MARKER_TAG="):
+                        raise ValueError(f"malformed SU2 marker tag: {tag_line!r}")
                     marker_name = tag_line.split("=", 1)[1].strip()
+                    if not marker_name:
+                        raise ValueError(f"empty SU2 marker tag: {tag_line!r}")
 
                     if idx < len(lines) and lines[idx].strip().upper().startswith(
                         "MARKER_ELEMS="
                     ):
                         n_elems = int(lines[idx].split("=")[1].strip())
+                        if n_elems < 0:
+                            raise ValueError(f"invalid SU2 MARKER_ELEMS: {n_elems}")
                         idx += 1
                     else:
-                        n_elems = 0
+                        raise ValueError(
+                            f"SU2 marker {marker_name!r} has no MARKER_ELEMS section"
+                        )
 
                     face_nodes: list[list[int]] = []
                     for _ in range(n_elems):
@@ -318,21 +374,53 @@ class Su2Adapter(SolverAdapter):
                         ftokens = lines[idx].split()
                         idx += 1
                         if not ftokens:
-                            continue
-                        try:
-                            ftype = int(ftokens[0])
-                        except ValueError:
-                            continue
+                            raise ValueError(
+                                f"empty SU2 marker record for {marker_name!r}"
+                            )
+                        ftype = int(ftokens[0])
+                        fname = _SU2_ELEM_TYPES.get(ftype, ("UNKNOWN", 0))[0]
                         fn_nodes = _SU2_ELEM_TYPES.get(ftype, ("UNKNOWN", 0))[1]
-                        face_nodes.append([int(t) for t in ftokens[1 : 1 + fn_nodes]])
+                        if len(ftokens) < 1 + fn_nodes:
+                            raise ValueError(
+                                f"truncated SU2 marker record: {lines[idx - 1].strip()!r}"
+                            )
+                        # Optional trailing face id, as for elements;
+                        # unknown types keep their record verbatim.
+                        if fname != "UNKNOWN" and len(ftokens) > 2 + fn_nodes:
+                            raise ValueError(
+                                "malformed SU2 marker record: "
+                                f"{lines[idx - 1].strip()!r}"
+                            )
+                        if fname != "UNKNOWN" and len(ftokens) == 2 + fn_nodes:
+                            if int(ftokens[1 + fn_nodes]) < 0:
+                                raise ValueError(
+                                    "negative SU2 marker face id: "
+                                    f"{lines[idx - 1].strip()!r}"
+                                )
+                        face_ids = [int(t) for t in ftokens[1 : 1 + fn_nodes]]
+                        if any(n < 0 for n in face_ids):
+                            raise ValueError(
+                                f"negative SU2 marker node id: {face_ids}"
+                            )
+                        face_nodes.append(face_ids)
+                    if len(face_nodes) != n_elems:
+                        raise ValueError(
+                            f"truncated SU2 marker section {marker_name!r}: "
+                            f"{len(face_nodes)} of {n_elems} faces parsed"
+                        )
 
                     boundaries.append(
                         {
                             "name": marker_name,
-                            "n_elements": n_elems,
+                            "n_elements": len(face_nodes),
                             "node_ids": [n for face in face_nodes for n in face],
                             "face_nodes": face_nodes,
                         }
+                    )
+                if len(boundaries) != n_mark:
+                    raise ValueError(
+                        f"truncated SU2 marker section: {len(boundaries)} of "
+                        f"{n_mark} markers parsed"
                     )
                 self._boundaries = boundaries
 
@@ -370,6 +458,25 @@ class Su2Adapter(SolverAdapter):
                     self.setup.boundary_conditions.append(bc)
             else:
                 idx += 1
+
+        # Node ids are only meaningful against the parsed point count
+        # (NELEM usually precedes NPOIN, so this cannot be checked inline).
+        # A negative id would silently wrap when indexing points downstream
+        # and an out-of-range id would fail far from the malformed record.
+        n_parsed_points = len(self._points)
+        for elem_name, node_ids in self._elements:
+            if node_ids and max(node_ids) >= n_parsed_points:
+                raise ValueError(
+                    f"SU2 {elem_name} node id out of range "
+                    f"({max(node_ids)} >= {n_parsed_points} points): {node_ids}"
+                )
+        for bnd in self._boundaries:
+            for face_ids in bnd["face_nodes"]:
+                if face_ids and max(face_ids) >= n_parsed_points:
+                    raise ValueError(
+                        f"SU2 marker {bnd['name']!r} node id out of range "
+                        f"({max(face_ids)} >= {n_parsed_points} points): {face_ids}"
+                    )
 
         # Build mesh dict (meshio-style)
         cell_data = {}
