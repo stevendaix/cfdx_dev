@@ -101,7 +101,7 @@ def test_invalid_surface_arrays_fail_closed(points, vertices, offsets, message):
 
 def test_surface_quality_limits_are_enforced():
     points = np.asarray([[0.0, 0.0, 0.0], [1.0, 0.0, 0.0], [0.0, 1.0, 0.0]])
-    with pytest.raises(ValueError, match="limits must be positive"):
+    with pytest.raises(ValueError, match="max_faces must be at least 1"):
         analyze_surface_quality(
             points, np.asarray([0, 1, 2]), np.asarray([0, 3]), max_faces=0
         )
@@ -169,7 +169,7 @@ def test_hdf5_surface_analysis_requires_positive_byte_budgets(tmp_path):
     path = tmp_path / "surface-empty.h5"
     with h5py.File(path, "w"):
         pass
-    with pytest.raises(ValueError, match="byte budgets must be positive"):
+    with pytest.raises(ValueError, match="max_block_bytes must be at least 1"):
         analyze_cfdx_surface_file(path, max_block_bytes=0)
 
 
@@ -190,3 +190,51 @@ def test_zero_length_edge_is_degenerate_even_when_polygon_area_is_nonzero():
     assert report.degenerate_face_ids == (0,)
     assert report.zero_length_edge_face_ids == (0,)
     assert report.valid_face_count == 0
+
+
+@pytest.mark.parametrize("scale", [1e-150, 1e150])
+def test_quality_metrics_are_scale_invariant_at_extreme_scales(scale):
+    points = scale * np.asarray(
+        [[0.0, 0.0, 0.0], [1.0, 0.0, 0.0], [1.0, 1.0, 0.0], [0.0, 1.0, 0.0]]
+    )
+    report = analyze_surface_quality(
+        points, np.asarray([0, 1, 2, 3]), np.asarray([0, 4])
+    )
+
+    assert report.valid_face_count == 1
+    assert report.degenerate_face_ids == ()
+    assert report.face_area_min == pytest.approx(scale * scale, rel=1e-12)
+    assert report.edge_length_ratio_max == pytest.approx(1.0)
+    assert report.warpage_ratio_max == pytest.approx(0.0, abs=1e-14)
+
+
+def test_unrepresentable_area_still_reports_finite_ratios():
+    points = 1e200 * np.asarray(
+        [[0.0, 0.0, 0.0], [1.0, 0.0, 0.0], [1.0, 1.0, 0.2], [0.0, 1.0, 0.0]]
+    )
+    report = analyze_surface_quality(
+        points, np.asarray([0, 1, 2, 3]), np.asarray([0, 4])
+    )
+
+    assert report.valid_face_count == 1
+    assert report.face_area_max == float("inf")
+    assert report.edge_length_ratio_max == pytest.approx(1.0, rel=0.1)
+    assert np.isfinite(report.warpage_ratio_max)
+
+
+@pytest.mark.parametrize(
+    "kwargs",
+    [
+        {"max_faces": True},
+        {"max_faces": 2.5},
+        {"max_faces": "3"},
+        {"max_reported_faces": 1.5},
+        {"max_connectivity_entries": None},
+    ],
+)
+def test_quality_limits_must_be_integers(kwargs):
+    points = np.asarray([[0.0, 0.0, 0.0], [1.0, 0.0, 0.0], [0.0, 1.0, 0.0]])
+    with pytest.raises(ValueError, match="must be an integer"):
+        analyze_surface_quality(
+            points, np.asarray([0, 1, 2]), np.asarray([0, 3]), **kwargs
+        )
