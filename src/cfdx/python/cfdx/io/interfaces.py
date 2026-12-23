@@ -21,17 +21,25 @@ from cfdx.io.schema import CaseSetup, SourceInfo
 
 
 def mesh_has_points(mesh: dict | None) -> bool:
-    """True only for a mesh dict carrying at least one point.
+    """Check that the mesh carries finite, real XYZ coordinates.
 
-    An empty ``points`` array is not a readable mesh geometry: counting it
-    as present suppressed the "no readable mesh" gap finding downstream.
+    Accept the same flat or (n, 3) layout as the HDF5 mesh writer, but
+    do not claim that cells or connectivity have been validated.
     """
     if not isinstance(mesh, dict):
         return False
-    points = mesh.get("points")
     try:
-        return points is not None and len(points) > 0
-    except TypeError:
+        points = np.asarray(mesh.get("points"))
+        if points.size == 0 or points.dtype.kind not in "fiu":
+            return False
+        if points.ndim == 1:
+            if points.size % 3:
+                return False
+        elif points.ndim != 2 or points.shape[1] != 3:
+            return False
+        with np.errstate(over="ignore", invalid="ignore"):
+            return bool(np.all(np.isfinite(points.astype(np.float64, copy=False))))
+    except (TypeError, ValueError, OverflowError):
         return False
 
 
