@@ -1459,7 +1459,7 @@ inline void assemble_scalar_equation_into(
             entries.push_back({c, diag[c]});
             std::sort(entries.begin(), entries.end(),
                       [](const auto& a, const auto& b) { return a.first < b.first; });
-    
+
             std::vector<std::pair<std::size_t, double>> merged;
             for (const auto& e : entries) {
                 if (!merged.empty() && merged.back().first == e.first)

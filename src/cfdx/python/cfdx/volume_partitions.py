@@ -10,6 +10,7 @@ AMR or distributed rendering capability is implied by this reader.
 from __future__ import annotations
 
 import math
+import operator
 import stat
 from dataclasses import dataclass
 from pathlib import Path
@@ -122,15 +123,28 @@ def read_volume_partition(
     field: str | None = None,
     max_bytes: int = MAX_TILE_BYTES,
 ) -> VolumePartition:
+    try:
+        if isinstance(start_cell, bool) or isinstance(count, bool):
+            raise TypeError
+        if isinstance(max_bytes, bool):
+            raise TypeError
+        start_cell = operator.index(start_cell)
+        count = operator.index(count)
+        max_bytes = operator.index(max_bytes)
+    except TypeError:
+        raise ValueError(
+            "invalid volume tile cell count/start or memory budget"
+        ) from None
     if (
-        type(start_cell) is not int
-        or start_cell < 0
-        or type(count) is not int
+        start_cell < 0
         or not 1 <= count <= MAX_TILE_CELLS
-        or type(max_bytes) is not int
         or not 1024 * 1024 <= max_bytes <= MAX_TILE_BYTES
     ):
         raise ValueError("invalid volume tile cell count/start or memory budget")
+    if field is not None and not isinstance(field, str):
+        raise ValueError("volume tile field must be a dataset path string")
+    if not isinstance(path, (str, Path)) and not hasattr(path, "__fspath__"):
+        raise TypeError("volume partition path must be a string or path-like")
     path = Path(path)
     if path.is_symlink():
         raise ValueError("volume partition cannot read symbolic-link input")
@@ -217,6 +231,7 @@ def read_volume_partition(
             # Avoid handing VTK a surface with missing/duplicated edges: a
             # polyhedron must have two incident faces per undirected edge.
             edges: dict[tuple[int, int], int] = {}
+            directed: dict[tuple[int, int], int] = {}
             vertices_in_cell: set[int] = set()
             stream.append(len(face_ids))
             for fid in face_ids:
@@ -227,6 +242,7 @@ def read_volume_partition(
                     a, b = int(vertices[k]), int(vertices[(k + 1) % len(vertices)])
                     key = (min(a, b), max(a, b))
                     edges[key] = edges.get(key, 0) + 1
+                    directed[(a, b)] = directed.get((a, b), 0) + 1
                     vertices_in_cell.add(a)
                 stream.append(len(vertices))
                 stream.extend(map(int, vertices))
@@ -234,8 +250,30 @@ def read_volume_partition(
                 len(vertices_in_cell) < 4
                 or not edges
                 or any(v != 2 for v in edges.values())
+                or any(v != 1 for v in directed.values())
             ):
                 raise ValueError("volume tile has open/nonmanifold polyhedral cell")
+            # A closed oriented surface can still be geometrically flat or
+            # inverted (all faces flipped); VTK would receive a degenerate
+            # polyhedron.  Signed volume in units of the largest coordinate
+            # offset (exact power of two) is scale invariant.
+            cell_coords = coords[sorted(vertices_in_cell)]
+            offsets_xyz = cell_coords - cell_coords[0]
+            scale = float(np.max(np.abs(offsets_xyz)))
+            if scale == 0.0:
+                raise ValueError("volume tile has degenerate polyhedral cell")
+            unit = math.ldexp(1.0, math.frexp(scale)[1])
+            local = {
+                int(v): (coords[int(v)] - cell_coords[0]) / unit
+                for v in vertices_in_cell
+            }
+            terms = []
+            for fid in face_ids:
+                ring = [local[int(v)] for v in local_faces[int(fid)]]
+                for k in range(1, len(ring) - 1):
+                    terms.append(float(np.dot(ring[0], np.cross(ring[k], ring[k + 1]))))
+            if math.fsum(terms) <= 0.0:
+                raise ValueError("volume tile has degenerate/inverted polyhedral cell")
         values = None
         if field is not None:
             ds = _field(h5, field)

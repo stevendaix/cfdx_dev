@@ -13,23 +13,45 @@ from __future__ import annotations
 from abc import ABC, abstractmethod
 from dataclasses import dataclass, field
 from pathlib import Path
-from typing import Optional, Union
 
 import numpy as np
-from pydantic import BaseModel
 
-from cfdx.io.schema import CaseSetup, SourceInfo, BoundarySpec, MaterialSpec
 from cfdx.io.gap_analysis import GapAnalysis
+from cfdx.io.schema import CaseSetup, SourceInfo
+
+
+def mesh_has_points(mesh: dict | None) -> bool:
+    """Check that the mesh carries finite, real XYZ coordinates.
+
+    Accept the same flat or (n, 3) layout as the HDF5 mesh writer, but
+    do not claim that cells or connectivity have been validated.
+    """
+    if not isinstance(mesh, dict):
+        return False
+    try:
+        points = np.asarray(mesh.get("points"))
+        if points.size == 0 or points.dtype.kind not in "fiu":
+            return False
+        if points.ndim == 1:
+            if points.size % 3:
+                return False
+        elif points.ndim != 2 or points.shape[1] != 3:
+            return False
+        with np.errstate(over="ignore", invalid="ignore"):
+            return bool(np.all(np.isfinite(points.astype(np.float64, copy=False))))
+    except (TypeError, ValueError, OverflowError):
+        return False
 
 
 @dataclass
 class ConversionResult:
     """Everything an adapter produces after conversion."""
+
     source: SourceInfo
-    mesh: Optional[dict] = None  # meshio.Mesh or dict with points/cells
+    mesh: dict | None = None  # dict with points/cells
     scalar_fields: list[tuple[str, np.ndarray]] = field(default_factory=list)
     vec_fields: list[tuple[str, np.ndarray]] = field(default_factory=list)
-    setup: Optional[CaseSetup] = None
+    setup: CaseSetup | None = None
     gap_report: GapAnalysis = field(default_factory=GapAnalysis)
     available_fields: dict[str, list[str]] = field(default_factory=dict)
     field_data_source: str = ""
@@ -40,7 +62,7 @@ class ConversionResult:
 
     @property
     def has_mesh(self) -> bool:
-        return self.mesh is not None and self.mesh.get("points") is not None
+        return mesh_has_points(self.mesh)
 
 
 class SolverAdapter(ABC):
@@ -64,7 +86,7 @@ class SolverAdapter(ABC):
         ...
 
     @abstractmethod
-    def convert(self, case_path: Union[str, Path], result: ConversionResult) -> bool:
+    def convert(self, case_path: str | Path, result: ConversionResult) -> bool:
         """Parse the source files and populate result.
 
         Returns True if the conversion completed without blocking

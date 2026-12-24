@@ -30,10 +30,9 @@ def cell_trace_metric_name(metric: str) -> str:
         "mass": "|mass defect|",
         "persistence": "Non-decrease streak",
     }
-    try:
-        return names[metric]
-    except KeyError as exc:
-        raise ValueError("metric must be momentum, mass, or persistence") from exc
+    if not isinstance(metric, str) or metric not in names:
+        raise ValueError("metric must be momentum, mass, or persistence")
+    return names[metric]
 
 
 def sampled_cell_scalar_map(
@@ -45,13 +44,30 @@ def sampled_cell_scalar_map(
     callers can render them in a neutral color instead of inventing a value.
     """
     title = cell_trace_metric_name(metric)
+    if (
+        isinstance(trace.n_cells, bool)
+        or not isinstance(trace.n_cells, int)
+        or trace.n_cells < 1
+    ):
+        raise ValueError("trace cell count must be a positive integer")
     values = [math.nan] * trace.n_cells
     field = {
         "momentum": "momentum_scaled",
         "mass": "mass_imbalance_abs",
         "persistence": "nondecrease_streak",
     }[metric]
+    seen: set[int] = set()
     for cell in frame.cells:
+        # A negative ID would silently wrap onto the last cell, attributing
+        # the hotspot to the wrong cell in the overlay.
+        if (
+            isinstance(cell.cell_id, bool)
+            or not isinstance(cell.cell_id, int)
+            or not 0 <= cell.cell_id < trace.n_cells
+            or cell.cell_id in seen
+        ):
+            raise ValueError("frame cell ID duplicate or outside the trace mesh")
+        seen.add(cell.cell_id)
         values[cell.cell_id] = float(getattr(cell, field))
     return title, tuple(values)
 
@@ -78,7 +94,12 @@ def _integer(value: object, name: str, *, min_value: int = 0) -> int:
 def _number(value: object, name: str, *, nonnegative: bool = True) -> float:
     if isinstance(value, bool) or not isinstance(value, (int, float)):
         raise CellConvergenceError(f"{name} must be numeric")
-    result = float(value)
+    try:
+        result = float(value)
+    except OverflowError as exc:
+        # A JSON integer with hundreds of digits is numeric in form but not
+        # representable; report it like any other malformed trace value.
+        raise CellConvergenceError(f"{name} must be finite") from exc
     if not math.isfinite(result) or (nonnegative and result < 0):
         raise CellConvergenceError(
             f"{name} must be finite{' and nonnegative' if nonnegative else ''}"
@@ -134,7 +155,11 @@ class CellFrame:
 
     def ranked(self, by: str = "momentum", limit: int = 30) -> tuple[CellSample, ...]:
         cell_trace_metric_name(by)
-        if not isinstance(limit, int) or not 1 <= limit <= 192:
+        if (
+            isinstance(limit, bool)
+            or not isinstance(limit, int)
+            or not 1 <= limit <= 192
+        ):
             raise ValueError("limit must be within 1..192")
         if by == "momentum":
             key = lambda c: (c.momentum_scaled, c.nondecrease_streak)
@@ -209,7 +234,12 @@ class CellTrace:
 def _read_bounded_file(path: Path, max_bytes: int) -> bytes:
     import os
 
-    if max_bytes < 1024 or max_bytes > 512 * 1024 * 1024:
+    if (
+        isinstance(max_bytes, bool)
+        or not isinstance(max_bytes, int)
+        or max_bytes < 1024
+        or max_bytes > 512 * 1024 * 1024
+    ):
         raise ValueError("trace read budget outside supported bounds")
     # No symlink or special-file reads: a FIFO could hang the GUI forever.
     flags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_NONBLOCK", 0)
@@ -245,7 +275,10 @@ def _read_bounded_file(path: Path, max_bytes: int) -> bytes:
 def read_cell_trace(path: str | Path, *, max_bytes: int = MAX_TRACE_BYTES) -> CellTrace:
     """Read live JSONL or finished output. Ignore *only* a trailing partial line."""
     import hashlib
+    import os
 
+    if not isinstance(path, (str, os.PathLike)):
+        raise CellConvergenceError("trace path must be a string or path")
     source = Path(path)
     raw = _read_bounded_file(source, max_bytes)
     if not raw:
@@ -266,17 +299,25 @@ def read_cell_trace(path: str | Path, *, max_bytes: int = MAX_TRACE_BYTES) -> Ce
                 object_pairs_hook=_unique_pairs,
                 parse_constant=_nonfinite,
             )
-        except (UnicodeError, json.JSONDecodeError) as exc:
+        except CellConvergenceError:
+            raise
+        except (UnicodeError, ValueError) as exc:
+            # ValueError also covers the int-max-str-digits guard json hits
+            # on absurd integer literals, not just JSONDecodeError.
             raise CellConvergenceError(f"invalid trace line {number}: {exc}") from exc
         if not isinstance(value, dict):
             raise CellConvergenceError(f"trace line {number} must be an object")
         return value
 
     header = parse(lines[0], 1)
+    schema_version = header.get("schema_version")
     if (
         header.get("kind") != "header"
         or header.get("format") != "CFDX-CELL-CONVERGENCE"
-        or header.get("schema_version") != 1
+        # Exact integer: True and 1.0 both compare equal to 1 in Python.
+        or isinstance(schema_version, bool)
+        or not isinstance(schema_version, int)
+        or schema_version != 1
     ):
         raise CellConvergenceError("not a supported CFDX cell convergence trace")
     mesh_source = header.get("mesh_source")
@@ -288,7 +329,20 @@ def read_cell_trace(path: str | Path, *, max_bytes: int = MAX_TRACE_BYTES) -> Ce
     top_k = _integer(header.get("top_k"), "top_k", min_value=1)
     if n_cells > 5_000_000 or top_k > 64 or every > 100_000:
         raise CellConvergenceError("diagnostic exceeds native recorder limits")
+    # The native recorder always writes its reference tolerance; the frame
+    # counts below are only meaningful against it, so a missing or malformed
+    # value is a malformed trace, not a default to invent.
+    reference_tolerance = _number(
+        header.get("reference_relative_tolerance"), "reference_relative_tolerance"
+    )
+    if reference_tolerance <= 0:
+        raise CellConvergenceError("reference_relative_tolerance must be positive")
+    if header.get("convergence_certificate", False) is not False:
+        raise CellConvergenceError(
+            "cell trace must not claim a convergence certificate"
+        )
     frames: list[CellFrame] = []
+    fixed_rhs_scale: tuple[float, float, float] | None = None
     finished = False
     accepted: int | None = None
     previous_iteration = 0
@@ -332,11 +386,27 @@ def read_cell_trace(path: str | Path, *, max_bytes: int = MAX_TRACE_BYTES) -> Ce
         comparable = data.get("operator_comparable")
         if not isinstance(comparable, bool):
             raise CellConvergenceError("operator comparability flag must be boolean")
+        if persistent and (not comparable or iteration < 4):
+            # The recorder resets every streak when the operator changes, and
+            # a streak of 3 needs three accepted transitions (iteration >= 4),
+            # so no cell can be persistent in either case.
+            raise CellConvergenceError(
+                "persistent cells disagree with operator comparability or iteration"
+            )
         scale = _triple(data.get("rhs_scale"), "rhs_scale", nonnegative=True)
         if any(value <= 0 for value in scale):
             raise CellConvergenceError("RHS scales must be positive")
+        if fixed_rhs_scale is None:
+            fixed_rhs_scale = scale
+        elif scale != fixed_rhs_scale:
+            # The recorder freezes the RHS denominator at the first accepted
+            # iteration; a drifting scale makes scores and streaks across
+            # frames incomparable.
+            raise CellConvergenceError("RHS scale changed between frames")
         entries = data.get("cells")
-        if not isinstance(entries, list) or len(entries) > min(n_cells, 3 * top_k):
+        if not isinstance(entries, list) or len(entries) > min(
+            n_cells, assessed, 3 * top_k
+        ):
             raise CellConvergenceError("trace frame exceeds bounded top-K collection")
         cells: list[CellSample] = []
         seen: set[int] = set()
@@ -359,11 +429,26 @@ def read_cell_trace(path: str | Path, *, max_bytes: int = MAX_TRACE_BYTES) -> Ce
                 raise CellConvergenceError(
                     "per-cell normalized momentum does not match component residuals"
                 )
-            if streak > iteration:
+            # Streaks start at 0 on the first accepted iteration, grow by at
+            # most one per later transition, reset on an operator change, and
+            # saturate at the recorder's uint16 cap.
+            if streak > min(iteration - 1, 65535) or (streak and not comparable):
                 raise CellConvergenceError(
                     "persistence cannot exceed accepted transitions"
                 )
+            if streak and score <= reference_tolerance:
+                raise CellConvergenceError(
+                    "nondecrease streak at or below the reference tolerance"
+                )
             cells.append(CellSample(cell, center, momentum, score, mass, streak))
+        if sum(cell.momentum_scaled > reference_tolerance for cell in cells) > above:
+            raise CellConvergenceError(
+                "sampled cells above reference exceed the frame count"
+            )
+        if sum(cell.stagnant for cell in cells) > persistent:
+            raise CellConvergenceError(
+                "sampled persistent cells exceed the frame count"
+            )
         frames.append(
             CellFrame(
                 iteration,
