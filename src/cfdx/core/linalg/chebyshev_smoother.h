@@ -40,8 +40,10 @@ public:
             c_.lambda_max > 0.0 ? c_.lambda_max : estimate_lambda_max(A);
         validate_spectrum(lmax);
 
-        const double theta = 0.5 * (lmax + c_.lambda_min);
+        const double theta = lmax - 0.5 * (lmax - c_.lambda_min);
         const double delta = 0.5 * (lmax - c_.lambda_min);
+        const double ratio = delta / theta;
+        double rho = ratio;
         Vector r(rhs.size());
         Vector Ar(rhs.size());
         Vector xprev(x);
@@ -57,8 +59,13 @@ public:
                 alpha = 1.0 / theta;
                 beta = 0.0;
             } else {
-                beta = std::pow(0.5 * delta * alpha, 2.0);
-                alpha = 1.0 / (theta - beta * delta);
+                // rho = T_{k-1}(theta/delta) / T_k(theta/delta).
+                // Work in delta/theta so no large Chebyshev values are formed.
+                const double denominator = 2.0 - ratio * rho;
+                const double next_rho = ratio / denominator;
+                beta = rho * next_rho;
+                alpha = (2.0 / denominator) / theta;
+                rho = next_rho;
             }
 
             for (std::size_t i = 0; i < rhs.size(); ++i) {
