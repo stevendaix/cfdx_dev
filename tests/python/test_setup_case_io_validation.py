@@ -199,5 +199,9 @@ def test_cell_ids_must_be_integer_dataset(tmp_path: Path) -> None:
     with pytest.raises(ValueError, match="integer dataset"):
         _read_case_cell_ids(path)
     with h5py.File(path, "w") as h5:
+        h5.create_dataset("cell_ids", data=["0"])
+    with pytest.raises(ValueError, match="integer dataset"):
+        _read_case_cell_ids(path)
+    with h5py.File(path, "w") as h5:
         h5.create_dataset("cell_ids", data=np.array([5, 3], dtype="u8"))
     assert _read_case_cell_ids(path) == (5, 3)

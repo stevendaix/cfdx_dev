@@ -54,7 +54,9 @@ def _write_mesh(path: Path) -> None:
         h5.create_dataset("cell_offsets", data=[0, 1])
         h5.create_dataset("patch_face_ids", data=[0])
         h5.create_dataset("patch_face_offsets", data=[0, 1])
-        h5.create_dataset("cell_ids", data=["0"])
+        # Integer dataset: read_case_with_dat binds DAT fields by these IDs
+        # and rejects float/string datasets instead of coercing them.
+        h5.create_dataset("cell_ids", data=[0])
         h5.attrs["n_cells"] = 1
         h5.attrs["boundary_patches"] = "inlet:0:1:1"
 
