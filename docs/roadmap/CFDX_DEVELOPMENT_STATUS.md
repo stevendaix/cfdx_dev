@@ -7,6 +7,18 @@ Ce fichier donne la photographie et l’ordre de travail, pas un deuxième backl
 
 
 
+## Jalon vérifié le 24 décembre 2026 à 21 h Paris
+
+[#1312](https://github.com/stevendaix/cfdx_dev/pull/1312) fusionnée par la consolidation à 20 h 51 Paris, merge SHA `4dc0586c98d8316ce8920e59454752add6244054`, master courant `4dc0586c98d8316ce8920e59454752add6244054`. CI native précédente #1312 réussie ; nouvelle CI master [51656368480](https://github.com/stevendaix/cfdx_dev/actions/runs/51656368480) active. 27 PR ouvertes (15 brouillons), la baisse est compensée par l'ouverture externe de [#1313](https://github.com/stevendaix/cfdx_dev/pull/1313) en cours de qualification. #1291 HEAD `c616264f4b076a210f4c584a8e5b9afc54d6e55d` précommit success, [CI native](https://github.com/stevendaix/cfdx_dev/actions/runs/51653124185) in_progress. Ne pas reproduire une campagne ni déplacer une branche pendant ces CI.
+
+| Lot | Témoin et décision |
+|---|---|
+| #1236 — parité CSR / distance | Candidat local sur précédent master27cbf487 : `166f65fbe74fdacfb3c34905d0cc01332efec5aa`, seulement les quatre blobs exacts PR. Release/San 4/4 chacun (22 sparse +35 FV et 2 suites service). 720 systèmes sur 3 grilles, 10 modes convection, diffusion variable, correction non orthogonale réellement non nulle dans 240 cas, 23 040 valeurs de matrices/RHS/diagnostics bit à bit égales par profil. 66 configurations service (11 méthodes, 3 portées, 2 politiques d'échec), 290004 enregistrements distance et décision identiques sur 4 builds. Sur 2072 cellules fluides, tolérance inchangée 0,5 % : BVH zéro violation, Eikonal 888, AD signée/Godunov 460 malgré convergence. Le service ne dépend pas du CSR ; ce lot n'explique pas le N128. Archive `3a73f38312ba1c29d52c9eb50130c679aaea1017e100a262bdf8cee5657322b7` ; candidat non publié, re-synchronisation au nouveau master engagée, aucune nouvelle exécution N128. |
+| SST V107 — forme scalaire distance | Dans le candidat cumulatif #1194 non synchronisé au HEAD actuel : API séquentielle et réassemblage acceptaient 24 formes erronées avec 12 mutations, garde déjà appliquée dans chemin dynamique ; 12 champ invalides, 36/36 refus après correctif, 3 lignes scalaires valides et 1095 lignes numériques historiques conservées bit à bit. 1/1 CTest +11/11 harness Release/San, précommit 4 smoke et audit24/24. Source locale `917e131f5b4d92283f35e3305581a2c080b78eba` et archive `1a7ea7c7d4905b34fc3087ee2df13343b0d208835c1e0323d9d607331f631994`. OpenFOAM13 wallDist champ scalaire lié au maillage, preuve de contrat et non comparaison physique. Aucun seuil/formule changé ; vérifier HEAD live avant décision. |
+| #1290 — reprise MPI | Parent a vérifié archive, tous 31 hashes internes, manifestes 2294 chemins (2 deltas exacts et mêmes modes), logs 5/5 par profil et 4/4 split-communicator. Candidate sur ancien master, non publiée. Attendre la file CI et re-vérifier le nouveau master. |
+
+Prochaines actions : tests courts et synchronisations #1236/#1240 au nouveau master et lot performance AMG indépendant, pas de nouveau N128, ni fusion hors mission de consolidation. La sélection Astra/max reste indisponible sur ce compte ; travail local reproductible délégué aux agents disponibles sans prétendre au modèle demandé.
+
 ## Jalon vérifié le 24 décembre 2026 à 20 h 30 Paris
 
 Master `27cbf487b83b8713dbbf2be65ee1328c3265c5ad`, 27 PR (15 brouillons) au contrôle de 20 h 30. #1312 : [CI native](https://github.com/stevendaix/cfdx_dev/actions/runs/51629073847) terminée avec succès, PR open non déclarée fusionnée ; la qualification complète reste à vérifier par la consolidation. 
