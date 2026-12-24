@@ -7,6 +7,17 @@ Ce fichier donne la photographie et l’ordre de travail, pas un deuxième backl
 
 
 
+## Jalon vérifié le 24 décembre 2026 à 20 h 30 Paris
+
+Master `27cbf487b83b8713dbbf2be65ee1328c3265c5ad`, 27 PR (15 brouillons) au contrôle de 20 h 30. #1312 : [CI native](https://github.com/stevendaix/cfdx_dev/actions/runs/51629073847) terminée avec succès, PR open non déclarée fusionnée ; la qualification complète reste à vérifier par la consolidation. 
+
+| Lot | Vérification concrète et décision |
+|---|---|
+| #1291 — publication séquencée | Après fin de #1312 et vérification de zéro workflow actif ou en file, master et HEAD exacts, arbre `4ef95a9b8917340e838ccb6d1f23d9714479f9aa` publié sur `c616264f4b076a210f4c584a8e5b9afc54d6e55d` (deux parents, 4 delta master, 2295 blobs). Fiche70 corrigée, contrôles locaux du jalon précédent préservés, aucune modification numérique ou relâchement. [CI native automatique](https://github.com/stevendaix/cfdx_dev/actions/runs/51653124185) in_progress, [precommit](https://github.com/stevendaix/cfdx_dev/actions/runs/51653124226) completed / success. Aucune relance manuelle, aucune fusion effectuée ici. |
+| #1290 — reprise MPI/HDF5 | Draft HEAD `99b14a49802cea61dcab574dfba126946bc46ed7` ; deux blobs originaux préservés sur master ci-dessus, arbre local `f6a055d23df726bfbf2c263e23c7a56e5295b0d8`. Release et ASan/UBSan MPI/HDF5 5/5 chacun, redémarrage Poisson 2→3 rangs écart maximal 0 ; précommit et audit verts. Témoin supplémentaire 4 rangs en deux communicateurs indépendants : refus collectif non fini dans un groupe, lecture valide et reprise dans l'autre, 4/4 par profil. Résultats transmis et archive SHA256 `7afdfcfeb6c618a4e67d38ffae214b54e7218e7163ba98c4f93f2bc8d3149bc2`, contrôle parent de l'archive à faire avant publication. Ne comprend pas les précédents prototypes de contrôle de forme/halo. Aucune modification du service ni qualification générale de MPI. |
+
+Prochaine décision : attendre le résultat de #1291 et le contrôle de fusion #1312 par la consolidation ; synchroniser ensuite au master courant les preuves indépendantes #1240/#1290 et traiter le blocage N128 de #1270/#1236 sans répéter la campagne rouge. Pas de nouveau seuil, pas de qualification physique déduite des CI.
+
 ## Jalon vérifié le 24 décembre 2026 à 20 h Paris
 
 Master `27cbf487b83b8713dbbf2be65ee1328c3265c5ad`, 27 PR (15 brouillons), CI native master verte au SHA exact. #1312 seul run actif observé, Release réussi ; DebugSanitizers ([job](https://github.com/stevendaix/cfdx_dev/actions/runs/51629073847/job/159583744013)) a terminé la compilation et exécute Fast CTest depuis 18 h 56 UTC. Aucun nouveau lancement ni fusion. Nouveau [CHECKPOINT #1271](https://github.com/stevendaix/cfdx_dev/issues/1271#issuecomment-8042677666) publié et relu, distinct de la session inefficace signalée par Steven.
