@@ -26,7 +26,7 @@ class InitializationSpec:
 
     def validate(self) -> None:
         if not isinstance(self.mode, InitializationMode):
-            raise ValueError(f"unsupported initialization mode: {self.mode!r}")
+            raise ValueError(f"unsupported initialization mode: {self.mode!r}")  # noqa: TRY004
         if self.mode is InitializationMode.UNIFORM:
             if self.value is None:
                 raise ValueError("uniform initialization requires a value")
