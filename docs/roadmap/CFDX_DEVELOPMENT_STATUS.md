@@ -7,6 +7,19 @@ Ce fichier donne la photographie et l’ordre de travail, pas un deuxième backl
 
 
 
+## Jalon vérifié le 24 décembre 2026 à 14 h Paris
+
+Master `6b845c5d3544205400f5b25288bd78831dce418f` inchangé, 27 PR (15 brouillons), aucune nouvelle fusion. [#1251 — validation totale](https://github.com/stevendaix/cfdx_dev/actions/runs/51561186027) terminée avec 18/20 jobs réussis, native Release/DebugSanitizers réussie ; échec N128 AD et porte totale. Les trois campagnes #1236, #1270, #1251 reproduisent les mêmes métriques : résidu 1,02412278175, 50 064 inversions, 64 000/64 000 itérations. Benchmark, en-tête paroi, CMake et workflow identiques (SHA comparés), 22 401 s de temps solveur cumulés sur ce job, soit 6 h 13 min. Pas une preuve de master seul ni une autorisation de fusion : traiter la cause commune avant de répéter ces campagnes.
+
+| Lot | Témoin, résultat et décision |
+|---|---|
+| #1194 SIMPLEC | V97 `3a8b76020e4aacca3faa57566ef3b744e3976c8c` : 24 témoins stationnaires laminaires manufacturés, 8 écarts de continuité avec l'ordre de correction de référence, 480 vérifications rationnelles par profil. V98 `aaaf40f4c22b2c3c98cea3f76f1d2277a8da3541` : correction flux conservatif à pression prédicteur gelée, option C++ strictement encadrée, OFF par défaut. 24 cas conservatifs, max bilan global 3,55e−15, local 1,78e−15 ; 20 non triviaux restent refusés par le certificat de quantité de mouvement V8, quatre triviaux exacts. 1 824 comparaisons Fraction V97+V98, Release/ASan/UBSan 3/3 tests par profil, red/green et pré-commit. V97 OFF bit-identique, aucun seuil assoupli. Pas de qualification BFS/OpenFOAM exécutable ni intégration production ; branche #1194 non synchronisée au master courant. |
+| #1267 paroi | Arbre expérimental local `6fee7de378dfed817566c5f160fc774d8fb78ef8` : témoin mathématique 2D Eikonal, ancres identiques, M64 L2 1,54679→0,69317 %, inversions 68→0. 45 440 valeurs comparées à oracle indépendant, 6/6 CTest Release et 6/6 ASan/UBSan, pré-commit. Près paroi inchangé, 17 balayages vs 1, aucun gain de temps revendiqué. Aucun changement de production. |
+| #1267 recherche | Oracle indépendant JS 3D octant à faces fixées exactes (pas le cube complet) : 18/18 cas, 6 000 contrôles affines et 512 monotonicité locale. M32 ancré, erreur 2,61314→0,841306 %, inversions 1 662→0 avec 16 bases. Evaluations de bases 59 580→9 532 800 (hors initialisation commune), coût fortement accru, pas de preuve de gain. Sortie exacte SHA256 `39c7f116ffb37532b6e8620b5175a15a4f37cdf2d4baec458945f7a249939f07` reproduite indépendamment. Résultat mathématique local, pas de solveur natif 3D ni N128 AD qualifié. |
+| #1274 RAG | Correction de provenance config/split publiée au HEAD `b8020bf0eaf9ff61d51f76f44444dc9c04db15c4`, arbre exact `fa5b01a4ae1d3bf67aff9cb9f606221987fb2c76`, 2 298 modes/blobs vérifiés. 16 tests locaux, 48 rapports simulés conformes acceptés, 1 056 incohérents rejetés sans écriture partielle. Pré-commit et Knowledge History verts, native Release verte, DebugSanitizers en cours au contrôle, total ignoré. Pas de fusion. |
+
+Prochaine décision : traiter les différences de formulation et de conservation sur témoins courts, optimiser le coût du schéma expérimental avant une extension, poursuivre MPI/restart en parallèle et concentrer l'intégration sur les PR existantes. Garder les seuils et les preuves inchangés.
+
 ## Jalon vérifié le 24 décembre 2026 à 13 h Paris
 
 Master `6b845c5d3544205400f5b25288bd78831dce418f` inchangé, 27 PR (15 brouillons). [#1251](https://github.com/stevendaix/cfdx_dev/pull/1251) au HEAD `baeed556fd6e34c5b75c476baecd209421fb3803` : [CI native](https://github.com/stevendaix/cfdx_dev/actions/runs/51561185996) réussie ; [validation totale](https://github.com/stevendaix/cfdx_dev/actions/runs/51561186027) toujours en cours lors du contrôle, shard long 0 et N128 AD actifs. Aucune fusion nouvelle.
