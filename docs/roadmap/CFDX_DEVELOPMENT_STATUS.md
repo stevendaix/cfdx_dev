@@ -6,6 +6,16 @@
 Ce fichier donne la photographie et l’ordre de travail, pas un deuxième backlog. Les décisions et reprises opérationnelles restent dans les issues permanentes. Un statut est attaché aux SHA et aux preuves utilisés ; « CI réussie » n’est pas « physiquement qualifié ».
 
 
+## Jalon vérifié le 24 décembre 2026 à 10 h Paris
+
+Master inchangé `6b845c5d3544205400f5b25288bd78831dce418f` ; 27 PR ouvertes, dont 15 brouillons. Une seule campagne lourde active.
+
+- **#1270 SST** : [Release et DebugSanitizers](https://github.com/stevendaix/cfdx_dev/actions/runs/51531843396) réussis au HEAD `87afda8a810ebc0a05844bb63c7b3593aa43a072`. [Validation totale](https://github.com/stevendaix/cfdx_dev/actions/runs/51531843682) : 18 jobs terminés avec succès, N128 Advection–Diffusion encore actif. Aucun changement de seuil.
+- **#1267 distance paroi** : candidat local `b2634138de7f20e83598d90989599451878b268e` au HEAD `dca74f47db40f3c0dd49c5735db9c31062cceebf`. Oracle rationnel sur 144 cas par profil, 288 en tout, aucun écart de verdict. Sur une fente plane à parois opposées, 8/8 cas Godunov convergent en 16 balayages ; formulation signée 5/8, échecs aux résolutions paires 32, 64 et 128 sur 1 000 balayages. N128 de cette fente : résidu Godunov 1,60e−9, erreur géométrique maximale 0,001164 contre 0,007906 pour la formulation signée non convergée. Ce témoin isole la sensibilité de crête et de parité, **pas** la cause unique du N128 complexe initial. Les optimisations de graines et traces restent incluses ; 4 CTest Release/ASan/UBSan et pré-commit réussis. Pas de changement de défaut.
+- **#1258 CHT** : candidat local `aee0bae96aee6d077e7be29cfea041c4905b6248` au HEAD `a182aeaad918227549d2dcdaeea8ac6b93685310`. Deux cas difficiles (8 faces, nx=2, dt=0,025, contraste 1 024, deux ordres) : ancienne référence régionale 0/2, centrage minimax 2/2 avec même seuil d'erreur arrière 1e−14 et contrôle analytique 1e−9 W. 158/158 cas Release et 158/158 ASan/UBSan, 4 CTest, pré-commit vert. Options expérimentales désactivées par défaut ; absence de qualification physique complète.
+
+Les candidats locaux ne sont pas fusionnés. LSan non exécuté, MPI désactivé sur ces témoins. Prochaines étapes : terminer le contrôle total en cours, poursuivre le N128 de référence et intégrer les PR existantes uniquement après les gates applicables. Aucune campagne supplémentaire déclenchée pour ce jalon.
+
 ## Point de consolidation vérifié le 24 décembre 2026 à 09 h 07 Paris
 
 **Master :** `6b845c5d3544205400f5b25288bd78831dce418f`. File : **27 PR ouvertes (15 brouillons)**, objectif inchangé de moins de cinq hors recherches longues. Le nombre de PR est une mesure de charge, pas de qualification. Priorité : intégrer les branches existantes, une synchronisation et une campagne complète à la fois.
