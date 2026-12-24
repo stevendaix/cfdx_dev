@@ -164,6 +164,24 @@ def test_recent_project_limit_and_suffix_filter(tmp_path: Path):
     assert normalize_recent_projects([str(other)]) == ()
 
 
+def test_recent_cases_survive_malformed_settings_entries(tmp_path: Path):
+    case_a = tmp_path / "a.cfdx.h5"
+    case_a.write_bytes(b"x")
+    # An unknown ~user makes Path.expanduser() raise RuntimeError; a stale
+    # settings entry must be skipped, never crash the recent menu.
+    assert normalize_recent_projects(["~cfdx_no_such_user/case.h5", str(case_a)]) == (
+        str(case_a),
+    )
+    # QSettings may collapse a one-element list to a plain string.
+    assert normalize_recent_projects(str(case_a)) == (str(case_a),)
+    # Lone surrogates cannot round-trip through settings storage.
+    assert normalize_recent_projects(["/tmp/\udcff.h5"], require_existing=False) == ()
+    # Invalid remember targets preserve the previous list instead of raising.
+    previous = (str(case_a),)
+    for invalid in (None, 17, b"/tmp/a.h5", "/tmp/a\x00.h5"):
+        assert remember_recent_project(invalid, previous) == previous
+
+
 def test_new_project_emits_result_and_selection_reset_events():
     from cfdx.application import ResultsChanged, SelectionChanged
 

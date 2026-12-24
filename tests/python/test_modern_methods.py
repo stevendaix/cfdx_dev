@@ -53,3 +53,34 @@ def test_search_and_compare_are_read_only_and_explicit():
     assert "not certification" in comparison
     assert "no native integration certified" in comparison
     assert "identical case" in comparison
+
+
+def test_catalog_filters_and_construction_reject_malformed_input():
+    import pytest
+    from cfdx.modern_methods import MethodInfo, compare_methods, search_methods
+
+    for call in (
+        lambda: methods_for_family(None),
+        lambda: methods_for_family(123),
+        lambda: search_methods(None),
+        lambda: search_methods(family=None),
+        lambda: search_methods(integration=["all"]),
+        lambda: search_methods("\ud800"),
+        lambda: method_by_key(None),
+        lambda: method_by_key(["AMG"]),
+        lambda: compare_methods(None, None),
+        lambda: MethodInfo(1, 2, 3, 4, 5, 6, 7),
+        lambda: MethodInfo(
+            "FAKE",
+            "Family",
+            "Fake",
+            "Production certified",
+            "Purpose.",
+            "Qualification.",
+            "https://example.invalid/",
+        ),
+    ):
+        with pytest.raises((TypeError, ValueError)):
+            call()
+    with pytest.raises(KeyError):
+        method_by_key("amg")

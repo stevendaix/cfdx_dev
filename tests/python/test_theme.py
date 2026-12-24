@@ -246,3 +246,9 @@ def test_plot_styling_changes_only_background_and_axis_chrome() -> None:
     assert plot.background == THEMES["light"]["surface.canvas"]
     assert plot.axes["left"].text == THEMES["light"]["text.secondary"]
     assert plot.axes["bottom"].pen == THEMES["light"]["border.subtle"]
+
+
+@pytest.mark.parametrize("bad_theme", [None, 17, b"black", ["black"]])
+def test_theme_rejects_non_string_choices(bad_theme) -> None:
+    with pytest.raises(ValueError, match="unsupported CFDX theme"):
+        theme_tokens(bad_theme)

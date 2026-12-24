@@ -111,6 +111,39 @@ def test_unknown_solver_values_are_surfaced_verbatim() -> None:
     assert view.marker == "?"
     assert not view.converged
     assert unknown_state_view(None).key == "None"
+    # Unhashable/malformed solver values surface as unknown, never crash
+    # and never claim convergence.
+    for value in (["RUNNING"], {}, "A\nB\x00C", "\ud800", "", "X" * 100000):
+        view = session_state_view(value)
+        assert view.marker == "?"
+        assert not view.converged
+        assert len(view.label) <= 256
+    assert not unknown_state_view("CONVERGED").converged
+
+
+def test_solver_state_view_invariants_and_immutable_catalogs() -> None:
+    import pytest
+    from cfdx.solver_states import (
+        CONVERGENCE_STATUS_VIEWS,
+        SESSION_STATE_VIEWS,
+        SolverStateView,
+    )
+
+    for kwargs in (
+        {"key": "RUNNING", "converged": True, "terminal": True},
+        {"key": "CONVERGED", "converged": True},
+        {"key": "X", "converged": "false"},
+        {"key": 1},
+        {"key": "X\nY"},
+    ):
+        fields = {"key": "X", "label": "x", "marker": "?", "token": "status.warning"}
+        fields.update(kwargs)
+        with pytest.raises((TypeError, ValueError)):
+            SolverStateView(**fields)  # type: ignore[arg-type]
+    with pytest.raises(TypeError):
+        SESSION_STATE_VIEWS["RUNNING"] = SESSION_STATE_VIEWS["CONVERGED"]  # type: ignore[index]
+    with pytest.raises(TypeError):
+        del CONVERGENCE_STATUS_VIEWS["RUNNING"]  # type: ignore[attr-defined]
 
 
 @pytest.mark.skipif(

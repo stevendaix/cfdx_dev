@@ -25,20 +25,24 @@ class InitializationSpec:
         return ChangeImpact.REQUIRES_RESTART
 
     def validate(self) -> None:
+        if not isinstance(self.mode, InitializationMode):
+            raise ValueError(f"unsupported initialization mode: {self.mode!r}")
         if self.mode is InitializationMode.UNIFORM:
             if self.value is None:
                 raise ValueError("uniform initialization requires a value")
-            if (
-                isinstance(self.value, bool)
-                or not isinstance(self.value, (int, float))
-                or not isfinite(self.value)
-            ):
+            try:
+                finite = (
+                    not isinstance(self.value, bool)
+                    and isinstance(self.value, (int, float))
+                    and isfinite(self.value)
+                )
+            except OverflowError:
+                finite = False
+            if not finite:
                 raise ValueError("uniform initialization value must be finite")
-            if self.field is None or not self.field.strip():
+            if not isinstance(self.field, str) or not self.field.strip():
                 raise ValueError("uniform initialization requires a field")
-        elif self.mode is InitializationMode.FIELD and (
-            self.field is None or not self.field.strip()
-        ):
+        elif not isinstance(self.field, str) or not self.field.strip():
             raise ValueError("field initialization requires a source field")
 
 

@@ -38,3 +38,14 @@ def test_uniform_initialization_rejects_nonfinite_value():
     for bad in (float("nan"), float("inf"), True, "1"):
         with pytest.raises(ValueError):
             InitializationSpec(InitializationMode.UNIFORM, "p", bad).validate()  # type: ignore[arg-type]
+
+
+def test_initialization_rejects_malformed_mode_field_and_value():
+    for spec in (
+        InitializationSpec("uniform", None, None),  # type: ignore[arg-type]
+        InitializationSpec(InitializationMode.UNIFORM, 123, 1.0),  # type: ignore[arg-type]
+        InitializationSpec(InitializationMode.FIELD, 123),  # type: ignore[arg-type]
+        InitializationSpec(InitializationMode.UNIFORM, "p", 10**400),  # type: ignore[arg-type]
+    ):
+        with pytest.raises(ValueError):
+            spec.validate()

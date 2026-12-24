@@ -338,3 +338,49 @@ def test_api_guards_reject_malformed_arguments(tmp_path):
         )
         with pytest.raises(ValueError, match="cell ID"):
             sampled_cell_scalar_map(trace, frame)
+
+
+def test_trace_rejects_unencodable_mesh_source_and_huge_counts(tmp_path) -> None:
+    header = {
+        "kind": "header",
+        "format": "CFDX-CELL-CONVERGENCE",
+        "schema_version": 1,
+        "mesh_source": "/work/mesh.cfdx.h5",
+        "n_cells": 6,
+        "n_faces": 20,
+        "every": 1,
+        "top_k": 3,
+        "reference_relative_tolerance": 1e-6,
+    }
+    for mutation in (
+        {"mesh_source": "\ud800mesh"},
+        {"mesh_source": "mesh\nname"},
+        {"n_faces": 10**400},
+    ):
+        path = tmp_path / "trace.jsonl"
+        # ensure_ascii keeps the lone surrogate as a JSON escape, as a
+        # malformed producer would emit it.
+        path.write_text(json.dumps({**header, **mutation}) + "\n", encoding="utf-8")
+        with pytest.raises(CellConvergenceError):
+            read_cell_trace(path)
+
+
+def test_direct_frame_rejects_nonfinite_metrics(tmp_path) -> None:
+    from cfdx.cell_convergence import CellFrame, CellSample
+
+    trace = read_cell_trace(fixture_trace(tmp_path))
+    for score in (float("nan"), float("inf"), -1.0, True):
+        frame = CellFrame(
+            4,
+            6,
+            0,
+            5,
+            2,
+            True,
+            (2.0, 1.0, 1.0),
+            (CellSample(2, (0, 0, 0), (0, 0, 0), score, 0, 0),),  # type: ignore[arg-type]
+        )
+        with pytest.raises(ValueError, match="finite"):
+            frame.ranked()
+        with pytest.raises(ValueError, match="finite"):
+            sampled_cell_scalar_map(trace, frame)
