@@ -4,11 +4,18 @@ import argparse
 import json
 import sqlite3
 import unicodedata
+from collections import Counter
 from contextlib import closing
 from datetime import datetime, timezone
 from pathlib import Path
 
 MAX_INPUT = 32 * 1024 * 1024
+MAX_FIELD_LENGTH = 2000
+# These values identify the source, record or dataset location. Never shorten
+# them into a different identifier; reject the whole report before writing.
+IDENTITY_FIELDS = frozenset(
+    {"name", "source", "id", "doi", "url", "config", "split", "evidence_kind"}
+)
 FIELDS = (
     "source",
     "id",
@@ -60,7 +67,9 @@ def scalar_metadata(item, fields):
         if value is None or isinstance(value, (bool, int)):
             result[key] = value
         elif isinstance(value, str):
-            result[key] = value[:2000]
+            if key in IDENTITY_FIELDS and len(value) > MAX_FIELD_LENGTH:
+                raise ValueError(f"metadata identity too long: {key}")
+            result[key] = value[:MAX_FIELD_LENGTH]
         else:
             raise ValueError(f"invalid metadata field: {key}")
     return result
@@ -86,7 +95,11 @@ def initialize(db):
 
 def ingest(db, report):
     """Append one retrieval attempt, including failures; do not store corpus text."""
-    if not isinstance(report, dict) or report.get("schema") != 1:
+    if (
+        not isinstance(report, dict)
+        or type(report.get("schema")) is not int
+        or report["schema"] != 1
+    ):
         raise ValueError("unsupported retrieval report")
     if report.get("status") != "unverified_candidates":
         raise ValueError("expected unverified scientific candidates")
@@ -103,20 +116,36 @@ def ingest(db, report):
     names = set()
     for item in statuses:
         name = item["name"]
-        if not isinstance(name, str) or not name or name in names:
+        if not isinstance(name, str) or not name.strip() or name in names:
             raise ValueError("invalid or duplicate source")
         if item["status"] not in ("ok", "error"):
             raise ValueError("invalid provider status")
+        count = item["count"]
+        if item["status"] == "ok":
+            if type(count) is not int or count < 0:
+                raise ValueError("successful provider requires a nonnegative count")
+        elif count is not None and (type(count) is not int or count != 0):
+            raise ValueError("failed provider cannot report candidates")
         names.add(name)
     successful = {item["name"] for item in statuses if item["status"] == "ok"}
     candidates = [scalar_metadata(item, FIELDS) for item in records]
     for item in candidates:
         if item["source"] not in successful or not isinstance(item["id"], str):
             raise ValueError("candidate lacks successful source provenance")
-        if not item["id"] or not isinstance(item["evidence_kind"], str):
+        if (
+            not item["id"].strip()
+            or not isinstance(item["evidence_kind"], str)
+            or not item["evidence_kind"].strip()
+        ):
             raise ValueError("candidate lacks identifier or evidence kind")
         if item["title"] is not None and not isinstance(item["title"], str):
             raise ValueError("invalid title")
+    # Search reports count the retrieved records per successful provider,
+    # including zero-result searches. A matching grand total is insufficient.
+    counts = Counter(item["source"] for item in candidates)
+    for item in statuses:
+        if item["status"] == "ok" and counts[item["name"]] != item["count"]:
+            raise ValueError("provider count does not match candidate records")
     initialize(db)
     with db:
         cursor = db.execute(

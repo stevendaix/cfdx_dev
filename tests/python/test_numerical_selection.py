@@ -33,6 +33,7 @@ def test_build_numerical_selection_uses_registry_keys():
     assert [(e.family, e.configuration_key) for e in selection.entries] == [
         ("gradient", "numerics.gradient.least_squares"),
         ("convection", "numerics.convection.second_order_upwind"),
+        ("interpolation", "numerics.interpolation.linear"),
         ("temporal", "numerics.temporal.bdf2"),
         ("pressure_velocity", "pressure_velocity.simplec"),
         ("linear_solver", "linear.fgmres"),
@@ -41,6 +42,7 @@ def test_build_numerical_selection_uses_registry_keys():
     assert selection.required_families == [
         "gradient",
         "convection",
+        "interpolation",
         "temporal",
         "pressure_velocity",
         "linear_solver",
@@ -68,6 +70,15 @@ def test_unmapped_source_value_is_not_silently_rewritten():
     errors = validate_numerical_selection(scheme)
     assert errors == [
         "unmapped numerical setting for convection: 'source_specific_unknown'"
+    ]
+
+
+def test_unmapped_interpolation_is_not_silently_dropped():
+    scheme = NumericalScheme(momentum_interpolation="QUICK")
+    selection = build_numerical_selection(scheme)
+    assert all(e.family != "interpolation" for e in selection.entries)
+    assert validate_numerical_selection(scheme) == [
+        "unmapped numerical setting for interpolation: 'QUICK'"
     ]
 
 

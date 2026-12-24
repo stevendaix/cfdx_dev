@@ -85,6 +85,42 @@ def test_cells_without_internal_faces_are_marked_unassessed():
     assert 2 not in report.worst_cell_ids
 
 
+@pytest.mark.parametrize("scale", [1e-300, 1e-170, 1e-100, 1e100, 1e160, 1e300])
+def test_volume_skewness_is_scale_invariant(scale):
+    base = analyze_volume_skewness(*two_tetrahedra())
+    arrays = list(two_tetrahedra())
+    arrays[0] = arrays[0] * scale
+    report = analyze_volume_skewness(*arrays)
+    assert report.face_skewness[0] == pytest.approx(base.face_skewness[0])
+    assert report.face_non_orthogonality_deg[0] == pytest.approx(
+        base.face_non_orthogonality_deg[0]
+    )
+    assert report.cell_centres / scale == pytest.approx(base.cell_centres)
+
+
+def test_volume_skewness_rejects_malformed_threshold_limits_and_points():
+    for kwargs in (
+        {"threshold": True},
+        {"threshold": "0.5"},
+        {"threshold": 0.5 + 1j},
+        {"max_cells": True},
+        {"max_cells": 2.5},
+        {"max_faces": "3"},
+        {"max_connectivity": 0},
+    ):
+        with pytest.raises(ValueError):
+            analyze_volume_skewness(*two_tetrahedra(), **kwargs)
+    for points in (
+        two_tetrahedra()[0].astype(complex) + 2j,
+        two_tetrahedra()[0].astype(bool),
+        two_tetrahedra()[0].astype(str),
+    ):
+        arrays = list(two_tetrahedra())
+        arrays[0] = points
+        with pytest.raises(ValueError, match="points must be finite"):
+            analyze_volume_skewness(*arrays)
+
+
 def test_volume_skewness_rejects_invalid_owner_neighbour_indices():
     arrays = list(two_tetrahedra())
     arrays[3] = np.asarray([4, 0, 0, 0, 1, 1, 1])

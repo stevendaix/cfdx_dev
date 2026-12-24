@@ -106,6 +106,30 @@ def test_conservative_remap_rejects_partial_domain_and_skew(tmp_path):
         conservative_box_remap(a, b, "/fields/scalar/T")
 
 
+def test_conservative_remap_rejects_malformed_metadata_and_rank(tmp_path):
+    a = make_cartesian_case(tmp_path / "a.h5", [(0, 1)], [1])
+    for name, mutate in (
+        ("time_array", lambda h: h.attrs.__setitem__("physical_time", [1.0, 2.0])),
+        ("time_complex", lambda h: h.attrs.__setitem__("physical_time", 1 + 2j)),
+        (
+            "units_bytes",
+            lambda h: h["fields/scalar/T"].attrs.__setitem__("units", b"\xff"),
+        ),
+    ):
+        b = make_cartesian_case(tmp_path / f"{name}.h5", [(0, 1)], [1])
+        with h5py.File(b, "r+") as h:
+            mutate(h)
+        with pytest.raises(IncompatibleSimulations, match="physical time|units"):
+            conservative_box_remap(a, b, "/fields/scalar/T")
+    b = make_cartesian_case(tmp_path / "rank.h5", [(0, 1)], [1])
+    with h5py.File(b, "r+") as h:
+        offsets = h["face_offsets"][:]
+        del h["face_offsets"]
+        h.create_dataset("face_offsets", data=offsets.reshape(-1, 1))
+    with pytest.raises(IncompatibleSimulations, match="geometry rank"):
+        conservative_box_remap(a, b, "/fields/scalar/T")
+
+
 def test_surface_sample_bounded_source_indices_and_coverage(tmp_path):
     intervals = [(i / 24, (i + 1) / 24) for i in range(24)]
     p = make_cartesian_case(tmp_path / "mesh.h5", intervals, [1] * 24)

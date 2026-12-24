@@ -18,6 +18,7 @@ from cfdx.io.converter import (
     register_converter,
 )
 from cfdx.io.gap_analysis import GapAnalysis
+from cfdx.io.interfaces import ConversionResult as AdapterResult
 from cfdx.io.schema import CaseSetup, Severity, SourceInfo
 
 DATA_DIR = os.path.abspath(os.path.join(os.path.dirname(__file__), "..", "data"))
@@ -258,6 +259,59 @@ class TestConversionResult:
         assert result.find_field("missing") is None
         assert result.has_mesh is False
 
+    def test_has_mesh_requires_nonempty_points(self):
+        # An empty points array is not a readable mesh geometry and must
+        # not suppress the missing-mesh gap finding.
+        for mesh in (
+            None,
+            {},
+            {"points": None},
+            {"points": np.empty((0, 3))},
+            {"points": 3.5},
+        ):
+            assert ConversionResult(mesh=mesh).has_mesh is False
+            adapter = AdapterResult(source=SourceInfo(), mesh=mesh)
+            assert adapter.has_mesh is False
+        mesh = {"points": np.zeros((1, 3))}
+        assert ConversionResult(mesh=mesh).has_mesh is True
+        assert AdapterResult(source=SourceInfo(), mesh=mesh).has_mesh is True
+
+    @pytest.mark.parametrize(
+        "points",
+        [
+            "not coordinates",
+            [1, 2],
+            [[1, 2]],
+            np.empty((2, 0)),
+            np.zeros((1, 1, 3)),
+            [[1, 2, 3], [4, 5]],
+            [[float("nan"), 0, 0]],
+            [[0, float("inf"), 0]],
+            [[1j, 2, 3]],
+            [["1", "2", "3"]],
+            [[True, False, True]],
+        ],
+    )
+    def test_malformed_points_do_not_claim_mesh(self, points):
+        mesh = {"points": points}
+        result = ConversionResult(mesh=mesh)
+        adapter = AdapterResult(source=SourceInfo(), mesh=mesh)
+        assert not result.has_mesh
+        assert not adapter.has_mesh
+
+    @pytest.mark.parametrize(
+        "points",
+        [
+            [[1, 2, 3], [4, 5, 6]],
+            np.array([[1.0, 2.0, 3.0], [4.0, 5.0, 6.0]]),
+            np.array([1.0, 2.0, 3.0, 4.0, 5.0, 6.0]),
+        ],
+    )
+    def test_valid_points_preserve_mesh(self, points):
+        mesh = {"points": points}
+        assert ConversionResult(mesh=mesh).has_mesh
+        assert AdapterResult(source=SourceInfo(), mesh=mesh).has_mesh
+
     def test_summary_is_json_serialisable(self):
         result = ConversionResult(source=SourceInfo(solver="Fluent"))
         json.dumps(result.summary())
@@ -487,3 +541,51 @@ class TestGapAnalysis:
         result = convert(su2_case)
         findings = result.gap_analysis.findings
         assert len(findings) == len({(f.category, f.feature) for f in findings})
+
+
+class TestMalformedCfdxContainer:
+    """Malformed stored HDF5/gap JSON must not crash conversion."""
+
+    @pytest.mark.parametrize(
+        "gap_json", ["[]", '"hi"', '{"findings": {}}', '{"findings": [42]}']
+    )
+    def test_malformed_gap_json_is_nonblocking(self, tmp_path, gap_json):
+        h5py = pytest.importorskip("h5py")
+        path = tmp_path / "case.cfdx.h5"
+        with h5py.File(path, "w") as f:
+            f.attrs["gap_report_json"] = gap_json
+        result = convert(path)
+        assert any(
+            f.feature == "gap_report_json" for f in result.gap_analysis.findings
+        ) or gap_json.endswith("[42]}")
+
+    def test_unknown_severity_falls_back(self, tmp_path):
+        h5py = pytest.importorskip("h5py")
+        path = tmp_path / "case.cfdx.h5"
+        with h5py.File(path, "w") as f:
+            f.attrs["gap_report_json"] = (
+                '{"findings": [{"severity": "bogus", "category": "mesh"}]}'
+            )
+        result = convert(path)
+        assert any(
+            f.severity == Severity.UNAVAILABLE for f in result.gap_analysis.findings
+        )
+
+    def test_bad_points_shape_is_blocking_not_crash(self, tmp_path):
+        h5py = pytest.importorskip("h5py")
+        path = tmp_path / "case.cfdx.h5"
+        with h5py.File(path, "w") as f:
+            f.create_dataset("points", data=[1.0, 2.0])
+        result = convert(path)
+        assert result.success is False
+        assert not result.has_mesh
+
+    def test_scalar_cell_offsets_is_not_crash(self, tmp_path):
+        h5py = pytest.importorskip("h5py")
+        path = tmp_path / "case.cfdx.h5"
+        with h5py.File(path, "w") as f:
+            f.create_dataset("points", data=[[0.0, 0.0, 0.0]])
+            f.create_dataset("cell_offsets", data=5)
+        result = convert(path)
+        assert result.has_mesh is True
+        assert result.mesh["n_cells"] == 0

@@ -76,6 +76,47 @@ class HistoryTests(unittest.TestCase):
                 self.assertEqual(len(history(db)), 1)
                 self.assertEqual(len(lookup(db)), 1)
 
+    def test_provider_counts_match_retained_candidates(self):
+        for count in (None, True, 0, 2, -1, "1"):
+            with (
+                self.subTest(count=count),
+                closing(sqlite3.connect(":memory:")) as db,
+            ):
+                ingest(db, fixture())
+                report = fixture()
+                report["sources"][0]["count"] = count
+                with self.assertRaises(ValueError):
+                    ingest(db, report)
+                self.assertEqual(len(history(db)), 1)
+                self.assertEqual(len(lookup(db)), 1)
+
+    def test_per_provider_counts_not_just_total(self):
+        with closing(sqlite3.connect(":memory:")) as db:
+            report = fixture()
+            report["sources"] = [
+                {"name": "openalex", "status": "ok", "count": 0},
+                {"name": "semantic_scholar", "status": "ok", "count": 1},
+            ]
+            with self.assertRaises(ValueError):
+                ingest(db, report)
+
+    def test_failed_provider_cannot_claim_positive_count(self):
+        with closing(sqlite3.connect(":memory:")) as db:
+            report = fixture()
+            report["sources"][1]["count"] = 1
+            with self.assertRaises(ValueError):
+                ingest(db, report)
+
+    def test_zero_candidate_success_and_failed_search_preserved(self):
+        with closing(sqlite3.connect(":memory:")) as db:
+            report = fixture()
+            report["sources"][0]["count"] = 0
+            report["records"] = []
+            self.assertEqual(ingest(db, report)["candidates"], 0)
+            self.assertEqual(len(history(db)), 1)
+            self.assertEqual(history(db)[0]["sources"][0]["count"], 0)
+            self.assertEqual(lookup(db), [])
+
     def test_unicode_case_insensitive_search_preserves_metadata(self):
         with closing(sqlite3.connect(":memory:")) as db:
             report = fixture()
@@ -113,6 +154,69 @@ class HistoryTests(unittest.TestCase):
                 self.assertEqual(len(lookup(db, "éTude %_")), 1)
                 self.assertEqual(len(lookup(db, "i\x00and")), 1)
                 self.assertEqual(lookup(db, "etude %_"), [])
+
+    def test_rejects_noncanonical_schema_versions_without_append(self):
+        for schema in (True, 1.0, "1"):
+            with (
+                self.subTest(schema=schema),
+                closing(sqlite3.connect(":memory:")) as db,
+            ):
+                ingest(db, fixture())
+                report = fixture()
+                report["schema"] = schema
+                with self.assertRaises(ValueError):
+                    ingest(db, report)
+                self.assertEqual(len(history(db)), 1)
+
+    def test_provenance_fields_cannot_be_truncated_or_blank(self):
+        long_name = "a" * 2000
+        witnesses = (
+            ("source", long_name + "x"),
+            ("id", "W" * 2001),
+            ("doi", "10.1234/" + "d" * 2000),
+            ("evidence_kind", "e" * 2001),
+            ("url", "https://example.test/" + "x" * 2000),
+            ("config", "c" * 2001),
+            ("split", "s" * 2001),
+            ("id", " "),
+            ("evidence_kind", ""),
+            ("evidence_kind", " "),
+        )
+        for field, value in witnesses:
+            with self.subTest(field=field), closing(sqlite3.connect(":memory:")) as db:
+                ingest(db, fixture())
+                report = fixture()
+                if field == "source":
+                    report["sources"][0]["name"] = long_name
+                report["records"][0][field] = value
+                with self.assertRaises(ValueError):
+                    ingest(db, report)
+                self.assertEqual(len(history(db)), 1)
+                self.assertEqual(len(lookup(db)), 1)
+
+    def test_provider_name_cannot_be_truncated_or_blank(self):
+        for name in ("s" * 2001, " "):
+            with (
+                self.subTest(name_length=len(name)),
+                closing(sqlite3.connect(":memory:")) as db,
+            ):
+                ingest(db, fixture())
+                report = fixture()
+                report["sources"][0]["name"] = name
+                report["records"][0]["source"] = name
+                with self.assertRaises(ValueError):
+                    ingest(db, report)
+                self.assertEqual(len(history(db)), 1)
+
+    def test_provenance_at_exact_length_limit_is_preserved(self):
+        with closing(sqlite3.connect(":memory:")) as db:
+            report = fixture()
+            report["records"][0]["id"] = "W" * 2000
+            report["records"][0]["title"] = "T" * 2001
+            ingest(db, report)
+            row = lookup(db)[0]["metadata"]
+            self.assertEqual(row["id"], "W" * 2000)
+            self.assertEqual(row["title"], "T" * 2000)
 
     def test_literal_search_and_schema(self):
         with closing(sqlite3.connect(":memory:")) as db:

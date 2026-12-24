@@ -81,6 +81,30 @@ class MeshHealthSummary:
         }
 
 
+def _validated_signature(
+    file_signature: tuple[int, int, int, int],
+) -> tuple[int, int, int, int]:
+    if (
+        not isinstance(file_signature, (tuple, list))
+        or len(file_signature) != 4
+        or any(
+            isinstance(v, bool) or not isinstance(v, (int, np.integer)) or v < 0
+            for v in file_signature
+        )
+    ):
+        raise ValueError("invalid source signature")
+    return tuple(int(v) for v in file_signature)
+
+
+def _metric_array(values: object, *, name: str) -> np.ndarray:
+    data = np.asarray(values)
+    # Bool/complex/string arrays would silently coerce to plausible floats
+    # (True -> 1.0, 0.5+2j -> 0.5); only real numeric measurements count.
+    if data.dtype.kind not in "fiu":
+        raise ValueError(f"{name} must contain real numbers")
+    return data.astype(float)
+
+
 def _distribution(
     values: np.ndarray,
     *,
@@ -90,13 +114,13 @@ def _distribution(
     bins: tuple[float, ...],
 ) -> MetricDistribution:
     if (
-        not isinstance(limit, (int, float))
+        not isinstance(limit, (int, float, np.integer, np.floating))
         or isinstance(limit, bool)
         or not math.isfinite(limit)
         or limit <= 0
     ):
         raise ValueError(f"{name} alert threshold must be a positive finite number")
-    data = np.asarray(values, dtype=float)
+    data = _metric_array(values, name=name)
     if data.ndim != 1:
         raise ValueError(f"{name} must be one-dimensional")
     # Missing values use NaN, and infinities are never legitimate measurements.
@@ -135,12 +159,30 @@ def summarize_mesh_health(
     top_n: int = 20,
 ) -> MeshHealthSummary:
     """Summarize only evaluated cells, preserving source identity and bounds."""
-    if isinstance(top_n, bool) or not isinstance(top_n, int) or not 1 <= top_n <= 100:
+    if (
+        isinstance(top_n, bool)
+        or not isinstance(top_n, (int, np.integer))
+        or not 1 <= top_n <= 100
+    ):
         raise ValueError("top_n must be between 1 and 100")
-    if len(file_signature) != 4 or any(not isinstance(v, int) for v in file_signature):
-        raise ValueError("invalid source signature")
-    scores = np.asarray(report.cell_skewness, dtype=float)
-    angles = np.asarray(report.cell_non_orthogonality_deg, dtype=float)
+    top_n = int(top_n)
+    signature = _validated_signature(file_signature)
+    if not isinstance(source_file, (str, Path)) or not str(source_file).strip():
+        raise ValueError("source_file must be a non-empty path")
+    face_count = report.internal_face_count
+    if (
+        isinstance(face_count, bool)
+        or not isinstance(face_count, (int, np.integer))
+        or face_count < 0
+    ):
+        raise ValueError("internal_face_count must be a non-negative integer")
+    scores = _metric_array(
+        report.cell_skewness, name="cell maximum internal-face skewness"
+    )
+    angles = _metric_array(
+        report.cell_non_orthogonality_deg,
+        name="cell maximum face non-orthogonality",
+    )
     if scores.shape != angles.shape:
         raise ValueError("mesh metrics must share the same cell index range")
     skew = _distribution(
@@ -169,12 +211,12 @@ def summarize_mesh_health(
     )
     return MeshHealthSummary(
         cell_count=int(scores.size),
-        internal_face_count=int(report.internal_face_count),
+        internal_face_count=int(face_count),
         skewness=skew,
         non_orthogonality=angle,
         worst_cells=worst,
         source_file=str(source_file),
-        file_signature=file_signature,
+        file_signature=signature,
     )
 
 
@@ -194,7 +236,9 @@ def analyze_mesh_health_file(
         int(stat.st_size),
         int(stat.st_mtime_ns),
     )
-    if expected_signature is not None and expected_signature != signature:
+    if expected_signature is not None and (
+        _validated_signature(expected_signature) != signature
+    ):
         raise RuntimeError("mesh has changed since it was inspected")
     report = analyze_cfdx_volume_skewness(
         source,

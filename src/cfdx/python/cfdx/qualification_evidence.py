@@ -9,12 +9,37 @@ from __future__ import annotations
 import hashlib
 import json
 import math
+import os
 import re
 from pathlib import Path
 
 from .qualification_center import read_qualification_registry
 
 _SHA = re.compile(r"[0-9a-f]{40}\Z")
+
+
+def _unique_object(pairs):
+    """Reject ambiguous duplicate JSON keys rather than trusting the last one."""
+    result = {}
+    for key, value in pairs:
+        if key in result:
+            raise ValueError(f"duplicate proof JSON key: {key!r}")
+        result[key] = value
+    return result
+
+
+def _reject_constant(value):
+    raise ValueError(f"non-finite JSON constant: {value}")
+
+
+def _finite_nonnegative(value) -> bool:
+    if isinstance(value, bool) or not isinstance(value, (float, int)):
+        return False
+    try:
+        converted = float(value)
+    except OverflowError:
+        return False
+    return math.isfinite(converted) and converted >= 0
 
 
 def _hash(path):
@@ -32,8 +57,12 @@ def qualification_evidence_manifest(registry_path, evidence_root, commit_sha: st
     case_id, status PASS, and a nonempty list of test/evidence artifact names.
     Missing, stale, malformed and inconclusive proofs are never PASS.
     """
-    if not _SHA.fullmatch(commit_sha):
+    if not isinstance(commit_sha, str) or not _SHA.fullmatch(commit_sha):
         raise ValueError("required exact 40-character lowercase commit SHA")
+    if not isinstance(evidence_root, (str, os.PathLike)) or not isinstance(
+        os.fspath(evidence_root), str
+    ):
+        raise TypeError("evidence_root must be a string path")
     registry = read_qualification_registry(registry_path)
     root = Path(evidence_root).resolve()
     proofs = []
@@ -46,7 +75,11 @@ def qualification_evidence_manifest(registry_path, evidence_root, commit_sha: st
             and path.stat().st_size <= 256 * 1024
         ):
             try:
-                doc = json.loads(path.read_text(encoding="utf-8"))
+                doc = json.loads(
+                    path.read_text(encoding="utf-8"),
+                    object_pairs_hook=_unique_object,
+                    parse_constant=_reject_constant,
+                )
                 if (
                     doc.get("case_id") == case.id
                     and doc.get("commit_sha") == commit_sha
@@ -59,26 +92,27 @@ def qualification_evidence_manifest(registry_path, evidence_root, commit_sha: st
                     if any(
                         not isinstance(v, str) or not v or Path(v).name != v
                         for v in names
-                    ):
-                        raise ValueError("unsafe evidence path")
+                    ) or len(set(names)) != len(names):
+                        raise ValueError("unsafe or duplicate evidence path")
                     hashes = doc.get("artifact_sha256")
                     checks = doc.get("checks")
                     if not isinstance(hashes, dict) or set(hashes) != set(names):
                         raise ValueError("missing artifact hashes")
                     if not isinstance(checks, list) or not checks:
                         raise ValueError("missing physical oracle checks")
+                    seen_checks = set()
                     for check in checks:
-                        if not isinstance(check, dict) or not isinstance(
-                            check.get("name"), str
+                        if (
+                            not isinstance(check, dict)
+                            or not isinstance(check.get("name"), str)
+                            or not check["name"].strip()
+                            or check["name"] in seen_checks
                         ):
-                            raise ValueError("malformed physical check")  # noqa: TRY004
+                            raise ValueError("malformed physical check")
+                        seen_checks.add(check["name"])
                         measured, limit = check.get("error"), check.get("limit")
-                        if any(
-                            isinstance(x, bool)
-                            or not isinstance(x, (float, int))
-                            or not math.isfinite(x)
-                            or x < 0
-                            for x in (measured, limit)
+                        if not (
+                            _finite_nonnegative(measured) and _finite_nonnegative(limit)
                         ):
                             raise ValueError(
                                 "physical check requires finite nonnegative error and limit"
@@ -102,7 +136,7 @@ def qualification_evidence_manifest(registry_path, evidence_root, commit_sha: st
                     )
                 else:
                     reason = "proof incomplete, not physical, or on a different HEAD"
-            except (OSError, ValueError, TypeError, AttributeError):
+            except (OSError, ValueError, TypeError, AttributeError, OverflowError):
                 reason = "malformed or incomplete proof"
         proofs.append(
             {

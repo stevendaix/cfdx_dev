@@ -14,6 +14,13 @@ Use an operator-selected private local database and public generic queries.
 Do not commit the SQLite database or raw provider output. The confirmation
 flag is not a confidentiality filter. Each ingestion appends a run, including
 failed searches; repeat runs are intentionally preserved as observations.
+Schema version must be the integer 1; identifiers and source locators over
+2,000 characters are rejected rather than truncated, and blank provenance
+identifiers are rejected before any append. Descriptive title text remains
+bounded to 2,000 characters.
+Successful-provider counts must match retained candidate records independently
+for each provider; failed providers cannot claim a positive candidate count.
+A zero-result successful search is still a valid observation.
 The DOI is normalized and indexed, but results are not merged or promoted to
 scientific evidence. A Hugging Face row number is a locator in the observed
 split, not a stable paper identifier. Searches are literal Unicode case-insensitive

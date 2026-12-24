@@ -116,6 +116,7 @@ def build_numerical_selection(numerics: NumericalScheme) -> NumericalSelectionCo
 
     _add(cfg, "gradient", numerics.gradient_operator, _GRADIENT_KEYS)
     _add(cfg, "convection", numerics.momentum_scheme, _CONVECTION_KEYS)
+    _add(cfg, "interpolation", numerics.momentum_interpolation, _INTERPOLATION_KEYS)
     if _normalise(numerics.transient_scheme) not in ("", "steady"):
         _add(cfg, "temporal", numerics.transient_scheme, _TEMPORAL_KEYS)
 
@@ -145,6 +146,7 @@ def validate_numerical_selection(numerics: NumericalScheme) -> list[str]:
     checks = (
         ("gradient", numerics.gradient_operator, _GRADIENT_KEYS),
         ("convection", numerics.momentum_scheme, _CONVECTION_KEYS),
+        ("interpolation", numerics.momentum_interpolation, _INTERPOLATION_KEYS),
         ("pressure_velocity", numerics.coupled_solver, _PRESSURE_VELOCITY_KEYS),
         ("schur", numerics.coupled_schur, _SCHUR_KEYS),
     )

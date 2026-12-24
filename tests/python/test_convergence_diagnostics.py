@@ -107,3 +107,48 @@ def test_out_of_order_sample_is_not_silent_divergence():
         ],
     )
     assert analyze_monitor_series(series)[0].decades_per_iteration == pytest.approx(-1)
+
+
+def test_malformed_telemetry_is_rejected_with_value_error():
+    # The run center only catches ValueError around analyze_monitor_series;
+    # a giant integer must not escape as OverflowError.
+    with pytest.raises(ValueError, match="non-finite"):
+        analyze_monitor_series(build_series([10**400]))
+    with pytest.raises(ValueError, match="metric name"):
+        analyze_monitor_series(build_series([1.0], name="  "))
+    with pytest.raises(ValueError, match="metric name"):
+        metric_group(None)
+    bad_values = MonitorSeries("solver", [MonitorSample(1, 0.0, [("r", 1.0)])])
+    with pytest.raises(ValueError, match="monitor values"):
+        analyze_monitor_series(bad_values)
+
+
+def test_out_of_order_samples_are_rejected_not_reversed():
+    series = MonitorSeries(
+        "solver",
+        [
+            MonitorSample(i, float(i), {"momentum_residual_relative": 10**-i})
+            for i in (4, 3, 2, 1)
+        ],
+    )
+    with pytest.raises(ValueError, match="monotonic"):
+        analyze_monitor_series(series)
+
+
+def test_cfl_is_skipped_regardless_of_case():
+    series = MonitorSeries(
+        "solver",
+        [MonitorSample(i, float(i), {"cfl": 0.5}) for i in range(1, 6)],
+    )
+    assert analyze_monitor_series(series) == ()
+
+
+def test_index_like_limits_are_accepted():
+    class Index:
+        def __index__(self):
+            return 6
+
+    rows = analyze_monitor_series(build_series([1.0] * 8), window=Index())
+    assert rows[0].count == 6
+    with pytest.raises(ValueError, match="window"):
+        analyze_monitor_series(build_series([1.0]), window=True)
