@@ -9,8 +9,10 @@ Boundary faces are excluded.
 from __future__ import annotations
 
 from dataclasses import dataclass
-from math import prod
+from math import frexp, isfinite, prod
+from numbers import Real
 from pathlib import Path
+from typing import Any
 
 import numpy as np
 
@@ -18,6 +20,29 @@ MAX_VOLUME_CELLS = 100_000
 MAX_VOLUME_FACES = 500_000
 MAX_VOLUME_CONNECTIVITY = 2_000_000
 MAX_VOLUME_SOURCE_BYTES = 64 * 1024 * 1024
+
+
+def _validated_limit(value: Any, label: str, *, minimum: int) -> int:
+    if isinstance(value, (bool, np.bool_)):
+        raise ValueError(f"{label} must be an integer")  # noqa: TRY004
+    try:
+        limit = value.__index__()
+    except AttributeError:
+        raise ValueError(f"{label} must be an integer") from None
+    if limit < minimum:
+        raise ValueError(f"{label} must be at least {minimum}")
+    return int(limit)
+
+
+def _validated_threshold(value: Any) -> float:
+    if isinstance(value, (bool, np.bool_)) or not isinstance(value, Real):
+        raise ValueError(  # noqa: TRY004
+            "skewness threshold must be finite and positive"
+        )
+    threshold = float(value)
+    if not isfinite(threshold) or threshold <= 0:
+        raise ValueError("skewness threshold must be finite and positive")
+    return threshold
 
 
 @dataclass(frozen=True)
@@ -53,15 +78,20 @@ def analyze_volume_skewness(
     max_connectivity: int = MAX_VOLUME_CONNECTIVITY,
 ) -> VolumeSkewnessReport:
     """Compute a reproducible internal-face skewness indicator and adjacency."""
-    xyz = np.asarray(points, dtype=np.float64)
+    threshold = _validated_threshold(threshold)
+    max_cells = _validated_limit(max_cells, "max_cells", minimum=1)
+    max_faces = _validated_limit(max_faces, "max_faces", minimum=1)
+    max_connectivity = _validated_limit(max_connectivity, "max_connectivity", minimum=1)
+    raw_points = np.asarray(points)
+    if raw_points.dtype.kind not in "fiu":
+        raise ValueError("points must be finite with shape (n_points, 3)")
+    xyz = raw_points.astype(np.float64, copy=False)
     fv = np.asarray(face_vertices)
     fo = np.asarray(face_offsets)
     own = np.asarray(owner)
     nei = np.asarray(neighbour)
     cf = np.asarray(cell_faces)
     co = np.asarray(cell_offsets)
-    if not np.isfinite(threshold) or threshold <= 0:
-        raise ValueError("skewness threshold must be finite and positive")
     if xyz.ndim != 2 or xyz.shape[1] != 3 or not np.isfinite(xyz).all():
         raise ValueError("points must be finite with shape (n_points, 3)")
     for name, array in (
@@ -124,29 +154,58 @@ def analyze_volume_skewness(
     # Match CFDX GeometryCache: polygon face centres/areas first, then
     # area-weighted provisional cell centres, orient face area vectors from
     # owner to neighbour, and use the core mesh_quality.h skewness definition.
+    # Skewness and non-orthogonality are dimensionless, so work in units of
+    # a power of two near the largest coordinate magnitude: the rescaling is
+    # exact and keeps centre arithmetic finite for very large or very small
+    # (but finite) meshes.  Face areas are kept per face in units of that
+    # face's own extent, with the remaining power of two carried separately,
+    # so a face far smaller than the mesh extent neither overflows nor
+    # underflows.  Only the reported cell centres are rescaled back.
+    peak = float(np.max(np.abs(xyz))) if xyz.size else 0.0
+    coordinate_exponent = frexp(peak)[1] if peak > 0.0 else 0
+    if coordinate_exponent:
+        xyz = np.ldexp(xyz, -coordinate_exponent)
     face_centres = np.empty((n_faces, 3), dtype=np.float64)
+    # Area vector divided by the squared face extent; the true vector in
+    # scaled coordinates is this times face_vector_factors, shifted by
+    # face_area_exponents powers of two.
     face_area_vectors = np.empty((n_faces, 3), dtype=np.float64)
     face_areas = np.empty(n_faces, dtype=np.float64)
+    face_area_mantissas = np.empty(n_faces, dtype=np.float64)
+    face_area_exponents = np.empty(n_faces, dtype=np.int64)
+    face_vector_factors = np.empty(n_faces, dtype=np.float64)
     for face_id in range(n_faces):
         polygon = xyz[fv[int(fo[face_id]) : int(fo[face_id + 1])]]
         centre = polygon.mean(axis=0)
         centred = polygon - centre
-        area_vector = (
-            np.sum(np.cross(centred, np.roll(centred, -1, axis=0)), axis=0) * 0.5
-        )
-        area = float(np.linalg.norm(area_vector))
-        if not np.isfinite(area) or area <= np.finfo(float).tiny:
+        extent = float(np.max(np.abs(centred)))
+        if extent == 0.0:
             raise ValueError(f"face {face_id} is degenerate")
+        unit = centred / extent
+        area_vector = np.sum(np.cross(unit, np.roll(unit, -1, axis=0)), axis=0) * 0.5
+        area = float(np.linalg.norm(area_vector))
+        longest = float(
+            np.max(np.linalg.norm(np.roll(unit, -1, axis=0) - unit, axis=1))
+        )
+        if not np.isfinite(area) or area <= 64.0 * np.finfo(float).eps * longest**2:
+            raise ValueError(f"face {face_id} is degenerate")
+        mantissa, exponent = frexp(extent)
         face_centres[face_id] = centre
         face_area_vectors[face_id] = area_vector
         face_areas[face_id] = area
+        face_area_mantissas[face_id] = area * mantissa * mantissa
+        face_area_exponents[face_id] = 2 * exponent
+        face_vector_factors[face_id] = mantissa * mantissa
 
     cell_centres = np.empty((n_cells, 3), dtype=np.float64)
     for cell_id in range(n_cells):
         face_ids = cf[int(co[cell_id]) : int(co[cell_id + 1])]
-        weights = face_areas[face_ids]
+        exponents = face_area_exponents[face_ids]
+        weights = np.ldexp(
+            face_area_mantissas[face_ids], exponents - int(np.max(exponents))
+        )
         total_area = float(weights.sum())
-        if not np.isfinite(total_area) or total_area <= np.finfo(float).tiny:
+        if not np.isfinite(total_area) or total_area <= 0.0:
             raise ValueError(f"cell {cell_id} has invalid total face area")
         cell_centres[cell_id] = np.average(
             face_centres[face_ids], axis=0, weights=weights
@@ -170,18 +229,35 @@ def analyze_volume_skewness(
     # skewness score merely because its individual faces have nonzero area.
     for cell_id in range(n_cells):
         face_ids = cf[int(co[cell_id]) : int(co[cell_id + 1])]
-        signed_volume = 0.0
+        # Align each face term on the largest power of two before summing,
+        # and judge the result against the summed term magnitudes so the
+        # zero-volume gate is relative to the cell's own size.
+        terms = []
         for face_id_value in face_ids:
             face_id = int(face_id_value)
             sign = 1.0 if int(own[face_id]) == cell_id else -1.0
-            signed_volume += (
+            term = (
                 float(
                     (face_centres[face_id] - cell_centres[cell_id])
                     @ (sign * oriented_face_vectors[face_id])
                 )
+                * float(face_vector_factors[face_id])
                 / 3.0
             )
-        if not np.isfinite(signed_volume) or abs(signed_volume) <= np.finfo(float).tiny:
+            terms.append((term, int(face_area_exponents[face_id])))
+        peak_exponent = max(exponent for _, exponent in terms)
+        signed_volume = sum(
+            float(np.ldexp(term, exponent - peak_exponent)) for term, exponent in terms
+        )
+        term_scale = sum(
+            abs(float(np.ldexp(term, exponent - peak_exponent)))
+            for term, exponent in terms
+        )
+        if (
+            not np.isfinite(signed_volume)
+            or term_scale == 0.0
+            or abs(signed_volume) <= 16.0 * np.finfo(float).eps * term_scale
+        ):
             raise ValueError(f"cell {cell_id} has zero or non-finite volume")
 
     face_scores = np.full(n_faces, np.nan, dtype=np.float64)
@@ -196,15 +272,16 @@ def analyze_volume_skewness(
         adjacency[owner_id].add(neighbour_id)
         adjacency[neighbour_id].add(owner_id)
         line = cell_centres[neighbour_id] - cell_centres[owner_id]
-        line_norm = float(np.linalg.norm(line))
-        if line_norm <= np.finfo(float).tiny:
+        line_scale = float(np.max(np.abs(line)))
+        if line_scale == 0.0:
             raise ValueError(
                 f"cells adjacent to face {face_id} have coincident centroids"
             )
-        area_vector = oriented_face_vectors[face_id]
-        cosine = float(
-            np.clip((line @ area_vector) / (line_norm * face_areas[face_id]), -1.0, 1.0)
-        )
+        scaled_line = line / line_scale
+        line_norm = float(np.linalg.norm(scaled_line))
+        unit_line = scaled_line / line_norm
+        unit_normal = oriented_face_vectors[face_id] / face_areas[face_id]
+        cosine = float(np.clip(unit_line @ unit_normal, -1.0, 1.0))
         non_orthogonality = float(np.degrees(np.arccos(cosine)))
         face_non_orthogonality[face_id] = non_orthogonality
         for cell_id in (owner_id, neighbour_id):
@@ -215,10 +292,18 @@ def analyze_volume_skewness(
                 else max(previous, non_orthogonality)
             )
         owner_to_face = face_centres[face_id] - cell_centres[owner_id]
-        projection = float(owner_to_face @ line) / (line_norm * line_norm)
-        projected = cell_centres[owner_id] + line * projection
-        # Same convention as CFDX core/geometry/mesh_quality.h.
-        score = float(np.linalg.norm(face_centres[face_id] - projected) / line_norm)
+        projected = cell_centres[owner_id] + unit_line * float(
+            owner_to_face @ unit_line
+        )
+        # Same convention as CFDX core/geometry/mesh_quality.h: distance
+        # from the face centre to the centre line, over the centre
+        # distance.  Divide by the line scale first so a very short centre
+        # line cannot underflow the squared norm.
+        with np.errstate(over="ignore", invalid="ignore"):
+            score = float(
+                np.linalg.norm((face_centres[face_id] - projected) / line_scale)
+                / line_norm
+            )
         face_scores[face_id] = score
         for cell_id in (owner_id, neighbour_id):
             previous = cell_scores[cell_id]
@@ -244,7 +329,7 @@ def analyze_volume_skewness(
         face_skewness=face_scores,
         face_non_orthogonality_deg=face_non_orthogonality,
         cell_non_orthogonality_deg=cell_non_orthogonality,
-        cell_centres=cell_centres,
+        cell_centres=np.ldexp(cell_centres, coordinate_exponent),
         cell_neighbours=tuple(tuple(sorted(values)) for values in adjacency),
         worst_cell_ids=tuple(problem_order[:20]),
         bad_cell_ids=tuple(int(i) for i in bad),

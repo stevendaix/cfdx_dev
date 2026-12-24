@@ -8,6 +8,7 @@ from __future__ import annotations
 
 import math
 import mmap
+import operator
 import os
 import stat
 import struct
@@ -28,6 +29,15 @@ class CellMapError(ValueError):
     """Binary output is malformed, inconsistent, or too expensive to read."""
 
 
+def _exact_int(value, name: str) -> int:
+    if isinstance(value, (bool, np.bool_)):
+        raise TypeError(f"{name} must be an integer, not a boolean")
+    try:
+        return operator.index(value)
+    except TypeError:
+        raise TypeError(f"{name} must be an integer") from None
+
+
 @dataclass(frozen=True)
 class CellMapFrame:
     iteration: int
@@ -39,6 +49,9 @@ class CellFieldMap:
     """Read-only, memory-mapped observations; uncommitted tail is omitted."""
 
     def __init__(self, path: str | Path, max_bytes: int = MAX_MAP_BYTES):
+        if not isinstance(path, (str, os.PathLike)):
+            raise TypeError("cell map path must be a string or path-like object")
+        max_bytes = _exact_int(max_bytes, "max_bytes")
         self.path = Path(path)
         self._mapping = None
         flags = (
@@ -73,7 +86,14 @@ class CellFieldMap:
 
     def close(self):
         if self._mapping is not None:
-            self._mapping.close()
+            try:
+                self._mapping.close()
+            except BufferError as exc:
+                # Rows views still export the mapping; it stays open so the
+                # caller can release them and close again.
+                raise CellMapError(
+                    "cell map rows are still in use; release them before closing"
+                ) from exc
             self._mapping = None
 
     def _parse(self):
@@ -94,7 +114,10 @@ class CellFieldMap:
         pos = 36 + size
         if pos > len(raw):
             raise CellMapError("truncated cell map header")
-        self.mesh_source = raw[36:pos].decode("utf-8")
+        try:
+            self.mesh_source = raw[36:pos].decode("utf-8")
+        except UnicodeDecodeError as exc:
+            raise CellMapError("mesh provenance is not valid UTF-8") from exc
         if not self.mesh_source:
             raise CellMapError("empty mesh provenance")
         self.frames = []
@@ -108,15 +131,22 @@ class CellFieldMap:
                 if pos + 12 > len(raw):
                     break  # live, unfinished end marker
                 (accepted,) = struct.unpack_from("<Q", raw, pos + 4)
-                if accepted < previous or pos + 12 != len(raw):
+                if (
+                    accepted < previous
+                    or pos + 12 != len(raw)
+                    or (accepted > 0 and not self.frames)
+                ):
                     raise CellMapError("invalid end marker")
                 self.complete = True
                 self.accepted_iterations = accepted
                 pos += 12
                 break
             if marker != b"FRME":
-                # Only an incomplete trailing fragment can be ignored.
-                if pos + 4 > len(raw):
+                # Only an incomplete trailing fragment of a marker the
+                # writer could still be appending can be ignored.
+                if pos + 4 > len(raw) and (
+                    b"FRME".startswith(marker) or b"CFND".startswith(marker)
+                ):
                     break
                 raise CellMapError("invalid cell frame marker")
             end = pos + 13 + record_bytes + 4
@@ -140,12 +170,15 @@ class CellFieldMap:
             raise CellMapError("no committed full-cell map frame")
         if iteration is None:
             return self.frames[-1]
+        iteration = _exact_int(iteration, "iteration")
         for frame in self.frames:
             if frame.iteration == iteration:
                 return frame
         raise CellMapError("requested iteration has no full-cell snapshot")
 
     def rows(self, iteration: int | None = None):
+        if self._mapping is None:
+            raise CellMapError("cell map is closed")
         frame = self.frame(iteration)
         rows = np.frombuffer(
             self._mapping, dtype=ROW_DTYPE, count=self.n_cells, offset=frame.offset
@@ -159,6 +192,23 @@ class CellFieldMap:
             raise CellMapError("invalid full-cell momentum residual")
         if np.any(~np.isfinite(rows["mass"][valid])) or np.any(rows["mass"][valid] < 0):
             raise CellMapError("invalid full-cell mass defect")
+        # The native tracker only ever writes canonical unassessed rows
+        # (NaN residuals, zero streak) and a streak is a count of accepted
+        # transitions above the reference tolerance under a comparable
+        # operator, so it cannot exceed the transitions before this frame.
+        if (
+            np.any(rows["streak"][~valid] != 0)
+            or np.any(~np.isnan(rows["momentum"][~valid]))
+            or np.any(~np.isnan(rows["mass"][~valid]))
+        ):
+            raise CellMapError("invalid unassessed cell row")
+        streaks = rows["streak"][valid]
+        if np.any(streaks > min(frame.iteration - 1, 65535)) or np.any(
+            (streaks > 0) & (rows["momentum"][valid] <= self.reference_tolerance)
+        ):
+            raise CellMapError("invalid per-cell persistence streak")
+        if not frame.operator_comparable and np.any(streaks > 0):
+            raise CellMapError("persistence streak under an incomparable operator")
         return rows
 
     def scalar(self, metric: str, iteration: int | None = None):
@@ -171,9 +221,17 @@ class CellFieldMap:
         valid = rows["valid"] == 1
         values = np.full(self.n_cells, np.nan, dtype=np.float64)
         if metric == "momentum":
-            values[valid] = np.log10(
-                np.maximum(rows["momentum"][valid] / self.reference_tolerance, 1e-12)
+            # Log domain: the ratio itself overflows/underflows for extreme
+            # but finite residuals and tolerances, while the log ratio is
+            # always representable. Zero keeps the historical -12 floor.
+            momentum = rows["momentum"][valid]
+            scaled = np.full(momentum.shape, -12.0, dtype=np.float64)
+            positive = momentum > 0
+            scaled[positive] = np.maximum(
+                np.log10(momentum[positive]) - math.log10(self.reference_tolerance),
+                -12.0,
             )
+            values[valid] = scaled
             return values, (-2.0, 4.0), "log10(momentum defect / reference)"
         if metric == "mass":
             values[valid] = np.log10(np.maximum(rows["mass"][valid], 1e-18))
