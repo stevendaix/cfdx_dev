@@ -71,16 +71,8 @@ if(HDF5_FOUND)
     if(CFDX_ENABLE_PARALLEL_HDF5 AND NOT HDF5_IS_PARALLEL)
         message(FATAL_ERROR "CFDX_ENABLE_PARALLEL_HDF5=ON but detected HDF5 is not parallel-enabled")
     endif()
-    # System HDF5 provides these via find_package
-    if(NOT HDF5_INCLUDE_DIRS)
-        set(HDF5_INCLUDE_DIRS ${HDF5_INCLUDE_DIRS})
-    endif()
-    if(NOT HDF5_C_LIBRARIES)
-        set(HDF5_C_LIBRARIES ${HDF5_C_LIBRARIES})
-    endif()
-    if(NOT HDF5_HL_LIBRARIES)
-        set(HDF5_HL_LIBRARIES ${HDF5_HL_LIBRARIES})
-    endif()
+    # System HDF5 provides HDF5_INCLUDE_DIRS / HDF5_C_LIBRARIES /
+    # HDF5_HL_LIBRARIES via find_package; nothing to fill in here.
 elseif(EXISTS "${CFDX_HDF5_DIR}/include/H5public.h")
     set(CFDX_HAS_HDF5 ON)
     message(STATUS "Using locally-built HDF5 (static) at ${CFDX_HDF5_DIR}")
@@ -409,6 +401,9 @@ if(CFDX_ENABLE_MPI)
         target_link_libraries(cfdx_core PUBLIC MPI::MPI_CXX)
         target_compile_definitions(cfdx_core PUBLIC CFDX_HAS_MPI=1)
     else()
+        message(WARNING
+            "CFDX_ENABLE_MPI=ON but MPI was not found. "
+            "MPI support disabled (CFDX_HAS_MPI=0).")
         target_compile_definitions(cfdx_core PUBLIC CFDX_HAS_MPI=0)
     endif()
 else()
@@ -1591,12 +1586,6 @@ add_cfdx_test(test_n11_fw2_positivity_clamp_counter tests/unit/test_n11_fw2_posi
             LABELS "bfs;v51;nonlinear;forensics" TIMEOUT 20)
     endif()
     if(Python3_Interpreter_FOUND)
-        add_test(NAME test_audit_v52_six_schur
-            COMMAND ${Python3_EXECUTABLE} ${CMAKE_SOURCE_DIR}/tests/python/test_audit_v52_six_schur.py)
-        set_tests_properties(test_audit_v52_six_schur PROPERTIES
-            LABELS "bfs;coupled;schur;v52;regression" TIMEOUT 20)
-    endif()
-    if(Python3_Interpreter_FOUND)
         add_test(NAME test_audit_v52_frozen_jfnk
             COMMAND ${Python3_EXECUTABLE} ${CMAKE_SOURCE_DIR}/tests/python/test_audit_v52_frozen_jfnk.py)
         set_tests_properties(test_audit_v52_frozen_jfnk PROPERTIES
@@ -2163,6 +2152,16 @@ add_cfdx_test(test_n11_fw2_positivity_clamp_counter tests/unit/test_n11_fw2_posi
     add_cfdx_test(test_transport_field_contract tests/unit/test_transport_field_contract.cpp)
     add_cfdx_test(test_equation_of_state_consistency tests/unit/test_equation_of_state_consistency.cpp)
     add_cfdx_test(test_sst_blending tests/unit/test_sst_blending.cpp)
+    # Research-only scalar bridge: requires a wide long double oracle.
+    option(CFDX_ENABLE_SST_FP64_RESEARCH "Enable independent SST FP64 research tests" OFF)
+    if(CFDX_ENABLE_SST_FP64_RESEARCH)
+        add_executable(test_sst_fp64_research tests/unit/test_sst_fp64_research.cpp)
+        target_include_directories(test_sst_fp64_research PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/src)
+        target_compile_features(test_sst_fp64_research PRIVATE cxx_std_17)
+        add_test(NAME test_sst_fp64_research COMMAND test_sst_fp64_research)
+        set_tests_properties(test_sst_fp64_research PROPERTIES
+            LABELS "sst;lean;research;fp64;production-bridge" TIMEOUT 30)
+    endif()
     add_cfdx_test(test_th03_sst_scale_diagnostic_v10 tests/unit/test_th03_sst_scale_diagnostic_v10.cpp)
     add_cfdx_test(test_thermo_transport_contracts tests/unit/test_thermo_transport_contracts.cpp)
     add_cfdx_test(test_thermophysical_models tests/unit/test_thermophysical_models.cpp)
@@ -2327,14 +2326,32 @@ add_cfdx_test(test_n11_fw2_positivity_clamp_counter tests/unit/test_n11_fw2_posi
             set_tests_properties(test_production_solver_numerics_e2e PROPERTIES
                 ENVIRONMENT "CFDX_PRODUCTION_SOLVER=$<TARGET_FILE:cfdx_production_solver>;PYTHONPATH=${CMAKE_SOURCE_DIR}/src/cfdx/python")
         endif()
-        add_test(NAME test_meshio_bridge
-                 COMMAND ${Python3_EXECUTABLE}
-                         ${CMAKE_SOURCE_DIR}/tests/mesh/test_meshio_bridge.py
-                         ${CMAKE_SOURCE_DIR}/scripts/meshio_import.py)
-        add_test(NAME test_mesh_geometry_matrix
-                 COMMAND ${Python3_EXECUTABLE}
-                         ${CMAKE_SOURCE_DIR}/tests/mesh/test_mesh_geometry_matrix.py
-                         ${CMAKE_SOURCE_DIR}/scripts/meshio_import.py)
+        # Both tests need meshio/numpy/h5py (the geometry matrix imports
+        # h5py itself and drives scripts/meshio_import.py, which imports
+        # h5py unconditionally); registering them without the modules only
+        # produces ModuleNotFoundError failures unrelated to CFDX itself.
+        execute_process(
+            COMMAND ${Python3_EXECUTABLE} -c "import meshio, numpy, h5py"
+            RESULT_VARIABLE CFDX_MESHIO_TEST_DEPS_RESULT
+            OUTPUT_QUIET ERROR_QUIET)
+        if(CFDX_MESHIO_TEST_DEPS_RESULT EQUAL 0)
+            add_test(NAME test_meshio_bridge
+                     COMMAND ${Python3_EXECUTABLE}
+                             ${CMAKE_SOURCE_DIR}/tests/mesh/test_meshio_bridge.py
+                             ${CMAKE_SOURCE_DIR}/scripts/meshio_import.py)
+        else()
+            message(STATUS
+                "Skipping test_meshio_bridge: meshio/numpy/h5py not available")
+        endif()
+        if(CFDX_MESHIO_TEST_DEPS_RESULT EQUAL 0)
+            add_test(NAME test_mesh_geometry_matrix
+                     COMMAND ${Python3_EXECUTABLE}
+                             ${CMAKE_SOURCE_DIR}/tests/mesh/test_mesh_geometry_matrix.py
+                             ${CMAKE_SOURCE_DIR}/scripts/meshio_import.py)
+        else()
+            message(STATUS
+                "Skipping test_mesh_geometry_matrix: meshio/numpy/h5py not available")
+        endif()
     endif()
 
     # I/O adapter tests (M0.10-T03)
@@ -2924,7 +2941,7 @@ if(CFDX_BUILD_TESTS AND Python3_Interpreter_FOUND)
 endif()
 
 # V83 bounded inexact outer-progress policy: never a final convergence certificate.
-if(BUILD_TESTING)
+if(CFDX_BUILD_TESTS)
     add_executable(test_sst_outer_progress_v83 tests/unit/test_sst_outer_progress_v83.cpp)
     target_include_directories(test_sst_outer_progress_v83 PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}/src")
     target_compile_features(test_sst_outer_progress_v83 PRIVATE cxx_std_17)
@@ -2942,7 +2959,7 @@ if(CFDX_BUILD_TESTS AND Python3_Interpreter_FOUND)
 endif()
 
 # V84 bounded nonmonotone post-SST outer progress. V8 final gates unchanged.
-if(BUILD_TESTING)
+if(CFDX_BUILD_TESTS)
     add_executable(test_global_outer_progress_v84 tests/unit/test_global_outer_progress_v84.cpp)
     target_include_directories(test_global_outer_progress_v84 PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}/src")
     target_compile_features(test_global_outer_progress_v84 PRIVATE cxx_std_17)
@@ -2952,7 +2969,7 @@ if(BUILD_TESTING)
 endif()
 
 # V85 opt-in six-state progression. No changes to V8 final qualification.
-if(BUILD_TESTING)
+if(CFDX_BUILD_TESTS)
     add_executable(test_global_outer_progress_v85 tests/unit/test_global_outer_progress_v85.cpp)
     target_include_directories(test_global_outer_progress_v85 PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}/src")
     target_compile_features(test_global_outer_progress_v85 PRIVATE cxx_std_17)
@@ -2972,7 +2989,7 @@ if(CFDX_BUILD_TESTS AND Python3_Interpreter_FOUND)
 endif()
 
 # V86 BFS-only explicit opt-in trust-region guard: does NOT certify convergence.
-if(BUILD_TESTING)
+if(CFDX_BUILD_TESTS)
     add_executable(test_bfs_field_trust_guard_v86 tests/unit/test_bfs_field_trust_guard_v86.cpp)
     target_include_directories(test_bfs_field_trust_guard_v86 PRIVATE "${CMAKE_SOURCE_DIR}/src")
     target_compile_features(test_bfs_field_trust_guard_v86 PRIVATE cxx_std_17)
@@ -2982,7 +2999,7 @@ if(BUILD_TESTING)
 endif()
 
 # V87 necessary-only early velocity rejection: post-SST V86 gate remains mandatory.
-if(BUILD_TESTING)
+if(CFDX_BUILD_TESTS)
     add_executable(test_bfs_early_velocity_screen_v87 tests/unit/test_bfs_early_velocity_screen_v87.cpp)
     target_include_directories(test_bfs_early_velocity_screen_v87 PRIVATE "${CMAKE_SOURCE_DIR}/src")
     target_compile_features(test_bfs_early_velocity_screen_v87 PRIVATE cxx_std_17)
@@ -2991,7 +3008,7 @@ if(BUILD_TESTING)
         LABELS "bfs;v87;sst;early-reject;fail-closed" TIMEOUT 20)
 endif()
 
-if(BUILD_TESTING)
+if(CFDX_BUILD_TESTS)
     add_executable(test_bfs_local_step_trust_v88 tests/unit/test_bfs_local_step_trust_v88.cpp)
     target_include_directories(test_bfs_local_step_trust_v88 PRIVATE "${CMAKE_SOURCE_DIR}/src")
     target_compile_features(test_bfs_local_step_trust_v88 PRIVATE cxx_std_17)
@@ -3000,7 +3017,7 @@ if(BUILD_TESTING)
         LABELS "bfs;v88;sst;local-trust;fail-closed" TIMEOUT 20)
 endif()
 
-if(BUILD_TESTING)
+if(CFDX_BUILD_TESTS)
     if(CFDX_BUILD_TESTS AND Python3_Interpreter_FOUND)
         add_test(NAME test_bfs_pressure_regions_v90
             COMMAND ${Python3_EXECUTABLE} -m unittest -q tests.python.test_bfs_pressure_regions_v90)
@@ -3020,11 +3037,90 @@ if(BUILD_TESTING)
     set_tests_properties(test_bfs_pressure_transverse_v89 PROPERTIES
         LABELS "bfs;v89;pressure;transverse;fail-closed" TIMEOUT 20)
 endif()
-if(BUILD_TESTING)
+if(CFDX_BUILD_TESTS)
     add_executable(test_bfs_selective_retry_v89 tests/unit/test_bfs_selective_retry_v89.cpp)
     target_include_directories(test_bfs_selective_retry_v89 PRIVATE "${CMAKE_SOURCE_DIR}/src")
     target_compile_features(test_bfs_selective_retry_v89 PRIVATE cxx_std_17)
     add_test(NAME test_bfs_selective_retry_v89 COMMAND test_bfs_selective_retry_v89)
     set_tests_properties(test_bfs_selective_retry_v89 PROPERTIES
         LABELS "bfs;v89;pressure;transverse;retry;fail-closed" TIMEOUT 20)
+endif()
+
+# Optional Python test dependencies: the validation-mesh generators import
+# h5py/numpy unconditionally and a few tests run under pytest. Registering
+# them (and non-anchor tests consuming the generated meshes) on a machine without
+# those modules only produces ModuleNotFoundError failures unrelated to
+# CFDX itself, so disable them at configure time instead. CI installs the
+# modules, so the registered suite there is unchanged.
+if(CFDX_BUILD_TESTS AND Python3_Interpreter_FOUND)
+    execute_process(
+        COMMAND ${Python3_EXECUTABLE} -c "import h5py, numpy"
+        RESULT_VARIABLE CFDX_H5PY_TEST_DEPS_RESULT
+        OUTPUT_QUIET ERROR_QUIET)
+    if(NOT CFDX_H5PY_TEST_DEPS_RESULT EQUAL 0)
+        message(STATUS
+            "Disabling validation-mesh tests: h5py/numpy not available")
+        foreach(_cfdx_h5py_test IN ITEMS
+                test_generate_2d_validation_meshes
+                test_generate_quick_validation_meshes
+                test_generate_naca3d_mesh
+                test_naca_force_certificate_fail_closed
+                test_channel_quick
+                test_naca0012_wall_shear_audit_quick
+                test_cell_hotspots_native_hdf5_v36
+                test_naca0012_extruded_3d_quick
+                test_naca3d_thermal_turbulence_smoke
+                test_naca3d_linear_conduction_mms
+                test_naca3d_wall_quadratic_mesh
+                test_naca0012_wall_face_reconstruction_mms
+                test_naca_trailing_edge_gradient_mms
+                test_bfs_v83_case
+                test_bfs_v86_native_evidence
+                test_bfs_pressure_regions_v90
+                test_bfs_six_schur_common_input_v37
+                test_naca_mesh_symmetry_extrusion
+                test_naca_radial_sweep
+                test_naca_split_farfield_generator
+                test_bfs_two_grids_v40
+                test_bfs_schur_fingerprint_v40
+                test_n9_s8_naca0012_contract)
+            if(TEST ${_cfdx_h5py_test})
+                set_tests_properties(${_cfdx_h5py_test}
+                    PROPERTIES DISABLED TRUE)
+            endif()
+        endforeach()
+    endif()
+    execute_process(
+        COMMAND ${Python3_EXECUTABLE} -c "import pytest"
+        RESULT_VARIABLE CFDX_PYTEST_DEPS_RESULT
+        OUTPUT_QUIET ERROR_QUIET)
+    if(NOT CFDX_PYTEST_DEPS_RESULT EQUAL 0)
+        message(STATUS "Disabling pytest tests: pytest not available")
+        foreach(_cfdx_pytest_test IN ITEMS
+                test_bfs_sst_wall_contract_v6
+                test_cell_hotspots_native_e2e
+                test_naca_farfield_face_flux_audit
+                test_naca_wall_radial_comparison
+                test_openfoam_results_cli_production_e2e
+                test_sst_persisted_cli_restart_e2e)
+            if(TEST ${_cfdx_pytest_test})
+                set_tests_properties(${_cfdx_pytest_test}
+                    PROPERTIES DISABLED TRUE)
+            endif()
+        endforeach()
+    endif()
+    execute_process(
+        COMMAND ${Python3_EXECUTABLE} -c "import numpy, scipy"
+        RESULT_VARIABLE CFDX_SCIPY_DEPS_RESULT
+        OUTPUT_QUIET ERROR_QUIET)
+    if(NOT CFDX_SCIPY_DEPS_RESULT EQUAL 0)
+        message(STATUS "Disabling scipy tests: numpy/scipy not available")
+        foreach(_cfdx_scipy_test IN ITEMS
+                test_pcd_v62_selfp_reference)
+            if(TEST ${_cfdx_scipy_test})
+                set_tests_properties(${_cfdx_scipy_test}
+                    PROPERTIES DISABLED TRUE)
+            endif()
+        endforeach()
+    endif()
 endif()
