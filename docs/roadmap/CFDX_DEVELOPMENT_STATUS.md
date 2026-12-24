@@ -6,6 +6,20 @@
 Ce fichier donne la photographie et l’ordre de travail, pas un deuxième backlog. Les décisions et reprises opérationnelles restent dans les issues permanentes. Un statut est attaché aux SHA et aux preuves utilisés ; « CI réussie » n’est pas « physiquement qualifié ».
 
 
+
+## Jalon vérifié le 24 décembre 2026 à 12 h Paris
+
+Master `6b845c5d3544205400f5b25288bd78831dce418f` inchangé, 27 PR ouvertes (15 brouillons). [#1270 validation totale](https://github.com/stevendaix/cfdx_dev/actions/runs/51531843682) terminée en échec : 18/20 jobs, N128 Advection–Diffusion et gate final. [#1251](https://github.com/stevendaix/cfdx_dev/pull/1251) synchronisée au HEAD `baeed556fd6e34c5b75c476baecd209421fb3803`, arbre testé `fcdd4531f6f44bead23eee9a902c11685cefa798`. [Validation totale #1251](https://github.com/stevendaix/cfdx_dev/actions/runs/51561186027) en cours ; ne pas relancer une campagne concurrente. Aucun merge dans ce créneau.
+
+| Lot | Témoin, résultat et décision |
+|---|---|
+| #1194 SST | V94 expérimentale locale, arbre `b9e06668a03437813a304f29bfe2859a568948ca` relatif au HEAD `b2e8e32f6028d70a4067abeb99a26ed2881cb454`. La diffusion de k est gelée avant omega comme dans l'ordre OpenFOAM 13 : 60/108 divergences (max 31,87 %) → zéro contre oracle local, Release et sanitizers identiques ; 2 CTest, 66 Python et 1 733 contrôles numériques, pré-commit. Option OFF par défaut, résultats OFF identiques ; calcul CLI synthétique non convergé refusé. Pas de calcul BFS/OF complet ni qualification de production. |
+| #1267 paroi | Candidat local `994c30a38f53920e06af3bf7c1eed2ed52e28da3`, 16 plans obliques N17/33, 37 232 faces coupées examinées, aucune ligne cut active car ancrée. Eikonal natif L2 max 0,884 %, variante uniquement diagnostique avec ancres BVH extérieures 7,07e−15 sur même stencil ; AD signé/Godunov L2 max 3,54e−10/3,52e−10. 96 calculs natifs, 8 CTest et pré-commit. Ce résultat isole un biais de frontière sur les plans, pas la qualification du cube N128 complexe. Aucun défaut/critère modifié. |
+| #1290 MPI | Checkpoint cumulatif et halos, arbre local `b8a897ad57aeed7206c5aa45841d85b3cf2d2ff2`. Plans de halos réutilisés après réordonnancement local : 1 422 erreurs → 0/3 420 décisions MPI, 828 refus collectifs et échanges valides ultérieurs, Release 5/5 et sanitizers 3/3 CTest dont restart Poisson 2→3 ranks, pré-commit. Le cache vérifie désormais l'identité globale et remappe le local si nécessaire. Mesures de coût des métadonnées sur microbench mixtes et bruyantes ; aucune accélération revendiquée, profilage isolé requis. Démonstration sur API contrôlée, pas un défaut prouvé du chemin de production qui reconstruit son plan. |
+
+Aucun seuil modifié, aucun candidat local fusionné. Les priorités restent le blocage N128, le couplage SST apparié à la référence et la qualification séquentielle des corrections indépendantes. Les validations locales ne remplacent ni les workflows requis, ni la qualification physique, ni LSan.
+
+
 ## Jalon vérifié le 24 décembre 2026 à 11 h Paris
 
 Master inchangé `6b845c5d3544205400f5b25288bd78831dce418f` ; 27 PR ouvertes (15 brouillons). [#1270 validation totale](https://github.com/stevendaix/cfdx_dev/actions/runs/51531843682) : 18 jobs réussis, seul N128 Advection–Diffusion encore actif. Aucun merge effectué dans ce créneau.
