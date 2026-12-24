@@ -34,30 +34,14 @@ def _write_mesh(path: Path) -> None:
         h5.create_dataset(
             "points",
             data=[
-                0.0,
-                0.0,
-                0.0,
-                1.0,
-                0.0,
-                0.0,
-                1.0,
-                1.0,
-                0.0,
-                0.0,
-                1.0,
-                0.0,
-                0.0,
-                0.0,
-                1.0,
-                1.0,
-                0.0,
-                1.0,
-                1.0,
-                1.0,
-                1.0,
-                0.0,
-                1.0,
-                1.0,
+                [0.0, 0.0, 0.0],
+                [1.0, 0.0, 0.0],
+                [1.0, 1.0, 0.0],
+                [0.0, 1.0, 0.0],
+                [0.0, 0.0, 1.0],
+                [1.0, 0.0, 1.0],
+                [1.0, 1.0, 1.0],
+                [0.0, 1.0, 1.0],
             ],
         )
         # One quad face; the application catalog only needs consistent topology
@@ -72,7 +56,7 @@ def _write_mesh(path: Path) -> None:
         h5.create_dataset("patch_face_offsets", data=[0, 1])
         h5.create_dataset("cell_ids", data=["0"])
         h5.attrs["n_cells"] = 1
-        h5.attrs["boundary_patches"] = "inlet:inlet:0:1"
+        h5.attrs["boundary_patches"] = "inlet:0:1:1"
 
 
 def _write_solver(path: Path, results: Path) -> None:

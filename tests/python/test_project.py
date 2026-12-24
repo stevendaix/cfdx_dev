@@ -1,9 +1,9 @@
 from pathlib import Path
 
 import pytest
+from cfdx.case_io import save_case
 
 from cfdx import CFDXSession, Project
-from cfdx.case_io import save_case
 
 
 def make_session() -> CFDXSession:
@@ -62,3 +62,20 @@ def test_project_validate_delegates_to_case_bundle(tmp_path: Path) -> None:
     assert path == project.path
     with pytest.raises(ValueError, match="mesh data is missing"):
         project.validate()
+
+
+@pytest.mark.parametrize(
+    "bad",
+    [
+        123,
+        b"channel.cfdx.h5",
+        ".cfdx.h5",
+        "  .cfdx.h5",
+        "a\x00.cfdx.h5",
+        "a\ud800.cfdx.h5",
+        "",
+    ],
+)
+def test_project_rejects_malformed_paths(bad) -> None:
+    with pytest.raises(ValueError):
+        Project(bad)

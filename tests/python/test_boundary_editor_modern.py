@@ -141,3 +141,53 @@ def test_presets_never_claim_solver_commit():
     names = {p.name for p in BOUNDARY_PRESETS}
     assert {"Velocity inlet", "Pressure outlet", "No-slip wall", "Symmetry"} <= names
     assert all(p.patch_type and p.explanation for p in BOUNDARY_PRESETS)
+
+
+def test_malformed_existing_boundary_is_not_silently_dropped():
+    with pytest.raises(ValueError):
+        apply_boundary_condition(
+            None,
+            patch_type="inlet",
+            field="pressure",
+            mode="FIXED_VALUE",
+            value=10**400,
+        )
+    with pytest.raises(ValueError):
+        condition_for_field({}, ["pressure"])  # type: ignore[arg-type]
+    with pytest.raises(ValueError):
+        apply_boundary_condition(None, patch_type=["inlet"])  # type: ignore[arg-type]
+    # A stored legacy condition without a field list must not be erased.
+    with pytest.raises(ValueError):
+        apply_boundary_condition(
+            {"type": "wall", "scalar_type": "FIXED_VALUE", "value": 9, "gradient": 0},
+            patch_type="wall",
+            field="velocity",
+            mode="FIXED_VALUE",
+        )
+    # Staged junk for an undeclared field must not vanish on edit.
+    with pytest.raises(ValueError):
+        apply_boundary_condition(
+            {
+                "type": "wall",
+                "fields": ["velocity", "pressure"],
+                "field_conditions": {
+                    "velocity": {
+                        "velocity_type": "FIXED_VALUE",
+                        "velocity_value": [0, 0, 0],
+                    },
+                    "pressure": {
+                        "scalar_type": "FIXED_VALUE",
+                        "value": 1,
+                        "gradient": 0,
+                    },
+                    "k": "junk",
+                },
+            },
+            patch_type="wall",
+            field="pressure",
+            mode="FIXED_VALUE",
+            value=2,
+        )
+    assert not boundary_runtime_support({"fields": ["pressure", "pressure"]})[0]
+    assert not boundary_runtime_support({"fields": [123]})[0]
+    assert not boundary_runtime_support({"fields": ["bogus"]})[0]

@@ -36,6 +36,7 @@ Corresponds to the C++ header:
 from __future__ import annotations
 
 import math
+import re
 import warnings
 from pathlib import Path
 
@@ -76,43 +77,68 @@ def _try_pyfluent() -> bool:
         return False
 
 
+def _rp_flag(rp_vars: dict, key: str) -> bool:
+    # Only a real boolean True enables a model; a truthy string such
+    # as "false" must not switch turbulence on.
+    return rp_vars.get(key) is True
+
+
 def _infer_turbulence_model(rp_vars: dict) -> str:
     """Infer Fluent turbulence model from RP variables."""
-    if rp_vars.get("rp-sa?", False):
+    if not isinstance(rp_vars, dict):
+        raise TypeError("Fluent RP variables must be a dict")
+    if _rp_flag(rp_vars, "rp-sa?"):
         return "sa"
-    if rp_vars.get("rp-ke?", False):
-        if rp_vars.get("ke-realizable?", False):
+    if _rp_flag(rp_vars, "rp-ke?"):
+        if _rp_flag(rp_vars, "ke-realizable?"):
             return "ke-realizable-viscous"
-        if rp_vars.get("rng-ke-on?", False):
+        if _rp_flag(rp_vars, "rng-ke-on?"):
             return "rng-ke"
         return "ke-standard-viscous"
-    if rp_vars.get("rp-kw?", False):
-        if rp_vars.get("kw-sst-on?", False):
+    if _rp_flag(rp_vars, "rp-kw?"):
+        if _rp_flag(rp_vars, "kw-sst-on?"):
             return "k-omega-sst"
-        if rp_vars.get("kw-bsl-on?", False):
+        if _rp_flag(rp_vars, "kw-bsl-on?"):
             return "bsl-ke"
         return "kw-standard-viscous"
-    if rp_vars.get("rp-les?", False):
+    if _rp_flag(rp_vars, "rp-les?"):
         return "les"
     return "laminar"
 
 
 def _infer_zone_type(name: str) -> str:
-    """Infer Fluent boundary zone type from surface name."""
-    lower = name.lower()
-    if "inlet" in lower:
-        return "velocity-inlet"
-    if "outlet" in lower:
-        return "pressure-outlet"
-    if "wall" in lower:
+    """Infer Fluent boundary zone type from surface name.
+
+    Token-based: "asymmetric" is not symmetry, and a wall token wins
+    over inlet/outlet ("inlet_wall" is a wall).
+    """
+    tokens = [t for t in re.split(r"[^a-z0-9]+", name.lower()) if t]
+    token_set = set(tokens)
+    if "wall" in token_set:
         return "wall"
-    if "sym" in lower:
+    if "inlet" in token_set:
+        return "velocity-inlet"
+    if "outlet" in token_set:
+        return "pressure-outlet"
+    if token_set & {"sym", "symmetry"}:
         return "symmetry"
-    if "interior" in lower:
+    if "interior" in token_set:
         return "interior"
-    if "periodic" in lower or "periodic" in lower:
+    if "periodic" in token_set:
         return "periodic"
+    if "farfield" in token_set or {"far", "field"} <= token_set:
+        return "pressure-far-field"
     return "wall"
+
+
+def _rp_number(rp_vars: dict, key: str, default: float) -> float:
+    value = rp_vars.get(key, default)
+    if isinstance(value, bool) or not isinstance(value, (int, float)):
+        raise TypeError(f"invalid Fluent RP variable {key}: {value!r}")
+    result = float(value)
+    if not math.isfinite(result):
+        raise ValueError(f"invalid Fluent RP variable {key}: {value!r}")
+    return result
 
 
 # Fluent zone type → (zone_type_string, ZoneType)
@@ -167,44 +193,43 @@ class FluentAdapter(SolverAdapter):
 
     def detect_source(self, case_path: str, info: SourceInfo) -> bool:
         p = Path(str(case_path))
-        if p.name.endswith(".cas.h5") or p.name.endswith(".cas_h5"):
-            if not _try_pyfluent():
+
+        def claim_h5(h5: Path) -> bool:
+            if not h5.is_file() or not _try_pyfluent():
                 return False
             info.solver = "Fluent"
             info.format = "cas_h5"
-            info.case_path = str(p.parent)
-            info.case_name = p.stem.replace(".cas", "")
+            info.case_path = str(h5.parent)
+            info.case_name = (
+                h5.name[: -len(".cas.h5")]
+                if h5.name.lower().endswith(".cas.h5")
+                else h5.stem
+            )
             info.version = "hdf5"
             return True
+
+        lower_name = p.name.lower()
+        if lower_name.endswith((".cas.h5", ".cas_h5")):
+            return claim_h5(p)
         if p.is_dir():
-            h5_candidates = list(p.glob("*.cas.h5")) + list(p.glob("*.cas_h5"))
-            for h5 in h5_candidates:
-                if _try_pyfluent():
-                    info.solver = "Fluent"
-                    info.format = "cas_h5"
-                    info.case_path = str(h5.parent)
-                    info.case_name = h5.stem.replace(".cas", "")
-                    info.version = "hdf5"
+            for h5 in sorted(p.glob("*.cas.h5")) + sorted(p.glob("*.cas_h5")):
+                if claim_h5(h5):
                     return True
-        cas_file = p
-        if cas_file.suffix != ".cas":
-            cas_file = p.with_suffix(".cas")
-        if not cas_file.exists() and p.suffix == ".cas":
+            cas_candidates = sorted(p.glob("*.cas")) + sorted(p.glob("*.CAS"))
+            cas_file = cas_candidates[0] if cas_candidates else p / "case.cas"
+        elif p.is_file() and p.suffix.lower() == ".cas":
             cas_file = p
-        if not cas_file.exists():
-            # Check for .cas.h5 fallback
-            h5_candidates = (
-                list(p.parent.glob("*.cas.h5"))
-                if p.is_dir()
-                else [p.with_suffix(".cas.h5")]
-            )
-            for h5 in h5_candidates:
-                if h5.exists() and _try_pyfluent():
-                    info.solver = "Fluent"
-                    info.format = "cas_h5"
-                    info.case_path = str(h5.parent)
-                    info.case_name = h5.stem.replace(".cas", "")
-                    info.version = "hdf5"
+        elif p.is_file() and p.suffix.lower() == ".dat":
+            cas_file = p.with_suffix(".cas")
+        elif p.suffix.lower() == ".cas":
+            cas_file = p
+        else:
+            cas_file = p.with_suffix(".cas")
+        if not cas_file.is_file():
+            for h5 in (
+                sorted(p.glob("*.cas.h5")) if p.is_dir() else [Path(str(p) + ".cas.h5")]
+            ):
+                if claim_h5(h5):
                     return True
             return False
         try:
@@ -212,7 +237,10 @@ class FluentAdapter(SolverAdapter):
                 first = f.read(1024).decode(errors="replace")
         except OSError:
             return False
-        if first.startswith("(") or "COMPILED" in first or "cgns" in first.lower():
+        stripped = first.lstrip()
+        if stripped.startswith("(") and (
+            '"COMPILED"' in first or re.match(r"\(\s*\d+\b", stripped)
+        ):
             info.solver = "Fluent"
             info.format = "cas_dat"
             info.case_path = str(cas_file.parent)
@@ -228,28 +256,38 @@ class FluentAdapter(SolverAdapter):
         h5_file: Path | None = None
 
         if base.is_file():
-            cas_file = base
-            if base.name.endswith(".cas.h5") or base.name.endswith(".cas_h5"):
+            if base.name.lower().endswith((".cas.h5", ".cas_h5")):
                 h5_file = base
-            else:
-                dat_file = base.with_suffix(".dat")
-        else:
-            if base.is_dir():
-                cas_candidates = list(base.glob("*.cas"))
-                if cas_candidates:
-                    cas_file = cas_candidates[0]
-                h5_candidates = list(base.glob("*.cas.h5"))
-                if h5_candidates:
-                    h5_file = h5_candidates[0]
-                dat_candidates = list(base.glob("*.dat"))
-                if dat_candidates:
-                    dat_file = dat_candidates[0]
-            else:
+                cas_file = base
+            elif base.suffix.lower() == ".dat":
                 cas_file = base.with_suffix(".cas")
+                dat_file = base
+            else:
+                cas_file = base
                 dat_file = base.with_suffix(".dat")
-                h5_candidate = base.with_suffix(".cas.h5")
-                if h5_candidate.exists():
-                    h5_file = h5_candidate
+        elif base.is_dir():
+            cas_candidates = sorted(base.glob("*.cas")) + sorted(base.glob("*.CAS"))
+            h5_candidates = sorted(base.glob("*.cas.h5")) + sorted(
+                base.glob("*.cas_h5")
+            )
+            if cas_candidates:
+                cas_file = cas_candidates[0]
+                # Pair the .dat with the chosen .cas stem, never an
+                # arbitrary first .dat from another case.
+                dat_file = cas_file.with_suffix(".dat")
+            elif h5_candidates:
+                h5_file = h5_candidates[0]
+                cas_file = h5_file
+                dat_file = base / "case.dat"
+            else:
+                cas_file = base / "case.cas"
+                dat_file = base / "case.dat"
+        else:
+            cas_file = base.with_suffix(".cas")
+            dat_file = base.with_suffix(".dat")
+            h5_candidate = Path(str(base) + ".cas.h5")
+            if not cas_file.exists() and h5_candidate.exists():
+                h5_file = h5_candidate
 
         if h5_file is not None:
             mesh_ok = self.parse_cas_h5(str(h5_file))
@@ -283,25 +321,21 @@ class FluentAdapter(SolverAdapter):
 
         # Attempt results import — check for .dat.h5 alongside .cas.h5
         if h5_file is not None:
-            h5_dat = h5_file.parent / (
-                h5_file.stem.replace(".cas", ".dat.h5")
-                if h5_file.stem.endswith(".cas")
-                else h5_file.parent.name + ".dat.h5"
-            )
+            stem = h5_file.name
+            for suffix in (".cas.h5", ".cas_h5"):
+                if stem.lower().endswith(suffix):
+                    stem = stem[: -len(suffix)]
+                    break
+            h5_dat = h5_file.parent / f"{stem}.dat.h5"
             if h5_dat.exists():
                 self.import_results(str(h5_dat), result)
             else:
-                # Also try same basename with .dat.h5
-                h5_dat = h5_file.with_suffix(".dat.h5")
-                if h5_dat.exists():
-                    self.import_results(str(h5_dat), result)
-                else:
-                    result.gap_report.unsupported_nonblocking(
-                        "results",
-                        "fluent_dat_h5",
-                        "No .dat.h5 solution file found alongside .cas.h5",
-                        "Copy the .dat.h5 file alongside the .cas.h5 for solution data import",
-                    )
+                result.gap_report.unsupported_nonblocking(
+                    "results",
+                    "fluent_dat_h5",
+                    "No .dat.h5 solution file found alongside .cas.h5",
+                    "Copy the .dat.h5 file alongside the .cas.h5 for solution data import",
+                )
         elif dat_file.exists():
             self.import_results(str(dat_file), result)
 
@@ -332,7 +366,7 @@ class FluentAdapter(SolverAdapter):
                 result.gap_report.approximated(
                     "mesh",
                     "polyhedral_cells",
-                    f"Skipped {skipped} polyhedral/unknown cells in .cas.h5",
+                    f"Skipped {skipped} polyhedral/unknown cells",
                     "Use Fluent export to VTM or CGNS for polyhedral mesh support",
                 )
 
@@ -354,140 +388,208 @@ class FluentAdapter(SolverAdapter):
         text = Path(cas_file).read_text(errors="replace")
         sections = _parse_s_expressions(text)
 
+        # A fresh parse replaces the previous case instead of
+        # appending points/zones/materials/BCs to it.
+        self._points = []
+        self._face_nodes = []
+        self._face_owner = []
+        self._face_neighbour = []
+        self._cell_nodes = []
+        self._zones = []
+        self._materials = []
+        self._model_settings = []
+        self.setup.materials = []
+        self.setup.boundary_conditions = []
+
+        def strict_int(token: str, what: str) -> int:
+            if not re.fullmatch(r"[+-]?\d+", token):
+                raise ValueError(f"invalid Fluent {what}: {token!r}")
+            return int(token)
+
+        def strict_float(token: str, what: str) -> float:
+            if not re.fullmatch(
+                r"[+-]?(?:\d+(?:\.\d*)?|\.\d+)(?:[eEdD][+-]?\d+)?", token
+            ):
+                raise ValueError(f"invalid Fluent {what}: {token!r}")
+            value = float(token.replace("D", "E").replace("d", "e"))
+            if not math.isfinite(value):
+                raise ValueError(f"invalid Fluent {what}: {token!r}")
+            return value
+
+        def node_ids(tokens: list[str], what: str) -> list[int]:
+            # File ids are 1-based; 0 would become -1 and silently
+            # wrap when indexing points downstream.
+            ids = [strict_int(t, what) - 1 for t in tokens]
+            if any(i < 0 for i in ids):
+                raise ValueError(f"invalid Fluent {what}: {tokens}")
+            if len(set(ids)) != len(ids):
+                raise ValueError(f"degenerate Fluent {what}: {tokens}")
+            return ids
+
+        seen_sections: set[int] = set()
         for section_id, data_tokens in sections:
+            if section_id in seen_sections:
+                raise ValueError(f"duplicate Fluent section {section_id}")
+            seen_sections.add(section_id)
             if section_id == 1:
-                self.setup.source_metadata = {"header_tags": list(data_tokens)}
+                self.setup.source_metadata = {"header_tags": " ".join(data_tokens)}
             elif section_id == 2:
-                # Nodes: header is (n_nodes n_dims), then coords
                 if len(data_tokens) < 2:
                     raise ValueError("truncated Fluent node section header")
-                n_nodes = int(data_tokens[0])
-                if n_nodes < 0:
+                n_nodes = strict_int(data_tokens[0], "node count")
+                if n_nodes <= 0:
                     raise ValueError(f"invalid Fluent node count: {n_nodes}")
-                coords = [float(t) for t in data_tokens[2:]]
-                if not all(math.isfinite(c) for c in coords):
-                    raise ValueError("non-finite Fluent node coordinate")
-                dim = 3  # Fluent stores 3D coords (x y z) per node line
-                for i in range(n_nodes):
-                    base = i * dim
-                    pt = coords[base : base + dim]
-                    while len(pt) < 3:
-                        pt.append(0.0)
-                    self._points.append(pt)
+                coord_tokens = data_tokens[2:]
+                if len(coord_tokens) != 3 * n_nodes:
+                    # Truncated coordinates used to be padded with
+                    # fabricated 0.0 values, extra ones ignored.
+                    raise ValueError(
+                        f"Fluent node section has {len(coord_tokens)} "
+                        f"coordinates for {n_nodes} nodes"
+                    )
+                coords = [strict_float(t, "node coordinate") for t in coord_tokens]
+                self._points = [coords[i * 3 : i * 3 + 3] for i in range(n_nodes)]
             elif section_id == 3:
-                # Face nodes: header is (n_faces n_max), then var-length face records
                 if len(data_tokens) < 2:
                     raise ValueError("truncated Fluent face-node section header")
-                i = 2  # skip header
-                while i < len(data_tokens):
-                    n_fn = int(data_tokens[i])
+                n_faces = strict_int(data_tokens[0], "face count")
+                if n_faces < 0:
+                    raise ValueError(f"invalid Fluent face count: {n_faces}")
+                i = 2
+                for _ in range(n_faces):
+                    if i >= len(data_tokens):
+                        raise ValueError("truncated Fluent face-node section")
+                    n_fn = strict_int(data_tokens[i], "face-node record size")
                     i += 1
-                    if n_fn < 0 or i + n_fn > len(data_tokens):
+                    if n_fn < 2 or i + n_fn > len(data_tokens):
                         raise ValueError(
                             f"invalid Fluent face-node record size: {n_fn}"
                         )
-                    face = [int(data_tokens[i + j]) - 1 for j in range(n_fn)]
+                    self._face_nodes.append(
+                        node_ids(data_tokens[i : i + n_fn], "face node id")
+                    )
                     i += n_fn
-                    self._face_nodes.append(face)
+                if i != len(data_tokens):
+                    raise ValueError("extra tokens in Fluent face-node section")
             elif section_id == 4:
-                # Faces: header is (n_faces n_max), then var-length face data
                 if len(data_tokens) < 2:
                     raise ValueError("truncated Fluent face section header")
-                i = 2  # skip header
-                while i < len(data_tokens):
-                    n_cells = int(data_tokens[i])
+                n_faces = strict_int(data_tokens[0], "face count")
+                if n_faces < 0:
+                    raise ValueError(f"invalid Fluent face count: {n_faces}")
+                i = 2
+                for _ in range(n_faces):
+                    if i >= len(data_tokens):
+                        raise ValueError("truncated Fluent face section")
+                    n_cells = strict_int(data_tokens[i], "face cell count")
                     i += 1
-                    if i < len(data_tokens):
-                        owner = int(data_tokens[i]) - 1
+                    if n_cells not in (1, 2) or i + n_cells > len(data_tokens):
+                        raise ValueError(f"invalid Fluent face cell count: {n_cells}")
+                    owner = strict_int(data_tokens[i], "face owner") - 1
+                    i += 1
+                    if owner < 0:
+                        raise ValueError("invalid Fluent face owner")
+                    neighbour = -1
+                    if n_cells == 2:
+                        # Neighbour 0 in the file marks a boundary face.
+                        neighbour = strict_int(data_tokens[i], "face neighbour") - 1
                         i += 1
-                    else:
-                        owner = 0
-                    if n_cells >= 2 and i < len(data_tokens):
-                        neighbour = int(data_tokens[i]) - 1
-                        i += 1
-                    else:
-                        neighbour = -1
+                        if neighbour < -1 or neighbour == owner:
+                            raise ValueError("invalid Fluent face neighbour")
                     self._face_owner.append(owner)
                     self._face_neighbour.append(neighbour)
+                if i != len(data_tokens):
+                    raise ValueError("extra tokens in Fluent face section")
             elif section_id == 5:
-                # Cells: header is (n_cells n_total), then var-length cell records
                 if len(data_tokens) < 2:
                     raise ValueError("truncated Fluent cell section header")
-                n_cells = int(data_tokens[0])
+                n_cells = strict_int(data_tokens[0], "cell count")
                 if n_cells < 0:
                     raise ValueError(f"invalid Fluent cell count: {n_cells}")
-                i = 2  # skip header
+                i = 2
                 for _ in range(n_cells):
                     if i >= len(data_tokens):
                         raise ValueError("truncated Fluent cell section")
-                    n_cn = int(data_tokens[i])
+                    n_cn = strict_int(data_tokens[i], "cell-node record size")
                     i += 1
-                    if n_cn < 0 or i + n_cn > len(data_tokens):
+                    if n_cn < 3 or i + n_cn > len(data_tokens):
                         raise ValueError(
                             f"invalid Fluent cell-node record size: {n_cn}"
                         )
-                    cell = [int(data_tokens[i + j]) - 1 for j in range(n_cn)]
-                    i += n_cn
-                    self._cell_nodes.append(cell)
-            elif section_id == 31:
-                # Boundary zones: header is (n_zones n_fields_per_zone)
-                if len(data_tokens) < 2:
-                    raise ValueError("truncated Fluent boundary-zone header")
-                n_zones = int(data_tokens[0])
-                fields_per_zone = int(data_tokens[1])
-                if n_zones < 0 or fields_per_zone < 1:
-                    raise ValueError(
-                        f"invalid Fluent boundary-zone header: "
-                        f"{n_zones} zones, {fields_per_zone} fields"
+                    self._cell_nodes.append(
+                        node_ids(data_tokens[i : i + n_cn], "cell node id")
                     )
+                    i += n_cn
+                if i != len(data_tokens):
+                    raise ValueError("extra tokens in Fluent cell section")
+            elif section_id in (31, 45):
+                min_fields = 6 if section_id == 31 else 5
+                if len(data_tokens) < 2:
+                    raise ValueError("truncated Fluent zone header")
+                n_zones = strict_int(data_tokens[0], "zone count")
+                fields_per_zone = strict_int(data_tokens[1], "zone field count")
+                if n_zones < 0 or fields_per_zone < min_fields:
+                    raise ValueError(
+                        f"invalid Fluent zone header: {n_zones} zones, "
+                        f"{fields_per_zone} fields"
+                    )
+                if len(data_tokens) != 2 + n_zones * fields_per_zone:
+                    raise ValueError("malformed Fluent zone section size")
                 i = 2
                 for _ in range(n_zones):
-                    if i + max(fields_per_zone, 6) > len(data_tokens):
-                        raise ValueError("truncated Fluent boundary-zone record")
-                    zone_id = int(data_tokens[i])
+                    zone_id = strict_int(data_tokens[i], "zone id")
                     zone_name = data_tokens[i + 1].strip('"')
                     node_type = data_tokens[i + 2]
-                    bc_type_str = data_tokens[i + 3].strip('"')
-                    n_elems = int(data_tokens[i + 4])
-                    zone_type_id = int(data_tokens[i + 5])
-                    # Remaining fields are zone-specific surface info
-                    self._zones.append(
-                        {
-                            "zone_id": zone_id,
-                            "name": zone_name,
-                            "node_type": node_type,
-                            "element_type": bc_type_str,
-                            "n_elements": n_elems,
-                            "zone_type": bc_type_str,
-                            "zone_type_id": zone_type_id,
-                        }
-                    )
+                    elem_type = data_tokens[i + 3].strip('"')
+                    n_elems = strict_int(data_tokens[i + 4], "zone element count")
+                    if zone_id <= 0 or not zone_name or n_elems < 0:
+                        raise ValueError(
+                            f"invalid Fluent zone record: {data_tokens[i : i + 5]}"
+                        )
+                    if any(z["zone_id"] == zone_id for z in self._zones):
+                        raise ValueError(f"duplicate Fluent zone id: {zone_id}")
+                    zone: dict = {
+                        "zone_id": zone_id,
+                        "name": zone_name,
+                        "node_type": node_type,
+                        "element_type": elem_type,
+                        "n_elements": n_elems,
+                        "zone_type": elem_type if section_id == 31 else "cell",
+                    }
+                    if section_id == 31:
+                        zone["zone_type_id"] = strict_int(
+                            data_tokens[i + 5], "zone type id"
+                        )
+                    self._zones.append(zone)
                     i += fields_per_zone
             elif section_id == 39:
-                # Materials: header is (n_materials n_fields_per_mat)
                 if len(data_tokens) < 2:
                     raise ValueError("truncated Fluent material section header")
-                n_mats = int(data_tokens[0])
-                if n_mats < 0:
-                    raise ValueError(f"invalid Fluent material count: {n_mats}")
-                i = 2  # skip header
+                n_mats = strict_int(data_tokens[0], "material count")
+                if n_mats < 0 or len(data_tokens) != 2 + 7 * n_mats:
+                    raise ValueError("malformed Fluent material section size")
+                i = 2
                 for _ in range(n_mats):
-                    if i + 6 >= len(data_tokens):
-                        raise ValueError("truncated Fluent material record")
                     mat_name = data_tokens[i].strip('"')
                     mat_type = data_tokens[i + 1].strip('"')
-                    density = float(data_tokens[i + 2])
-                    viscosity = float(data_tokens[i + 3])
-                    cond = float(data_tokens[i + 4])
-                    cp = float(data_tokens[i + 5])
-                    mw = float(data_tokens[i + 6])
-                    if not all(
-                        math.isfinite(v) and v >= 0
-                        for v in (density, viscosity, cond, cp, mw)
+                    density, viscosity, cond, cp, mw = (
+                        strict_float(data_tokens[i + k], "material property")
+                        for k in range(2, 7)
+                    )
+                    if (
+                        not mat_name
+                        or not mat_type
+                        or density <= 0
+                        or viscosity < 0
+                        or cond < 0
+                        or cp <= 0
+                        or mw <= 0
                     ):
                         raise ValueError(
                             f"invalid Fluent material properties for {mat_name!r}"
                         )
+                    if any(m["name"] == mat_name for m in self._materials):
+                        raise ValueError(f"duplicate Fluent material: {mat_name!r}")
                     i += 7
                     self._materials.append(
                         {
@@ -500,43 +602,39 @@ class FluentAdapter(SolverAdapter):
                             "mw": mw,
                         }
                     )
-            elif section_id == 45:
-                # Cell zone conditions: header is (n_zones n_fields)
-                if len(data_tokens) < 2:
-                    raise ValueError("truncated Fluent cell-zone header")
-                n_zones = int(data_tokens[0])
-                fields_per_zone = int(data_tokens[1])
-                if n_zones < 0 or fields_per_zone < 1:
-                    raise ValueError(
-                        f"invalid Fluent cell-zone header: "
-                        f"{n_zones} zones, {fields_per_zone} fields"
-                    )
-                i = 2
-                for _ in range(n_zones):
-                    if i + max(fields_per_zone, 5) > len(data_tokens):
-                        raise ValueError("truncated Fluent cell-zone record")
-                    zone_id = int(data_tokens[i])
-                    zone_name = data_tokens[i + 1].strip('"')
-                    node_type = data_tokens[i + 2]
-                    elem_type = data_tokens[i + 3].strip('"')
-                    n_elems = int(data_tokens[i + 4])
-                    self._zones.append(
-                        {
-                            "zone_id": zone_id,
-                            "name": zone_name,
-                            "node_type": node_type,
-                            "element_type": elem_type,
-                            "n_elements": n_elems,
-                            "zone_type": "cell",
-                        }
-                    )
-                    i += fields_per_zone
             elif section_id == 48:
-                # Model settings: skip header (2 tokens), rest are key-value pairs
+                if len(data_tokens) < 2:
+                    raise ValueError("truncated Fluent model-settings header")
                 self._model_settings = list(data_tokens[2:])
 
         if not self._points:
             return False
+        n_points = len(self._points)
+        for what, records in (
+            ("face", self._face_nodes),
+            ("cell", self._cell_nodes),
+        ):
+            for record in records:
+                if record and max(record) >= n_points:
+                    raise ValueError(
+                        f"Fluent {what} node id out of range "
+                        f"({max(record)} >= {n_points} points): {record}"
+                    )
+        if (
+            self._face_nodes
+            and self._face_owner
+            and (len(self._face_nodes) != len(self._face_owner))
+        ):
+            raise ValueError(
+                "Fluent face-node and face sections disagree on face count"
+            )
+        n_cells = len(self._cell_nodes)
+        for owner, neighbour in zip(self._face_owner, self._face_neighbour):
+            if n_cells and (owner >= n_cells or neighbour >= n_cells):
+                raise ValueError(
+                    f"Fluent face owner/neighbour out of range: "
+                    f"{owner}/{neighbour} for {n_cells} cells"
+                )
 
         self.setup.source.solver = "Fluent"
         self.setup.source.format = "cas_dat"
@@ -544,7 +642,6 @@ class FluentAdapter(SolverAdapter):
         self.setup.source.case_name = Path(cas_file).stem
         self.setup.source.version = "legacy_ascii"
 
-        # Build materials
         for mat in self._materials:
             self.setup.materials.append(
                 MaterialSpec(
@@ -558,7 +655,6 @@ class FluentAdapter(SolverAdapter):
                 )
             )
 
-        # Build boundary conditions from zones
         for zone in self._zones:
             if zone.get("node_type") == "face":
                 bc = BoundarySpec(
@@ -571,12 +667,12 @@ class FluentAdapter(SolverAdapter):
                 bc.value_type = self.rules.map_bc_value_type(zone.get("zone_type", ""))
                 self.setup.boundary_conditions.append(bc)
 
-        # Parse model settings
         _parse_model_settings(self._model_settings, self.setup, self.rules)
 
         self.setup.mesh_info.n_vertices = len(self._points)
         self.setup.mesh_info.n_cells = len(self._cell_nodes)
         self.setup.mesh_info.n_faces = len(self._face_nodes)
+        self.setup.mesh_info.dimension = 3
 
         return True
 
@@ -606,111 +702,134 @@ class FluentAdapter(SolverAdapter):
             self.setup.source.version = f"pyfluent_error: {e}"
             return False
 
-        mesh = reader.get_mesh()
-        surface_ids = list(mesh.get_surface_ids())
-        surface_names = mesh.get_surface_names()
+        # Reset state so a second parse cannot append to the first.
+        self._points = []
+        self._face_nodes = []
+        self._face_owner = []
+        self._face_neighbour = []
+        self._cell_nodes = []
+        self._zones = []
+        self._materials = []
+        self.setup.materials = []
+        self.setup.boundary_conditions = []
+        try:
+            mesh = reader.get_mesh()
+            surface_ids = list(mesh.get_surface_ids())
+            surface_names = list(mesh.get_surface_names())
+            if len(surface_names) != len(surface_ids):
+                raise ValueError("surface id/name count mismatch")
+            dim = reader.num_dimensions()
+            if dim not in (2, 3):
+                raise ValueError(f"invalid Fluent dimension: {dim!r}")
 
-        # Fluent .cas.h5 surfaces are 2-D face zones.  Each surface exposes
-        # its own vertex subset and face-node connectivity.  The CaseFile
-        # reader does NOT provide 3-D volumetric cell connectivity, so we
-        # must NOT treat a surface's connectivity as volume-cell data.
-        #
-        # Import surface vertices (shared nodes) and per-surface face
-        # connectivity only; fabricate no volume cells.
-        dim = reader.num_dimensions()
-        seen: set[tuple[float, ...]] = set()
-        for sid in surface_ids:
-            v = mesh.get_vertices(int(sid))
-            if len(v) == 0:
-                continue
-            pts = np.asarray(v, dtype=np.float64).reshape(-1, dim)
-            for p in pts:
-                if dim == 2:
-                    pt_3d = [float(p[0]), float(p[1]), 0.0]
-                    key = (float(p[0]), float(p[1]))
-                else:
-                    pt_3d = [float(p[0]), float(p[1]), float(p[2])]
-                    key = (float(p[0]), float(p[1]), float(p[2]))
-                if key not in seen:
-                    seen.add(key)
-                    self._points.append(pt_3d)
+            # Deduplicate shared vertices across surfaces, remembering
+            # each surface's local index -> global index mapping:
+            # face connectivity refers to the surface-local ordering,
+            # so storing it verbatim against the deduplicated points
+            # pointed at the wrong vertices.
+            seen: dict[tuple[float, ...], int] = {}
+            local_to_global: list[list[int]] = []
+            for sid in surface_ids:
+                v = mesh.get_vertices(int(sid))
+                pts = np.asarray(v, dtype=np.float64).reshape(-1, dim)
+                if not np.all(np.isfinite(pts)):
+                    raise ValueError("non-finite Fluent surface vertex")
+                mapping: list[int] = []
+                for point in pts:
+                    key = tuple(float(c) for c in point)
+                    if key not in seen:
+                        seen[key] = len(self._points)
+                        pt_3d = [key[0], key[1], key[2] if dim == 3 else 0.0]
+                        self._points.append(pt_3d)
+                    mapping.append(seen[key])
+                local_to_global.append(mapping)
 
-        if not self._points:
-            return False
+            if not self._points:
+                return False
 
-        # Extract per-surface face connectivity (2-D surface faces only).
-        # These are NOT volumetric cells; store them as face-node lists.
-        for idx, sid in enumerate(surface_ids):
-            sid_int = int(sid)
-            name = surface_names[idx]
-            face_conn = mesh.get_connectivity(sid_int)
-            n_faces = 0
-            j = 0
-            while j < len(face_conn):
-                n_fn = int(face_conn[j])
-                j += 1
-                self._face_nodes.append(
-                    [int(face_conn[j + k]) - 1 for k in range(n_fn)]
+            for idx, sid in enumerate(surface_ids):
+                sid_int = int(sid)
+                name = surface_names[idx]
+                if not isinstance(name, str) or not name:
+                    raise ValueError(f"invalid Fluent surface name: {name!r}")
+                face_conn = list(mesh.get_connectivity(sid_int))
+                mapping = local_to_global[idx]
+                n_faces = 0
+                j = 0
+                while j < len(face_conn):
+                    n_fn = int(face_conn[j])
+                    j += 1
+                    if n_fn < 2 or j + n_fn > len(face_conn):
+                        raise ValueError(f"invalid Fluent surface face size: {n_fn}")
+                    local_ids = [int(face_conn[j + k]) - 1 for k in range(n_fn)]
+                    j += n_fn
+                    if any(i < 0 or i >= len(mapping) for i in local_ids):
+                        raise ValueError(
+                            f"Fluent surface face node out of range: {local_ids}"
+                        )
+                    global_ids = [mapping[i] for i in local_ids]
+                    if len(set(global_ids)) != len(global_ids):
+                        raise ValueError(f"degenerate Fluent surface face: {local_ids}")
+                    self._face_nodes.append(global_ids)
+                    n_faces += 1
+                self._zones.append(
+                    {
+                        "zone_id": sid_int,
+                        "name": name,
+                        "node_type": "face",
+                        "element_type": name,
+                        "n_elements": n_faces,
+                        "zone_type": _infer_zone_type(name),
+                        "zone_type_id": 4,
+                    }
                 )
-                j += n_fn
-                n_faces += 1
-            self._zones.append(
-                {
-                    "zone_id": sid_int,
-                    "name": name,
-                    "node_type": "face",
-                    "element_type": name,
-                    "n_elements": n_faces,
-                    "zone_type": _infer_zone_type(name),
-                    "zone_type_id": 4,
-                }
-            )
 
-        self.setup.source.solver = "Fluent"
-        self.setup.source.format = "cas_h5"
-        self.setup.source.case_path = cas_h5_file
-        self.setup.source.case_name = Path(cas_h5_file).stem.replace(".cas", "")
-        self.setup.source.version = "hdf5"
+            self.setup.source.solver = "Fluent"
+            self.setup.source.format = "cas_h5"
+            self.setup.source.case_path = cas_h5_file
+            self.setup.source.case_name = Path(cas_h5_file).stem.replace(".cas", "")
+            self.setup.source.version = "hdf5"
+            self.setup.source_metadata = {
+                "precision": str(reader.precision()),
+                "num_dimensions": str(reader.num_dimensions()),
+                "iter_count": str(reader.iter_count()),
+            }
 
-        # Use dedicated CaseFile API methods for metadata
-        self.setup.source_metadata = {
-            "precision": reader.precision(),
-            "num_dimensions": reader.num_dimensions(),
-            "iter_count": reader.iter_count(),
-        }
-
-        # Extract turbulence model and physics from RP variables
-        rp_vars = reader.rp_vars()
-        turb_model = _infer_turbulence_model(rp_vars)
-        if turb_model:
+            rp_vars = reader.rp_vars()
+            turb_model = _infer_turbulence_model(rp_vars)
             mapped = self.rules.map_turbulence(turb_model)
             self.setup.turbulence_model = mapped if mapped else turb_model
 
-        if rp_vars.get("pseudo-transient-formulation?", False):
-            self.setup.transient = True
-            self.setup.solver_mode = "transient"
-        else:
-            self.setup.transient = False
-            self.setup.solver_mode = "steady"
+            if _rp_flag(rp_vars, "pseudo-transient-formulation?"):
+                self.setup.transient = True
+                self.setup.solver_mode = "transient"
+            else:
+                self.setup.transient = False
+                self.setup.solver_mode = "steady"
 
-        # Extract materials from RP variables
-        _parse_rp_materials(rp_vars, self.setup)
-
-        # Extract reference values, gravity, solver settings from RP vars
-        _extract_cas_h5_reference_values(rp_vars, self.setup)
-
-        # Extract boundary conditions from surface zones + BC RP vars
-        _parse_rp_boundary_conditions(rp_vars, self.setup, self._zones)
+            _parse_rp_materials(rp_vars, self.setup)
+            _extract_cas_h5_reference_values(rp_vars, self.setup)
+            _parse_rp_boundary_conditions(rp_vars, self.setup, self._zones, self.rules)
+        except Exception as e:  # noqa: BLE001 - pyfluent robustness (gap report)
+            self.setup.source.version = f"pyfluent_error: {e}"
+            return False
 
         self.setup.mesh_info.n_vertices = len(self._points)
         self.setup.mesh_info.n_cells = len(self._cell_nodes)
         self.setup.mesh_info.n_faces = sum(z.get("n_elements", 0) for z in self._zones)
         self.setup.mesh_info.dimension = dim
-
         return True
 
     def import_results(self, dat_file: str, result: ConversionResult) -> bool:
         """Import Fluent .dat.h5 solution data via pyfluent FileSession (no license needed)."""
+        if not str(dat_file).lower().endswith(".dat.h5"):
+            result.gap_report.unsupported_nonblocking(
+                "results",
+                "fluent_dat",
+                f"Legacy ASCII .dat results are not parsed natively: {dat_file}",
+                "Export results as .dat.h5, .cgns, .vtk, or .plt via Fluent File \u2192 Export",
+            )
+            return False
         if not _try_pyfluent():
             result.gap_report.unsupported_nonblocking(
                 "results",
@@ -1047,106 +1166,123 @@ def _parse_s_expressions(text: str) -> list[tuple[int, list[str]]]:
     Returns a list of (section_id, [tokens]).
     Each section: `(id n_values tok1 tok2 ... )`
     Tokens are split on whitespace; string literals in double quotes are kept
-    as single tokens.
+    as single tokens.  Unbalanced parentheses, unterminated strings and
+    non-numeric section ids raise ValueError instead of silently
+    dropping the section.
     """
     sections: list[tuple[int, list[str]]] = []
     i = 0
     n = len(text)
 
     while i < n:
-        # Find opening paren
-        if text[i] == "(":
-            depth = 1
+        c = text[i]
+        if c in (" ", "\t", "\n", "\r"):
             i += 1
-            tokens: list[str] = []
-            while i < n and depth > 0:
-                c = text[i]
-                if c == "(":
-                    depth += 1
-                    i += 1
-                elif c == ")":
-                    depth -= 1
-                    if depth == 0:
-                        break
-                    i += 1
-                elif c == '"':
-                    # Read quoted string
-                    j = i + 1
-                    while j < n and text[j] != '"':
+            continue
+        if c == ")":
+            raise ValueError("unbalanced Fluent S-expression: stray ')'")
+        if c != "(":
+            raise ValueError(
+                f"unexpected text outside Fluent section: {text[i : i + 20]!r}"
+            )
+        depth = 1
+        i += 1
+        tokens: list[str] = []
+        while i < n and depth > 0:
+            c = text[i]
+            if c == "(":
+                depth += 1
+                i += 1
+            elif c == ")":
+                depth -= 1
+                i += 1
+            elif c == '"':
+                j = i + 1
+                chars: list[str] = []
+                while j < n and text[j] != '"':
+                    if text[j] == "\\" and j + 1 < n:
+                        chars.append(text[j + 1])
+                        j += 2
+                    else:
+                        chars.append(text[j])
                         j += 1
-                    tokens.append(f'"{text[i + 1 : j]}"')
-                    i = j + 1
-                elif c in (" ", "\t", "\n", "\r"):
-                    i += 1
-                else:
-                    j = i
-                    while j < n and text[j] not in '()\t\n\r" ':
-                        j += 1
-                    tokens.append(text[i:j])
-                    i = j
-
-            if tokens and depth == 0:
-                try:
-                    sec_id = int(tokens[0])
-                    # Second token is n_values; the actual data starts from token[2]
-                    # But some sections have n_values as the second token
-                    data_tokens = tokens[1:]
-                    sections.append((sec_id, data_tokens))
-                except ValueError:
-                    pass
-        else:
-            i += 1
-
+                if j >= n:
+                    raise ValueError("unterminated string in Fluent section")
+                tokens.append('"' + "".join(chars) + '"')
+                i = j + 1
+            elif c in (" ", "\t", "\n", "\r"):
+                i += 1
+            else:
+                j = i
+                while j < n and text[j] not in '()\t\n\r" ':
+                    j += 1
+                tokens.append(text[i:j])
+                i = j
+        if depth != 0:
+            raise ValueError("unbalanced Fluent S-expression: missing ')'")
+        if not tokens or not re.fullmatch(r"[+-]?\d+", tokens[0]):
+            raise ValueError(f"invalid Fluent section id: {tokens[:1]}")
+        sections.append((int(tokens[0]), tokens[1:]))
     return sections
+
+
+_MODEL_FLAG_KEYS = {
+    "ke-realizable-viscous",
+    "ke-standard-viscous",
+    "kw-viscous",
+    "mixing-length",
+    "transition-to-turbulence",
+    "simple",
+}
 
 
 def _parse_model_settings(
     settings: list[str], setup: CaseSetup, rules: MappingRules
 ) -> None:
-    """Parse model settings tokens from Fluent section 48."""
+    """Parse model settings tokens from Fluent section 48.
+
+    Flag keys (turbulence model names, SIMPLE) carry no value and
+    consume one token; treating them as key-value pairs shifted every
+    following setting.  Numeric values must be finite and in range.
+    """
     i = 0
     while i < len(settings):
         key = settings[i].lower()
-        # Look for key-value pairs
-        if i + 1 < len(settings):
-            val = settings[i + 1]
-            if key == "ke-realizable-viscous" or key == "ke-standard-viscous":
-                mapped = rules.map_turbulence(key)
-                setup.turbulence_model = mapped if mapped else key
-            elif key == "transient-formulation":
-                setup.solver_mode = val
-            elif key == "time-step":
-                try:
-                    setup.time_step = float(val)
-                except ValueError:
-                    pass
-            elif key == "number-of-time-steps":
-                try:
-                    setup.max_time_steps = int(float(val))
-                except ValueError:
-                    pass
-            elif key == "end-time":
-                try:
-                    setup.end_time = float(val)
-                except ValueError:
-                    pass
-            elif key == "simple":
-                setup.numerics.coupled_solver = val
-            i += 2
-        else:
-            key = settings[i].lower()
-            if key in (
-                "ke-realizable-viscous",
-                "ke-standard-viscous",
-                "kw-viscous",
-                "mixing-length",
-                "transition-to-turbulence",
-            ):
-                mapped = rules.map_turbulence(key)
-                setup.turbulence_model = mapped if mapped else key
-            elif key == "simple":
+        if key in _MODEL_FLAG_KEYS:
+            if key == "simple":
                 setup.numerics.coupled_solver = "SIMPLE"
+            else:
+                mapped = rules.map_turbulence(key)
+                setup.turbulence_model = mapped if mapped else key
             i += 1
+            continue
+        if i + 1 >= len(settings):
+            break
+        val = settings[i + 1]
+        i += 2
+        if key == "transient-formulation":
+            setup.solver_mode = val
+            setup.transient = not val.lower().startswith("steady")
+        elif key in ("time-step", "end-time", "number-of-time-steps"):
+            if not re.fullmatch(
+                r"[+-]?(?:\d+(?:\.\d*)?|\.\d+)(?:[eEdD][+-]?\d+)?", val
+            ):
+                raise ValueError(f"invalid Fluent model setting {key}: {val!r}")
+            number = float(val.replace("D", "E").replace("d", "e"))
+            if not math.isfinite(number):
+                raise ValueError(f"invalid Fluent model setting {key}: {val!r}")
+            if key == "time-step":
+                if number <= 0:
+                    raise ValueError(f"invalid Fluent time-step: {val!r}")
+                setup.time_step = number
+            elif key == "end-time":
+                if number < 0:
+                    raise ValueError(f"invalid Fluent end-time: {val!r}")
+                setup.end_time = number
+            else:
+                if number < 0 or not number.is_integer():
+                    raise ValueError(f"invalid Fluent number-of-time-steps: {val!r}")
+                setup.max_time_steps = int(number)
 
 
 def _parse_rp_materials(rp_vars: dict, setup: CaseSetup) -> None:
@@ -1161,13 +1297,20 @@ def _parse_rp_materials(rp_vars: dict, setup: CaseSetup) -> None:
         name = str(entry[0])
         mat_type = str(entry[1])
 
+        if not name or any(m.name == name for m in setup.materials):
+            continue
         mat = MaterialSpec(name=name)
         for prop in entry[2:]:
             if isinstance(prop, (list, tuple)) and len(prop) >= 2:
                 pname = str(prop[0])
                 if isinstance(prop[1], tuple) and len(prop[1]) == 2:
                     model, value = prop[1]
-                    if model == "constant" and isinstance(value, (int, float)):
+                    if (
+                        model == "constant"
+                        and isinstance(value, (int, float))
+                        and not isinstance(value, bool)
+                        and math.isfinite(float(value))
+                    ):
                         if pname == "density":
                             mat.density = float(value)
                         elif pname == "viscosity":
@@ -1178,13 +1321,25 @@ def _parse_rp_materials(rp_vars: dict, setup: CaseSetup) -> None:
                             mat.specific_heat = float(value)
                         elif pname == "molecular-weight":
                             mat.molecular_weight = float(value)
+        if (
+            (mat.density is not None and mat.density <= 0)
+            or (mat.dynamic_viscosity is not None and mat.dynamic_viscosity < 0)
+            or (mat.thermal_conductivity is not None and mat.thermal_conductivity < 0)
+            or (mat.specific_heat is not None and mat.specific_heat <= 0)
+            or (mat.molecular_weight is not None and mat.molecular_weight <= 0)
+        ):
+            raise ValueError(f"invalid Fluent RP material properties for {name!r}")
         mat.eos_model = "ideal_gas" if mat_type == "fluid" else "solid"
         setup.materials.append(mat)
 
 
 def _parse_rp_boundary_conditions(
-    rp_vars: dict, setup: CaseSetup, zones: list[dict]
+    rp_vars: dict,
+    setup: CaseSetup,
+    zones: list[dict],
+    rules: MappingRules | None = None,
 ) -> None:
+    rules = rules or MappingRules.load_default()
     """Extract boundary condition info from RP variables and zones."""
     for zone in zones:
         bc = BoundarySpec(
@@ -1192,45 +1347,46 @@ def _parse_rp_boundary_conditions(
             source_zone_name=zone.get("name", ""),
             source_type_name=zone.get("zone_type", ""),
         )
-        mapped = MappingRules.load_default().map_boundary_type(
-            zone.get("zone_type", "")
-        )
-        bc.type = mapped
-        bc.value_type = MappingRules.load_default().map_bc_value_type(
-            zone.get("zone_type", "")
-        )
+        bc.type = rules.map_boundary_type(zone.get("zone_type", ""))
+        bc.value_type = rules.map_bc_value_type(zone.get("zone_type", ""))
         setup.boundary_conditions.append(bc)
 
 
 def _extract_cas_h5_reference_values(rp_vars: dict, setup: CaseSetup) -> None:
     """Extract reference values, gravity, and solver settings from RP vars."""
-    setup.ref_length = float(rp_vars.get("reference-length", 1.0))
-    setup.ref_density = float(rp_vars.get("reference-density", 1.0))
-    setup.ref_velocity = float(rp_vars.get("reference-velocity", 1.0))
-    setup.ref_temperature = float(rp_vars.get("reference-temperature", 293.15))
-    setup.ref_pressure = float(rp_vars.get("reference-pressure", 101325.0))
+    if not isinstance(rp_vars, dict):
+        raise TypeError("Fluent RP variables must be a dict")
+    setup.ref_length = _rp_number(rp_vars, "reference-length", 1.0)
+    setup.ref_density = _rp_number(rp_vars, "reference-density", 1.0)
+    setup.ref_velocity = _rp_number(rp_vars, "reference-velocity", 1.0)
+    setup.ref_temperature = _rp_number(rp_vars, "reference-temperature", 293.15)
+    setup.ref_pressure = _rp_number(rp_vars, "reference-pressure", 101325.0)
+    if (
+        setup.ref_length <= 0
+        or setup.ref_density <= 0
+        or setup.ref_velocity < 0
+        or setup.ref_temperature <= 0
+        or setup.ref_pressure <= 0
+    ):
+        raise ValueError("invalid Fluent reference values")
 
-    if rp_vars.get("gravity?", False):
-        gx = float(rp_vars.get("gravity/x", 0.0))
-        gy = float(rp_vars.get("gravity/y", 0.0))
-        gz = float(rp_vars.get("gravity/z", 0.0))
+    if _rp_flag(rp_vars, "gravity?"):
+        gx = _rp_number(rp_vars, "gravity/x", 0.0)
+        gy = _rp_number(rp_vars, "gravity/y", 0.0)
+        gz = _rp_number(rp_vars, "gravity/z", 0.0)
         setup.gravity_vector = f"{gx:.17g} {gy:.17g} {gz:.17g}"
     else:
         setup.gravity_vector = "0 0 0"
 
-    setup.energy_model = "energy" if rp_vars.get("energy?", False) else "isothermal"
+    setup.energy_model = "energy" if _rp_flag(rp_vars, "energy?") else "isothermal"
 
-    pressure_relax = rp_vars.get("pressure/relax", None)
-    if pressure_relax is not None:
-        try:
-            setup.numerics.under_relaxation_pressure = float(pressure_relax)
-        except (TypeError, ValueError):
-            pass
+    if rp_vars.get("pressure/relax") is not None:
+        relax = _rp_number(rp_vars, "pressure/relax", 0.3)
+        if not 0.0 < relax <= 1.0:
+            raise ValueError(f"invalid Fluent pressure/relax: {relax}")
+        setup.numerics.under_relaxation_pressure = relax
 
-    if rp_vars.get("piso/scheme", None) is not None:
+    if rp_vars.get("piso/scheme") is not None or _rp_flag(rp_vars, "piso/coupling?"):
         setup.numerics.coupled_solver = "PISO"
-    elif rp_vars.get("simplec/skew-iter", None) is not None:
+    elif rp_vars.get("simplec/skew-iter") is not None:
         setup.numerics.coupled_solver = "SIMPLEC"
-
-    if rp_vars.get("piso/coupling?", False):
-        setup.numerics.coupled_solver = "PISO"

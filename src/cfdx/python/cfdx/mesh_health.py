@@ -8,6 +8,8 @@ Cells without an internal face are unassessed rather than silently scored 0.
 from __future__ import annotations
 
 import math
+import operator
+import os
 from dataclasses import dataclass
 from itertools import pairwise
 from pathlib import Path
@@ -81,19 +83,58 @@ class MeshHealthSummary:
         }
 
 
+def _exact_int(value: object) -> int | None:
+    if isinstance(value, bool):
+        return None
+    try:
+        return operator.index(value)  # type: ignore[arg-type]
+    except TypeError:
+        return None
+
+
 def _validated_signature(
     file_signature: tuple[int, int, int, int],
 ) -> tuple[int, int, int, int]:
-    if (
-        not isinstance(file_signature, (tuple, list))
-        or len(file_signature) != 4
-        or any(
-            isinstance(v, bool) or not isinstance(v, (int, np.integer)) or v < 0
-            for v in file_signature
-        )
-    ):
+    if not isinstance(file_signature, (tuple, list)) or len(file_signature) != 4:
         raise ValueError("invalid source signature")
-    return tuple(int(v) for v in file_signature)
+    values = tuple(_exact_int(v) for v in file_signature)
+    if any(v is None or v < 0 for v in values):
+        raise ValueError("invalid source signature")
+    return values  # type: ignore[return-value]
+
+
+def _validated_source(value: object) -> str:
+    """Text path identity that survives JSON/text rendering unchanged."""
+    text = os.fspath(value) if isinstance(value, (str, os.PathLike)) else None
+    if (
+        not isinstance(text, str)
+        or not text.strip()
+        or any(ord(char) < 32 or ord(char) == 127 for char in text)
+    ):
+        raise ValueError("source_file must be a non-empty path")
+    try:
+        text.encode("utf-8")
+    except UnicodeEncodeError:
+        raise ValueError("source_file must be a non-empty path") from None
+    return text
+
+
+def _validated_limit(limit: object, name: str) -> float:
+    if isinstance(limit, bool) or not isinstance(
+        limit, (int, float, np.integer, np.floating)
+    ):
+        raise ValueError(  # noqa: TRY004
+            f"{name} alert threshold must be a positive finite number"
+        )
+    try:
+        value = float(limit)
+    except OverflowError:
+        raise ValueError(
+            f"{name} alert threshold must be a positive finite number"
+        ) from None
+    if not math.isfinite(value) or value <= 0:
+        raise ValueError(f"{name} alert threshold must be a positive finite number")
+    return value
 
 
 def _metric_array(values: object, *, name: str) -> np.ndarray:
@@ -112,14 +153,9 @@ def _distribution(
     unit: str,
     limit: float,
     bins: tuple[float, ...],
+    maximum_value: float | None = None,
 ) -> MetricDistribution:
-    if (
-        not isinstance(limit, (int, float, np.integer, np.floating))
-        or isinstance(limit, bool)
-        or not math.isfinite(limit)
-        or limit <= 0
-    ):
-        raise ValueError(f"{name} alert threshold must be a positive finite number")
+    limit = _validated_limit(limit, name)
     data = _metric_array(values, name=name)
     if data.ndim != 1:
         raise ValueError(f"{name} must be one-dimensional")
@@ -129,6 +165,8 @@ def _distribution(
     valid = data[np.isfinite(data)]
     if np.any(valid < 0):
         raise ValueError(f"{name} contains negative values")
+    if maximum_value is not None and np.any(valid > maximum_value):
+        raise ValueError(f"{name} exceeds {maximum_value:g}")
     distribution = []
     for lower, upper in pairwise(bins):
         count = int(np.count_nonzero((valid >= lower) & (valid < upper)))
@@ -159,32 +197,28 @@ def summarize_mesh_health(
     top_n: int = 20,
 ) -> MeshHealthSummary:
     """Summarize only evaluated cells, preserving source identity and bounds."""
-    if (
-        isinstance(top_n, bool)
-        or not isinstance(top_n, (int, np.integer))
-        or not 1 <= top_n <= 100
-    ):
+    top = _exact_int(top_n)
+    if top is None or not 1 <= top <= 100:
         raise ValueError("top_n must be between 1 and 100")
-    top_n = int(top_n)
     signature = _validated_signature(file_signature)
-    if not isinstance(source_file, (str, Path)) or not str(source_file).strip():
-        raise ValueError("source_file must be a non-empty path")
-    face_count = report.internal_face_count
-    if (
-        isinstance(face_count, bool)
-        or not isinstance(face_count, (int, np.integer))
-        or face_count < 0
-    ):
+    source = _validated_source(source_file)
+    try:
+        face_count = _exact_int(report.internal_face_count)
+        raw_scores = report.cell_skewness
+        raw_angles = report.cell_non_orthogonality_deg
+    except AttributeError:
+        raise ValueError("report must be a VolumeSkewnessReport") from None
+    if face_count is None or face_count < 0:
         raise ValueError("internal_face_count must be a non-negative integer")
-    scores = _metric_array(
-        report.cell_skewness, name="cell maximum internal-face skewness"
-    )
+    scores = _metric_array(raw_scores, name="cell maximum internal-face skewness")
     angles = _metric_array(
-        report.cell_non_orthogonality_deg,
+        raw_angles,
         name="cell maximum face non-orthogonality",
     )
     if scores.shape != angles.shape:
         raise ValueError("mesh metrics must share the same cell index range")
+    if scores.ndim != 1 or scores.size == 0:
+        raise ValueError("mesh metrics must cover at least one cell")
     skew = _distribution(
         scores,
         name="cell maximum internal-face skewness",
@@ -198,9 +232,11 @@ def summarize_mesh_health(
         unit="deg",
         limit=non_orthogonality_alert_deg,
         bins=_ANGLE_BINS,
+        maximum_value=180.0,
     )
     evaluated = np.flatnonzero(np.isfinite(scores))
-    worst_order = evaluated[np.argsort(scores[evaluated], kind="stable")[::-1]][:top_n]
+    # Stable descending order: equal scores keep ascending cell ids.
+    worst_order = evaluated[np.argsort(-scores[evaluated], kind="stable")][:top]
     worst = tuple(
         (
             int(i),
@@ -215,7 +251,7 @@ def summarize_mesh_health(
         skewness=skew,
         non_orthogonality=angle,
         worst_cells=worst,
-        source_file=str(source_file),
+        source_file=source,
         file_signature=signature,
     )
 
@@ -228,7 +264,18 @@ def analyze_mesh_health_file(
     non_orthogonality_alert_deg: float = 70.0,
 ) -> MeshHealthSummary:
     """Run the existing guarded HDF5 loader; reject files modified mid-read."""
-    source = Path(path)
+    source = Path(_validated_source(path))
+    skewness_alert = _validated_limit(
+        skewness_alert, "cell maximum internal-face skewness"
+    )
+    non_orthogonality_alert_deg = _validated_limit(
+        non_orthogonality_alert_deg, "cell maximum face non-orthogonality"
+    )
+    expected = (
+        _validated_signature(expected_signature)
+        if expected_signature is not None
+        else None
+    )
     stat = source.stat()
     signature = (
         int(stat.st_dev),
@@ -236,9 +283,7 @@ def analyze_mesh_health_file(
         int(stat.st_size),
         int(stat.st_mtime_ns),
     )
-    if expected_signature is not None and (
-        _validated_signature(expected_signature) != signature
-    ):
+    if expected is not None and expected != signature:
         raise RuntimeError("mesh has changed since it was inspected")
     report = analyze_cfdx_volume_skewness(
         source,

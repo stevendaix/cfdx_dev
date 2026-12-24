@@ -9,6 +9,7 @@ back to nearest-neighbour interpolation. Intensive cell-average scalars only.
 from __future__ import annotations
 
 import math
+import os
 from dataclasses import asdict, dataclass
 from pathlib import Path
 
@@ -44,8 +45,110 @@ class ConservativeRemapReport:
     linf_difference: float
     certificate: bool = False
 
+    def __post_init__(self) -> None:
+        for label, value in (
+            ("field", self.field),
+            ("units", self.units),
+            ("method", self.method),
+        ):
+            if not isinstance(value, str) or not value.strip():
+                raise ValueError(f"remap report {label} must be nonempty text")
+            try:
+                value.encode("utf-8")
+            except UnicodeEncodeError:
+                raise ValueError(
+                    f"remap report {label} must be valid UTF-8 text"
+                ) from None
+        for label, value in (
+            ("source_cells", self.source_cells),
+            ("target_cells", self.target_cells),
+        ):
+            if isinstance(value, bool) or not isinstance(value, int) or value < 1:
+                raise ValueError(f"remap report {label} must be a positive integer")
+        if self.physical_time is not None:
+            object.__setattr__(
+                self,
+                "physical_time",
+                _finite_float(self.physical_time, "physical_time"),
+            )
+        for label in (
+            "source_integral",
+            "target_integral",
+            "mapped_integral",
+            "relative_conservation_error",
+            "l2_difference",
+            "linf_difference",
+        ):
+            object.__setattr__(self, label, _finite_float(getattr(self, label), label))
+        for label in (
+            "relative_conservation_error",
+            "l2_difference",
+            "linf_difference",
+        ):
+            if getattr(self, label) < 0:
+                raise ValueError(f"remap report {label} must be nonnegative")
+        if not isinstance(self.certificate, bool):
+            raise ValueError("remap report certificate must be a bool")  # noqa: TRY004
+
     def to_dict(self) -> dict:
         return asdict(self)
+
+
+def _finite_float(value: object, label: str) -> float:
+    if isinstance(value, bool) or not isinstance(value, (int, float)):
+        # numpy scalars expose __float__ but are not int/float subclasses
+        try:
+            value = value.__float__()  # type: ignore[union-attr]
+        except AttributeError:
+            raise ValueError(f"remap report {label} must be a finite number") from None
+    try:
+        result = float(value)  # type: ignore[arg-type]
+    except (OverflowError, TypeError, ValueError):
+        raise ValueError(f"remap report {label} must be a finite number") from None
+    if not math.isfinite(result):
+        raise ValueError(f"remap report {label} must be a finite number")
+    return result
+
+
+def _volume_terms(sizes: np.ndarray) -> tuple[np.ndarray, np.ndarray]:
+    """Cell volumes as mantissa * 2**exponent, immune to over/underflow."""
+    mantissas = np.ones(len(sizes))
+    exponents = np.zeros(len(sizes), dtype=np.int64)
+    for axis in range(3):
+        axis_mantissa, axis_exponent = np.frexp(sizes[:, axis])
+        mantissas *= axis_mantissa
+        exponents += axis_exponent
+    mantissas, extra = np.frexp(mantissas)
+    return mantissas, exponents + extra
+
+
+def _scaled_integral(
+    mantissas: np.ndarray,
+    exponents: np.ndarray,
+    values: np.ndarray,
+    volume_exponent: int,
+    value_exponent: int,
+) -> tuple[float, float]:
+    """Integral and absolute integral, both scaled by 2**-(vol+value exp)."""
+    weights = np.ldexp(mantissas, exponents - volume_exponent)
+    scaled_values = np.ldexp(values, -value_exponent)
+    terms = weights * scaled_values
+    return (
+        math.fsum(float(term) for term in terms),
+        math.fsum(float(abs(term)) for term in terms),
+    )
+
+
+def _unscale(scaled: float, exponent: int, label: str) -> float:
+    try:
+        result = math.ldexp(scaled, exponent)
+    except OverflowError:
+        raise IncompatibleSimulations(
+            f"{label} is not representable as a finite float"
+        ) from None
+    if not math.isfinite(result):
+        raise IncompatibleSimulations(f"{label} is not representable as a finite float")
+    return result
 
 
 def _safe_geometry(h5: h5py.File) -> tuple[np.ndarray, np.ndarray]:
@@ -125,14 +228,18 @@ def _safe_geometry(h5: h5py.File) -> tuple[np.ndarray, np.ndarray]:
         if not np.all(hi > lo):
             raise IncompatibleSimulations("zero-volume or inverted Cartesian cell")
         size = hi - lo
-        eps = max(1e-12, float(np.max(size)) * 1e-10)
+        if not np.isfinite(size).all():
+            raise IncompatibleSimulations("Cartesian cell extent is not representable")
+        # Per-axis tolerance: a global epsilon rejects thin plates and
+        # anisotropic cells whose small axis is below the large axis scale.
+        eps = size * 1e-10
         corners = set()
         for point in coordinates:
             bits = []
             for axis in range(3):
-                if abs(point[axis] - lo[axis]) <= eps:
+                if abs(point[axis] - lo[axis]) <= eps[axis]:
                     bits.append(0)
-                elif abs(point[axis] - hi[axis]) <= eps:
+                elif abs(point[axis] - hi[axis]) <= eps[axis]:
                     bits.append(1)
                 else:
                     raise IncompatibleSimulations(
@@ -148,7 +255,7 @@ def _safe_geometry(h5: h5py.File) -> tuple[np.ndarray, np.ndarray]:
                 (axis, side)
                 for axis in range(3)
                 for side, value in ((0, lo[axis]), (1, hi[axis]))
-                if np.all(np.abs(face_points[:, axis] - value) <= eps)
+                if np.all(np.abs(face_points[:, axis] - value) <= eps[axis])
             ]
             if len(axes) != 1:
                 raise IncompatibleSimulations("invalid Cartesian face plane")
@@ -181,6 +288,31 @@ def conservative_box_remap(
     the target's existing field (same name/units/time). Both meshes must cover
     the same domain and be non-overlapping Cartesian box partitions.
     """
+    for label, value in (("source", source), ("target", target)):
+        if not isinstance(value, (str, os.PathLike)) or not isinstance(
+            os.fspath(value), str
+        ):
+            raise IncompatibleSimulations(
+                f"conservative remap {label} must be a string path"
+            )
+        try:
+            os.fspath(value).encode("utf-8")
+        except UnicodeEncodeError:
+            raise IncompatibleSimulations(
+                f"conservative remap {label} must be valid UTF-8 text"
+            ) from None
+    if (
+        not isinstance(field, str)
+        or not field.startswith("/fields/")
+        or ".." in Path(field).parts
+    ):
+        raise IncompatibleSimulations(
+            "field must be an absolute /fields/... HDF5 dataset path"
+        )
+    try:
+        field.encode("utf-8")
+    except UnicodeEncodeError:
+        raise IncompatibleSimulations("field must be valid UTF-8 text") from None
     source, target = Path(source), Path(target)
     if source.is_symlink() or target.is_symlink():
         raise IncompatibleSimulations("conservative remap refuses symbolic-link files")
@@ -212,41 +344,120 @@ def conservative_box_remap(
             raise IncompatibleSimulations(
                 "nonfinite field cannot be conservatively remapped"
             )
+        # Bounding-domain tolerance is relative to each axis extent, not an
+        # absolute length: tiny and huge domains are judged at their scale.
+        extent = np.maximum(a_hi.max(axis=0), b_hi.max(axis=0)) - np.minimum(
+            a_lo.min(axis=0), b_lo.min(axis=0)
+        )
+        tolerance = np.where(np.isfinite(extent), extent * 1e-10, np.inf)
         if not (
-            np.allclose(a_lo.min(axis=0), b_lo.min(axis=0), rtol=0, atol=1e-10)
-            and np.allclose(a_hi.max(axis=0), b_hi.max(axis=0), rtol=0, atol=1e-10)
+            np.all(np.abs(a_lo.min(axis=0) - b_lo.min(axis=0)) <= tolerance)
+            and np.all(np.abs(a_hi.max(axis=0) - b_hi.max(axis=0)) <= tolerance)
         ):
             raise IncompatibleSimulations("meshes have different bounding domains")
-        vol_a = np.prod(a_hi - a_lo, axis=1)
-        vol_b = np.prod(b_hi - b_lo, axis=1)
-        if not np.isclose(vol_a.sum(), vol_b.sum(), rtol=1e-10, atol=0):
+        # Volumes as mantissa * 2**exponent: plain products over/underflow
+        # for huge or tiny cells although every ratio below is representable.
+        mant_a, exp_a = _volume_terms(a_hi - a_lo)
+        mant_b, exp_b = _volume_terms(b_hi - b_lo)
+        volume_exponent = int(max(exp_a.max(), exp_b.max()))
+
+        def scaled_volume(mantissas, exponents) -> float:
+            return math.fsum(
+                float(term) for term in np.ldexp(mantissas, exponents - volume_exponent)
+            )
+
+        if not math.isclose(
+            scaled_volume(mant_a, exp_a),
+            scaled_volume(mant_b, exp_b),
+            rel_tol=1e-10,
+            abs_tol=0,
+        ):
             raise IncompatibleSimulations("source and target domain volumes differ")
         mapped = np.empty(m, dtype=np.float64)
         used_a = np.zeros(n, dtype=np.float64)
         for j in range(m):
-            overlap = np.prod(
-                np.maximum(0.0, np.minimum(a_hi, b_hi[j]) - np.maximum(a_lo, b_lo[j])),
-                axis=1,
+            overlap_sizes = np.maximum(
+                0.0, np.minimum(a_hi, b_hi[j]) - np.maximum(a_lo, b_lo[j])
             )
-            covered = math.fsum(float(x) for x in overlap)
-            if not math.isclose(covered, float(vol_b[j]), rel_tol=1e-10, abs_tol=0):
+            touching = np.all(overlap_sizes > 0, axis=1)
+            ratios = np.zeros(n, dtype=np.float64)
+            if touching.any():
+                mant_o, exp_o = _volume_terms(overlap_sizes[touching])
+                try:
+                    with np.errstate(over="ignore", invalid="ignore"):
+                        ratios[touching] = np.ldexp(
+                            mant_o / mant_b[j], exp_o - int(exp_b[j])
+                        )
+                        used_a[touching] += np.ldexp(
+                            mant_o / mant_a[touching],
+                            exp_o - exp_a[touching],
+                        )
+                except (OverflowError, FloatingPointError):
+                    raise IncompatibleSimulations(
+                        "target cell is not fully covered by source boxes"
+                    ) from None
+            if not math.isclose(
+                math.fsum(float(ratio) for ratio in ratios),
+                1.0,
+                rel_tol=1e-10,
+                abs_tol=0,
+            ):
                 raise IncompatibleSimulations(
                     "target cell is not fully covered by source boxes"
                 )
-            used_a += overlap
-            mapped[j] = math.fsum(float(x * y) for x, y in zip(overlap, va)) / vol_b[j]
-        if not np.allclose(used_a, vol_a, rtol=1e-10, atol=0):
+            # Ratios sum to one, so the weighted average cannot overflow
+            # beyond the largest source value.
+            mapped[j] = math.fsum(
+                float(ratio * value) for ratio, value in zip(ratios, va)
+            )
+        if not np.allclose(used_a, 1.0, rtol=1e-10, atol=0):
             raise IncompatibleSimulations(
                 "source cells are not fully covered or overlap"
             )
-        source_integral = math.fsum(float(x * y) for x, y in zip(vol_a, va))
-        mapped_integral = math.fsum(float(x * y) for x, y in zip(vol_b, mapped))
-        target_integral = math.fsum(float(x * y) for x, y in zip(vol_b, vb))
-        scale = math.fsum(float(x * abs(y)) for x, y in zip(vol_a, va))
-        conservation = abs(source_integral - mapped_integral) / max(scale, 1e-300)
+        value_scale = max(
+            float(np.max(np.abs(va))) if n else 0.0,
+            float(np.max(np.abs(mapped))) if m else 0.0,
+        )
+        value_exponent = math.frexp(value_scale)[1] if value_scale > 0 else 0
+        source_scaled, scale = _scaled_integral(
+            mant_a, exp_a, va, volume_exponent, value_exponent
+        )
+        mapped_scaled, _ = _scaled_integral(
+            mant_b, exp_b, mapped, volume_exponent, value_exponent
+        )
+        conservation = abs(source_scaled - mapped_scaled) / scale if scale > 0 else 0.0
         if not math.isfinite(conservation) or conservation > 1e-10:
             raise IncompatibleSimulations("volume integral not conserved by the remap")
-        difference = mapped - vb
+        total_exponent = volume_exponent + value_exponent
+        source_integral = _unscale(source_scaled, total_exponent, "source integral")
+        mapped_integral = _unscale(mapped_scaled, total_exponent, "mapped integral")
+        target_scale = float(np.max(np.abs(vb))) if m else 0.0
+        target_exponent = math.frexp(target_scale)[1] if target_scale > 0 else 0
+        target_scaled, _ = _scaled_integral(
+            mant_b, exp_b, vb, volume_exponent, target_exponent
+        )
+        target_integral = _unscale(
+            target_scaled, volume_exponent + target_exponent, "target integral"
+        )
+        difference_scale = max(
+            float(np.max(np.abs(mapped))) if m else 0.0, target_scale
+        )
+        if difference_scale == 0:
+            l2_difference = linf_difference = 0.0
+        else:
+            scaled_difference = mapped / difference_scale - vb / difference_scale
+            linf_difference = _unscale(
+                float(np.max(np.abs(scaled_difference)))
+                * math.frexp(difference_scale)[0],
+                math.frexp(difference_scale)[1],
+                "Linf difference",
+            )
+            l2_difference = _unscale(
+                math.hypot(*(float(v) for v in scaled_difference))
+                * math.frexp(difference_scale)[0],
+                math.frexp(difference_scale)[1],
+                "L2 difference",
+            )
         report = ConservativeRemapReport(
             field,
             units,
@@ -258,8 +469,8 @@ def conservative_box_remap(
             target_integral,
             mapped_integral,
             conservation,
-            float(np.linalg.norm(difference)),
-            float(np.max(np.abs(difference))),
+            l2_difference,
+            linf_difference,
         )
         if before != (signature(source), signature(target)):
             raise IncompatibleSimulations("input HDF5 file changed during remapping")
@@ -280,7 +491,13 @@ def main(argv: list[str] | None = None) -> int:
     args = parser.parse_args(argv)
     try:
         _, report = conservative_box_remap(args.source, args.target, args.field)
-    except (IncompatibleSimulations, OSError, ValueError, KeyError) as exc:
+    except (
+        IncompatibleSimulations,
+        OSError,
+        ValueError,
+        KeyError,
+        OverflowError,
+    ) as exc:
         parser.exit(2, f"Remapping refused: {exc}\n")
     print(json.dumps(report.to_dict(), indent=2, allow_nan=False))
     return 0

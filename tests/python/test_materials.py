@@ -28,3 +28,13 @@ def test_material_spec_rejects_malformed_types_with_value_error() -> None:
     ):
         with pytest.raises(ValueError):
             spec.validate()
+
+
+def test_material_spec_rejects_unserializable_name_and_huge_values() -> None:
+    for spec in (
+        MaterialSpec("a\ud800", 1.0, 1.0),
+        MaterialSpec("a\nb", 1.0, 1.0),
+        MaterialSpec("air", 10**400, 1.0),
+    ):
+        with pytest.raises(ValueError):
+            spec.validate()

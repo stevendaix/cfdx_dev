@@ -26,6 +26,7 @@ from ..setup_schema import SetupSchema, build_setup_schema
 from ..validation import validate_case as _validate_case
 from .commands import (
     Command,
+    ConfigureProbes,
     PauseSolver,
     ResumeSolver,
     RunSolver,
@@ -58,10 +59,17 @@ class Application:
         project_path: str | Path | None = None,
         capabilities: Iterable[str] = (),
     ) -> None:
+        if isinstance(capabilities, (str, bytes)):
+            raise ValueError("capabilities must be an iterable of names, not a string")  # noqa: TRY004 - ValueError contract
+        self.capabilities = tuple(capabilities)
+        if any(
+            not isinstance(name, str) or not name.strip() for name in self.capabilities
+        ):
+            raise ValueError("capabilities must be non-empty strings")
         self.session = session or CFDXSession()
         self.controller = controller
+        self._controller_signature: tuple | None = None
         self.project_path = project_path
-        self.capabilities = tuple(capabilities)
         self.selection = SelectionState()
         self.diagnostics: tuple[Any, ...] = ()
         self.dirty = False
@@ -75,6 +83,8 @@ class Application:
         self.results = ResultsState()
         self._restart_dat: Path | None = None
         self.mesh_catalog: MeshCatalog | None = None
+        if controller is not None:
+            self._check_controller_session(controller)
         self.run_center = RunCenterModel(controller) if controller is not None else None
         if self.run_center is not None:
             self._wire_run_center(self.run_center)
@@ -108,9 +118,14 @@ class Application:
             validation_with_mesh=self._validation_with_mesh if checked else False,
         )
 
+    def _check_controller_session(self, controller: ExecutionController) -> None:
+        controller_session = getattr(controller, "session", None)
+        if controller_session is not None and controller_session is not self.session:
+            raise ValueError("controller is bound to a different session")
+
     def execute(self, command: Command) -> ApplicationState:
         command.execute(self)
-        if isinstance(command, (SetNumericalOption, SetProperty)):
+        if isinstance(command, (ConfigureProbes, SetNumericalOption, SetProperty)):
             self.dirty = True
             self._edit_generation += 1
         return self._publish_state()
@@ -128,9 +143,11 @@ class Application:
         run_center.on_probe_sample = self._publish_probe_sample
 
     def attach_controller(self, controller: ExecutionController) -> ApplicationState:
+        self._check_controller_session(controller)
         if self.run_center is not None:
             self.run_center.close()
         self.controller = controller
+        self._controller_signature = None
         self.run_center = RunCenterModel(controller)
         self._wire_run_center(self.run_center)
         return self._publish_state()
@@ -149,6 +166,7 @@ class Application:
             self.run_center.close()
         self.session = session
         self.controller = None
+        self._controller_signature = None
         self.run_center = None
         self.project_path = project_path
         self.selection = SelectionState()
@@ -178,6 +196,8 @@ class Application:
         dat_path: str | Path | None = None,
     ) -> ApplicationState:
         """Open a canonical CFDX project through the shared case lifecycle."""
+        if dat_path is not None and not with_dat:
+            raise ValueError("dat_path requires with_dat=True")
         project = Project(Path(path))
         restart_path: Path | None = None
         if with_dat:
@@ -269,17 +289,36 @@ class Application:
         path = Path(dat_path)
         if not path.is_file():
             raise FileNotFoundError(path)
+        for label, value in (
+            ("solver", solver),
+            ("mesh", mesh),
+            ("output_dir", output_dir),
+        ):
+            if value is not None and not str(value).strip():
+                raise ValueError(f"a bare DAT restart requires a non-empty {label}")
         restart = read_dat_restart(path)
-        if solver is not None:
-            self.session.case.execution.solver = solver
-        elif not self.session.case.execution.solver:
+        execution = self.session.case.execution
+        if solver is None and not execution.solver:
             raise ValueError(
                 "a bare DAT restart requires a configured execution.solver"
             )
+        # Writing execution config is a case edit: it must dirty the project
+        # and invalidate any validation performed on the previous setup.
+        updates = {}
+        if solver is not None:
+            updates["solver"] = solver
         if mesh is not None:
-            self.session.case.execution.mesh = str(Path(mesh))
+            updates["mesh"] = str(Path(mesh))
         if output_dir is not None:
-            self.session.case.execution.output_dir = str(Path(output_dir))
+            updates["output_dir"] = str(Path(output_dir))
+        changed = any(
+            getattr(execution, key) != value for key, value in updates.items()
+        )
+        for key, value in updates.items():
+            setattr(execution, key, value)
+        if changed:
+            self.dirty = True
+            self._edit_generation += 1
         self._restart_dat = path
         self._publish_state()
         return restart
@@ -299,12 +338,31 @@ class Application:
           from a project path.
         """
         if self.controller is not None:
-            return self.controller
+            # A controller built here carries a frozen command. If a
+            # command input changed since (project path, restart selection,
+            # solver/mesh/output config, probes, ranks) and no run is
+            # active, rebuild instead of silently re-running the old
+            # command. Externally attached controllers are left alone.
+            if self._controller_signature is not None and (
+                self._controller_signature != self._command_signature()
+            ):
+                runner = getattr(self.controller, "runner", None)
+                if getattr(runner, "running", False):
+                    return self.controller
+                if self.run_center is not None:
+                    self.run_center.close()
+                self.controller = None
+                self._controller_signature = None
+                self.run_center = None
+            else:
+                return self.controller
         solver = self.session.case.execution.solver
-        if not solver:
+        if not isinstance(solver, str) or not solver.strip():
             raise ValueError("execution.solver must be configured before Run")
         restart_option = self.session.case.execution.restart_option
-        if self._restart_dat is not None and not restart_option:
+        if self._restart_dat is not None and (
+            not isinstance(restart_option, str) or not restart_option.strip()
+        ):
             raise ValueError(
                 "a DAT checkpoint is loaded but no restart option is configured"
             )
@@ -318,8 +376,18 @@ class Application:
             # directly, so the command carries the DAT path through the
             # restart option alongside the mesh and output-dir the solver
             # requires even when restarting from a checkpoint.
-            command = [solver, "--mesh", str(self.session.case.execution.mesh)]
-            command += ["--output-dir", str(self.session.case.execution.output_dir)]
+            mesh = self.session.case.execution.mesh
+            output_dir = self.session.case.execution.output_dir
+            if not isinstance(mesh, str) or not mesh.strip():
+                raise ValueError(
+                    "a bare DAT restart requires a configured execution.mesh"
+                )
+            if not isinstance(output_dir, str) or not output_dir.strip():
+                raise ValueError(
+                    "a bare DAT restart requires a configured execution.output_dir"
+                )
+            command = [solver, "--mesh", mesh]
+            command += ["--output-dir", output_dir]
             command += [restart_option, str(self._restart_dat)]
             cwd = Path(self._restart_dat).parent
         else:
@@ -345,7 +413,22 @@ class Application:
             SolverRunner(command, cwd=cwd),
         )
         self.attach_controller(controller)
+        self._controller_signature = self._command_signature()
         return controller
+
+    def _command_signature(self) -> tuple:
+        execution = self.session.case.execution
+        probe_catalog = ProbeCatalog(self.session.case.probes)
+        return (
+            execution.solver,
+            execution.restart_option,
+            execution.mesh,
+            execution.output_dir,
+            execution.mpi_ranks,
+            str(self.project_path) if self.project_path is not None else None,
+            str(self._restart_dat) if self._restart_dat is not None else None,
+            tuple(probe_catalog.specs()) if probe_catalog.probes else (),
+        )
 
     def validate_case(self, mesh=None) -> ApplicationState:
         """Validate the current case through the shared application contract."""
@@ -419,6 +502,8 @@ class Application:
         return description
 
     def set_diagnostics(self, diagnostics: Iterable[Any]) -> ApplicationState:
+        if isinstance(diagnostics, (str, bytes)):
+            raise ValueError("diagnostics must be an iterable of entries, not a string")  # noqa: TRY004 - ValueError contract
         # Unsolicited diagnostics are useful, but they are NOT evidence that
         # validate_case ran on the currently displayed setup.
         self.diagnostics = tuple(diagnostics)
@@ -428,6 +513,8 @@ class Application:
 
     def validate(self, validator, mesh=None) -> ApplicationState:
         report = validator(self.session.case, mesh)
+        if isinstance(report.diagnostics, (str, bytes)):
+            raise ValueError("validator diagnostics must be entries, not a string")  # noqa: TRY004 - ValueError contract
         # Commit diagnostics and provenance in the same event; no intermediate
         # snapshot may claim that a successful check is still pending.
         self.diagnostics = tuple(report.diagnostics)

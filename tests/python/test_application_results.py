@@ -149,3 +149,56 @@ def test_application_probe_json_export_includes_version_and_live_buffer_metadata
         application.export_probe_results_json(
             tmp_path / "oversized.json", original, max_samples_per_probe=1
         )
+
+
+def test_display_object_from_dict_rejects_coerced_or_unknown_values() -> None:
+    for data in (
+        {"stable_id": None, "kind": "contour", "dataset_id": "d"},
+        {"stable_id": 123, "kind": "contour", "dataset_id": ["x"]},
+        {"stable_id": "  ", "kind": "contour", "dataset_id": "d"},
+        {"stable_id": "s", "kind": "contour", "dataset_id": "d", "field": 42},
+        {
+            "stable_id": "s",
+            "kind": "contour",
+            "dataset_id": "d",
+            "parameters": {1: None},
+        },
+        {"stable_id": "s", "kind": "contour", "dataset_id": "d", "extra": 1},
+        {"kind": "contour", "dataset_id": "d"},
+    ):
+        with pytest.raises(ValueError):
+            DisplayObject.from_dict(data)
+    with pytest.raises(ValueError, match="duplicates"):
+        DisplayObject("s", "contour", "d", parameters=(("a", "1"), ("a", "2")))
+    with pytest.raises(ValueError, match="parameter values"):
+        DisplayObject("s", "contour", "d", parameters=(("a", 2),))
+
+
+def test_build_results_state_rejects_duplicate_frame_sequences(tmp_path: Path) -> None:
+    series = ResultSeries(
+        (
+            ResultFrame(tmp_path / "a.vtu", 0, 0.0, True, ("p",), 0, "m"),
+            ResultFrame(tmp_path / "b.vtu", 0, 1.0, True, ("p",), 1, "m"),
+        )
+    )
+    with pytest.raises(ValueError, match="duplicate"):
+        build_results_state(series)
+
+
+def test_result_contracts_reject_invalid_values(tmp_path: Path) -> None:
+    from cfdx.application import ResultsState
+
+    with pytest.raises(ValueError):
+        ResultDataset(stable_id=" ", frame_id="result:0", path="a.vtu", fields=("p",))
+    with pytest.raises(ValueError):
+        ResultDataset(
+            stable_id="d",
+            frame_id="result:0",
+            path="a.vtu",
+            fields=("p", "p"),
+            time=float("nan"),
+        )
+    with pytest.raises(ValueError, match="selected_frame_id"):
+        ResultsState(selected_frame_id="result:9")
+    with pytest.raises(ValueError, match="selected_field"):
+        ResultsState(selected_field="pressure")

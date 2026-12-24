@@ -6,6 +6,7 @@ import json
 from pathlib import Path
 from types import SimpleNamespace
 
+import pytest
 from cfdx.convergence_evidence import ConvergenceEvidence
 from cfdx.operations_overview import build_operations_overview
 from cfdx.recent_projects import normalize_recent_projects, remember_recent_project
@@ -225,3 +226,21 @@ def test_contradictory_run_verdict_is_fail_closed():
         row.key == "solver.contradiction" and row.level == "error"
         for row in board.findings
     )
+
+
+def test_overview_never_promotes_malformed_evidence_or_flags():
+    app = Application(CFDXSession())
+    malformed = SimpleNamespace(
+        convergence_evidence=SimpleNamespace(
+            overall_converged="false",
+            reason="stalled",
+            execution_sha256="a" * 64,
+            convergence_sha256="b" * 64,
+        ),
+        convergence_evidence_error=None,
+    )
+    board = build_operations_overview(app.state, run=malformed)
+    assert board.solver_evidence == "missing_or_unverified"
+    assert board.solver_evidence_sha256 is None
+    with pytest.raises(ValueError, match="mesh_catalog_loaded"):
+        build_operations_overview(app.state, mesh_catalog_loaded="false")

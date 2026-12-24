@@ -12,7 +12,7 @@ from dataclasses import dataclass
 from cfdx.io.schema import Severity
 
 
-@dataclass
+@dataclass(frozen=True)
 class Finding:
     severity: Severity
     category: str
@@ -25,13 +25,25 @@ class Finding:
         # as the enum, but reject anything else here: an unknown severity
         # used to be stored verbatim, counted in the total but in no
         # category, never blocking, and crashed to_json() on .value.
-        self.severity = Severity(self.severity)
+        # Frozen: a finding validated here must not be mutated back
+        # into an invalid state through GapAnalysis.findings (an
+        # unknown severity used to crash to_json() on .value).
+        object.__setattr__(self, "severity", Severity(self.severity))
         for name in ("category", "feature", "detail", "suggestion"):
             value = getattr(self, name)
             if not isinstance(value, str):
                 raise TypeError(
                     f"Finding.{name} must be str, got {type(value).__name__}"
                 )
+            try:
+                value.encode("utf-8")
+            except UnicodeEncodeError as exc:
+                # Reports are written as UTF-8 files; a lone surrogate
+                # (e.g. from a decoded solver message) would crash the
+                # write long after the finding was recorded.
+                raise ValueError(
+                    f"Finding.{name} is not UTF-8 encodable: {value!r}"
+                ) from exc
 
 
 class GapAnalysis:
@@ -117,20 +129,33 @@ def _markdown_cell(text: str) -> str:
     Details routinely embed solver messages and paths; a raw ``|`` or
     newline would split the row and corrupt the table.
     """
-    return (
+    escaped = (
         text.replace("\\", "\\\\")
         .replace("|", "\\|")
         .replace("\r\n", "<br>")
         .replace("\n", "<br>")
         .replace("\r", "<br>")
+        .replace("\u2028", "<br>")
+        .replace("\u2029", "<br>")
+    )
+    # Remaining C0/DEL controls (NUL, BEL, ESC from solver output) have
+    # no Markdown meaning and corrupt the rendered table; show them
+    # literally instead of emitting them raw. Tab stays readable.
+    return "".join(
+        ch if ch == "\t" or 0x20 <= ord(ch) != 0x7F else f"\\x{ord(ch):02x}"
+        for ch in escaped
     )
 
 
+@dataclass(frozen=True)
 class GapAnalysisReport:
     """Generates Markdown and JSON reports from a GapAnalysis."""
 
-    def __init__(self, gap: GapAnalysis) -> None:
-        self.gap = gap
+    gap: GapAnalysis
+
+    def __post_init__(self) -> None:
+        if not isinstance(self.gap, GapAnalysis):
+            raise TypeError(f"gap must be GapAnalysis, got {type(self.gap).__name__}")
 
     def to_json(self) -> str:
         data = {

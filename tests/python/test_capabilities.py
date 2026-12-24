@@ -9,7 +9,10 @@ import importlib.util
 import pytest
 from cfdx.capabilities import (
     CAPABILITIES,
+    PREREQUISITES,
+    Capability,
     CapabilityContext,
+    CapabilityStatus,
     evaluate_capability,
     get_capability,
 )
@@ -284,3 +287,22 @@ def test_palette_lists_the_registry_and_only_the_registry() -> None:
     window.command_palette_dialog.close()
     window.close()
     app.quit()
+
+
+def test_capability_registry_rejects_malformed_values() -> None:
+    with pytest.raises(ValueError):
+        CapabilityContext(renderer_ready="yes")  # type: ignore[arg-type]
+    with pytest.raises(ValueError):
+        evaluate_capability("workbench.action.run", None)  # type: ignore[arg-type]
+    assert get_capability(["workbench.action.run"]) is None  # type: ignore[arg-type]
+    run = CAPABILITIES["workbench.action.run"]
+    with pytest.raises(ValueError):
+        CapabilityStatus(run, True, (PREREQUISITES["idle"],))
+    with pytest.raises(ValueError):
+        CapabilityStatus(run, False, ())
+    with pytest.raises(ValueError):
+        Capability("bad id", "Bad", 1, ())
+    with pytest.raises(ValueError):
+        Capability("workbench.action.bad", "Bad", 0, ())
+    with pytest.raises(TypeError):
+        CAPABILITIES["workbench.action.run"] = run  # type: ignore[index]
