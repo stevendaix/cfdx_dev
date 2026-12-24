@@ -127,11 +127,40 @@ def test_rp_reference_values_and_materials_validated():
         _extract_cas_h5_reference_values(
             {"gravity?": True, "gravity/x": "abc"}, CaseSetup()
         )
+    # reference-pressure 0 is Fluent's absolute-pressure formulation.
+    setup = CaseSetup()
+    _extract_cas_h5_reference_values({"reference-pressure": 0}, setup)
+    assert setup.ref_pressure == 0.0
     with pytest.raises(ValueError):
         _parse_rp_materials(
             {"materials": [["air", "fluid", ["density", ("constant", -1.0)]]]},
             CaseSetup(),
         )
+    with pytest.raises(ValueError):
+        _parse_rp_materials(
+            {"materials": [["air", "fluid", ["density", ("constant", 0.0)]]]},
+            CaseSetup(),
+        )
+    # A solid legitimately has no viscosity/molecular weight: the 0.0
+    # MaterialSpec default means unspecified, not invalid (mixing_elbow
+    # aluminum in the real .cas.h5 fixture).
+    setup = CaseSetup()
+    _parse_rp_materials(
+        {
+            "materials": [
+                [
+                    "aluminum",
+                    "solid",
+                    ["density", ("constant", 2719)],
+                    ["specific-heat", ("constant", 871)],
+                    ["thermal-conductivity", ("constant", 202.4)],
+                ]
+            ]
+        },
+        setup,
+    )
+    assert [m.name for m in setup.materials] == ["aluminum"]
+    assert setup.materials[0].density == 2719.0
 
 
 def test_fluent_detect_requires_real_case(tmp_path):
@@ -168,7 +197,8 @@ def test_fluent_cas_h5_face_connectivity_remapped(monkeypatch):
             return [(0.0, 1.0, 0.0), (1.0, 0.0, 0.0), (1.0, 1.0, 0.0)]
 
         def get_connectivity(self, sid):
-            return [3, 1, 2, 3]
+            # pyfluent connectivity is 0-based surface-local.
+            return [3, 0, 1, 2]
 
     class FakeCaseFile:
         def __init__(self, case_file_name):
@@ -203,7 +233,7 @@ def test_fluent_cas_h5_face_connectivity_remapped(monkeypatch):
     assert adapter.parse_cas_h5("case.cas.h5")
     assert len(adapter._points) == 4
     assert adapter._face_nodes[0] == [0, 1, 2]
-    # Surface 2 local (1,2,3) is global (2,1,3), not (0,1,2).
+    # Surface 2 local (0,1,2) is global (2,1,3), not (0,1,2).
     assert adapter._face_nodes[1] == [2, 1, 3]
 
 

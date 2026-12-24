@@ -761,7 +761,10 @@ class FluentAdapter(SolverAdapter):
                     j += 1
                     if n_fn < 2 or j + n_fn > len(face_conn):
                         raise ValueError(f"invalid Fluent surface face size: {n_fn}")
-                    local_ids = [int(face_conn[j + k]) - 1 for k in range(n_fn)]
+                    # pyfluent connectivity is 0-based surface-local
+                    # (verified on mixing_elbow.cas.h5: max index is
+                    # n_surface_points - 1 on every surface).
+                    local_ids = [int(face_conn[j + k]) for k in range(n_fn)]
                     j += n_fn
                     if any(i < 0 or i >= len(mapping) for i in local_ids):
                         raise ValueError(
@@ -1300,6 +1303,11 @@ def _parse_rp_materials(rp_vars: dict, setup: CaseSetup) -> None:
         if not name or any(m.name == name for m in setup.materials):
             continue
         mat = MaterialSpec(name=name)
+        # MaterialSpec defaults are 0.0 = unspecified (e.g. a solid has no
+        # viscosity/molecular weight), so only properties actually present
+        # in the file are range-checked; an explicit non-positive density,
+        # specific heat or molecular weight is still rejected.
+        provided: dict[str, float] = {}
         for prop in entry[2:]:
             if isinstance(prop, (list, tuple)) and len(prop) >= 2:
                 pname = str(prop[0])
@@ -1321,12 +1329,15 @@ def _parse_rp_materials(rp_vars: dict, setup: CaseSetup) -> None:
                             mat.specific_heat = float(value)
                         elif pname == "molecular-weight":
                             mat.molecular_weight = float(value)
+                        else:
+                            continue
+                        provided[pname] = float(value)
         if (
-            (mat.density is not None and mat.density <= 0)
-            or (mat.dynamic_viscosity is not None and mat.dynamic_viscosity < 0)
-            or (mat.thermal_conductivity is not None and mat.thermal_conductivity < 0)
-            or (mat.specific_heat is not None and mat.specific_heat <= 0)
-            or (mat.molecular_weight is not None and mat.molecular_weight <= 0)
+            provided.get("density", 1.0) <= 0
+            or provided.get("viscosity", 0.0) < 0
+            or provided.get("thermal-conductivity", 0.0) < 0
+            or provided.get("specific-heat", 1.0) <= 0
+            or provided.get("molecular-weight", 1.0) <= 0
         ):
             raise ValueError(f"invalid Fluent RP material properties for {name!r}")
         mat.eos_model = "ideal_gas" if mat_type == "fluid" else "solid"
@@ -1361,12 +1372,15 @@ def _extract_cas_h5_reference_values(rp_vars: dict, setup: CaseSetup) -> None:
     setup.ref_velocity = _rp_number(rp_vars, "reference-velocity", 1.0)
     setup.ref_temperature = _rp_number(rp_vars, "reference-temperature", 293.15)
     setup.ref_pressure = _rp_number(rp_vars, "reference-pressure", 101325.0)
+    # reference-pressure is a nondimensionalisation reference, not the
+    # operating pressure: Fluent stores 0 for absolute-pressure
+    # formulations (mixing_elbow.cas.h5, VMFL002), so 0 is legitimate.
     if (
         setup.ref_length <= 0
         or setup.ref_density <= 0
         or setup.ref_velocity < 0
         or setup.ref_temperature <= 0
-        or setup.ref_pressure <= 0
+        or setup.ref_pressure < 0
     ):
         raise ValueError("invalid Fluent reference values")
 
