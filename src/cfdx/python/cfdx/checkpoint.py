@@ -46,8 +46,9 @@ def _validate_time(value: object) -> float:
 
 def save_checkpoint(checkpoint: Checkpoint, path: Path) -> None:
     """Persist checkpoint metadata atomically."""
+    if not isinstance(checkpoint, Checkpoint):
+        raise TypeError("checkpoint must be a Checkpoint")
     path = Path(path)
-    path.parent.mkdir(parents=True, exist_ok=True)
     payload = {
         "schema_version": CHECKPOINT_SCHEMA_VERSION,
         "case_revision": checkpoint.case_revision,
@@ -58,6 +59,7 @@ def save_checkpoint(checkpoint: Checkpoint, path: Path) -> None:
         "time": checkpoint.time,
     }
     _checkpoint_from_data(payload)
+    path.parent.mkdir(parents=True, exist_ok=True)
     fd, temporary_name = tempfile.mkstemp(
         prefix=f".{path.name}.",
         suffix=".tmp",

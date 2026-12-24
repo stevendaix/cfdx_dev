@@ -2,13 +2,72 @@
 
 from __future__ import annotations
 
+import math
 import os
 import signal
 import subprocess
 import threading
-from collections.abc import Callable, Sequence
+from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass
 from pathlib import Path
+
+# A stop grace period beyond a year cannot be honoured by the underlying
+# wait primitives (they overflow on huge timeouts) and is never a real
+# shutdown budget, so reject it up front instead of after signalling.
+_MAX_TIMEOUT_SECONDS = 31_536_000.0
+
+
+def validate_command(command: Sequence[str]) -> tuple[str, ...]:
+    """Return *command* as a tuple of argument strings, or raise.
+
+    A bare string/bytes value would otherwise be split into characters,
+    a mapping would silently contribute only its keys, and non-string
+    items used to be coerced (``None`` became the argument ``"None"``).
+    """
+    if isinstance(command, (str, bytes, bytearray)) or not command:
+        raise ValueError("command must be a non-empty sequence of arguments")
+    if isinstance(command, (Mapping, set, frozenset)):
+        raise ValueError(  # noqa: TRY004 - same contract as a bare string
+            "command must be a non-empty sequence of arguments"
+        )
+    try:
+        items = tuple(command)
+    except TypeError:
+        raise ValueError("command must be a non-empty sequence of arguments") from None
+    if not items:
+        raise ValueError("command must be a non-empty sequence of arguments")
+    for item in items:
+        if not isinstance(item, str):
+            raise TypeError("command arguments must be strings")
+        if "\x00" in item:
+            raise ValueError("command arguments must not contain NUL bytes")
+    if not items[0]:
+        raise ValueError("command executable must not be empty")
+    return items
+
+
+def validate_timeout(timeout: float) -> float:
+    """Return *timeout* as a finite, non-negative number of seconds."""
+    if isinstance(timeout, bool) or not isinstance(timeout, (int, float)):
+        raise TypeError("timeout must be a number of seconds")
+    try:
+        value = float(timeout)
+    except OverflowError:
+        raise ValueError("timeout is too large") from None
+    if not math.isfinite(value) or value < 0.0 or value > _MAX_TIMEOUT_SECONDS:
+        raise ValueError("timeout must be finite and non-negative")
+    return value
+
+
+def _validate_path(value: Path | str | os.PathLike[str], name: str) -> Path:
+    if isinstance(value, (bytes, bytearray)) or not isinstance(
+        value, (str, os.PathLike)
+    ):
+        raise TypeError(f"{name} must be a path")
+    path = Path(value)
+    if not str(path) or "\x00" in str(path):
+        raise ValueError(f"{name} must not be empty or contain NUL bytes")
+    return path
 
 
 @dataclass(frozen=True)
@@ -16,6 +75,15 @@ class ProcessResult:
     returncode: int
     command: tuple[str, ...]
     output_dir: Path | None = None
+
+    def __post_init__(self) -> None:
+        if isinstance(self.returncode, bool) or not isinstance(self.returncode, int):
+            raise TypeError("returncode must be an integer")
+        object.__setattr__(self, "command", validate_command(self.command))
+        if self.output_dir is not None:
+            object.__setattr__(
+                self, "output_dir", _validate_path(self.output_dir, "output_dir")
+            )
 
 
 OutputCallback = Callable[[str, bool], None]
@@ -32,13 +100,11 @@ class SolverRunner:
     """
 
     def __init__(self, command: Sequence[str], cwd: Path | None = None) -> None:
-        if isinstance(command, (str, bytes)) or not command:
-            # A bare string would otherwise be split into characters.
-            raise ValueError("command must be a non-empty sequence of arguments")
-        self.command = tuple(str(item) for item in command)
-        self.cwd = cwd
+        self.command = validate_command(command)
+        self.cwd = None if cwd is None else _validate_path(cwd, "cwd")
         self._process: subprocess.Popen[str] | None = None
         self._thread: threading.Thread | None = None
+        self._readers: list[threading.Thread] = []
         self._lock = threading.Lock()
         self._paused = False
 
@@ -63,20 +129,50 @@ class SolverRunner:
         restart_option: str | None = "--restart",
         output_dir: Path | None = None,
     ) -> None:
+        # Validate everything before launching: a bad callback or restart
+        # argument must not leave a solver running without its consumer.
+        for name, callback in (
+            ("on_output", on_output),
+            ("on_complete", on_complete),
+        ):
+            if callback is not None and not callable(callback):
+                raise TypeError(f"{name} must be callable or None")
         if restart_path is not None and restart_option is None:
             raise ValueError("restart_option must be configured for a restart")
-        command = (
-            self.command
-            if restart_path is None
-            else self.command + (str(restart_option), str(restart_path))
+        if restart_option is not None and (
+            not isinstance(restart_option, str)
+            or not restart_option
+            or any(char.isspace() or char == "\x00" for char in restart_option)
+        ):
+            raise ValueError("restart_option must be a single option token")
+        checked_output_dir = (
+            None if output_dir is None else _validate_path(output_dir, "output_dir")
         )
+        command = self.command
+        if restart_path is not None:
+            assert restart_option is not None
+            command = command + (
+                restart_option,
+                str(_validate_path(restart_path, "restart_path")),
+            )
         with self._lock:
             if self.running:
                 raise RuntimeError("solver is already running")
+            if (
+                self._thread is not None
+                and self._thread.is_alive()
+                and threading.current_thread() is not self._thread
+            ):
+                # The previous process exited but its monitor is still
+                # draining output / delivering completion; starting now
+                # would interleave two runs' callbacks and lifecycle.
+                # (Restarting from the completion callback itself is safe:
+                # the readers have already been joined by then.)
+                raise RuntimeError("previous solver run has not finished")
             kwargs = {}
             if os.name == "posix":
                 kwargs["start_new_session"] = True
-            self._process = subprocess.Popen(
+            process = subprocess.Popen(
                 command,
                 cwd=self.cwd,
                 stdout=subprocess.PIPE,
@@ -88,88 +184,138 @@ class SolverRunner:
                 bufsize=1,
                 **kwargs,
             )
+            self._process = process
             self._paused = False
-            process = self._process
+            self._readers = []
 
-        def consume(stream, is_stderr: bool) -> None:
-            for line in iter(stream.readline, ""):
-                if on_output:
-                    on_output(line.rstrip("\r\n"), is_stderr)
-            stream.close()
+            callback_errors: list[Exception] = []
 
-        def monitor() -> None:
-            assert process.stdout is not None
-            assert process.stderr is not None
-            readers = [
-                threading.Thread(
-                    target=consume,
-                    args=(process.stdout, False),
-                    name="cfdx-solver-stdout",
-                    daemon=True,
-                ),
-                threading.Thread(
-                    target=consume,
-                    args=(process.stderr, True),
-                    name="cfdx-solver-stderr",
-                    daemon=True,
-                ),
-            ]
-            for reader in readers:
-                reader.start()
-            returncode = process.wait()
-            for reader in readers:
-                reader.join()
-            if on_complete:
-                on_complete(ProcessResult(returncode, command, output_dir=output_dir))
+            def consume(stream, is_stderr: bool) -> None:
+                deliver = on_output
+                try:
+                    for line in iter(stream.readline, ""):
+                        if deliver is not None:
+                            try:
+                                deliver(line.rstrip("\r\n"), is_stderr)
+                            except Exception as exc:  # noqa: BLE001 - consumer error, surfaced later
+                                # A failing consumer must not kill the
+                                # reader: the pipe would fill, the solver
+                                # would block on write, and completion
+                                # would never be delivered. Keep draining,
+                                # drop further delivery on this stream, and
+                                # surface the error from the monitor thread
+                                # once the run has completed.
+                                callback_errors.append(exc)
+                                deliver = None
+                finally:
+                    stream.close()
 
-        self._thread = threading.Thread(
-            target=monitor, name="cfdx-solver-monitor", daemon=True
-        )
-        self._thread.start()
+            def monitor() -> None:
+                assert process.stdout is not None
+                assert process.stderr is not None
+                readers = [
+                    threading.Thread(
+                        target=consume,
+                        args=(process.stdout, False),
+                        name="cfdx-solver-stdout",
+                        daemon=True,
+                    ),
+                    threading.Thread(
+                        target=consume,
+                        args=(process.stderr, True),
+                        name="cfdx-solver-stderr",
+                        daemon=True,
+                    ),
+                ]
+                self._readers = readers
+                for reader in readers:
+                    reader.start()
+                returncode = process.wait()
+                for reader in readers:
+                    reader.join()
+                if on_complete:
+                    on_complete(
+                        ProcessResult(
+                            returncode, command, output_dir=checked_output_dir
+                        )
+                    )
+                if callback_errors:
+                    raise callback_errors[0]
 
-    def _send_group_signal(self, sig: int) -> None:
+            self._thread = threading.Thread(
+                target=monitor, name="cfdx-solver-monitor", daemon=True
+            )
+            self._thread.start()
+
+    def _send_group_signal(self, sig: int) -> bool:
+        """Signal the process group; False if it already exited."""
         process = self._process
         if process is None or process.poll() is not None:
             raise RuntimeError("solver is not running")
         if os.name != "posix":
             raise NotImplementedError("pause/resume is not supported on Windows")
-        os.killpg(process.pid, sig)
+        try:
+            os.killpg(process.pid, sig)
+        except ProcessLookupError:
+            # Exited between the poll above and the signal.
+            return False
+        return True
 
     def pause(self) -> None:
         if not self.supports_pause:
             raise NotImplementedError("pause/resume is not supported on Windows")
-        if not self.paused:
-            self._send_group_signal(signal.SIGSTOP)
+        if not self.paused and self._send_group_signal(signal.SIGSTOP):
             self._paused = True
 
     def resume(self) -> None:
         if not self.supports_pause:
             raise NotImplementedError("pause/resume is not supported on Windows")
-        if not self.paused:
+        if not self._paused:
+            return
+        if not self.running:
+            # Died while paused: nothing to continue, clear the stale flag.
+            self._paused = False
             return
         self._send_group_signal(signal.SIGCONT)
         self._paused = False
 
     def stop(self, timeout: float = 5.0) -> None:
+        # Validate before signalling: an invalid timeout used to raise
+        # after SIGTERM was already sent, leaving the run half-stopped.
+        timeout = validate_timeout(timeout)
         process = self._process
         if process is None or process.poll() is not None:
+            self._paused = False
             return
         if os.name == "posix":
-            os.killpg(process.pid, signal.SIGTERM)
-            if self._paused:
-                # A stopped process cannot act on SIGTERM until continued.
-                os.killpg(process.pid, signal.SIGCONT)
+            try:
+                os.killpg(process.pid, signal.SIGTERM)
+                if self._paused:
+                    # A stopped process cannot act on SIGTERM until continued.
+                    os.killpg(process.pid, signal.SIGCONT)
+            except ProcessLookupError:
+                pass
         else:
             process.terminate()
         try:
             process.wait(timeout=timeout)
         except subprocess.TimeoutExpired:
             if os.name == "posix":
-                os.killpg(process.pid, signal.SIGKILL)
+                try:
+                    os.killpg(process.pid, signal.SIGKILL)
+                except ProcessLookupError:
+                    pass
             else:
                 process.kill()
             process.wait()
         self._paused = False
         thread = self._thread
-        if thread is not None and thread is not threading.current_thread():
+        current = threading.current_thread()
+        if (
+            thread is not None
+            and thread is not current
+            # Called from an output callback: the monitor joins the reader
+            # threads, so joining it here would deadlock until timeout.
+            and current not in self._readers
+        ):
             thread.join(timeout=timeout)

@@ -61,17 +61,24 @@ FIELD_SPECS = {
 
 
 def fields_for_boundary_type(boundary_type: str):
-    try:
-        return BOUNDARY_FIELD_SPECS[boundary_type]
-    except KeyError as exc:
-        raise KeyError(f"unsupported boundary type: {boundary_type}") from exc
+    if not isinstance(boundary_type, str) or boundary_type not in BOUNDARY_FIELD_SPECS:
+        raise KeyError(f"unsupported boundary type: {boundary_type}")
+    return BOUNDARY_FIELD_SPECS[boundary_type]
 
 
 def fields_for_field(field: str):
+    if not isinstance(field, str) or field not in FIELD_SPECS:
+        raise KeyError(f"unsupported boundary field: {field}")
+    return FIELD_SPECS[field]
+
+
+def _is_finite_number(value: object) -> bool:
+    if isinstance(value, bool) or not isinstance(value, (int, float)):
+        return False
     try:
-        return FIELD_SPECS[field]
-    except KeyError as exc:
-        raise KeyError(f"unsupported boundary field: {field}") from exc
+        return isfinite(value)
+    except OverflowError:
+        return False
 
 
 def validate_boundary_definition(
@@ -89,6 +96,10 @@ def validate_boundary_definition(
         raise ValueError("boundary fields must be a list of names")
     if len(set(fields)) != len(fields):
         raise ValueError("duplicate boundary fields")
+    if not isinstance(known_fields, (list, tuple)) or any(
+        not isinstance(field, str) for field in known_fields
+    ):
+        raise ValueError("known boundary fields must be a list of names")
     if kind in {"symmetry", "periodic", "interface", "empty"} and fields:
         raise ValueError(f"{kind} must not declare scalar/velocity field values")
     declared = tuple(dict.fromkeys((*fields, *known_fields)))
@@ -121,20 +132,11 @@ def validate_boundary_definition(
             if not isinstance(vector, (list, tuple)) or len(vector) != 3:
                 raise ValueError("velocity_value must contain three components")
             for item in vector:
-                if (
-                    isinstance(item, bool)
-                    or not isinstance(item, (int, float))
-                    or not isfinite(item)
-                ):
+                if not _is_finite_number(item):
                     raise ValueError("velocity_value must contain finite numbers")
         else:
             for key in ("value", "gradient"):
-                value = condition.get(key, 0.0)
-                if (
-                    isinstance(value, bool)
-                    or not isinstance(value, (int, float))
-                    or not isfinite(value)
-                ):
+                if not _is_finite_number(condition.get(key, 0.0)):
                     raise ValueError(f"{field}.{key} must be a finite number")
     if (
         kind in {"inlet", "outlet", "wall"}

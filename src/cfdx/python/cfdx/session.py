@@ -3,8 +3,10 @@
 The session owns orchestration state and the in-memory numerical restart state
 used by the application layer. Numerical kernels remain in C++.
 """
+
 from __future__ import annotations
 
+import math
 from dataclasses import dataclass, field
 from enum import Enum
 from typing import Any
@@ -40,6 +42,30 @@ class CaseNode:
     parent: str | None = None
 
 
+def _non_negative_int(value: Any, name: str) -> int:
+    if isinstance(value, bool):
+        raise ValueError(f"{name} must be a non-negative integer")  # noqa: TRY004
+    try:
+        number = value.__index__()
+    except AttributeError:
+        raise ValueError(f"{name} must be a non-negative integer")
+    if not isinstance(number, int) or isinstance(number, bool) or number < 0:
+        raise ValueError(f"{name} must be a non-negative integer")
+    return number
+
+
+def _non_negative_finite(value: Any, name: str) -> float:
+    if isinstance(value, bool) or not isinstance(value, (int, float)):
+        raise ValueError(f"{name} must be a non-negative finite number")  # noqa: TRY004
+    try:
+        number = float(value)
+    except OverflowError:
+        raise ValueError(f"{name} must be a non-negative finite number")
+    if not math.isfinite(number) or number < 0:
+        raise ValueError(f"{name} must be a non-negative finite number")
+    return number
+
+
 @dataclass(frozen=True)
 class Checkpoint:
     case_revision: int
@@ -66,11 +92,32 @@ class CFDXSession:
     field_cell_ids: tuple[int, ...] | None = None
     _requires_restart: bool = False
 
+    def __post_init__(self) -> None:
+        if not isinstance(self.state, SimulationState):
+            raise ValueError("state must be a SimulationState")  # noqa: TRY004
+        for name in (
+            "case_revision",
+            "mesh_revision",
+            "physics_revision",
+            "numerics_revision",
+            "iteration",
+        ):
+            setattr(self, name, _non_negative_int(getattr(self, name), name))
+        self.time = _non_negative_finite(self.time, "time")
+        if not isinstance(self._requires_restart, bool):
+            raise ValueError("_requires_restart must be a bool")  # noqa: TRY004
+
     def validate(self) -> None:
+        if self.state in {SimulationState.RUNNING, SimulationState.VALIDATING}:
+            raise RuntimeError("cannot validate while the session is active")
         self.state = SimulationState.VALIDATING
-        if self.case.execution.mpi_ranks < 1:
+        try:
+            ranks = _non_negative_int(self.case.execution.mpi_ranks, "mpi_ranks")
+        except ValueError:
+            ranks = 0
+        if ranks < 1:
             self.state = SimulationState.FAILED
-            raise ValueError("mpi_ranks must be positive")
+            raise ValueError("mpi_ranks must be a positive integer")
         self.state = SimulationState.READY
 
     def run(self) -> None:
@@ -97,9 +144,15 @@ class CFDXSession:
             raise RuntimeError("convergence requires a running session")
         self.state = SimulationState.CONVERGED
 
-    def edit(self, key: str, value: Any, impact: ChangeImpact = ChangeImpact.HOT) -> ChangeImpact:
+    def edit(
+        self, key: str, value: Any, impact: ChangeImpact = ChangeImpact.HOT
+    ) -> ChangeImpact:
         if self.state in {SimulationState.RUNNING, SimulationState.VALIDATING}:
             raise RuntimeError("case edits are not allowed while the session is active")
+        if not isinstance(key, str) or not key.strip():
+            raise ValueError("key must be a non-empty string")
+        if not isinstance(impact, ChangeImpact):
+            raise ValueError("impact must be a ChangeImpact")  # noqa: TRY004
         self.case.numerics[key] = value
         self.case_revision += 1
         if impact is not ChangeImpact.HOT:
@@ -117,25 +170,42 @@ class CFDXSession:
         self._requires_restart = True
 
     def acknowledge_restart(self) -> None:
+        if self.state in {SimulationState.RUNNING, SimulationState.VALIDATING}:
+            raise RuntimeError("case edits are not allowed while the session is active")
         self._requires_restart = False
-        self.numerics_revision += 1
+        self.numerics_revision = (
+            _non_negative_int(self.numerics_revision, "numerics_revision") + 1
+        )
 
     def advance(self, iterations: int = 1, dt: float = 0.0) -> None:
         if self.state is not SimulationState.RUNNING:
             raise RuntimeError("advance requires a running session")
-        if iterations < 0:
-            raise ValueError("iterations must be non-negative")
-        self.iteration += iterations
-        self.time += dt * iterations
+        count = _non_negative_int(iterations, "iterations")
+        step = _non_negative_finite(dt, "dt")
+        current_iteration = _non_negative_int(self.iteration, "iteration")
+        current_time = _non_negative_finite(self.time, "time")
+        try:
+            elapsed = step * count if count and step else 0.0
+        except OverflowError:
+            raise ValueError("time must be a non-negative finite number") from None
+        new_time = current_time + elapsed
+        if not math.isfinite(new_time):
+            raise ValueError("time must be a non-negative finite number")
+        self.iteration = current_iteration + count
+        self.time = new_time
 
     def checkpoint(self) -> Checkpoint:
         return Checkpoint(
-            case_revision=self.case_revision,
-            mesh_revision=self.mesh_revision,
-            physics_revision=self.physics_revision,
-            numerics_revision=self.numerics_revision,
-            iteration=self.iteration,
-            time=self.time,
+            case_revision=_non_negative_int(self.case_revision, "case_revision"),
+            mesh_revision=_non_negative_int(self.mesh_revision, "mesh_revision"),
+            physics_revision=_non_negative_int(
+                self.physics_revision, "physics_revision"
+            ),
+            numerics_revision=_non_negative_int(
+                self.numerics_revision, "numerics_revision"
+            ),
+            iteration=_non_negative_int(self.iteration, "iteration"),
+            time=_non_negative_finite(self.time, "time"),
         )
 
     def case_tree(self) -> tuple[CaseNode, ...]:

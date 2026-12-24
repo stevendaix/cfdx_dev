@@ -64,7 +64,7 @@ TOKENS: dict[str, str] = THEMES[DEFAULT_THEME]
 
 def theme_tokens(theme: str = DEFAULT_THEME) -> dict[str, str]:
     """Return tokens for an explicitly supported theme (never silent fallback)."""
-    if theme not in THEMES:
+    if not isinstance(theme, str) or theme not in THEMES:
         raise ValueError(f"unsupported CFDX theme: {theme!r}")
     return THEMES[theme]
 
