@@ -6,6 +6,20 @@
 Ce fichier donne la photographie et l’ordre de travail, pas un deuxième backlog. Les décisions et reprises opérationnelles restent dans les issues permanentes. Un statut est attaché aux SHA et aux preuves utilisés ; « CI réussie » n’est pas « physiquement qualifié ».
 
 
+## Jalon vérifié le 24 décembre 2026 à 11 h Paris
+
+Master inchangé `6b845c5d3544205400f5b25288bd78831dce418f` ; 27 PR ouvertes (15 brouillons). [#1270 validation totale](https://github.com/stevendaix/cfdx_dev/actions/runs/51531843682) : 18 jobs réussis, seul N128 Advection–Diffusion encore actif. Aucun merge effectué dans ce créneau.
+
+| Lot | Témoin, résultat et décision |
+|---|---|
+| #1267 distance paroi | Cube de référence, Godunov seul : N64/N128/N256, résidus <1e−8 et L2 4,67/3,18/2,02 %. N128 : 49 632 inversions, contre zéro pour Eikonal (L2 2,63 %, près de paroi 1,51 %). Le prototype diagonal local `313e7c45f8c2b6efccef6580549f02f1fd1cc6b7` réduit N128 3,18→2,31 % et 49 632→21 192 inversions, 96→84 balayages, avec même géométrie, diffusion et seuils ; 720 contrôles analytiques, 4 CTest Release/ASan/UBSan, pré-commit. 20 voisins supplémentaires, coût non qualifié ; preuve de monotonie globale manquante. Variante OFF par défaut, ne résout pas la qualification signée. |
+| #1194 SST | Arbre expérimental local `f824e6658dfe323f899945d1e9e2efd0e406d7f5` au HEAD `b2e8e32f6028d70a4067abeb99a26ed2881cb454`. Comparaison à l'ordre de production G d'OpenFOAM 13 : 12/30 anciens cas divergents, écart maximal ×6,4 sur k ; 30/30 identiques à l'oracle local avec V93. 38 tests natifs cumulés, 66 Python et 1 733 contrôles numériques, pré-commit ; 60 témoins OFF identiques bit à bit. CLI réel compilé, petit calcul synthétique non convergé correctement refusé. Pas d'équivalence de BFS complet ; V93 désactivée par défaut. |
+| #1233 AMG | Candidat local `67cc9be99b07e75f579087df2b4584b9ee3a6ce0` : la preuve de réutilisation supposait une inversion grossière exacte alors que le terminal >16 utilise un lissage. 24 acceptations hors hypothèse→0, 15 décisions valides préservées, 290 tests natifs cumulés et pré-commit vert. Pas de nouvelle promesse d'accélération. |
+| #1275 CI interne | Candidat `0d7942967cc0772f5e819d3a5bf4660b7e4943a9` : trois faux PASS liés aux indicateurs Git assume-unchanged/skip-worktree reproduits puis corrigés. 16 tests d'intégration réels et 42 de politique, pré-commit. Coût snapshot indicatif médiane 5,98→8,13 ms, distributions chevauchantes ; pas de modification des règles GitHub. |
+| #1251 AMG | Synchronisation préparée, objet de commit `baeed556fd6e34c5b75c476baecd209421fb3803`, arbre exactement testé `fcdd4531f6f44bead23eee9a902c11685cefa798`. Branche distante inchangée ; publication séquentielle après la fin de #1270, sous réserve de master/HEAD inchangés. |
+
+Les tests locaux ciblés ne démontrent ni la qualification physique totale ni une qualification MPI/LSan générale. Aucun seuil assoupli. Prochain : exploiter les témoins locaux, comparer les opérateurs SST/Eikonal à référence appariée, puis traiter #1251 à capacité disponible.
+
 ## Jalon vérifié le 24 décembre 2026 à 10 h Paris
 
 Master inchangé `6b845c5d3544205400f5b25288bd78831dce418f` ; 27 PR ouvertes, dont 15 brouillons. Une seule campagne lourde active.
