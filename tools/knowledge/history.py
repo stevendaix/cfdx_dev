@@ -84,6 +84,13 @@ def normalized_doi(value):
     return value if value.startswith("10.") and "/" in value else None
 
 
+def split_locator(item):
+    locator = (item["config"], item["split"])
+    if not all(isinstance(value, str) and value.strip() for value in locator):
+        raise ValueError("dataset requires nonblank config and split")
+    return locator
+
+
 def initialize(db):
     version = db.execute("PRAGMA user_version").fetchone()[0]
     if version not in (0, 1):
@@ -114,6 +121,7 @@ def ingest(db, report):
         raise ValueError("invalid records")
     statuses = [scalar_metadata(item, SOURCE_FIELDS) for item in sources]
     names = set()
+    dataset_locators = {}
     for item in statuses:
         name = item["name"]
         if not isinstance(name, str) or not name.strip() or name in names:
@@ -126,6 +134,12 @@ def ingest(db, report):
                 raise ValueError("successful provider requires a nonnegative count")
         elif count is not None and (type(count) is not int or count != 0):
             raise ValueError("failed provider cannot report candidates")
+        if item["status"] == "ok" and (
+            item["config"] is not None
+            or item["split"] is not None
+            or item["scope"] == "first_listed_split_first_page"
+        ):
+            dataset_locators[name] = split_locator(item)
         names.add(name)
     successful = {item["name"] for item in statuses if item["status"] == "ok"}
     candidates = [scalar_metadata(item, FIELDS) for item in records]
@@ -138,6 +152,13 @@ def ingest(db, report):
             or not item["evidence_kind"].strip()
         ):
             raise ValueError("candidate lacks identifier or evidence kind")
+        if (
+            item["evidence_kind"] == "dataset_row_unverified"
+            or item["source"] in dataset_locators
+            or item["config"] is not None
+            or item["split"] is not None
+        ) and split_locator(item) != dataset_locators.get(item["source"]):
+            raise ValueError("candidate dataset locator differs from provider coverage")
         if item["title"] is not None and not isinstance(item["title"], str):
             raise ValueError("invalid title")
     # Search reports count the retrieved records per successful provider,

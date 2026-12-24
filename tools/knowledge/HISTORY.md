@@ -20,7 +20,10 @@ identifiers are rejected before any append. Descriptive title text remains
 bounded to 2,000 characters.
 Successful-provider counts must match retained candidate records independently
 for each provider; failed providers cannot claim a positive candidate count.
-A zero-result successful search is still a valid observation.
+A zero-result successful search is still a valid observation. For dataset
+searches, the declared configuration and split must be nonblank strings, and
+each candidate must preserve the exact pair declared for its own provider;
+a contradictory or missing locator rejects the report before any append.
 The DOI is normalized and indexed, but results are not merged or promoted to
 scientific evidence. A Hugging Face row number is a locator in the observed
 split, not a stable paper identifier. Searches are literal Unicode case-insensitive

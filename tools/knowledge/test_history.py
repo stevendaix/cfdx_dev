@@ -218,6 +218,63 @@ class HistoryTests(unittest.TestCase):
             self.assertEqual(row["id"], "W" * 2000)
             self.assertEqual(row["title"], "T" * 2000)
 
+    def test_dataset_coverage_matches_candidate_locator(self):
+        def dataset_report():
+            report = fixture()
+            report["sources"] = [
+                {
+                    "name": "dataset/example",
+                    "status": "ok",
+                    "count": 1,
+                    "config": "abstracts",
+                    "split": "train",
+                    "scope": "first_listed_split_first_page",
+                }
+            ]
+            report["records"] = [
+                {
+                    "source": "dataset/example",
+                    "id": "0",
+                    "config": "abstracts",
+                    "split": "train",
+                    "evidence_kind": "dataset_row_unverified",
+                }
+            ]
+            return report
+
+        with closing(sqlite3.connect(":memory:")) as db:
+            report = dataset_report()
+            self.assertEqual(ingest(db, report)["candidates"], 1)
+            self.assertEqual(lookup(db)[0]["metadata"]["split"], "train")
+            for field, value in (
+                ("config", "fulltext"),
+                ("split", "validation"),
+                ("config", None),
+                ("split", ""),
+                ("config", True),
+                ("split", 3),
+            ):
+                with self.subTest(candidate_field=field, value=value):
+                    report = dataset_report()
+                    report["records"][0][field] = value
+                    with self.assertRaises(ValueError):
+                        ingest(db, report)
+                    self.assertEqual(len(history(db)), 1)
+                    self.assertEqual(len(lookup(db)), 1)
+            for field, value in (
+                ("config", None),
+                ("split", " "),
+                ("config", 5),
+                ("split", "test"),
+            ):
+                with self.subTest(provider_field=field, value=value):
+                    report = dataset_report()
+                    report["sources"][0][field] = value
+                    with self.assertRaises(ValueError):
+                        ingest(db, report)
+                    self.assertEqual(len(history(db)), 1)
+                    self.assertEqual(len(lookup(db)), 1)
+
     def test_literal_search_and_schema(self):
         with closing(sqlite3.connect(":memory:")) as db:
             ingest(db, fixture())
