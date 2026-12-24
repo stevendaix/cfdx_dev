@@ -992,7 +992,8 @@ private:
 
 
 
-inline double eikonal_update(const std::array<double,3>& a,
+template<bool Centered>
+inline double eikonal_update_impl(const std::array<double,3>& a,
                                   const std::array<double,3>& h,
                                   double rhs) {
     if(rhs<=0.0) return 0.0;
@@ -1012,16 +1013,28 @@ inline double eikonal_update(const std::array<double,3>& a,
         }
         v[j]=key;
     }
+    // With nearly constant distances the unshifted discriminant suffers
+    // cancellation. A few ulps can then flip d2 > d1 in the second-order
+    // stencil. Solve for x - origin; compare roots in physical coordinates.
+    const double origin = Centered ? v[0].first : 0.0;
     double A=0.0,B=0.0,C=-rhs*rhs;
     double x=v[0].first+v[0].second*rhs;
     for(std::size_t m=0;m<n;++m) {
-        const double ai=v[m].first, hi=v[m].second;
+        const double ai=Centered ? v[m].first-origin : v[m].first;
+        const double hi=v[m].second;
         A+=1.0/(hi*hi); B+=-2.0*ai/(hi*hi); C+=ai*ai/(hi*hi);
         const double disc=std::max(0.0,B*B-4.0*A*C);
         x=(-B+std::sqrt(disc))/(2.0*A);
+        if constexpr(Centered) x+=origin;
         if(m+1==n || x<=v[m+1].first) return x;
     }
     return x;
+}
+
+inline double eikonal_update(const std::array<double,3>& a,
+                                  const std::array<double,3>& h,
+                                  double rhs) {
+    return eikonal_update_impl<false>(a,h,rhs);
 }
 
 inline std::vector<double> eikonal_fast_sweep(const WallDistanceBvh& bvh,const WallDistanceGrid& g,
@@ -1138,7 +1151,7 @@ inline std::vector<double> second_order_eikonal_fast_sweep(
                             a[axis] = extrapolated;
                             h[axis] *= 2.0/3.0;
                         }
-                        double candidate = eikonal_update(a,h,1.0);
+                        double candidate = eikonal_update_impl<true>(a,h,1.0);
                         if (std::isfinite(candidate) && candidate >= 0.0 &&
                             (!std::isfinite(distance[id]) ||
                              std::abs(candidate-distance[id]) > 1e-14*h_min)) {
