@@ -246,3 +246,95 @@ def test_sampled_sparse_cell_map_preserves_unknown_cells(tmp_path):
     assert values[2] == 3.0
     with pytest.raises(ValueError, match="metric"):
         cell_trace_metric_name("wrong")
+
+
+def _rewrite(tmp_path, mutate):
+    source = fixture_trace(tmp_path)
+    rows = [json.loads(line) for line in source.read_text().splitlines()]
+    mutate(*rows, rows)
+    source.write_text("".join(json.dumps(row) + "\n" for row in rows))
+    return source
+
+
+@pytest.mark.parametrize(
+    "mutate,match",
+    [
+        (lambda h, f, e, r: h.update(schema_version=True), "supported"),
+        (lambda h, f, e, r: h.update(schema_version=1.0), "supported"),
+        (lambda h, f, e, r: h.update(reference_relative_tolerance=-1), "tolerance"),
+        (lambda h, f, e, r: h.pop("reference_relative_tolerance"), "tolerance"),
+        (lambda h, f, e, r: h.update(convergence_certificate=True), "certificate"),
+        # A streak of 4 at iteration 4 would need four transitions, but the
+        # first accepted iteration starts every streak at 0.
+        (lambda h, f, e, r: f["cells"][0].update(nondecrease_streak=4), "persistence"),
+        (lambda h, f, e, r: f.update(operator_comparable=False), "persistent"),
+        (
+            lambda h, f, e, r: f["cells"][0].update(center=[10**400, 0, 0]),
+            "center",
+        ),
+        # Sampled cells are a subset of the assessed/above/persistent totals.
+        (
+            lambda h, f, e, r: f.update(
+                momentum_above_reference=0, persistent_momentum_cells=0
+            ),
+            "above reference|persistent",
+        ),
+        (
+            lambda h, f, e, r: f.update(persistent_momentum_cells=0),
+            "persistent",
+        ),
+        (
+            lambda h, f, e, r: f.update(
+                assessed=0,
+                nonfinite=6,
+                momentum_above_reference=0,
+                persistent_momentum_cells=0,
+            ),
+            "top-K",
+        ),
+    ],
+)
+def test_native_recorder_invariants_fail_closed(tmp_path, mutate, match):
+    with pytest.raises(CellConvergenceError, match=match):
+        read_cell_trace(_rewrite(tmp_path, mutate))
+
+
+def test_rhs_scale_is_frozen_between_frames(tmp_path):
+    def mutate(h, f, e, rows):
+        second = json.loads(json.dumps(f))
+        second["iteration"] = 5
+        second["rhs_scale"] = [4, 1, 1]
+        second["cells"][0]["momentum_scaled"] = 0.05
+        second["cells"][0]["nondecrease_streak"] = 0
+        rows.insert(2, second)
+        e.update(iterations=5, last_frame_iteration=5)
+
+    with pytest.raises(CellConvergenceError, match="RHS scale changed"):
+        read_cell_trace(_rewrite(tmp_path, mutate))
+
+
+def test_api_guards_reject_malformed_arguments(tmp_path):
+    from cfdx.cell_convergence import CellFrame, CellSample
+
+    trace = read_cell_trace(fixture_trace(tmp_path))
+    with pytest.raises(ValueError, match="limit"):
+        trace.latest.ranked(limit=True)
+    with pytest.raises(ValueError, match="metric"):
+        cell_trace_metric_name(["momentum"])  # type: ignore[arg-type]
+    with pytest.raises(ValueError, match="budget"):
+        read_cell_trace(fixture_trace(tmp_path), max_bytes=100000.5)  # type: ignore[arg-type]
+    with pytest.raises(CellConvergenceError, match="path"):
+        read_cell_trace(123)  # type: ignore[arg-type]
+    for cell_id in (-1, trace.n_cells, True):
+        frame = CellFrame(
+            4,
+            6,
+            0,
+            5,
+            2,
+            True,
+            (2.0, 1.0, 1.0),
+            (CellSample(cell_id, (0, 0, 0), (0, 0, 0), 9.9, 0, 0),),  # type: ignore[arg-type]
+        )
+        with pytest.raises(ValueError, match="cell ID"):
+            sampled_cell_scalar_map(trace, frame)

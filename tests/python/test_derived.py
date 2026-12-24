@@ -32,3 +32,25 @@ def test_derived_sum() -> None:
 def test_mismatched_fields_are_rejected() -> None:
     with pytest.raises(ValueError, match="lengths"):
         derived_sum((1,), (1, 2))
+
+
+def test_magnitude_does_not_overflow_on_large_components() -> None:
+    result = derived_magnitude({"x": (1e308,), "y": (1e308,)})
+    assert result[0] == pytest.approx(1.4142135623730951e308)
+    assert derived_vector_magnitude([[1e308, 1e308]]) == result
+
+
+@pytest.mark.parametrize(
+    "call",
+    [
+        lambda: derived_magnitude({"x": (float("nan"),)}),
+        lambda: derived_magnitude({"x": "12"}),
+        lambda: derived_vector_magnitude(["123"]),
+        lambda: derived_vector_magnitude([[True, 0.0]]),
+        lambda: derived_sum("12", "34"),
+        lambda: derived_sum((float("inf"),)),
+    ],
+)
+def test_derived_rejects_non_finite_or_text_components(call) -> None:
+    with pytest.raises(ValueError, match="finite"):
+        call()

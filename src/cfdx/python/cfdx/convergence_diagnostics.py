@@ -8,8 +8,11 @@ solver. The independent convergence certificate remains authoritative.
 from __future__ import annotations
 
 import math
+import operator
+from collections.abc import Mapping
 from dataclasses import dataclass
 from statistics import median
+from typing import Any
 
 from .monitors import MonitorSeries
 
@@ -31,6 +34,8 @@ class MetricTrend:
 
 def metric_group(name: str) -> str:
     """Do not confuse linear algebra, conservation, or update norms."""
+    if not isinstance(name, str) or not name.strip():
+        raise ValueError("invalid metric name")
     key = name.casefold()
     if key in {
         "continuity_normalized",
@@ -94,6 +99,41 @@ def _sparkline(values: list[float]) -> str:
     )
 
 
+def _validated_int(value: Any, label: str, *, minimum: int, maximum: int) -> int:
+    if isinstance(value, bool):
+        raise ValueError(  # noqa: TRY004
+            f"{label} must be an integer between {minimum} and {maximum}"
+        )
+    try:
+        result = operator.index(value)
+    except TypeError:
+        raise ValueError(
+            f"{label} must be an integer between {minimum} and {maximum}"
+        ) from None
+    if not minimum <= result <= maximum:
+        raise ValueError(f"{label} must be an integer between {minimum} and {maximum}")
+    return int(result)
+
+
+def _validated_value(name: str, raw: Any) -> float:
+    if isinstance(raw, bool):
+        raise ValueError(f"invalid/non-finite solver telemetry: {name}")  # noqa: TRY004
+    if isinstance(raw, (float, int)):
+        candidate: float | int = raw
+    else:
+        try:
+            candidate = operator.index(raw)
+        except TypeError:
+            raise ValueError(f"invalid/non-finite solver telemetry: {name}") from None
+    try:
+        value = float(candidate)
+    except OverflowError:
+        raise ValueError(f"invalid/non-finite solver telemetry: {name}") from None
+    if not math.isfinite(value):
+        raise ValueError(f"invalid/non-finite solver telemetry: {name}")
+    return value
+
+
 def analyze_monitor_series(
     series: MonitorSeries | None,
     *,
@@ -106,48 +146,44 @@ def analyze_monitor_series(
     is only analyzed where it was explicitly reported; no interpolation and
     no reuse of a preceding measurement are permitted.
     """
-    if (
-        not isinstance(window, int)
-        or isinstance(window, bool)
-        or not 4 <= window <= 256
-    ):
-        raise ValueError("window must be an integer between 4 and 256")
-    if (
-        not isinstance(max_metrics, int)
-        or isinstance(max_metrics, bool)
-        or not 1 <= max_metrics <= 1000
-    ):
-        raise ValueError("max_metrics must be between 1 and 1000")
+    window = _validated_int(window, "window", minimum=4, maximum=256)
+    max_metrics = _validated_int(max_metrics, "max_metrics", minimum=1, maximum=1000)
     if series is None:
         return ()
     collected: dict[str, list[tuple[int, float]]] = {}
     # Bound the work to the most recent 4096 snapshots; the run center has
     # its own full monitoring history for archival export.
+    previous_iteration: int | None = None
     for sample in series.samples[-4096:]:
-        if (
-            not isinstance(sample.iteration, int)
-            or isinstance(sample.iteration, bool)
-            or sample.iteration < 0
-        ):
+        if isinstance(sample.iteration, bool):
+            raise ValueError("invalid monitor iteration")  # noqa: TRY004
+        try:
+            iteration = int(operator.index(sample.iteration))
+        except TypeError:
+            raise ValueError("invalid monitor iteration") from None
+        if iteration < 0:
             raise ValueError("invalid monitor iteration")
+        # MonitorSeries.append/upsert keep samples chronological.  A series
+        # built directly out of order would otherwise report the wrong last
+        # value and a reversed sparkline instead of failing like from_dict.
+        if previous_iteration is not None and iteration < previous_iteration:
+            raise ValueError("monitor samples must be monotonic")
+        previous_iteration = iteration
+        if not isinstance(sample.values, Mapping):
+            raise ValueError("invalid monitor values")  # noqa: TRY004
         for name, raw in sample.values.items():
-            if not isinstance(name, str) or not name:
+            if not isinstance(name, str) or not name.strip():
                 raise ValueError("invalid metric name")
-            if (
-                isinstance(raw, bool)
-                or not isinstance(raw, (float, int))
-                or not math.isfinite(raw)
-            ):
-                raise ValueError(f"invalid/non-finite solver telemetry: {name}")
-            if name == "CFL":
+            value = _validated_value(name, raw)
+            if name.casefold() == "cfl":
                 continue  # CFL is not a residual, and no residual trend applies.
             if name not in collected and len(collected) >= max_metrics:
                 continue
             values = collected.setdefault(name, [])
-            if values and sample.iteration == values[-1][0]:
-                values[-1] = (sample.iteration, float(raw))
+            if values and iteration == values[-1][0]:
+                values[-1] = (iteration, value)
             else:
-                values.append((sample.iteration, float(raw)))
+                values.append((iteration, value))
                 if len(values) > window:
                     del values[:-window]
     trends: list[MetricTrend] = []

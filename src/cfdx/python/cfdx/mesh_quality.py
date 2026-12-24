@@ -8,7 +8,7 @@ cell aspect ratio, which require complete cell geometry and adjacency.
 from __future__ import annotations
 
 from dataclasses import dataclass
-from math import prod
+from math import frexp, ldexp, prod
 from pathlib import Path
 from typing import Any
 
@@ -16,6 +16,18 @@ import numpy as np
 
 SURFACE_QUALITY_MAX_FACES = 20_000
 SURFACE_QUALITY_MAX_CONNECTIVITY = 2_000_000
+
+
+def _validated_limit(value: Any, label: str, *, minimum: int) -> int:
+    if isinstance(value, (bool, np.bool_)):
+        raise ValueError(f"{label} must be an integer")  # noqa: TRY004
+    try:
+        limit = value.__index__()
+    except AttributeError:
+        raise ValueError(f"{label} must be an integer") from None
+    if limit < minimum:
+        raise ValueError(f"{label} must be at least {minimum}")
+    return int(limit)
 
 
 def _file_signature(path: Path) -> tuple[int, int, int, int]:
@@ -38,8 +50,8 @@ def analyze_cfdx_surface_file(
     """Read and analyze the supported root surface topology under strict budgets."""
     import h5py
 
-    if max_source_bytes <= 0 or max_block_bytes <= 0:
-        raise ValueError("surface quality byte budgets must be positive")
+    max_source_bytes = _validated_limit(max_source_bytes, "max_source_bytes", minimum=1)
+    max_block_bytes = _validated_limit(max_block_bytes, "max_block_bytes", minimum=1)
     source = Path(path)
     signature_before = _file_signature(source)
     if expected_signature is not None and signature_before != expected_signature:
@@ -144,8 +156,13 @@ def analyze_surface_quality(
 
     Arrays must already be in memory; callers own file-I/O byte budgets.
     """
-    if max_faces <= 0 or max_connectivity_entries <= 0 or max_reported_faces < 0:
-        raise ValueError("surface quality limits must be positive")
+    max_faces = _validated_limit(max_faces, "max_faces", minimum=1)
+    max_connectivity_entries = _validated_limit(
+        max_connectivity_entries, "max_connectivity_entries", minimum=1
+    )
+    max_reported_faces = _validated_limit(
+        max_reported_faces, "max_reported_faces", minimum=0
+    )
     coordinates = np.asarray(points)
     vertices = np.asarray(face_vertices)
     offsets = np.asarray(face_offsets)
@@ -187,7 +204,18 @@ def analyze_surface_quality(
     for face_id in range(face_count):
         start, end = int(offsets[face_id]), int(offsets[face_id + 1])
         polygon = coordinates[vertices[start:end]].astype(np.float64, copy=False)
-        edges = np.roll(polygon, -1, axis=0) - polygon
+        # Work in units of the largest coordinate magnitude so that edge,
+        # area-vector and warpage arithmetic cannot overflow or underflow
+        # for very large or very small (but finite) meshes.  Only the
+        # reported area is rescaled, via frexp/ldexp to keep subnormal
+        # areas as accurate as the format allows.
+        scale = float(np.max(np.abs(polygon)))
+        if scale == 0.0:
+            zero_edges.append(face_id)
+            degenerate.append(face_id)
+            continue
+        scaled = polygon / scale
+        edges = np.roll(scaled, -1, axis=0) - scaled
         edge_lengths = np.linalg.norm(edges, axis=1)
         longest = float(np.max(edge_lengths))
         shortest = float(np.min(edge_lengths))
@@ -197,17 +225,22 @@ def analyze_surface_quality(
         if has_zero_length_edge:
             zero_edges.append(face_id)
 
-        centered = polygon - np.mean(polygon, axis=0)
+        centered = scaled - np.mean(scaled, axis=0)
         area_vector = np.sum(np.cross(centered, np.roll(centered, -1, axis=0)), axis=0)
-        area = 0.5 * float(np.linalg.norm(area_vector))
+        scaled_area = 0.5 * float(np.linalg.norm(area_vector))
         area_tolerance = 64.0 * np.finfo(np.float64).eps * longest * longest
-        if has_zero_length_edge or area <= area_tolerance:
+        if has_zero_length_edge or scaled_area <= area_tolerance:
             degenerate.append(face_id)
             continue
 
+        mantissa, exponent = frexp(scale)
+        try:
+            area = ldexp(scaled_area * mantissa * mantissa, 2 * exponent)
+        except OverflowError:
+            area = float("inf")  # true area exceeds the float64 range
         areas.append(area)
         edge_ratios.append(longest / shortest)
-        normal = area_vector / (2.0 * area)
+        normal = area_vector / (2.0 * scaled_area)
         warpage = float(np.max(np.abs(centered @ normal)) / longest)
         warpages.append(warpage)
         worst_ids.append((warpage, face_id))

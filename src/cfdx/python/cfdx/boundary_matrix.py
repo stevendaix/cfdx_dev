@@ -151,7 +151,13 @@ def setup_advice(
 ) -> tuple[str, ...]:
     """Non-blocking engineering guidance, never substituted for a solver gate."""
     messages = []
+    if isinstance(mesh_patch_names, (str, bytes)) or any(
+        not isinstance(name, str) or not name for name in mesh_patch_names
+    ):
+        raise ValueError("mesh patch names must be non-empty strings")
     known = set(mesh_patch_names)
+    if any(not isinstance(name, str) or not name for name in boundaries):
+        raise ValueError("patch names must be non-empty strings")
     if known:
         unknown = set(boundaries) - known
         missing = known - set(boundaries)
@@ -173,6 +179,11 @@ def setup_advice(
         if kind in _GEOMETRIC:
             continue
         fields = boundary.get("fields", [])
+        if not isinstance(fields, (list, tuple)) or any(
+            not isinstance(field, str) for field in fields
+        ):
+            # boundary_runtime_support below reports the invalid list.
+            fields = []
         if not fields:
             messages.append(f"{name}: no explicit field condition")
         if "pressure" in fields:
