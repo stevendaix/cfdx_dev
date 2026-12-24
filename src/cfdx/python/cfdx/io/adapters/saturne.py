@@ -610,13 +610,37 @@ class SaturneAdapter(SolverAdapter):
         )
         return True
 
+    @property
+    def readable_neutral_exports(self) -> list[str]:
+        """Detected neutral exports whose field data can actually be read."""
+        return [
+            f
+            for f in self._neutral_files
+            if Path(f).suffix.lower() in _SATURNE_READABLE_RESULT_EXTS
+        ]
+
     def _detect_neutral_exports(self, base: Path) -> None:
-        neutral_exts = sorted(_SATURNE_RESULT_EXTS)
+        # A case file (.xml/.py) sits next to its neutral exports, exactly
+        # like a case directory contains them: scan the containing
+        # directory in both cases. Only regular files count (a directory
+        # named ``mesh.vtk`` is not an export) and the suffix match is
+        # case-insensitive, as in import_results().
         if base.is_dir():
-            for ext in neutral_exts:
-                self._neutral_files.extend([str(f) for f in base.glob(f"*{ext}")])
-        elif base.is_file() and base.suffix in neutral_exts:
-            self._neutral_files.append(str(base))
+            search_dir = base
+        elif base.is_file():
+            search_dir = base.parent
+        else:
+            self._neutral_files = []
+            return
+        try:
+            entries = list(search_dir.iterdir())
+        except OSError:
+            entries = []
+        self._neutral_files = sorted(
+            str(f)
+            for f in entries
+            if f.is_file() and f.suffix.lower() in _SATURNE_RESULT_EXTS
+        )
 
     def _populate_gap_report(self, gap: GapAnalysis) -> None:
         xml_entries = [e for e in self._entries if e["section"] != "python"]

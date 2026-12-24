@@ -41,6 +41,7 @@ import numpy as np
 from cfdx.io.gap_analysis import GapAnalysis, GapAnalysisReport
 from cfdx.io.hdf5_writer import write_case_cfdx_h5
 from cfdx.io.interfaces import ConversionResult as AdapterResult
+from cfdx.io.interfaces import mesh_has_points
 from cfdx.io.numerical_selection import (
     build_numerical_selection,
     validate_numerical_selection,
@@ -81,7 +82,7 @@ class ConversionResult:
 
     @property
     def has_mesh(self) -> bool:
-        return self.mesh is not None and self.mesh.get("points") is not None
+        return mesh_has_points(self.mesh)
 
     @property
     def field_names(self) -> list[str]:

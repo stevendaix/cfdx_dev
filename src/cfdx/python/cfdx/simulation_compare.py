@@ -8,6 +8,7 @@ from __future__ import annotations
 
 import hashlib
 import math
+import numbers
 from dataclasses import asdict, dataclass
 from pathlib import Path
 
@@ -29,6 +30,32 @@ _MESH_DATASETS = (
 
 class IncompatibleSimulations(ValueError):
     """Cannot compare without an independently verified common mesh or units."""
+
+
+def _validated_units(value: object) -> str:
+    """Return a nonempty units string, rejecting non-text HDF5 attributes."""
+    if isinstance(value, bytes):
+        try:
+            value = value.decode("utf-8")
+        except UnicodeDecodeError as exc:
+            raise IncompatibleSimulations(
+                "field units missing or incompatible"
+            ) from exc
+    if not isinstance(value, str) or not value:
+        raise IncompatibleSimulations("field units missing or incompatible")
+    return value
+
+
+def _validated_time(value: object) -> float | None:
+    """Return a finite real scalar physical time, or None when absent."""
+    if value is None:
+        return None
+    if isinstance(value, bool) or not isinstance(value, numbers.Real):
+        raise IncompatibleSimulations("physical time must be a finite real scalar")
+    result = float(value)
+    if not math.isfinite(result):
+        raise IncompatibleSimulations("physical time must be a finite real scalar")
+    return result
 
 
 def _mesh_sha256(h5: h5py.File) -> str:
@@ -123,26 +150,14 @@ def compare_scalar_fields(
                 )
         if arr_a.shape != arr_b.shape:
             raise IncompatibleSimulations("field shapes differ")
-        unit_a = arr_a.attrs.get("units", None)
-        unit_b = arr_b.attrs.get("units", None)
-        if unit_a is None or unit_b is None or unit_a != unit_b:
+        unit_a = _validated_units(arr_a.attrs.get("units", None))
+        unit_b = _validated_units(arr_b.attrs.get("units", None))
+        if unit_a != unit_b:
             raise IncompatibleSimulations("field units missing or incompatible")
-        if isinstance(unit_a, bytes):
-            unit_a = unit_a.decode("utf-8")
-        time_a, time_b = (
-            a.attrs.get("physical_time", None),
-            b.attrs.get("physical_time", None),
-        )
-        if time_a is not None and (
-            isinstance(time_a, (str, bytes)) or not math.isfinite(float(time_a))
-        ):
-            raise IncompatibleSimulations("physical time must be finite")
-        if time_b is not None and (
-            isinstance(time_b, (str, bytes)) or not math.isfinite(float(time_b))
-        ):
-            raise IncompatibleSimulations("physical time must be finite")
+        time_a = _validated_time(a.attrs.get("physical_time", None))
+        time_b = _validated_time(b.attrs.get("physical_time", None))
         if (time_a is None) != (time_b is None) or (
-            time_a is not None and float(time_a) != float(time_b)
+            time_a is not None and time_a != time_b
         ):
             raise IncompatibleSimulations("physical times incompatible")
         sum_sq, reference_sq, max_abs, nonfinite = 0.0, 0.0, 0.0, 0

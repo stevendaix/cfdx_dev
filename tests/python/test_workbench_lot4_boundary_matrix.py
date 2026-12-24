@@ -116,3 +116,14 @@ def test_direct_launch_and_restart_block_staged_boundary_before_process(tmp_path
         controller.restart(dat)
     assert session.state.value == "CREATED"
     assert controller.runner._thread is None
+
+
+def test_setup_advice_rejects_malformed_names_and_field_list() -> None:
+    import pytest
+
+    advice = setup_advice({"inlet": {"type": "inlet", "fields": 123}})
+    assert any("invalid field list" in message for message in advice)
+    with pytest.raises(ValueError, match="mesh patch names"):
+        setup_advice({"inlet": {"type": "inlet", "fields": []}}, "inlet")
+    with pytest.raises(ValueError, match="patch names"):
+        setup_advice({1: {"type": "inlet", "fields": []}}, ("inlet",))

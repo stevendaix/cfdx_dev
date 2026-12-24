@@ -30,8 +30,21 @@ class FieldStatistics:
     preview: tuple[float, ...]
 
 
+def _exact_int(value, label: str) -> int:
+    if isinstance(value, bool):
+        raise ValueError(f"{label} must be an integer")  # noqa: TRY004
+    try:
+        return value.__index__()
+    except AttributeError:
+        raise ValueError(f"{label} must be an integer") from None
+
+
 def _field(h5, name: str):
-    if not name.startswith("/fields/") or ".." in Path(name).parts:
+    if (
+        not isinstance(name, str)
+        or not name.startswith("/fields/")
+        or ".." in Path(name).parts
+    ):
         raise ValueError("field must be an absolute /fields/... HDF5 dataset path")
     link = h5.get(name, getlink=True)
     data = h5.get(name)
@@ -53,6 +66,9 @@ def _field(h5, name: str):
 
 def field_catalog(path: str | Path, *, max_fields: int = 4096) -> tuple[str, ...]:
     """Enumerate bounded direct scalar fields; no volume arrays are loaded."""
+    max_fields = _exact_int(max_fields, "max_fields")
+    if max_fields < 0:
+        raise ValueError("max_fields must be nonnegative")
     found = []
     with h5py.File(path, "r") as h5:
         root = h5.get("/fields", getlink=True)
@@ -88,6 +104,8 @@ def stream_field_statistics(
     max_block_bytes: int = MAX_BLOCK_BYTES,
     preview_count: int = 64,
 ) -> FieldStatistics:
+    max_block_bytes = _exact_int(max_block_bytes, "max_block_bytes")
+    preview_count = _exact_int(preview_count, "preview_count")
     if not (1024 <= max_block_bytes <= MAX_BLOCK_BYTES) or not (
         1 <= preview_count <= MAX_PREVIEW
     ):
@@ -96,13 +114,15 @@ def stream_field_statistics(
         field = _field(h5, name)
         before = (field.shape, field.dtype.str)
         block = max(1, max_block_bytes // field.dtype.itemsize)
-        n, finite_count, total, minimum, maximum = (
+        n, finite_count, minimum, maximum = (
             int(field.size),
             0,
-            0.0,
             math.inf,
             -math.inf,
         )
+        # Block sums scaled by a power of two: a plain fsum overflows on
+        # [1e308, 1e308] although the mean itself is representable.
+        scaled_sums: list[tuple[float, int]] = []
         samples = []
         interval = max(1, math.ceil(n / preview_count))
         for start in range(0, n, block):
@@ -111,7 +131,11 @@ def stream_field_statistics(
             finite = values[np.isfinite(values)]
             if finite.size:
                 finite_count += int(finite.size)
-                total += math.fsum(float(v) for v in finite)
+                block_max = float(np.max(np.abs(finite)))
+                if block_max > 0.0:
+                    exponent = math.frexp(block_max)[1]
+                    scaled = np.ldexp(finite, -exponent)
+                    scaled_sums.append((math.fsum(float(v) for v in scaled), exponent))
                 minimum = min(minimum, float(finite.min()))
                 maximum = max(maximum, float(finite.max()))
             first = ((start + interval - 1) // interval) * interval
@@ -122,9 +146,16 @@ def stream_field_statistics(
             raise RuntimeError("HDF5 field changed during inspection")
         units = field.attrs.get("units", "unknown")
         if isinstance(units, bytes):
-            units = units.decode("utf-8")
+            try:
+                units = units.decode("utf-8")
+            except UnicodeDecodeError:
+                raise ValueError("invalid field units") from None
         if not isinstance(units, str) or len(units) > 128:
             raise ValueError("invalid field units")
+        try:
+            units.encode("utf-8")
+        except UnicodeEncodeError:
+            raise ValueError("invalid field units") from None
         return FieldStatistics(
             name,
             (n,),
@@ -133,6 +164,18 @@ def stream_field_statistics(
             finite_count,
             minimum if finite_count else None,
             maximum if finite_count else None,
-            total / finite_count if finite_count else None,
+            _scaled_mean(scaled_sums, finite_count),
             tuple(samples),
         )
+
+
+def _scaled_mean(scaled_sums: list[tuple[float, int]], finite_count: int):
+    if not finite_count:
+        return None
+    if not scaled_sums:
+        return 0.0
+    top = max(exponent for _, exponent in scaled_sums)
+    total = math.fsum(
+        math.ldexp(value, exponent - top) for value, exponent in scaled_sums
+    )
+    return math.ldexp(total / finite_count, top)

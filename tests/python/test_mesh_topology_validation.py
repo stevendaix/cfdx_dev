@@ -110,3 +110,110 @@ def test_cell_topology_bounds_expanded_vtk_connectivity():
             n_faces=1,
             max_vtk_entries=1000,
         )
+
+
+def test_surface_rejects_non_integer_connectivity_and_counts():
+    points, vertices, face_offsets, patch_ids, patch_offsets = _valid_surface()
+    for bad_vertices in (
+        np.asarray([0.0, 1.0, 2.9]),
+        np.asarray([False, True, True]),
+        np.asarray([0, 1, "2"], dtype=object),
+    ):
+        with pytest.raises(ValueError, match="integer indices"):
+            validate_surface_topology(
+                points,
+                bad_vertices,
+                face_offsets,
+                patch_ids,
+                patch_offsets,
+                n_faces=1,
+                n_patches=1,
+            )
+    with pytest.raises(ValueError, match="integer indices"):
+        validate_surface_topology(
+            points,
+            vertices,
+            np.asarray([0.0, 3.0]),
+            patch_ids,
+            patch_offsets,
+            n_faces=1,
+            n_patches=1,
+        )
+    with pytest.raises(ValueError, match="real numbers"):
+        validate_surface_topology(
+            points + 2j,
+            vertices,
+            face_offsets,
+            patch_ids,
+            patch_offsets,
+            n_faces=1,
+            n_patches=1,
+        )
+    for bad_count in (True, 1.0, -1):
+        with pytest.raises(ValueError, match="non-negative integer"):
+            validate_surface_topology(
+                points,
+                vertices,
+                face_offsets,
+                patch_ids,
+                patch_offsets,
+                n_faces=bad_count,
+                n_patches=1,
+            )
+
+
+def test_cell_rejects_malformed_face_offsets():
+    cell_faces = np.asarray([0, 1, 2, 3], dtype=np.int64)
+    cell_offsets = np.asarray([0, 4], dtype=np.int64)
+    for face_offsets, message in (
+        (np.asarray([0, 3]), "must contain 5 offsets"),
+        (np.asarray([[0, 3, 6, 9, 12]]), "one-dimensional"),
+        (np.asarray([5, 8, 11, 14, 17]), "start at zero"),
+        (np.asarray([0, 3, 6, 9, 8]), "monotonically"),
+        (np.asarray([0.0, 3, 6, 9, 12]), "integer indices"),
+    ):
+        with pytest.raises(ValueError, match=message):
+            validate_cell_topology(
+                cell_faces,
+                cell_offsets,
+                face_offsets,
+                n_cells=1,
+                n_faces=4,
+            )
+
+
+def test_cell_budget_cannot_be_bypassed_by_negative_face_sizes():
+    # Face 1 has size -2000 in the malformed offsets; referencing it as
+    # often as the 2000-vertex face 0 used to cancel the expanded-entry
+    # sum and pass a 5000-entry budget while the caller would expand
+    # 1000 faces of 2000 vertices.
+    with pytest.raises(ValueError, match="monotonically"):
+        validate_cell_topology(
+            np.asarray([0] * 1000 + [1] * 1000, dtype=np.int64),
+            np.asarray([0, 2000], dtype=np.int64),
+            np.asarray([0, 2000, 0], dtype=np.int64),
+            n_cells=1,
+            n_faces=2,
+            max_vtk_entries=5000,
+        )
+
+
+def test_cell_rejects_non_integer_faces_and_budget():
+    with pytest.raises(ValueError, match="integer indices"):
+        validate_cell_topology(
+            np.asarray([0.0, 1, 2, 3]),
+            np.asarray([0, 4], dtype=np.int64),
+            np.asarray([0, 3, 6, 9, 12], dtype=np.int64),
+            n_cells=1,
+            n_faces=4,
+        )
+    for bad_budget in (True, 10.5, -1):
+        with pytest.raises(ValueError, match="non-negative integer"):
+            validate_cell_topology(
+                np.asarray([0, 1, 2, 3], dtype=np.int64),
+                np.asarray([0, 4], dtype=np.int64),
+                np.asarray([0, 3, 6, 9, 12], dtype=np.int64),
+                n_cells=1,
+                n_faces=4,
+                max_vtk_entries=bad_budget,
+            )
