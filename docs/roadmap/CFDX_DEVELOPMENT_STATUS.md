@@ -7,6 +7,21 @@ Ce fichier donne la photographie et l’ordre de travail, pas un deuxième backl
 
 
 
+## Jalon vérifié le 24 décembre 2026 à 13 h Paris
+
+Master `6b845c5d3544205400f5b25288bd78831dce418f` inchangé, 27 PR (15 brouillons). [#1251](https://github.com/stevendaix/cfdx_dev/pull/1251) au HEAD `baeed556fd6e34c5b75c476baecd209421fb3803` : [CI native](https://github.com/stevendaix/cfdx_dev/actions/runs/51561185996) réussie ; [validation totale](https://github.com/stevendaix/cfdx_dev/actions/runs/51561186027) toujours en cours lors du contrôle, shard long 0 et N128 AD actifs. Aucune fusion nouvelle.
+
+| Lot | Témoin, résultat et décision |
+|---|---|
+| #1194 SST | V96 locale `49c60b6494f054a0de5c1d0c41557d5787977901`, HEAD `b2e8e32f6028d70a4067abeb99a26ed2881cb454`. Désactivation expérimentale du post-blend V91 sous contrat strict ; 216 comparaisons Fraction, 24 tests natifs Release/ASan/UBSan, pré-commit. Sur témoin CLI 22 cellules/pas unique, défaut local k 0,224879 → 8,589e−7, omega 1,323676 → 6,49e−7 ; quantité de mouvement 0,661212 → 0,665442, continuité 0,018692 : non convergé. OFF identique. Garder hors production, investiguer quantité de mouvement/continuité ; pas de parité physique BFS démontrée. |
+| #1283 AMG | Arbre local `b84294da25067ca441e7983c4350a9a82fcb90a0`, HEAD `ea1f5f69a3f483779c92c30acec865050329beac`, 480 erreurs de décision d'agrégation au voisinage du cutoff → zéro contre oracle indépendant sur graphes, 97 000 prédicats Fraction, Release/ASan/UBSan et pré-commit. Filtre avec repli dyadique exact ; profil explicite seulement, héritage préservé. Mesures de setup bruitées, pas de gain global ni qualification physique revendiqués. |
+| #1285 AMG | Arbre local `29febb15320af3c985d0409ffe8a402a51f45554` : omission d'un produit CSR lorsque la première itération Jacobi est exactement nulle, 1 397 376 sorties bit-identiques sur bancs appariés, 8 CTest et pré-commit. Microbenchmark in-process 120 paires, médianes de réduction 1,5–7,8 % selon cas, plages se recouvrent, solve complet mixte. Conserver pour profilage isolé. Trace de rafraîchissement : seuil absolu peut changer le graphe fort même sous mise à l'échelle uniforme, et un élagage Galerkin peut légitimement changer le graphe ; ne pas contourner les refus. |
+| #1267 paroi | Arbre local `8beb38cd5610adecafebe435701562f5b462b847`. Coupe cube N32/N64 ; ancres extérieures exactes uniquement diagnostiques : 0 → 624/7 152 inversions dirigées vers ancres, L2 globale 6,11→4,85 % et 4,13→3,72 % ; près paroi inchangé. 10 CTest Release/ASan et pré-commit. Confirme interaction géométrie/stencil/frontière ; aucun changement de domaine, seuil, ou production, N128 AD non résolu. |
+| #1274 RAG | Arbre local `fa5b01a4ae1d3bf67aff9cb9f606221987fb2c76` relatif au HEAD `3046057ce71456d1de45259bb5db26b20eaf1a55`. Contradiction config/split entre couverture du fournisseur et ligne candidate : 10 sous-tests rouges puis 16/16 unittest verts, producteur exact #1273 simulé sur 48 rapports valides et 1 056 variantes incohérentes refusées sans écriture partielle. Pré-commit et Ruff PASS. Métadonnées synthétiques uniquement, pas de collecte ou preuve scientifique revendiquée. Correctif local en attente de qualification. |
+
+Aucun seuil modifié ni nouveau push de code ou campagne déclenchée. Prochaine priorité : résolution N128 sans retirer les portes de qualification, progression du couplage SST et consolidation séquentielle des branches existantes.
+
+
 ## Jalon vérifié le 24 décembre 2026 à 12 h Paris
 
 Master `6b845c5d3544205400f5b25288bd78831dce418f` inchangé, 27 PR ouvertes (15 brouillons). [#1270 validation totale](https://github.com/stevendaix/cfdx_dev/actions/runs/51531843682) terminée en échec : 18/20 jobs, N128 Advection–Diffusion et gate final. [#1251](https://github.com/stevendaix/cfdx_dev/pull/1251) synchronisée au HEAD `baeed556fd6e34c5b75c476baecd209421fb3803`, arbre testé `fcdd4531f6f44bead23eee9a902c11685cefa798`. [Validation totale #1251](https://github.com/stevendaix/cfdx_dev/actions/runs/51561186027) en cours ; ne pas relancer une campagne concurrente. Aucun merge dans ce créneau.
