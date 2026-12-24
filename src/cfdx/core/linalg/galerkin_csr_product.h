@@ -30,8 +30,11 @@ public:
     using TransferRows = std::vector<TransferRow>;
     using Index = SparseMatrix::Index;
 
+    // A caller certifying an exactly symmetric fine operator can preserve
+    // symmetry through floating-point Galerkin assembly. Legacy asymmetric
+    // storage and all callers without opt-in remain unchanged.
     bool symbolic(const SparseMatrix& A, const TransferRows& P,
-                  std::size_t coarse_size) {
+                  std::size_t coarse_size, bool mirror_symmetric_pairs = false) {
         if (!A.is_consistent() || A.n_rows() == 0 ||
             A.n_rows() != A.n_cols() || P.size() != A.n_rows() ||
             coarse_size == 0 ||
@@ -45,6 +48,13 @@ public:
                                         A.row_offsets_data() + A.n_rows() + 1);
         candidate.input_columns_.assign(A.columns_data(),
                                         A.columns_data() + A.nnz());
+        candidate.mirror_symmetric_pairs_ = mirror_symmetric_pairs;
+        if (mirror_symmetric_pairs &&
+            (!make_transpose_pairs(candidate.input_offsets_,candidate.input_columns_,
+                                   candidate.fine_mirror_pairs_) ||
+             !candidate.fine_values_exactly_symmetric(A)))
+            return false;
+
         // Build P^T as a contiguous CSR adjacency rather than allocating one
         // std::vector per coarse row.  This reduces allocation pressure and
         // improves locality on the large NACA AMG levels.  Preserve the
@@ -139,6 +149,10 @@ public:
             candidate.coarse_offsets_.push_back(
                 static_cast<Index>(candidate.coarse_columns_.size()));
         }
+        if (mirror_symmetric_pairs &&
+            !make_transpose_pairs(candidate.coarse_offsets_,candidate.coarse_columns_,
+                                  candidate.coarse_mirror_pairs_))
+            return false;
         *this = std::move(candidate);
         return true;
     }
@@ -228,6 +242,37 @@ public:
     std::size_t symbolic_coarse_nnz() const noexcept { return coarse_columns_.size(); }
 
 private:
+    using MirrorPair=std::pair<Index,Index>;
+    static bool make_transpose_pairs(const std::vector<Index>& offsets,
+                                     const std::vector<Index>& columns,
+                                     std::vector<MirrorPair>& pairs) {
+        const auto n=offsets.size()-1;
+        std::size_t off_diag=0;
+        for (std::size_t i=0;i<n;++i) {
+            for (auto k=offsets[i];k<offsets[i+1];++k) {
+                const auto j=columns[k];
+                if (j>=n) return false;
+                if (j==i) continue;
+                ++off_diag;
+                if (j<i) continue;
+                const auto* begin=columns.data()+offsets[j];
+                const auto* end=columns.data()+offsets[j+1];
+                const auto* t=std::lower_bound(begin,end,i);
+                if (t==end || *t!=i) return false;
+                pairs.emplace_back(k,static_cast<Index>(t-columns.data()));
+            }
+        }
+        // An unmatched lower entry cannot be detected from upper rows alone.
+        return off_diag==2*pairs.size();
+    }
+
+    bool fine_values_exactly_symmetric(const SparseMatrix& A) const {
+        const auto* vals=A.values_data();
+        for (const auto& pair:fine_mirror_pairs_)
+            if (vals[pair.first]!=vals[pair.second]) return false;
+        return true;
+    }
+
     bool accumulate(const SparseMatrix& A, const TransferRows& P) const {
         if (A.n_rows() != n_fine_ || A.n_cols() != n_fine_ ||
             P.size() != n_fine_ || !A.is_consistent() ||
@@ -238,6 +283,8 @@ private:
                         A.columns_data())) return false;
 
         constexpr std::size_t missing = std::numeric_limits<std::size_t>::max();
+        if (mirror_symmetric_pairs_ && !fine_values_exactly_symmetric(A))
+            return false;
         // PETSc MatProductSymbolic/Numeric-style workspace reuse. Allocation
         // occurs only on first use or when a *new symbolic plan* changes the
         // sizes; repeated numeric AMG refreshes simply zero the same arrays.
@@ -298,10 +345,22 @@ private:
             for (std::size_t p = coarse_offsets_[ci]; p < coarse_offsets_[ci + 1]; ++p)
                 lookup[coarse_columns_[p]] = missing;
         }
+        // A P^T A P off-diagonal pair has the same exact mathematical value on both
+        // sides, but independent AP accumulation changes operation order.
+        // Project only these already validated symmetric pairs onto a
+        // single stored value before either side is pruned.
+        for (const auto& [ij,ji]:coarse_mirror_pairs_) {
+            if (c_values[ij]==c_values[ji]) continue;
+            const double mirror=0.5*c_values[ij]+0.5*c_values[ji];
+            c_values[ij]=mirror;
+            c_values[ji]=mirror;
+        }
         workspace_lookup_clean_ = true;
         return true;
     }
 
+    bool mirror_symmetric_pairs_ = false;
+    std::vector<MirrorPair> fine_mirror_pairs_,coarse_mirror_pairs_;
     std::size_t n_fine_ = 0;
     std::size_t n_coarse_ = 0;
     std::vector<Index> input_offsets_;
@@ -324,5 +383,43 @@ private:
     mutable std::vector<double> workspace_coarse_values_;
     mutable std::size_t workspace_growth_events_ = 0;
 };
+
+// Filtering a smoothed tentative prolongator may erase every entry of an
+// aggregate column. In that case P^T A P necessarily has a zero row/column,
+// independently of A. Restore one distinct injection row for EVERY aggregate
+// (not just the orphan: replacing a row can orphan a different column).
+// The resulting P contains an identity submatrix and still maps 1 to 1
+// whenever the original rows do. Never change a transfer with full support.
+// This is an explicit interpolation construction rule, not diagonal shifting.
+inline bool restore_orphaned_aggregate_columns(
+    const std::vector<std::size_t>& aggregate, std::size_t coarse_size,
+    GalerkinCSRProduct::TransferRows& P, std::size_t& repaired_rows) {
+    repaired_rows = 0;
+    if (P.size() != aggregate.size() || coarse_size == 0 ||
+        coarse_size > P.size()) return false;
+    const auto n = P.size();
+    std::vector<std::size_t> anchors(coarse_size, n);
+    std::vector<bool> supported(coarse_size, false);
+    for (std::size_t i = 0; i < n; ++i) {
+        if (aggregate[i] >= coarse_size || P[i].empty()) return false;
+        if (anchors[aggregate[i]] == n) anchors[aggregate[i]] = i;
+        for (const auto& [j, w] : P[i]) {
+            if (j >= coarse_size || !std::isfinite(w)) return false;
+            if (w != 0.0) supported[j] = true;
+        }
+    }
+    if (std::find(anchors.begin(), anchors.end(), n) != anchors.end())
+        return false;
+    if (std::find(supported.begin(), supported.end(), false) == supported.end())
+        return true;
+    for (std::size_t j = 0; j < coarse_size; ++j) {
+        auto& row = P[anchors[j]];
+        if (row.size() == 1 && row.front().first == j && row.front().second == 1.0)
+            continue;
+        row.assign(1, {j, 1.0});
+        ++repaired_rows;
+    }
+    return true;
+}
 
 } // namespace cfdx::core

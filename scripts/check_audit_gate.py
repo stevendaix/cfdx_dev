@@ -100,6 +100,8 @@ NON_FICHE_REPORTS = {
     "CFDX_V35_MERGE_AUDIT.md",
     "CFDX_V38_PCD_EXACT_SCHUR.md",
     "CFDX_V39_PCD_ORIENTATION_AND_BFS.md",
+    # CSR/Lean runtime correspondence dossier: audit evidence, not a numerical-method fiche.
+    "22-csr-lean-runtime-conformance.md",
 }
 
 # Reference detection (DOI prefix or ISBN). Every character class avoids
