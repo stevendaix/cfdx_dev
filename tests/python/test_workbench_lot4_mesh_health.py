@@ -133,3 +133,46 @@ def test_hdf5_health_snapshot_is_from_real_mesh(tmp_path):
         analyze_mesh_health_file(
             path, expected_signature=(st.st_dev, st.st_ino, st.st_size, 0)
         )
+
+
+def test_mesh_health_rejects_unphysical_or_unrenderable_identity():
+    # Angle above 180 deg, an empty cell range, a huge alert limit and a
+    # surrogate/NUL source used to be stored verbatim in the summary.
+    report = replace(
+        _report(), cell_non_orthogonality_deg=np.array([5.0, 999.0, np.nan, 88.0])
+    )
+    with pytest.raises(ValueError, match="exceeds 180"):
+        summarize_mesh_health(report, source_file="mesh", file_signature=(1, 2, 3, 4))
+    empty = replace(
+        _report(),
+        cell_skewness=np.array([]),
+        cell_non_orthogonality_deg=np.array([]),
+    )
+    with pytest.raises(ValueError, match="at least one cell"):
+        summarize_mesh_health(empty, source_file="mesh", file_signature=(1, 2, 3, 4))
+    with pytest.raises(ValueError, match="threshold"):
+        summarize_mesh_health(
+            _report(),
+            source_file="mesh",
+            file_signature=(1, 2, 3, 4),
+            skewness_alert=10**400,
+        )
+    for source in ["\udcff", "a\x00b", b"mesh"]:
+        with pytest.raises(ValueError, match="source_file"):
+            summarize_mesh_health(
+                _report(), source_file=source, file_signature=(1, 2, 3, 4)
+            )
+    with pytest.raises(ValueError, match="VolumeSkewnessReport"):
+        summarize_mesh_health(None, source_file="mesh", file_signature=(1, 2, 3, 4))
+
+
+def test_mesh_health_worst_cell_ties_keep_ascending_ids():
+    report = replace(
+        _report(),
+        cell_skewness=np.array([0.6, 0.6, 0.6, 0.1]),
+        cell_non_orthogonality_deg=np.array([5.0, 5.0, 5.0, 5.0]),
+    )
+    snapshot = summarize_mesh_health(
+        report, source_file="mesh", file_signature=(1, 2, 3, 4), top_n=3
+    )
+    assert [cell for cell, _, _ in snapshot.worst_cells] == [0, 1, 2]

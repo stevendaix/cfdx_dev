@@ -8,14 +8,46 @@ does not imply loading its scientific payload into RAM.
 from __future__ import annotations
 
 import json
+import re
 from dataclasses import dataclass
-from math import prod
+from math import isfinite, prod
+from numbers import Integral, Real
 from pathlib import Path
 from typing import Any
 
 import h5py
 
 _FORMATS = {"CFDX", "CFDX-HDF5-mesh-v1"}
+
+
+def _int_parameter(
+    value: Any, name: str, *, minimum: int, maximum: int | None = None
+) -> int:
+    """Validate an integer budget/limit parameter.
+
+    Booleans, floats and strings previously slipped through comparisons
+    (``max_values=2.5`` then crashed inside a slice, ``max_datasets=True``
+    silently meant 1); numpy integers remain accepted.
+    """
+    if isinstance(value, bool) or not isinstance(value, Integral):
+        raise TypeError(f"{name} must be an integer, got {value!r}")
+    result = int(value)
+    if result < minimum or (maximum is not None and result > maximum):
+        if maximum is not None:
+            raise ValueError(f"{name} must be between {minimum} and {maximum}")
+        raise ValueError(f"{name} must be at least {minimum}")
+    return result
+
+
+def _dataset_path_parameter(dataset_path: Any) -> str:
+    if not isinstance(dataset_path, str):
+        raise TypeError(f"dataset_path must be a string, got {dataset_path!r}")
+    if not dataset_path.startswith("/") or dataset_path == "/":
+        raise ValueError("dataset_path must be an absolute HDF5 dataset path")
+    parts = dataset_path.strip("/").split("/")
+    if any(part in {"", ".", ".."} for part in parts):
+        raise ValueError("dataset_path is not a safe HDF5 path")
+    return dataset_path
 
 
 def _text(value: Any) -> str:
@@ -50,6 +82,7 @@ class Hdf5DatasetInfo:
             self.size_bytes is None
             or self.size_bytes <= 0
             or self.storage_bytes is None
+            or self.storage_bytes < 0
         ):
             return None
         return self.storage_bytes / self.size_bytes
@@ -117,6 +150,21 @@ def _safe_attribute(
     return value
 
 
+def _attribute_text_too_large(raw: Any, max_value_bytes: int) -> bool:
+    """Bound the rendered text of an array attribute without building it."""
+    shape = getattr(raw, "shape", ())
+    if not shape:
+        return False
+    if prod(shape) > 1024:
+        return True
+    total = 0
+    for item in raw.flat:
+        total += len(_text(item).encode("utf-8")) + 2
+        if total > max_value_bytes:
+            return True
+    return False
+
+
 def _root_attributes(
     h5: h5py.File, *, max_count: int = 100, max_value_bytes: int = 4096
 ) -> tuple[tuple[tuple[str, str], ...], bool]:
@@ -140,6 +188,11 @@ def _root_attributes(
         else:
             raw = h5.attrs[name]
             if isinstance(raw, str) and len(raw.encode("utf-8")) > max_value_bytes:
+                value = "<omitted: oversized variable-length attribute>"
+            elif _attribute_text_too_large(raw, max_value_bytes):
+                # A variable-length array's storage size counts only the
+                # string pointers, so e.g. 200 x 10 kB strings reported
+                # 3,200 bytes yet rendered a 2 MB attribute value.
                 value = "<omitted: oversized variable-length attribute>"
             else:
                 value = _text(raw)
@@ -210,11 +263,31 @@ def _nonnegative_count(value: Any) -> int | None:
     """Parse a stored entity count without accepting malformed or negative data."""
     if isinstance(value, bool):
         return None
-    try:
+    if getattr(value, "shape", None) == () and hasattr(value, "item"):
+        value = value.item()
+        if isinstance(value, bool):
+            return None
+    count: int | None = None
+    if isinstance(value, Integral):
         count = int(value)
-    except (TypeError, ValueError, OverflowError):
-        return None
-    if count < 0 or (not isinstance(value, (str, bytes)) and count != value):
+    elif isinstance(value, Real):
+        # A numpy bool is neither Integral nor Real, so it is rejected
+        # below instead of being read as a count of 1.
+        if isfinite(value) and value >= 0 and int(value) == value:
+            count = int(value)
+    elif isinstance(value, (str, bytes)):
+        text = (
+            value.decode("ascii", errors="ignore")
+            if isinstance(value, bytes)
+            else value
+        )
+        # Only a plain decimal token: int() would also accept "4_0", " +4 ".
+        if re.fullmatch(r"[0-9]+", text):
+            try:
+                count = int(text)
+            except ValueError:
+                count = None
+    if count is None or count < 0 or count > 2**63 - 1:
         return None
     return count
 
@@ -229,12 +302,20 @@ def _mesh_counts(h5: h5py.File, regions: tuple[str, ...]):
             points = _internal_object(group, "points")
             owner = _internal_object(group, "owner")
             offsets = _internal_object(group, "cell_offsets")
-            if not isinstance(points, h5py.Dataset) or not isinstance(
-                owner, h5py.Dataset
+            if (
+                not isinstance(points, h5py.Dataset)
+                or not isinstance(owner, h5py.Dataset)
+                or points.ndim == 0
+                or owner.ndim == 0
             ):
                 return None, None, None
             raw_cells = _nonnegative_count(_safe_attribute(group, "n_cells"))
-            if raw_cells is None and isinstance(offsets, h5py.Dataset):
+            if (
+                raw_cells is None
+                and isinstance(offsets, h5py.Dataset)
+                and offsets.ndim == 1
+                and offsets.shape[0]
+            ):
                 raw_cells = max(0, int(offsets.shape[0]) - 1)
             if raw_cells is None:
                 return None, None, None
@@ -250,7 +331,12 @@ def _mesh_counts(h5: h5py.File, regions: tuple[str, ...]):
     n_points = int(points.shape[0]) if points is not None and points.ndim else None
     n_faces = int(owner.shape[0]) if owner is not None and owner.ndim else None
     raw_cells = _nonnegative_count(_safe_attribute(h5, "n_cells"))
-    if raw_cells is None and offsets is not None and offsets.shape[0]:
+    if (
+        raw_cells is None
+        and offsets is not None
+        and offsets.ndim == 1
+        and offsets.shape[0]
+    ):
         raw_cells = max(0, int(offsets.shape[0]) - 1)
     n_cells = raw_cells
     return n_points, n_faces, n_cells
@@ -308,12 +394,16 @@ def _case_config(h5: h5py.File) -> dict[str, Any] | None:
     if raw is None:
         return None
     if isinstance(raw, bytes):
-        raw = raw.decode("utf-8")
-    if isinstance(raw, str) and len(raw.encode("utf-8")) > 1_048_576:
+        try:
+            raw = raw.decode("utf-8")
+        except UnicodeDecodeError:
+            return None
+    if not isinstance(raw, str) or len(raw.encode("utf-8")) > 1_048_576:
         return None
     try:
-        value = json.loads(str(raw))
-    except (TypeError, ValueError, json.JSONDecodeError):
+        value = json.loads(raw)
+    except (TypeError, ValueError, RecursionError):
+        # Deeply nested JSON within the size bound raised RecursionError.
         return None
     return value if isinstance(value, dict) else None
 
@@ -348,13 +438,9 @@ def read_hdf5_dataset_statistics(
     reading. This is a diagnostic quick-look, not a substitute for a full
     post-processing pipeline or numerically weighted cell statistics.
     """
-    if not dataset_path.startswith("/") or dataset_path == "/":
-        raise ValueError("dataset_path must be an absolute HDF5 dataset path")
-    parts = dataset_path.strip("/").split("/")
-    if any(part in {"", ".", ".."} for part in parts):
-        raise ValueError("dataset_path is not a safe HDF5 path")
-    if max_scan_bytes <= 0 or block_bytes <= 0:
-        raise ValueError("statistics byte budgets must be positive")
+    dataset_path = _dataset_path_parameter(dataset_path)
+    max_scan_bytes = _int_parameter(max_scan_bytes, "max_scan_bytes", minimum=1)
+    block_bytes = _int_parameter(block_bytes, "block_bytes", minimum=1)
     if block_bytes > max_scan_bytes:
         raise ValueError("block_bytes cannot exceed max_scan_bytes")
 
@@ -474,13 +560,8 @@ def read_hdf5_dataset_sample(
     path: str | Path, dataset_path: str, *, max_values: int = 32
 ) -> Hdf5DatasetSample:
     """Read a bounded numeric/fixed-string sample, never a full HDF5 array."""
-    if not dataset_path.startswith("/") or dataset_path == "/":
-        raise ValueError("dataset_path must be an absolute HDF5 dataset path")
-    parts = dataset_path.strip("/").split("/")
-    if any(part in {"", ".", ".."} for part in parts):
-        raise ValueError("dataset_path is not a safe HDF5 path")
-    if not 1 <= max_values <= 256:
-        raise ValueError("max_values must be between 1 and 256")
+    dataset_path = _dataset_path_parameter(dataset_path)
+    max_values = _int_parameter(max_values, "max_values", minimum=1, maximum=256)
 
     with h5py.File(Path(path), "r") as h5:
         dataset = _internal_object(h5, dataset_path)
@@ -541,11 +622,10 @@ def inspect_cfdx_file(path: str | Path, *, max_datasets: int = 300) -> CaseFileS
     max_datasets bounds the returned browser tree; dataset discovery stops
     once the limit is reached and reports how many entries were omitted.
     """
+    max_datasets = _int_parameter(max_datasets, "max_datasets", minimum=1, maximum=5000)
     source = Path(path)
     if not source.is_file():
         raise FileNotFoundError(source)
-    if not 1 <= max_datasets <= 5000:
-        raise ValueError("max_datasets must be between 1 and 5000")
 
     stat_before = source.stat()
     signature_before = (
@@ -747,8 +827,8 @@ def inspect_cfdx_file(path: str | Path, *, max_datasets: int = 300) -> CaseFileS
             scalar_fields=scalar_fields,
             vector_fields=vector_fields,
             case_name=(
-                str(config["name"])
-                if config and config.get("name")
+                config["name"]
+                if config and isinstance(config.get("name"), str) and config["name"]
                 else attr_map.get("source_case_name")
             ),
             physics=tuple(sorted(config["physics"]))

@@ -80,3 +80,52 @@ def test_probe_coordinate_must_be_finite_number():
     for bad in (True, "1", float("nan"), float("inf")):
         with pytest.raises(ValueError):
             Probe("ok", bad, 0.0, 0.0)  # type: ignore[arg-type]
+
+
+def test_probe_rejects_malformed_definitions() -> None:
+    with pytest.raises(ValueError):
+        Probe("a", 10**400, 0, 0)  # type: ignore[arg-type]
+    with pytest.raises(ValueError):
+        Probe("a", 0, 0, 0, field="p")  # type: ignore[arg-type]
+    for bad_name in ("  ", " padded", "a\x00b", "a\ud800"):
+        with pytest.raises(ValueError):
+            Probe(bad_name, 0, 0, 0)
+    with pytest.raises(ValueError):
+        ProbeField.from_cli(123)  # type: ignore[arg-type]
+    with pytest.raises(ValueError):
+        Probe.from_dict({"name": "a", "x": True, "y": 0, "z": 0})
+    with pytest.raises(ValueError):
+        Probe.from_dict({"name": "a", "x": "1.5", "y": 0, "z": 0})
+    with pytest.raises(ValueError):
+        Probe.from_dict({"name": "a", "y": 0, "z": 0})
+    with pytest.raises(ValueError):
+        Probe.from_dict({"name": "a", "x": 0, "y": 0, "z": 0, "extra": 1})
+    assert Probe.from_dict({"name": "a", "x": 1, "y": 2, "z": 3}).spec() == (
+        "a:1.0,2.0,3.0:p"
+    )
+
+
+def test_nearest_probe_rejects_non_finite_and_survives_extremes() -> None:
+    with pytest.raises(ValueError):
+        nearest_probe([(0.0,), (float("nan"),)], [1.0, 2.0], (0.0,))
+    with pytest.raises(ValueError):
+        nearest_probe([(0.0,)], [float("inf")], (0.0,))
+    with pytest.raises(ValueError):
+        nearest_probe(["ab"], [1.0], "ab")  # type: ignore[arg-type]
+    # Squared distances overflow float range here; the nearer sample wins.
+    assert nearest_probe([(1e308,), (0.0,)], [1.0, 2.0], (-1e308,)) == 2.0
+
+
+def test_probe_catalog_validates_on_construction_without_aliasing() -> None:
+    with pytest.raises(ValueError):
+        ProbeCatalog([Probe("a", 0, 0, 0), Probe("a", 1, 1, 1)])
+    with pytest.raises(ValueError):
+        ProbeCatalog(["x"])  # type: ignore[list-item]
+    source = [Probe("a", 0, 0, 0)]
+    catalog = ProbeCatalog(source)
+    catalog.add(Probe("b", 1, 1, 1))
+    assert [probe.name for probe in source] == ["a"]
+    with pytest.raises(ValueError):
+        catalog.csv_path("")
+    with pytest.raises(ValueError):
+        catalog.csv_path("case\x00.h5")

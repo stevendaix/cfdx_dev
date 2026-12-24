@@ -58,40 +58,46 @@ def test_update_probe_plot_accepts_a_generator() -> None:
     assert ("plot", [0.0, 0.1], [1.0, 2.0], "probe") in plot.calls
 
 
+# Factories, not values: ProbeSample/ProbeSeries validate at construction,
+# so building an invalid series at parametrize (collection) time raises
+# before the test body can assert the rejection.
 @pytest.mark.parametrize(
-    "series",
+    "make_series",
     [
-        [_series([ProbeSample(1, 0.0, float("nan"))])],
-        [_series([ProbeSample(1, float("inf"), 1.0)])],
-        [_series([ProbeSample(1, -1.0, 1.0)])],
-        [_series([ProbeSample(1, 0.0, 1.0), ProbeSample(1, 0.1, 2.0)])],
-        [_series([ProbeSample(1, 0.2, 1.0), ProbeSample(2, 0.1, 2.0)])],
-        [_series([ProbeSample(2**64, 0.0, 1.0)])],
-        [_series([ProbeSample(1, 0.0, 1.0)], name="a\ud800")],
-        [_good(), _series([ProbeSample(1, 0.0, 300.0)], name="t", field="T", unit="K")],
+        lambda: [_series([ProbeSample(1, 0.0, float("nan"))])],
+        lambda: [_series([ProbeSample(1, float("inf"), 1.0)])],
+        lambda: [_series([ProbeSample(1, -1.0, 1.0)])],
+        lambda: [_series([ProbeSample(1, 0.0, 1.0), ProbeSample(1, 0.1, 2.0)])],
+        lambda: [_series([ProbeSample(1, 0.2, 1.0), ProbeSample(2, 0.1, 2.0)])],
+        lambda: [_series([ProbeSample(2**64, 0.0, 1.0)])],
+        lambda: [_series([ProbeSample(1, 0.0, 1.0)], name="a\ud800")],
+        lambda: [
+            _good(),
+            _series([ProbeSample(1, 0.0, 300.0)], name="t", field="T", unit="K"),
+        ],
     ],
 )
-def test_update_probe_plot_rejects_invalid_series_without_touching_plot(series):
+def test_update_probe_plot_rejects_invalid_series_without_touching_plot(make_series):
     plot = _FakePlot()
     with pytest.raises(ValueError):
-        probe_plot.update_probe_plot(plot, series)
+        probe_plot.update_probe_plot(plot, make_series())
     assert plot.calls == []
 
 
 @pytest.mark.parametrize(
-    "series",
+    "make_series",
     [
-        None,
-        "abc",
-        [object()],
-        [_series([ProbeSample(True, 0.0, 1.0)])],
-        [_series(["not-a-sample"])],
+        lambda: None,
+        lambda: "abc",
+        lambda: [object()],
+        lambda: [_series([ProbeSample(True, 0.0, 1.0)])],
+        lambda: [_series(["not-a-sample"])],
     ],
 )
-def test_update_probe_plot_rejects_invalid_types_without_touching_plot(series):
+def test_update_probe_plot_rejects_invalid_types_without_touching_plot(make_series):
     plot = _FakePlot()
     with pytest.raises(TypeError):
-        probe_plot.update_probe_plot(plot, series)
+        probe_plot.update_probe_plot(plot, make_series())
     assert plot.calls == []
 
 

@@ -28,10 +28,23 @@ class MaterialSpec:
     def validate(self) -> None:
         if not isinstance(self.name, str) or not self.name.strip():
             raise ValueError("material name must not be empty")
+        # The name is written to case/HDF5 artifacts: control characters and
+        # lone surrogates would corrupt or crash that serialization later.
+        if any(ord(char) < 0x20 or ord(char) == 0x7F for char in self.name):
+            raise ValueError("material name must not contain control characters")
+        try:
+            self.name.encode("utf-8")
+        except UnicodeEncodeError:
+            raise ValueError("material name must be encodable text") from None
         # Type/finiteness first: range comparisons on str/None crash with
         # TypeError instead of the documented ValueError.
         for parameter in self.parameters():
-            parameter.validate()
+            try:
+                parameter.validate()
+            except OverflowError:
+                # e.g. density=10**400: float conversion inside validate
+                # must surface as the documented ValueError, not raw.
+                raise ValueError(f"{parameter.name}: expected finite real") from None
         if self.density <= 0.0:
             raise ValueError("density must be positive")
         if self.dynamic_viscosity < 0.0:

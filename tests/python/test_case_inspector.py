@@ -656,3 +656,100 @@ def test_case_file_panel_runs_surface_quality_action(tmp_path):
     assert "Volume-cell skewness" in report
     panel.close()
     app.processEvents()
+
+
+def test_inspect_scalar_topology_datasets_do_not_crash(tmp_path):
+    # A scalar cell_offsets / region points dataset used to raise IndexError
+    # from shape[0] instead of reporting incomplete mesh counts.
+    path = tmp_path / "scalar-offsets.h5"
+    with h5py.File(path, "w") as h5:
+        h5.attrs["format"] = "CFDX"
+        h5.create_dataset("points", data=np.zeros((4, 3)))
+        h5.create_dataset("owner", data=[0, 0, 0, 0])
+        h5.create_dataset("cell_offsets", data=np.array(5))
+    summary = inspect_cfdx_file(path)
+    assert summary.has_mesh
+    assert summary.n_cells is None
+
+    region_path = tmp_path / "scalar-region-points.h5"
+    with h5py.File(region_path, "w") as h5:
+        group = h5.create_group("regions/r1")
+        group.attrs["n_cells"] = 1
+        group.create_dataset("points", data=np.array(1.0))
+        group.create_dataset("owner", data=[0])
+    region_summary = inspect_cfdx_file(region_path)
+    assert not region_summary.has_mesh
+    assert region_summary.n_points is None
+
+
+def test_inspect_rejects_bool_and_malformed_count_attributes(tmp_path):
+    path = tmp_path / "bool-count.h5"
+    with h5py.File(path, "w") as h5:
+        h5.attrs["format"] = "CFDX"
+        h5.attrs["n_cells"] = np.bool_(True)
+        h5.create_dataset("points", data=np.zeros((4, 3)))
+        h5.create_dataset("owner", data=[0, 0, 0, 0])
+    assert inspect_cfdx_file(path).n_cells is None
+
+    from cfdx.case_inspector import _nonnegative_count
+
+    assert _nonnegative_count("4") == 4
+    assert _nonnegative_count(np.int64(4)) == 4
+    assert _nonnegative_count("4_0") is None
+    assert _nonnegative_count(" +4 ") is None
+    assert _nonnegative_count(np.bool_(True)) is None
+    assert _nonnegative_count(1e308) is None
+
+
+def test_inspect_malformed_embedded_config_is_ignored_not_raised(tmp_path):
+    invalid_utf8 = tmp_path / "invalid-utf8-config.h5"
+    with h5py.File(invalid_utf8, "w") as h5:
+        h5.create_dataset(
+            "case/config", data=np.array(b'\xff\xfe{"name":"x"}', dtype="S20")
+        )
+    assert not inspect_cfdx_file(invalid_utf8).has_case_config
+
+    deep = tmp_path / "deep-config.h5"
+    with h5py.File(deep, "w") as h5:
+        h5.attrs["case_setup_json"] = '{"a":' * 20_000 + "1" + "}" * 20_000
+    assert not inspect_cfdx_file(deep).has_case_config
+
+    bad_name = tmp_path / "bad-name-config.h5"
+    with h5py.File(bad_name, "w") as h5:
+        h5.attrs["source_case_name"] = "fallback"
+        h5.attrs["case_setup_json"] = (
+            '{"name":["x"],"physics":{},"numerics":{},"boundaries":{}}'
+        )
+    assert inspect_cfdx_file(bad_name).case_name == "fallback"
+
+
+def test_inspect_bounds_variable_length_array_attribute_text(tmp_path):
+    # Storage size counts only string pointers (3,200 bytes here), so the
+    # rendered attribute used to reach 2 MB despite the 4 KiB display bound.
+    path = tmp_path / "vlen-array-attribute.h5"
+    with h5py.File(path, "w") as h5:
+        h5.attrs["format"] = np.array(["x" * 10_000] * 200, dtype=object)
+    summary = inspect_cfdx_file(path)
+    assert dict(summary.attributes)["format"].startswith("<omitted:")
+
+
+def test_inspector_rejects_non_integer_budgets_and_dataset_paths(tmp_path):
+    from cfdx.case_inspector import read_hdf5_dataset_statistics
+
+    path = tmp_path / "values.h5"
+    with h5py.File(path, "w") as h5:
+        h5.create_dataset("values", data=[1.0, 2.0])
+
+    for bad in (True, 3.5, "3", None):
+        with pytest.raises(TypeError, match="max_datasets must be an integer"):
+            inspect_cfdx_file(path, max_datasets=bad)
+        with pytest.raises(TypeError, match="max_values must be an integer"):
+            read_hdf5_dataset_sample(path, "/values", max_values=bad)
+    with pytest.raises(TypeError, match="dataset_path must be a string"):
+        read_hdf5_dataset_sample(path, None)
+    with pytest.raises(TypeError, match="max_scan_bytes must be an integer"):
+        read_hdf5_dataset_statistics(path, "/values", max_scan_bytes=100.5)
+    with pytest.raises(TypeError, match="block_bytes must be an integer"):
+        read_hdf5_dataset_statistics(path, "/values", block_bytes=True)
+    # Numpy integers remain valid budgets.
+    assert inspect_cfdx_file(path, max_datasets=np.int64(3)).datasets

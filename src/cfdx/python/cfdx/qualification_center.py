@@ -9,6 +9,7 @@ It is Qt-free and can be used by CI, CLI and the desktop application.
 from __future__ import annotations
 
 import json
+import os
 import re
 from dataclasses import dataclass
 from pathlib import Path
@@ -30,6 +31,31 @@ class QualificationCase:
     name: str
     status: str
     details: tuple[tuple[str, str], ...]
+
+    def __post_init__(self) -> None:
+        _bounded_string(self.id, "case id")
+        if not CASE_ID_PATTERN.fullmatch(self.id):
+            raise ValueError(f"invalid qualification case id: {self.id!r}")
+        _bounded_string(self.domain, "case domain")
+        _bounded_string(self.name, "case name")
+        if self.status not in STATUSES:
+            raise ValueError(f"unsupported qualification status: {self.status!r}")
+        if not isinstance(self.details, tuple):
+            raise ValueError("case details must be a tuple of name/value pairs")  # noqa: TRY004
+        seen: set[str] = set()
+        for pair in self.details:
+            if not isinstance(pair, tuple) or len(pair) != 2:
+                raise ValueError("case details must be name/value pairs")
+            key, value = pair
+            _bounded_string(key, "case detail name")
+            if key != key.strip():
+                raise ValueError("case detail name must not be padded")
+            if key in seen:
+                raise ValueError(f"duplicate case detail name: {key!r}")
+            seen.add(key)
+            _bounded_string(
+                value, f"case detail {key}", allow_empty=True, multiline=True
+            )
 
     def matches(self, query: str = "", *, domain: str = "", status: str = "") -> bool:
         if not all(isinstance(value, str) for value in (query, domain, status)):
@@ -53,6 +79,44 @@ class QualificationRegistry:
     policy: tuple[tuple[str, str], ...]
     source_signature: tuple[int, int, int, int]
 
+    def __post_init__(self) -> None:
+        object.__setattr__(self, "source", _validated_path(self.source, "source"))
+        _bounded_string(self.campaign, "campaign")
+        if not isinstance(self.cases, tuple) or len(self.cases) > MAX_REGISTRY_CASES:
+            raise ValueError("registry cases must be a bounded tuple")
+        seen: set[str] = set()
+        for case in self.cases:
+            if not isinstance(case, QualificationCase):
+                raise ValueError("registry cases must be QualificationCase values")  # noqa: TRY004
+            if case.id in seen:
+                raise ValueError(f"duplicate qualification case id: {case.id!r}")
+            seen.add(case.id)
+        if not isinstance(self.policy, tuple):
+            raise ValueError("registry policy must be a tuple of status/text pairs")  # noqa: TRY004
+        policy: dict[str, str] = {}
+        for pair in self.policy:
+            if not isinstance(pair, tuple) or len(pair) != 2:
+                raise ValueError("registry policy must be status/text pairs")
+            status, text = pair
+            if status in policy:
+                raise ValueError(f"duplicate status policy: {status!r}")
+            policy[status] = _bounded_string(text, f"status_policy.{status}")
+        if set(policy) != set(STATUSES):
+            raise ValueError("qualification registry has incomplete status policy")
+        object.__setattr__(
+            self, "policy", tuple((status, policy[status]) for status in STATUSES)
+        )
+        signature = self.source_signature
+        if (
+            not isinstance(signature, tuple)
+            or len(signature) != 4
+            or any(
+                isinstance(value, bool) or not isinstance(value, int) or value < 0
+                for value in signature
+            )
+        ):
+            raise ValueError("registry source signature must be four nonnegative ints")
+
     def filter(
         self, query: str = "", *, domain: str = "", status: str = ""
     ) -> tuple[QualificationCase, ...]:
@@ -69,6 +133,8 @@ class QualificationRegistry:
         }
 
     def policy_for(self, status: str) -> str:
+        if status not in STATUSES:
+            raise ValueError(f"unsupported qualification status: {status!r}")
         return dict(self.policy)[status]
 
 
@@ -111,6 +177,19 @@ def _bounded_string(
     return value
 
 
+def _validated_path(value: object, label: str) -> Path:
+    if not isinstance(value, (str, os.PathLike)):
+        raise TypeError(f"{label} must be a string or path")
+    text = os.fspath(value)
+    if not isinstance(text, str) or not text:
+        raise TypeError(f"{label} must be a nonempty string path")
+    try:
+        text.encode("utf-8")
+    except UnicodeEncodeError:
+        raise ValueError(f"{label} must be valid UTF-8 text") from None
+    return Path(text)
+
+
 def _signature(source: Path) -> tuple[int, int, int, int]:
     stat = source.stat()
     return int(stat.st_dev), int(stat.st_ino), int(stat.st_size), int(stat.st_mtime_ns)
@@ -122,18 +201,21 @@ def read_qualification_registry(source: str | Path) -> QualificationRegistry:
     A changed file is rejected instead of returning a mixed/stale snapshot.
     A declared PASS is *not* evidence of a PASS on the running Git HEAD.
     """
-    path = Path(source).resolve()
+    path = _validated_path(source, "registry source").resolve()
     before = _signature(path)
     if before[2] > MAX_REGISTRY_BYTES:
         raise ValueError("qualification registry exceeds the 4 MiB input limit")
     payload = path.read_bytes()
     if len(payload) != before[2] or _signature(path) != before:
         raise RuntimeError("qualification registry changed during reading")
-    raw = json.loads(
-        payload.decode("utf-8"),
-        object_pairs_hook=_unique_json_keys,
-        parse_constant=_reject_json_constant,
-    )
+    try:
+        raw = json.loads(
+            payload.decode("utf-8"),
+            object_pairs_hook=_unique_json_keys,
+            parse_constant=_reject_json_constant,
+        )
+    except RecursionError:
+        raise ValueError("qualification registry JSON is nested too deeply") from None
     if (
         not isinstance(raw, dict)
         or raw.get("schema_version") != SUPPORTED_SCHEMA_VERSION
@@ -188,7 +270,7 @@ def read_qualification_registry(source: str | Path) -> QualificationRegistry:
 def discover_qualification_registry(start: str | Path | None = None) -> Path | None:
     """Find the existing repository registry; do not generate a second copy."""
     roots = (
-        [Path(start).resolve()]
+        [_validated_path(start, "registry search start").resolve()]
         if start is not None
         else [Path.cwd().resolve(), Path(__file__).resolve()]
     )
