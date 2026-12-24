@@ -32,6 +32,8 @@ class QualificationCase:
     details: tuple[tuple[str, str], ...]
 
     def matches(self, query: str = "", *, domain: str = "", status: str = "") -> bool:
+        if not all(isinstance(value, str) for value in (query, domain, status)):
+            raise TypeError("qualification filters must be strings")
         if domain and self.domain != domain:
             return False
         if status and self.status != status:
@@ -84,11 +86,28 @@ def _reject_json_constant(value: str):
     raise ValueError(f"non-finite JSON constant: {value}")
 
 
-def _bounded_string(value: object, label: str, *, allow_empty: bool = False) -> str:
+def _bounded_string(
+    value: object,
+    label: str,
+    *,
+    allow_empty: bool = False,
+    multiline: bool = False,
+) -> str:
     if not isinstance(value, str) or len(value) > MAX_FIELD_CHARACTERS:
         raise ValueError(f"{label} must be a bounded string")
     if not allow_empty and not value.strip():
         raise ValueError(f"{label} must not be empty")
+    try:
+        value.encode("utf-8")
+    except UnicodeEncodeError:
+        raise ValueError(f"{label} must be valid UTF-8 text") from None
+    allowed_controls = {"\t", "\n"} if multiline else set()
+    if any(
+        (ord(character) < 0x20 or ord(character) == 0x7F)
+        and character not in allowed_controls
+        for character in value
+    ):
+        raise ValueError(f"{label} must not contain control characters")
     return value
 
 
@@ -150,7 +169,15 @@ def read_qualification_registry(source: str | Path) -> QualificationRegistry:
                 f"unsupported qualification status for {case_id}: {status}"
             )
         details = tuple(
-            (key, _bounded_string(value, f"{case_id}.{key}", allow_empty=True))
+            (
+                _bounded_string(key, f"{case_id} detail name"),
+                _bounded_string(
+                    value,
+                    f"{case_id}.{key}",
+                    allow_empty=True,
+                    multiline=True,
+                ),
+            )
             for key, value in item.items()
             if key not in {"id", "domain", "case", "status"}
         )
