@@ -5,6 +5,27 @@
 
 Ce fichier donne la photographie et l’ordre de travail, pas un deuxième backlog. Les décisions et reprises opérationnelles restent dans les issues permanentes. Un statut est attaché aux SHA et aux preuves utilisés ; « CI réussie » n’est pas « physiquement qualifié ».
 
+
+## Point de consolidation vérifié le 24 décembre 2026 à 07 h 07 Paris
+
+**Master :** `6b845c5d3544205400f5b25288bd78831dce418f`. File : **27 PR ouvertes (15 brouillons)**, objectif inchangé de moins de cinq hors recherches longues. Le nombre de PR est une mesure de charge, pas de qualification. Priorité : intégrer les branches existantes, une synchronisation et une campagne complète à la fois.
+
+| Lot | État vérifié / preuve | Décision |
+|---|---|---|
+| Infrastructure et corrections | #1311, #1302, #1273, #1274, #1277, #1281, #1291 synchronisées et tests natifs standard verts sur leurs HEAD vérifiés ; #1274 reste en brouillon. | Revue et validation totale applicable restent à vérifier ; pas de fusion sur les seuls verts standard. |
+| CSR #1236 | [Campagne 51510348446](https://github.com/stevendaix/cfdx_dev/actions/runs/51510348446), HEAD `e37e709c2364af712b04d0b78c2e1d8e5680cf4b` : 16/18 jobs affichés réussis ; long shard 0 et N128 AD signé encore actifs, Release vert et DebugSanitizers en cours. | Ne pas relancer ni publier une autre branche portant le label de validation totale avant la fin. |
+| #1270 SST | Arbre candidat local `74457943f667b529e2efe0d26ca45cb8b6d70af1` : 170 tests natifs cumulés Release + ASan/UBSan, 22 000 verdicts d'oracle indépendants sans divergence. | Prêt localement ; ne pas assimiler à qualification de canal ou BFS. |
+| #1258 CHT | Arbre local `5c9e72c7a2a603e65f0795d2fb99b0c64f3092a8`. 82 tests cumulés ; 18 témoins d'interface affine incluent une observation optionnelle du champ réellement accepté et de ses flux, sans modification de seuil. | Conserver la distinction entre trace réelle, trace idéale reconstruite et qualification physique. |
+| #1251 AMG | Arbre local `fcdd4531f6f44bead23eee9a902c11685cefa798`. 8 suites CTest Release/ASan/UBSan, 137 152 décisions d'oracle en configurations flottantes contrôlées sans divergence (helper seulement). | Prête localement, pas de promesse de gain global. |
+| #1261 noyau | Arbre local `5a2d45f707d985b963664c60d8a5d45c4b06ca81`. Fusion à trois voies préservant tous les tests et le workflow master ; 134 cas natifs et 21 608 verdicts/ratios sans erreur dans le domaine testé. | Prête localement ; aucune relaxation des contrats. |
+| #1275 CI interne | Arbre local `262c7067a1ca582cfa4f63867917bc7c481ada3d`. Deux faux PASS (tous ignorés / échecs attendus) reproduits et corrigés ; 14 tests d'intégration et 42 de politique exécutés. | Exiger un vrai succès par famille ; pas encore une alternative intégrale à GitHub Actions. |
+| #1267 diagnostics AD | Arbre local `6826ec5c30494de4881fe40a0f485b137bd5872e`. Trois erreurs de sortie reproduites : perte silencieuse du CSV et ouverture invalide. Exit 3 explicite ; 98→0 écarts sur 300 valeurs de trace par rapport à une sérialisation hexadécimale, 4 suites CTest cumulées. | Amélioration diagnostique, pas une correction de convergence N128. |
+| #1280 / #1289 comparaison Eikonal | Même équation, 1 500 racines synthétiques par profil : master 961 écarts >2 ULP/non-finitudes, #1280 centré 600, #1289 stabilisé 0 (Release et ASan/UBSan). Sur le même cube N48, 3 balayages et résidu 2,40e−14 chez les deux candidats, contre 12 et 1,11e−4 master ; écart max entre candidats 7,01e−13, L2 ≈1,046 %. | Mutualiser seulement après revue et autorisation applicables ; pas d'équivalence bit à bit, pas de gain de bout en bout, BVH par défaut inchangée. |
+| #1233 CSR/Lean | Arbre local `43f0401a23e8ce33dd54904b66719a937fb128f5`. 84 736 décisions par profil, oracle indépendant ; test détecte une omission volontaire d'un voisin qui passait les anciens cas. 144 cas Release et 21 ASan/UBSan CTest. | Lacune de couverture comblée localement ; pas de nouvelle preuve Lean ni de défaut de production établi. |
+| #1288 SST | Arbre local `3f45dc87f4b2cfed010bde4898f4de2db393e4b5`. 8 faux rapports de phase complète corrigés, 19 tests parser, CTest natif Release + ASan/UBSan. | Ne pas confondre parité locale et convergence physique ; fixture contient des refus de solveur linéaire. |
+
+Tous les candidats locaux ci-dessus restent **non intégrés**. Tests ASan/UBSan locaux sans LSan, et MPI désactivé sauf preuve distincte. Aucune modification de seuil ou de méthode par défaut. Aucun gain global annoncé sans même cas complet. Le canal SST et le BFS demeurent non qualifiés ; N128 AD signé reste le premier verrou de qualification complète à contrôler. Les prochaines fusions relèvent de la consolidation après preuves exactes, revue et contrôles applicables. 
+
 ## Situation et critères de sortie
 
 | Indicateur | Situation observée | Cible |
