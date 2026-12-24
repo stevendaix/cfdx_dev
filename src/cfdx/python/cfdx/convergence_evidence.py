@@ -11,6 +11,7 @@ from __future__ import annotations
 import hashlib
 import json
 import math
+import operator
 from collections.abc import Mapping
 from dataclasses import dataclass
 from pathlib import Path
@@ -24,8 +25,9 @@ class EvidenceError(ValueError):
     """The emitted evidence is absent, stale, malformed or contradictory."""
 
 
-def file_signature(path: Path) -> Signature | None:
+def file_signature(path: Path | str) -> Signature | None:
     """Read file identity without following symlinks or opening its contents."""
+    path = Path(path)
     if path.is_symlink():
         raise EvidenceError(f"symbolic-link evidence is not supported: {path.name}")
     try:
@@ -87,7 +89,11 @@ def _read_json(
             object_pairs_hook=_unique_object,
             parse_constant=_reject_constant,
         )
-    except (UnicodeDecodeError, json.JSONDecodeError) as exc:
+    except EvidenceError:
+        raise
+    except (UnicodeDecodeError, ValueError, RecursionError) as exc:
+        # ValueError also covers the int digit limit on giant literals;
+        # RecursionError covers pathologically nested arrays/objects.
         raise EvidenceError(f"{path.name} is not valid UTF-8 JSON: {exc}") from exc
     if not isinstance(payload, dict):
         raise EvidenceError(f"{path.name} must contain a JSON object")
@@ -100,8 +106,52 @@ def _nonnegative_int(value: object, key: str) -> int:
     return value
 
 
+def _exact_int(value: object) -> int | None:
+    """JSON integer exactly, rejecting bool and float lookalikes (True, 1.0)."""
+    if isinstance(value, bool) or not isinstance(value, int):
+        return None
+    return value
+
+
+def _finite_float(value: object, key: str) -> float:
+    """Finite float for a JSON number, rejecting unrepresentable giant ints."""
+    if isinstance(value, bool) or not isinstance(value, (int, float)):
+        raise EvidenceError(f"{key} must be a finite number")
+    try:
+        number = float(value)
+    except OverflowError as exc:
+        raise EvidenceError(f"{key} must be a finite number") from exc
+    if not math.isfinite(number):
+        raise EvidenceError(f"{key} must be a finite number")
+    return number
+
+
+def _validated_baseline(
+    baseline: Mapping[str, Signature | None] | None,
+) -> dict[str, Signature | None]:
+    """Fail closed on a malformed pre-run baseline instead of bypassing it."""
+    if not isinstance(baseline, Mapping) or set(baseline) != {
+        "execution.json",
+        "convergence.json",
+    }:
+        raise EvidenceError("pre-run artifact baseline is required")
+    validated: dict[str, Signature | None] = {}
+    for name, signature in baseline.items():
+        if signature is None:
+            validated[name] = None
+            continue
+        if (
+            not isinstance(signature, (tuple, list))
+            or len(signature) != 4
+            or any(_exact_int(part) is None for part in signature)
+        ):
+            raise EvidenceError(f"pre-run baseline signature for {name} is invalid")
+        validated[name] = tuple(signature)  # type: ignore[assignment]
+    return validated
+
+
 def _format_check(data: dict, fmt: str, filename: str) -> None:
-    if data.get("format") != fmt or data.get("schema_version") != 1:
+    if data.get("format") != fmt or _exact_int(data.get("schema_version")) != 1:
         raise EvidenceError(f"unsupported {filename} format or schema_version")
     if not isinstance(data.get("converged"), bool):
         raise EvidenceError(f"{filename} must have a boolean converged field")
@@ -182,12 +232,13 @@ _V8_ALGORITHMS = {"simple", "simplec", "piso", "pimple", "fractional_step", "cou
 def _optional_nonnegative_finite(value: object, key: str) -> None:
     if value is None:
         return
-    if (
-        isinstance(value, bool)
-        or not isinstance(value, (int, float))
-        or not math.isfinite(value)
-        or value < 0
-    ):
+    try:
+        number = _finite_float(value, key)
+    except EvidenceError as exc:
+        raise EvidenceError(
+            f"{key} must be null or a finite non-negative number"
+        ) from exc
+    if number < 0:
         raise EvidenceError(f"{key} must be null or a finite non-negative number")
 
 
@@ -210,7 +261,7 @@ def _validate_global_nonlinear_v8(value: object, history_index: int) -> None:
         raise EvidenceError(f"{key}.algorithm is unsupported")
     schur = value["schur"]
     if algorithm == "coupled":
-        if not isinstance(schur, str) or not schur:
+        if not isinstance(schur, str) or not schur.strip():
             raise EvidenceError(f"{key}.schur must name the resolved coupled method")
     elif schur is not None:
         raise EvidenceError(f"{key}.schur must be null for a non-coupled algorithm")
@@ -243,14 +294,23 @@ def load_run_evidence(
     `baseline` is mandatory when verifying an execution; callers must capture
     it *before* starting the child process. This rejects stale work directories.
     """
-    if baseline is None or set(baseline) != {"execution.json", "convergence.json"}:
-        raise EvidenceError("pre-run artifact baseline is required")
-    if (
-        isinstance(max_bytes, bool)
-        or not isinstance(max_bytes, int)
-        or max_bytes < 1024
-    ):
+    baseline = _validated_baseline(baseline)
+    if isinstance(max_bytes, bool):
+        raise TypeError("max_bytes must be an integer")
+    try:
+        max_bytes = operator.index(max_bytes)
+    except TypeError as exc:
+        raise TypeError("max_bytes must be an integer") from exc
+    if max_bytes < 1024:
         raise ValueError("max_bytes must be at least 1024")
+    if isinstance(process_exit_code, bool):
+        raise EvidenceError("not a recognized CFDX production-solver exit code")
+    try:
+        process_exit_code = operator.index(process_exit_code)
+    except TypeError as exc:
+        raise EvidenceError(
+            "not a recognized CFDX production-solver exit code"
+        ) from exc
     if process_exit_code not in (0, 1, 2):
         raise EvidenceError("not a recognized CFDX production-solver exit code")
     root = Path(output_dir)
@@ -260,7 +320,7 @@ def load_run_evidence(
     )
     _format_check(execution, "CFDX-EXECUTION", "execution.json")
     _format_check(convergence, "CFDX-CONVERGENCE", "convergence.json")
-    if execution.get("process_exit_code") != process_exit_code:
+    if _exact_int(execution.get("process_exit_code")) != process_exit_code:
         raise EvidenceError(
             "execution.json process_exit_code disagrees with the process"
         )
@@ -277,11 +337,34 @@ def load_run_evidence(
             "overall convergence flag disagrees with production exit semantics"
         )
     reason = execution.get("convergence_reason")
-    status = execution.get("convergence_status")
+    status = _exact_int(execution.get("convergence_status"))
     if not isinstance(reason, str) or len(reason) > 4096:
         raise EvidenceError("invalid convergence reason")
-    if not isinstance(status, int) or isinstance(status, bool):
+    # The status value itself stays opaque (native enum or stage sentinel);
+    # only its exact integer type is part of the v1 contract.
+    if status is None:
         raise EvidenceError("invalid convergence status")
+    if "elapsed_wall_seconds" in execution:
+        _optional_nonnegative_finite(
+            execution["elapsed_wall_seconds"], "execution.json.elapsed_wall_seconds"
+        )
+    if "convergence_status" in convergence and (
+        _exact_int(convergence["convergence_status"]) is None
+    ):
+        raise EvidenceError("invalid convergence.json convergence status")
+    if "convergence_reason" in convergence:
+        flow_reason = convergence["convergence_reason"]
+        if not isinstance(flow_reason, str) or len(flow_reason) > 4096:
+            raise EvidenceError("invalid convergence.json convergence reason")
+    if "reference_momentum_residual" in convergence:
+        reference = _finite_float(
+            convergence["reference_momentum_residual"],
+            "convergence.json.reference_momentum_residual",
+        )
+        if reference < 0:
+            raise EvidenceError(
+                "convergence.json.reference_momentum_residual must be non-negative"
+            )
     rows = convergence.get("history")
     if not isinstance(rows, list):
         raise EvidenceError("flow history is missing")
@@ -307,17 +390,11 @@ def load_run_evidence(
             if value is None or isinstance(value, (bool, str)):
                 continue
             if isinstance(value, (int, float)):
-                if not math.isfinite(value):
-                    raise EvidenceError(f"non-finite history[{index}].{metric}")
+                _finite_float(value, f"history[{index}].{metric}")
             elif isinstance(value, list):
-                if any(
-                    not isinstance(item, (int, float))
-                    or isinstance(item, bool)
-                    or not math.isfinite(item)
-                    for item in value
-                    if item is not None
-                ):
-                    raise EvidenceError(f"invalid numeric history[{index}].{metric}")
+                for item in value:
+                    if item is not None:
+                        _finite_float(item, f"history[{index}].{metric}")
             else:
                 raise EvidenceError(f"unsupported history[{index}].{metric} value")
         last_iteration = iteration
@@ -331,10 +408,9 @@ def load_run_evidence(
         if name == "iteration" or isinstance(value, bool):
             continue
         if isinstance(value, (float, int)):
-            number = float(value)
-            if not math.isfinite(number):
-                raise EvidenceError(f"non-finite final flow metric {name}")
-            metrics.append((name, number))
+            metrics.append((name, _finite_float(value, f"final flow metric {name}")))
+    if overall and not metrics:
+        raise EvidenceError("converged result has no final flow metrics")
     return ConvergenceEvidence(
         overall_converged=overall,
         flow_converged=flow,

@@ -11,6 +11,7 @@ Corresponds to the C++ header:
 from __future__ import annotations
 
 import json
+import math
 import re
 from pathlib import Path
 
@@ -23,13 +24,13 @@ from cfdx.io.schema import BCType, BCValueType, BoundarySpec, CaseSetup, SourceI
 _FIELD_DIMS = {"scalar": 1, "vector": 3, "symmTensor": 6, "tensor": 9}
 
 
-def _extract_foam_list(content: str):
+def _extract_foam_block(content: str):
     """Extract the first parenthesised list block from a FoamFile ascii file.
 
-    Returns ``(lines, count)`` where ``lines`` are the comment-stripped,
-    non-empty lines inside the block and ``count`` is the integer written just
-    before the opening parenthesis (``None`` when absent).  Returns
-    ``(None, None)`` when no list block is present.
+    Returns ``(block, count)`` where ``block`` is the comment-stripped text
+    inside the block and ``count`` is the integer written just before the
+    opening parenthesis (``None`` when absent).  Returns ``(None, None)``
+    when no complete list block is present.
     """
     content = re.sub(r"/\*.*?\*/", " ", content, flags=re.DOTALL)
     content = re.sub(r"//[^\n]*", " ", content)
@@ -52,17 +53,33 @@ def _extract_foam_list(content: str):
         return None, None
 
     count = None
-    prefix_match = re.search(r"(\d+)\s*$", content[:start])
+    prefix_match = re.search(r"(?<![\w.])(-?\d+)\s*$", content[:start])
     if prefix_match:
         count = int(prefix_match.group(1))
 
-    lines = []
-    for raw in content[start + 1 : end].splitlines():
-        line = re.sub(r"/\*.*?\*/", " ", raw)
-        line = re.sub(r"//.*$", "", line).strip()
-        if line:
-            lines.append(line)
+    return content[start + 1 : end], count
+
+
+def _extract_foam_list(content: str):
+    """Extract the first parenthesised list block from a FoamFile ascii file.
+
+    Returns ``(lines, count)`` where ``lines`` are the comment-stripped,
+    non-empty lines inside the block and ``count`` is the integer written just
+    before the opening parenthesis (``None`` when absent).  Returns
+    ``(None, None)`` when no list block is present.
+    """
+    block, count = _extract_foam_block(content)
+    if block is None:
+        return None, None
+    lines = [line.strip() for line in block.splitlines() if line.strip()]
     return lines, count
+
+
+def _check_declared_count(kind: str, count: int | None, parsed: int) -> None:
+    if count is not None and count != parsed:
+        raise ValueError(
+            f"OpenFOAM {kind} declares {count} entries but {parsed} were parsed"
+        )
 
 
 class OpenFOAMAdapter(SolverAdapter):
@@ -447,34 +464,52 @@ class OpenFOAMAdapter(SolverAdapter):
             return None, None
 
     def _parse_points(self, points_file: Path) -> np.ndarray | None:
-        """Parse an ASCII OpenFOAM points list."""
-        try:
-            content = points_file.read_text(encoding="utf-8")
-            if re.search(r"\bformat\s+binary\s*;", content):
+        """Parse an ASCII OpenFOAM points list.
+
+        Every entry must be a parenthesised triple of finite coordinates and
+        the parsed count must match the declared list size: silently dropping
+        a malformed point would shift every subsequent vertex index.
+        """
+        content = points_file.read_text(encoding="utf-8")
+        if re.search(r"\bformat\s+binary\s*;", content):
+            raise ValueError(
+                "Binary OpenFOAM polyMesh is not supported by the native Python reader"
+            )
+
+        block, count = _extract_foam_block(content)
+        if block is None:
+            raise ValueError(f"No points list found in {points_file}")
+
+        entry_pattern = re.compile(r"(?:vector\s*)?\(([^()]*)\)")
+        if entry_pattern.sub(" ", block).strip(" \t\r\n;"):
+            raise ValueError(f"Malformed entry in OpenFOAM points list {points_file}")
+
+        points = []
+        for match in entry_pattern.finditer(block):
+            coords = match.group(1).replace(",", " ").split()
+            if len(coords) != 3:
                 raise ValueError(
-                    "Binary OpenFOAM polyMesh is not supported by the native Python reader"
+                    f"OpenFOAM point {len(points)} has {len(coords)} coordinates, "
+                    "expected 3"
                 )
-
-            data_lines, _count = _extract_foam_list(content)
-            if not data_lines:
-                return None
-
-            points = []
-            for line in data_lines:
-                match = re.match(
-                    r"^\s*(?:vector\s*)?\(?\s*([-\d.eE+,\s]+?)\s*\)?\s*;?\s*$", line
+            try:
+                point = [float(c) for c in coords]
+            except ValueError:
+                raise ValueError(
+                    f"OpenFOAM point {len(points)} has a non-numeric coordinate: "
+                    f"{match.group(1).strip()!r}"
+                ) from None
+            if not all(math.isfinite(c) for c in point):
+                raise ValueError(
+                    f"OpenFOAM point {len(points)} has a non-finite coordinate: "
+                    f"{match.group(1).strip()!r}"
                 )
-                if not match:
-                    continue
-                coords = match.group(1).replace(",", " ").split()
-                if len(coords) >= 3:
-                    points.append([float(c) for c in coords[:3]])
+            points.append(point)
 
-            if not points:
-                return None
-            return np.array(points, dtype=np.float64)
-        except (OSError, ValueError, TypeError, IndexError, KeyError, UnicodeError):
-            return None
+        _check_declared_count("points list", count, len(points))
+        if not points:
+            raise ValueError(f"OpenFOAM points list in {points_file} is empty")
+        return np.array(points, dtype=np.float64)
 
     def _parse_faces(self, faces_file: Path) -> list | None:
         """Parse OpenFOAM faces file.
@@ -482,71 +517,81 @@ class OpenFOAMAdapter(SolverAdapter):
         Handles both the compact ``4(0 1 2 3)`` form written by OpenFOAM and
         the parenthesised ``(0 1 2 3)`` form.
         """
-        try:
-            content = faces_file.read_text(encoding="utf-8")
-            if re.search(r"\bformat\s+binary\s*;", content):
+        content = faces_file.read_text(encoding="utf-8")
+        if re.search(r"\bformat\s+binary\s*;", content):
+            raise ValueError(
+                "Binary OpenFOAM polyMesh is not supported by the native Python reader"
+            )
+
+        block, count = _extract_foam_block(content)
+        if block is None:
+            raise ValueError(f"No faces list found in {faces_file}")
+
+        entry_pattern = re.compile(r"(\d*)\s*\(([^()]*)\)")
+        if entry_pattern.sub(" ", block).strip(" \t\r\n;"):
+            raise ValueError(f"Malformed entry in OpenFOAM faces list {faces_file}")
+
+        faces = []
+        for match in entry_pattern.finditer(block):
+            tokens = match.group(2).replace(",", " ").split()
+            if not all(re.fullmatch(r"-?\d+", tok) for tok in tokens):
                 raise ValueError(
-                    "Binary OpenFOAM polyMesh is not supported by the native Python reader"
+                    f"OpenFOAM face {len(faces)} has a non-integer vertex index: "
+                    f"{match.group(2).strip()!r}"
                 )
-
-            data_lines, _ = _extract_foam_list(content)
-            if data_lines is None:
-                return None
-
-            faces = []
-            for line in data_lines:
-                match = re.match(
-                    r"^\s*(\d*)\s*\(?\s*([-\d.eE+,\s]+?)\s*\)?\s*;?\s*$", line
+            indices = [int(tok) for tok in tokens]
+            if match.group(1) and int(match.group(1)) != len(indices):
+                raise ValueError(
+                    f"OpenFOAM face {len(faces)} declares {match.group(1)} "
+                    f"vertices but lists {len(indices)}"
                 )
-                if not match:
-                    continue
-                n_declared = int(match.group(1)) if match.group(1) else None
-                indices = [int(tok) for tok in match.group(2).replace(",", " ").split()]
-                if n_declared is not None and n_declared != len(indices):
-                    continue
-                if len(indices) < 3:
-                    continue
-                faces.append(indices)
+            if len(indices) < 3:
+                raise ValueError(
+                    f"OpenFOAM face {len(faces)} has fewer than three vertices"
+                )
+            if any(vertex < 0 for vertex in indices):
+                raise ValueError(
+                    f"OpenFOAM face {len(faces)} has a negative vertex index"
+                )
+            if len(set(indices)) != len(indices):
+                raise ValueError(f"OpenFOAM face {len(faces)} repeats a vertex index")
+            faces.append(indices)
 
-            if not faces:
-                return None
-            return faces
-        except (OSError, ValueError, TypeError, IndexError, KeyError, UnicodeError):
-            return None
+        _check_declared_count("faces list", count, len(faces))
+        if not faces:
+            raise ValueError(f"OpenFOAM faces list in {faces_file} is empty")
+        return faces
 
     def _parse_label_list(self, label_file: Path) -> list | None:
-        """Parse OpenFOAM label list (owner, neighbour)."""
+        """Parse OpenFOAM label list (owner, neighbour).
+
+        Returns ``None`` when the file cannot be read; malformed content
+        raises ``ValueError`` so the caller can report the actual problem.
+        """
         try:
             content = label_file.read_text(encoding="utf-8")
-            if re.search(r"\bformat\s+binary\s*;", content):
-                raise ValueError(
-                    "Binary OpenFOAM polyMesh is not supported by the native Python reader"
-                )
-
-            data_lines, count = _extract_foam_list(content)
-            if data_lines is None:
-                return None
-
-            labels = []
-            for line in data_lines:
-                token = line.strip().rstrip(";")
-                if not token or token.startswith(("/*", "//")):
-                    continue
-                try:
-                    labels.append(int(token))
-                except ValueError:
-                    return None
-
-            # A leading count token is only dropped when the number of parsed
-            # entries does not match it (i.e. the count was still in the list).
-            if labels and count is not None and labels[0] == count == len(labels) - 1:
-                labels = labels[1:]
-
-            if not labels:
-                return []
-            return labels
-        except (OSError, ValueError, TypeError, IndexError, KeyError, UnicodeError):
+        except OSError:
             return None
+        if re.search(r"\bformat\s+binary\s*;", content):
+            raise ValueError(
+                "Binary OpenFOAM polyMesh is not supported by the native Python reader"
+            )
+
+        block, count = _extract_foam_block(content)
+        if block is None:
+            raise ValueError(f"No label list found in {label_file}")
+
+        labels = []
+        for token in block.replace(";", " ").split():
+            if not re.fullmatch(r"-?\d+", token):
+                raise ValueError(
+                    f"OpenFOAM label list {label_file} has a non-integer "
+                    f"entry: {token!r}"
+                )
+            labels.append(int(token))
+
+        _check_declared_count(f"label list {label_file.name}", count, len(labels))
+        return labels
 
     def _parse_boundary_file(self, boundary_file: Path) -> list:
         """Parse named OpenFOAM boundary patches and their face ranges."""
@@ -555,27 +600,41 @@ class OpenFOAMAdapter(SolverAdapter):
         except OSError:
             return []
 
-        content = re.sub(r"/\*.*?\*/", " ", content, flags=re.DOTALL)
-        content = re.sub(r"//[^\n]*", " ", content)
+        block, count = _extract_foam_block(content)
+        if block is None:
+            raise ValueError(f"No boundary patch list found in {boundary_file}")
         patch_pattern = re.compile(
             r"([A-Za-z_][A-Za-z0-9_.-]*)\s*\{([^}]*)\}", re.DOTALL
         )
         patches = []
-        for match in patch_pattern.finditer(content):
+        for match in patch_pattern.finditer(block):
             name, body = match.groups()
             type_match = re.search(r"\btype\s+([^;]+);", body)
-            faces_match = re.search(r"\bnFaces\s+(\d+)\s*;", body)
-            start_match = re.search(r"\bstartFace\s+(\d+)\s*;", body)
+            faces_match = re.search(r"\bnFaces\s+(-?\d+)\s*;", body)
+            start_match = re.search(r"\bstartFace\s+(-?\d+)\s*;", body)
             if type_match is None or faces_match is None or start_match is None:
-                continue
+                raise ValueError(
+                    f"OpenFOAM boundary patch {name!r} is missing type, "
+                    "nFaces or startFace"
+                )
+            n_faces = int(faces_match.group(1))
+            start_face = int(start_match.group(1))
+            if n_faces < 0 or start_face < 0:
+                raise ValueError(
+                    f"OpenFOAM boundary patch {name!r} has negative "
+                    f"nFaces={n_faces} or startFace={start_face}"
+                )
+            if any(patch["name"] == name for patch in patches):
+                raise ValueError(f"Duplicate OpenFOAM boundary patch {name!r}")
             patches.append(
                 {
                     "name": name,
                     "type": type_match.group(1).strip(),
-                    "n_faces": int(faces_match.group(1)),
-                    "start_face": int(start_match.group(1)),
+                    "n_faces": n_faces,
+                    "start_face": start_face,
                 }
             )
+        _check_declared_count("boundary patch list", count, len(patches))
         return patches
 
     def _build_cells_from_faces(self, faces, owner, neighbour, patches):
@@ -595,6 +654,14 @@ class OpenFOAMAdapter(SolverAdapter):
             raise ValueError(
                 f"neighbour has {len(neighbour)} entries but faces has {len(faces)}"
             )
+        if any(cell < 0 for cell in neighbour):
+            raise ValueError("OpenFOAM neighbour list contains a negative cell")
+        for face_id, neighbour_cell in enumerate(neighbour):
+            if neighbour_cell == owner[face_id]:
+                raise ValueError(
+                    f"OpenFOAM face {face_id} has the same owner and neighbour "
+                    f"cell {neighbour_cell}"
+                )
 
         n_faces = len(faces)
         neighbour_full = np.full(n_faces, -1, dtype=np.int64)
@@ -643,11 +710,15 @@ class OpenFOAMAdapter(SolverAdapter):
             cell_offsets[cell_id + 1] = len(cell_face_ids)
 
         patch_assignment = []
+        seen_patch_names = set()
         for patch in patches:
+            if patch["name"] in seen_patch_names:
+                raise ValueError(f"Duplicate OpenFOAM boundary patch {patch['name']!r}")
+            seen_patch_names.add(patch["name"])
             first = int(patch["start_face"])
             count = int(patch["n_faces"])
             stop = first + count
-            if first < len(neighbour) or first < 0 or stop > n_faces:
+            if first < len(neighbour) or first < 0 or count < 0 or stop > n_faces:
                 raise ValueError(
                     f"Invalid boundary range for patch {patch['name']!r}: "
                     f"startFace={first}, nFaces={count}"
@@ -664,6 +735,10 @@ class OpenFOAMAdapter(SolverAdapter):
         assigned_face_ids = {
             face_id for patch in patch_assignment for face_id in patch["face_ids"]
         }
+        if sum(len(patch["face_ids"]) for patch in patch_assignment) != len(
+            assigned_face_ids
+        ):
+            raise ValueError("OpenFOAM boundary patch ranges overlap")
         if assigned_face_ids != boundary_face_ids:
             missing = sorted(boundary_face_ids - assigned_face_ids)
             extra = sorted(assigned_face_ids - boundary_face_ids)
@@ -835,7 +910,8 @@ class OpenFOAMAdapter(SolverAdapter):
                 values = [float(t) for t in tokens]
             except ValueError:
                 return None
-            if not values:
+            # Only scalar/vector volume fields reach this parser.
+            if len(values) not in (1, 3) or not all(math.isfinite(v) for v in values):
                 return None
             arr = np.array(values, dtype=np.float64)
             return arr
@@ -857,11 +933,19 @@ class OpenFOAMAdapter(SolverAdapter):
         values: list[float] = []
         for entry in entries:
             tokens = entry.replace(",", " ").split()
+            # Parenthesised entries must each carry exactly one value;
+            # a single flat entry is split by dimension below.
+            if dims > 1 and len(entries) > 1 and len(tokens) != dims:
+                return None
             try:
                 values.extend(float(t) for t in tokens)
             except ValueError:
                 return None
         if not values or len(values) % dims != 0:
+            return None
+        if not all(math.isfinite(v) for v in values):
+            return None
+        if block.group(3) is not None and int(block.group(3)) != len(values) // dims:
             return None
         arr = np.array(values, dtype=np.float64)
         return arr if dims == 1 else arr.reshape(-1, dims)
