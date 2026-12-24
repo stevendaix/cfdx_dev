@@ -47,6 +47,11 @@ The dedicated CI public-api-smoke job probes all registered HF archives and the
 three bibliographic APIs without credentials, using a fixed public query.
 It logs coverage and status only; a passing aggregate job does not certify
 individual providers. Read each provider status before relying on its results.
+The bounded HTTP reader rejects a proven incomplete Content-Length response
+even when the received prefix can be parsed as JSON. Chunked framing errors
+likewise become sanitized source failures. Other providers still run; the
+archive MCP returns a structured error for a failed split or page. This is
+transport-completeness evidence, not proof of provider coverage.
 
 ## Agent handoff
 

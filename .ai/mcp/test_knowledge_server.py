@@ -1,11 +1,13 @@
 """Exercise the Knowledge MCP permission and evidence contracts."""
 
 import asyncio
+import json
 from unittest.mock import patch
 
 from knowledge_server import HF_DATASETS, create_server
 from mcp import Client
 from search import BASE, search
+from test_search import framed_response
 
 
 async def exercise():
@@ -111,6 +113,50 @@ async def exercise_provider_contract():
         assert [record["id"] for record in result["records"]] == ["valid"]
 
 
+async def exercise_archive_transport_contract():
+    """Real archive adapter + MCP entry point, synthetic HTTPResponse transport."""
+    split = json.dumps({"splits": [{"config": "default", "split": "train"}]}).encode()
+    page = json.dumps({"rows": [{"row_idx": 7, "row": {"text": "candidate"}}]}).encode()
+    args = {"query": "finite volume", "dataset": HF_DATASETS[0], "public_query": True}
+    async with Client(create_server(True)) as client:
+        for stage in (0, 1):
+            for chunked in (False, True):
+                responses = []
+                for index, body in enumerate((split, page)):
+                    if index != stage:
+                        responses.append(framed_response(body))
+                    elif chunked:
+                        responses.append(
+                            framed_response(body, chunked=True, complete=False)
+                        )
+                    else:
+                        responses.append(
+                            framed_response(body, content_length=len(body) + 1)
+                        )
+                with patch("search.urllib.request.build_opener") as opener:
+                    opener.return_value.open.side_effect = responses
+                    result = await client.call_tool("knowledge.search_archive", args)
+                assert result.structured_content == {
+                    "ok": False,
+                    "error_type": "OSError",
+                    "source": HF_DATASETS[0],
+                }, (stage, chunked, result.structured_content)
+                assert opener.return_value.open.call_count == stage + 1
+        with patch("search.urllib.request.build_opener") as opener:
+            opener.return_value.open.side_effect = [
+                framed_response(split),
+                framed_response(page, chunked=True),
+            ]
+            result = await client.call_tool("knowledge.search_archive", args)
+        record = result.structured_content["records"][0]
+        assert result.structured_content["ok"] is True
+        assert record["id"] == "7" and record["config"] == "default"
+        assert record["split"] == "train" and record["excerpts"] == {
+            "text": "candidate"
+        }
+
+
 if __name__ == "__main__":
     asyncio.run(exercise())
     asyncio.run(exercise_provider_contract())
+    asyncio.run(exercise_archive_transport_contract())

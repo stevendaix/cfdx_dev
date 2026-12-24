@@ -1,11 +1,34 @@
 """Offline contract tests for the public scientific search."""
 
 import http.client
+import io
+import json
 import unittest
 import urllib.error
 from unittest.mock import patch
 
-from search import BASE, HF_DATASETS, arxiv, doi_groups, get_bytes, search
+from search import BASE, HF_DATASETS, MAX_BYTES, arxiv, doi_groups, get_bytes, search
+
+
+def framed_response(body, *, content_length=None, chunked=False, complete=True):
+    """Actual stdlib HTTPResponse backed by synthetic, in-memory transport."""
+
+    class Socket:
+        def makefile(self, *args, **kwargs):
+            return io.BytesIO(wire)
+
+    if chunked:
+        header = b"Transfer-Encoding: chunked"
+        payload = f"{len(body):x}\r\n".encode() + body + b"\r\n"
+        if complete:
+            payload += b"0\r\n\r\n"
+    else:
+        header = f"Content-Length: {len(body) if content_length is None else content_length}".encode()
+        payload = body
+    wire = b"HTTP/1.1 200 OK\r\n" + header + b"\r\n\r\n" + payload
+    response = http.client.HTTPResponse(Socket())
+    response.begin()
+    return response
 
 
 class KnowledgeTests(unittest.TestCase):
@@ -182,6 +205,73 @@ class KnowledgeTests(unittest.TestCase):
             [source["status"] for source in result["sources"]], ["error", "ok"]
         )
         self.assertEqual([row["id"] for row in result["records"]], ["p1"])
+
+    def test_bounded_read_rejects_unfulfilled_content_length(self):
+        # A valid JSON prefix is NOT evidence that the full framed HTTP
+        # response arrived. HTTPResponse.read(amt) can return it silently.
+        body = b'{"results":[{"id":"W1"}]}'
+        for extra in (1, 7, MAX_BYTES):
+            with (
+                self.subTest(extra=extra),
+                patch("search.urllib.request.build_opener") as opener,
+            ):
+                opener.return_value.open.return_value = framed_response(
+                    body, content_length=len(body) + extra
+                )
+                with self.assertRaises(OSError):
+                    get_bytes(BASE["openalex"], {})
+        for chunked in (False, True):
+            with patch("search.urllib.request.build_opener") as opener:
+                opener.return_value.open.return_value = framed_response(
+                    body, chunked=chunked
+                )
+                self.assertEqual(get_bytes(BASE["openalex"], {}), body)
+
+    def test_bounded_read_size_limit_is_unchanged(self):
+        for chunked in (False, True):
+            for size in (1, 63, 64, 65, 66, 128):
+                with (
+                    self.subTest(chunked=chunked, size=size),
+                    patch("search.MAX_BYTES", 64),
+                    patch("search.urllib.request.build_opener") as opener,
+                ):
+                    body = b"x" * size
+                    opener.return_value.open.return_value = framed_response(
+                        body, chunked=chunked
+                    )
+                    if size > 64:
+                        with self.assertRaisesRegex(ValueError, "exceeds size limit"):
+                            get_bytes(BASE["openalex"], {})
+                    else:
+                        self.assertEqual(get_bytes(BASE["openalex"], {}), body)
+
+    def test_federated_fixed_length_truncation_preserves_other_sources(self):
+        rows = [
+            ("openalex", {"results": [{"id": "W1"}]}),
+            ("semantic_scholar", {"data": [{"paperId": "p1"}]}),
+        ]
+        for failed, _ in rows:
+            with self.subTest(failed=failed):
+                responses = []
+                for provider, payload in rows:
+                    body = json.dumps(payload).encode()
+                    responses.append(
+                        framed_response(
+                            body,
+                            content_length=len(body) + (5 if provider == failed else 0),
+                        )
+                    )
+                with patch("search.urllib.request.build_opener") as opener:
+                    opener.return_value.open.side_effect = responses
+                    result = search("finite volume")
+                self.assertEqual(
+                    [item for item in result["sources"] if item["status"] == "error"],
+                    [{"name": failed, "status": "error", "error_type": "OSError"}],
+                )
+                self.assertEqual(
+                    [r["source"] for r in result["records"]],
+                    [p for p, _ in rows if p != failed],
+                )
 
     def test_invalid_queries_and_sources_do_not_contact_network(self):
         def fetch(*args):

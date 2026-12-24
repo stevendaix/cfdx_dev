@@ -44,6 +44,13 @@ def get_bytes(url, params, headers=None):
     try:
         with opener.open(req, timeout=20) as response:
             body = response.read(MAX_BYTES + 1)
+            # HTTPResponse.read(amt) can return a short, even parseable,
+            # response without raising IncompleteRead for Content-Length
+            # framing. A remaining declared length proves truncation unless
+            # we deliberately reached the bounded read limit.
+            remaining = getattr(response, "length", None)
+            if len(body) <= MAX_BYTES and type(remaining) is int and remaining > 0:
+                raise OSError("provider returned an incomplete HTTP response")
     except http.client.HTTPException as error:
         raise OSError(
             "provider returned an incomplete or invalid HTTP response"
