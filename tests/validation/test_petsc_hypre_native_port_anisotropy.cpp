@@ -3,6 +3,7 @@
 // CSR true residual, manufactured solution, and line/AMG setup contracts.
 #include "cfdx/core/linalg/algebraic_line_preconditioner.h"
 #include "cfdx/core/linalg/hypre_amg.h"
+#include "cfdx/core/linalg/linear_solver_context.h"
 #include "cfdx/core/linalg/linear_solver_dispatch.h"
 #include "common/test_harness.h"
 
@@ -183,6 +184,96 @@ int main(int argc, char** argv) {
         }
         return 0;
     }
+
+    run_case("native_sa_aggregation_profile_controls_levels_and_preserves_oracle", [&] {
+        const auto A = laplacian(48, 32, 16., true);
+        const auto known = exact_solution(48, 32);
+        const auto rhs = rhs_of(A, known);
+        NativeSmoothedAggregationAMGPreconditioner legacy(false, false);
+        NativeSmoothedAggregationAMGPreconditioner tuned(false, false);
+        EXPECT_TRUE(legacy.setup(A));
+        tuned.configure_aggregation_strength_profile({0.25});
+        EXPECT_TRUE(tuned.setup(A));
+        EXPECT_TRUE(tuned.hierarchy_level_sizes() == legacy.hierarchy_level_sizes());
+        Vector old(A.n_rows(), 0.0), same(A.n_rows(), 0.0), current(A.n_rows(), 0.0);
+        EXPECT_TRUE(legacy.apply(rhs, old));
+        EXPECT_TRUE(tuned.apply(rhs, same));
+        EXPECT_TRUE(relative_error(old, same) == 0.);
+        EXPECT_THROW(tuned.configure_aggregation_strength_profile({1.0}), std::invalid_argument);
+        EXPECT_THROW(tuned.configure_aggregation_strength_profile(
+                         {std::numeric_limits<double>::quiet_NaN()}), std::invalid_argument);
+        EXPECT_TRUE(tuned.apply(rhs, same));
+        EXPECT_TRUE(relative_error(old, same) == 0.);
+        EXPECT_TRUE(!tuned.update_values(A));
+
+        tuned.configure_aggregation_strength_profile({0.0, 0.65});
+        EXPECT_TRUE(!tuned.apply(rhs, current));
+        EXPECT_TRUE(tuned.setup(A));
+        const auto levels = tuned.hierarchy_level_sizes();
+        EXPECT_TRUE(levels.size() >= 3);
+        EXPECT_TRUE(levels[1] != legacy.hierarchy_level_sizes()[1]);
+        NativeSmoothedAggregationAMGPreconditioner one_threshold(false, false);
+        one_threshold.configure_aggregation_strength_profile({0.0});
+        EXPECT_TRUE(one_threshold.setup(A));
+        EXPECT_TRUE(one_threshold.hierarchy_level_sizes()[1] == levels[1]);
+        EXPECT_TRUE(one_threshold.hierarchy_level_sizes() != levels);
+        EXPECT_TRUE(std::abs(tuned.prolongation_row_sum_min() - 1.) < 1e-12);
+        EXPECT_TRUE(std::abs(tuned.prolongation_row_sum_max() - 1.) < 1e-12);
+        const auto result = solve_fgmres(A, rhs, current, 35, 250, 1e-9, &tuned);
+        EXPECT_TRUE(result.status == SolverStatus::CONVERGED);
+        EXPECT_TRUE(physical_relative_residual(A, current, rhs) <= 1e-9);
+        EXPECT_TRUE(relative_error(current, known) <= 1e-6);
+        NativeBoomerAMGPreconditioner incompatible;
+        EXPECT_THROW(incompatible.configure_aggregation_strength_profile({0.1}),
+                     std::invalid_argument);
+
+        LinearSolverRequest request;
+        request.krylov = KrylovModel::FGMRES;
+        request.preconditioner = PreconditionerModel::SmoothedAggregationAMG;
+        request.aggregation_strength_profile = {0.0, 0.65};
+        Vector out(A.n_rows(), 0.0);
+        const auto report = solve_linear_system(A, rhs, out, LinearProblemKind::Diffusion,
+                                                request, 250, 1e-9);
+        EXPECT_TRUE(report.result.status == SolverStatus::CONVERGED);
+        EXPECT_TRUE(report.physical_residual_relative <= 1e-9);
+        EXPECT_TRUE(relative_error(out, known) <= 1e-6);
+        request.preconditioner = PreconditionerModel::Jacobi;
+        EXPECT_THROW(solve_linear_system(A, rhs, out, LinearProblemKind::Diffusion,
+                                         request, 250, 1e-9), std::invalid_argument);
+    });
+
+    run_case("reusable_native_sa_rebuilds_after_profile_or_coefficients_change", [] {
+        const auto A = laplacian(48, 32, 16., true);
+        const auto changed = laplacian(48, 32, 16., false);
+        const auto known = exact_solution(48, 32);
+        NativeSmoothedAggregationAMGPreconditioner pc(false, false);
+        pc.configure_aggregation_strength_profile({0.25});
+        ReusableGmresContext context(pc);
+        const auto solve = [&](const SparseMatrix& op) {
+            const auto rhs = rhs_of(op, known);
+            Vector out(op.n_rows(), 0.0);
+            const auto status = context.solve(op, rhs, out, 35, 250, 1e-10);
+            EXPECT_TRUE(status.status == SolverStatus::CONVERGED);
+            EXPECT_TRUE(physical_relative_residual(op, out, rhs) <= 1e-9);
+            EXPECT_TRUE(relative_error(out, known) <= 1e-7);
+        };
+        solve(A);
+        solve(A);
+        EXPECT_TRUE(context.stats().full_setups == 1);
+        EXPECT_TRUE(context.stats().unchanged_reuses == 1);
+        pc.configure_aggregation_strength_profile({0.0, 0.65});
+        solve(A);
+        EXPECT_TRUE(context.stats().full_setups == 2);
+        EXPECT_TRUE(context.stats().unchanged_reuses == 1);
+        solve(changed);
+        EXPECT_TRUE(context.stats().full_setups == 3);
+        EXPECT_TRUE(context.stats().numeric_updates == 0);
+        EXPECT_TRUE(pc.hierarchy_builds() == 3);
+        pc.configure_aggregation_strength_profile({0.0, 0.65});
+        solve(changed);
+        EXPECT_TRUE(context.stats().full_setups == 3);
+        EXPECT_TRUE(context.stats().unchanged_reuses == 2);
+    });
 
     run_case("csr_line_graph_is_anisotropic_not_geometric", [&] {
         for (const bool strong_x : {false, true}) {
