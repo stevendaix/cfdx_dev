@@ -635,7 +635,9 @@ def default_parameters(spec: PhysicsSpec) -> tuple[Parameter, ...]:
             field.kind,
             field.unit,
             TURBULENCE_MODELS
-            if spec.key == "turbulence" and field.kind is ParameterType.CHOICE
+            if spec.key == "turbulence"
+            and field.name == "model"
+            and field.kind is ParameterType.CHOICE
             else (),
         )
         for field in spec.fields

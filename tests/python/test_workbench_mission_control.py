@@ -208,7 +208,7 @@ def test_contradictory_run_verdict_is_fail_closed():
         iterations=10,
         reason="converged",
         convergence_status=0,
-        final_metrics=(),
+        final_metrics=(("mass", 0.0),),
         flow_history_count=10,
         execution_sha256="a" * 64,
         convergence_sha256="b" * 64,

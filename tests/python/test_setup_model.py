@@ -70,9 +70,11 @@ def test_parameter_rejects_malformed_metadata_and_values():
         Parameter("x", 1, ParameterType.INTEGER, validator=lambda v: 42).validate()
     with pytest.raises(ValueError):
         Parameter("x", "\ud800", ParameterType.STRING).validate()
-    # A list of choices is normalized to an immutable tuple.
-    parameter = typed_parameter("model", "a", choices=["a", "b"])
+    # Choices are an immutable tuple contract; a list is rejected.
+    parameter = typed_parameter("model", "a", choices=("a", "b"))
     assert parameter.choices == ("a", "b")
+    with pytest.raises(ValueError):
+        typed_parameter("model", "a", choices=["a", "b"])
     with pytest.raises(ValueError):
         MeshSelection(["body"], 0)
     with pytest.raises(ValueError):

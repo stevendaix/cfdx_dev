@@ -11,24 +11,22 @@ so this module stays Qt-free and testable headlessly.
 
 from __future__ import annotations
 
+import re
 import unicodedata
 from collections.abc import Mapping
 from dataclasses import dataclass
 from types import MappingProxyType
 
-_MAX_UNKNOWN_LENGTH = 256
+_TOKEN_RE = re.compile(r"^[a-z][a-z0-9_]*(\.[a-z][a-z0-9_]*)+$")
+_MAX_UNKNOWN_LENGTH = 128
 
 
-def _clean_text(value: object, name: str) -> str:
-    if not isinstance(value, str):
-        raise TypeError(f"solver state {name} must be text")
-    if not value:
-        raise ValueError(f"solver state {name} must be non-empty text")
-    try:
-        value.encode("utf-8")
-    except UnicodeEncodeError:
-        raise ValueError(f"solver state {name} must be encodable text") from None
-    if any(unicodedata.category(char) == "Cc" for char in value):
+def _clean_text(value: object, name: str, limit: int) -> str:
+    if not isinstance(value, str) or not value.strip():
+        raise ValueError(f"solver state {name} must be a non-empty string")
+    if len(value) > limit:
+        raise ValueError(f"solver state {name} is too long")
+    if any(unicodedata.category(char) in {"Cc", "Cf", "Cs"} for char in value):
         raise ValueError(f"solver state {name} must not contain control characters")
     return value
 
@@ -43,12 +41,20 @@ class SolverStateView:
     terminal: bool = False
 
     def __post_init__(self) -> None:
-        for name in ("key", "label", "marker", "token"):
-            _clean_text(getattr(self, name), name)
-        if any(char.isspace() for char in self.token):
-            raise ValueError("solver state token must be a theme token name")
-        if not isinstance(self.converged, bool) or not isinstance(self.terminal, bool):
-            raise TypeError("solver state converged/terminal must be bool")
+        for name, limit in (
+            ("key", _MAX_UNKNOWN_LENGTH),
+            ("label", 256),
+            ("marker", 4),
+        ):
+            _clean_text(getattr(self, name), name, limit)
+        if not isinstance(self.token, str) or not _TOKEN_RE.fullmatch(self.token):
+            raise ValueError("solver state token must be a dotted theme token name")
+        for name, value in (
+            ("converged", self.converged),
+            ("terminal", self.terminal),
+        ):
+            if type(value) is not bool:
+                raise ValueError(f"solver state {name} must be a bool")
         # The core presentation contract: only CONVERGED may claim
         # convergence (an unknown view may still display that text without
         # claiming it), and a converged view is terminal.
@@ -128,22 +134,24 @@ def convergence_status_view(value: object) -> SolverStateView:
 def unknown_state_view(value: object) -> SolverStateView:
     """Surface an unrecognized solver value instead of guessing a state.
 
-    The value is shown verbatim except that control/unencodable characters
-    are replaced and the text is bounded, so a malformed solver string can
-    neither crash nor corrupt the presentation; it is never converged.
+    The text is shown as received, except that control/format/surrogate
+    characters (which could corrupt or spoof the GUI label) are replaced,
+    overlong values are truncated, and non-string values never crash the
+    lookup; an unrecognized state is never converged.
     """
-    try:
-        text = value if isinstance(value, str) else str(value)
-    except Exception:  # noqa: BLE001 - a hostile __str__ must not break the GUI
-        text = "<unprintable state>"
+    if isinstance(value, str):
+        text = value
+    else:
+        try:
+            text = str(value)
+        except Exception:  # noqa: BLE001 -- a broken __str__ must not crash the GUI
+            text = f"<{type(value).__name__}>"
     cleaned = "".join(
-        char
-        if unicodedata.category(char) != "Cc" and not 0xD800 <= ord(char) <= 0xDFFF
-        else "\ufffd"
+        "\ufffd" if unicodedata.category(char) in {"Cc", "Cf", "Cs"} else char
         for char in text
     )
-    if not cleaned:
-        cleaned = "<empty>"
     if len(cleaned) > _MAX_UNKNOWN_LENGTH:
-        cleaned = cleaned[: _MAX_UNKNOWN_LENGTH - 1] + "…"
+        cleaned = cleaned[: _MAX_UNKNOWN_LENGTH - 1] + "\u2026"
+    if not cleaned.strip():
+        cleaned = "(empty)"
     return SolverStateView(cleaned, cleaned, "?", "status.warning")
