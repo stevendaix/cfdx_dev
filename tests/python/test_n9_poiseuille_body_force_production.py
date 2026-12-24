@@ -91,7 +91,7 @@ def _integrity_hashes(m: dict) -> tuple[str, str, str]:
     return _hash_hex(topology), _hash_hex(geometry), _hash_hex(mesh_hash)
 
 
-def _build_channel() -> dict:
+def _build_channel(*, length: float = 1.0) -> dict:
     """Hexahedral single-layer channel, mirroring make_channel_mesh(NX, NY, 0)."""
     nx, ny = NX, NY
     plane = (nx + 1) * (ny + 1)
@@ -103,7 +103,7 @@ def _build_channel() -> dict:
     for j in range(ny + 1):
         y = j / ny
         for i in range(nx + 1):
-            x = i / nx
+            x = length * (i / nx)
             points[pid(i, j, 0)] = (x, y, 0.0)
             points[pid(i, j, 1)] = (x, y, 1.0)
 
@@ -161,7 +161,7 @@ def _build_channel() -> dict:
             name = "back"
         elif abs(x) < eps:
             name = "upstream_open"
-        elif abs(x - 1.0) < eps:
+        elif abs(x - length) < eps:
             name = "downstream_open"
         else:  # pragma: no cover - geometry is exact
             raise AssertionError("unclassified channel boundary face")
@@ -280,8 +280,8 @@ def _case_setup_json() -> str:
     return json.dumps(setup.model_dump(mode="json"))
 
 
-def _write_case(path: Path) -> None:
-    mesh = _build_channel()
+def _write_case(path: Path, *, length: float = 1.0) -> None:
+    mesh = _build_channel(length=length)
     faces = mesh["faces"]
     cell_faces = mesh["cell_faces"]
 
