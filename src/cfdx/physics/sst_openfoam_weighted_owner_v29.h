@@ -7,6 +7,7 @@
 #include <algorithm>
 #include <cmath>
 #include <cstddef>
+#include <limits>
 #include <stdexcept>
 #include <vector>
 
@@ -55,6 +56,15 @@ inline SSTV29WallMatrixAudit sst_apply_weighted_owner_matrix_v29(
         if (!found || !(equation.diagonal[row]>0.) ||
             !std::isfinite(equation.diagonal[row]))
             throw std::invalid_argument("V29 wall matrix: invalid diagonal");
+        // Both diagonal representations describe the same assembled scalar
+        // row. The CSR diagonal survives a full constraint while the cached
+        // one supplies its RHS (and the fractional penalty). A stale cache
+        // would impose a different owner value even with finite arithmetic,
+        // while neighboring columns would still be eliminated at target.
+        const double csr_diagonal=equation.matrix.values_data()[diag[row]];
+        if (!(csr_diagonal>0.) || !std::isfinite(csr_diagonal) ||
+            csr_diagonal!=equation.diagonal[row])
+            throw std::invalid_argument("V29 wall matrix: inconsistent assembled diagonal");
         if (w[row]>=1.-1e-12) ++audit.full_rows;
         else ++audit.partial_rows;
     }
@@ -86,6 +96,16 @@ inline SSTV29WallMatrixAudit sst_apply_weighted_owner_matrix_v29(
             const double fixed_rhs=staged.diagonal[row]*target[row];
             if (!std::isfinite(fixed_rhs))
                 throw std::invalid_argument("V29 wall matrix: fixed owner RHS overflow");
+            // A positive owner target and positive diagonal require a
+            // positive RHS. Underflow may collapse the row to zero, or a
+            // rounded subnormal RHS may enforce a different representable
+            // owner value while neighboring columns use the original target.
+            // Preserve the diagonal; reject lossy subnormal round trips.
+            // Ordinary normal products and exact subnormal rows are unchanged.
+            if (!(fixed_rhs>0.) ||
+                (fixed_rhs<std::numeric_limits<double>::min() &&
+                 fixed_rhs/staged.diagonal[row]!=target[row]))
+                throw std::invalid_argument("V29 wall matrix: fixed owner RHS underflow");
             staged.rhs(row)=fixed_rhs;
         } else {
             // Partial setValue in a STEADY equation without extra relaxation

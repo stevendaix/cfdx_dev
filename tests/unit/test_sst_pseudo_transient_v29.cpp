@@ -188,5 +188,80 @@ int main() {
         c.sst_owner_consistent_projection_v21=true;
         validate_turbulence_controls(c);
     });
+    run_case("v29_owner_cached_diagonal_must_equal_csr_on_active_rows",[]{
+        // Exact witness on finite ordinary numbers: A00=4, cache=8,
+        // target=3. Old full projection builds 4*x=24 while eliminating
+        // the adjacent column at 3. Old partial penalty uses 8 instead of 4.
+        // Both cases must fail before changing *any* row.
+        for (double coverage : {0.55,1.}) for (double stale : {2.,8.,16.}) {
+            for (std::size_t changed=0;changed<2;++changed) {
+                auto q=two_cell();q.diagonal[changed]=stale;
+                const auto before=q;
+                EXPECT_THROW_WITH(sst_apply_weighted_owner_matrix_v29(
+                    q,{1,1},{3.,2.},{coverage,coverage},false),
+                    std::invalid_argument,"inconsistent assembled diagonal");
+                for (std::size_t i=0;i<2;++i) {
+                    EXPECT_NEAR(q.rhs(i),before.rhs(i),0.);
+                    EXPECT_NEAR(q.diagonal[i],before.diagonal[i],0.);
+                    for (std::size_t j=0;j<2;++j)
+                        EXPECT_NEAR(coeff(q,i,j),coeff(before,i,j),0.);
+                }
+            }
+        }
+        // Mutating numeric CSR storage is legal for reassembly, but a
+        // nonpositive/nonfinite actual diagonal cannot certify an owner.
+        for (double bad : {0.,-4.,std::numeric_limits<double>::quiet_NaN(),
+                           std::numeric_limits<double>::infinity()}) {
+            auto q=two_cell();q.matrix.values_data()[0]=bad;
+            EXPECT_THROW_WITH(sst_apply_weighted_owner_matrix_v29(
+                q,{1,0},{3.,0.},{1.,0.}),std::invalid_argument,"inconsistent assembled diagonal");
+            EXPECT_TRUE(q.rhs(0)==2. && q.rhs(1)==8. && q.diagonal[0]==4.);
+            EXPECT_TRUE(coeff(q,0,1)==-1. && coeff(q,1,0)==-2.);
+            if (std::isnan(bad)) EXPECT_TRUE(std::isnan(coeff(q,0,0)));
+            else EXPECT_TRUE(coeff(q,0,0)==bad);
+        }
+        // A skipped row and an unmasked row do not consume their cached
+        // diagonal in this operation. Preserve that existing no-op contract.
+        auto skipped=two_cell();skipped.diagonal={8.,10.};
+        const auto result=sst_apply_weighted_owner_matrix_v29(skipped,{1,0},{3.,0.},{0.1,0.});
+        EXPECT_TRUE(result.skipped_rows==1 && result.full_rows==0 && result.partial_rows==0);
+        EXPECT_TRUE(skipped.diagonal[0]==8. && skipped.diagonal[1]==10.);
+        EXPECT_TRUE(coeff(skipped,0,0)==4. && coeff(skipped,1,1)==5.);
+        EXPECT_TRUE(skipped.rhs(0)==2. && skipped.rhs(1)==8.);
+    });
+    run_case("v29_owner_rhs_zero_underflow_is_transactional_and_exact_subnormal_remains_valid",[]{
+        // Both factors normal and strictly positive; their exact product is
+        // 2^-1200, which cannot be represented in FP64. A finite zero is
+        // not an admissible positive owner constraint.
+        auto q=two_cell();
+        const auto small=std::ldexp(1.,-600);
+        q.matrix.values_data()[0]=small;q.diagonal[0]=small;
+        const auto before=q;
+        EXPECT_THROW_WITH(sst_apply_weighted_owner_matrix_v29(
+            q,{1,0},{small,0.},{1.,0.}),std::invalid_argument,"fixed owner RHS underflow");
+        EXPECT_TRUE(q.rhs(0)==before.rhs(0) && q.rhs(1)==before.rhs(1));
+        EXPECT_TRUE(q.diagonal==before.diagonal);
+        for (std::size_t i=0;i<2;++i) for (std::size_t j=0;j<2;++j)
+            EXPECT_TRUE(coeff(q,i,j)==coeff(before,i,j));
+        // A nonzero rounded subnormal RHS may also fix the wrong value.
+        // d=minsub, target=1.5: tie-to-even gives RHS=2*minsub, x=2.
+        const double denorm=std::numeric_limits<double>::denorm_min();
+        for (double t : {1.25,1.5,1.75}) {
+            auto lossy=two_cell();lossy.matrix.values_data()[0]=denorm;lossy.diagonal[0]=denorm;
+            const auto prior=lossy;
+            EXPECT_THROW_WITH(sst_apply_weighted_owner_matrix_v29(
+                lossy,{1,0},{t,0.},{1.,0.}),std::invalid_argument,"fixed owner RHS underflow");
+            EXPECT_TRUE(lossy.diagonal==prior.diagonal && lossy.rhs(0)==prior.rhs(0) && lossy.rhs(1)==prior.rhs(1));
+            for (std::size_t i=0;i<2;++i) for (std::size_t j=0;j<2;++j)
+                EXPECT_TRUE(coeff(lossy,i,j)==coeff(prior,i,j));
+        }
+        // Positive exact subnormal RHS is not blanket-rejected.
+        auto valid=two_cell();
+        valid.matrix.values_data()[0]=denorm;valid.diagonal[0]=denorm;
+        const auto audit=sst_apply_weighted_owner_matrix_v29(valid,{1,0},{1.,0.},{1.,0.});
+        EXPECT_TRUE(audit.full_rows==1 && audit.eliminated_offdiagonals==1);
+        EXPECT_TRUE(coeff(valid,0,0)==denorm && valid.rhs(0)==denorm);
+        EXPECT_TRUE(valid.rhs(0)/coeff(valid,0,0)==1. && valid.rhs(1)==10.);
+    });
     return run_all();
 }
