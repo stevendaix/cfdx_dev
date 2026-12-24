@@ -44,6 +44,11 @@ def test_native_summary_passes(tmp_path, monkeypatch):
 
 
 def check_campaign(tmp_path, monkeypatch, report):
+    # These pre-existing cases specifically exercise the summary grammar.
+    # Inventory tests below exercise the actual required identities.
+    monkeypatch.setattr(
+        campaign, "REQUIRED_CASES", {name: () for name, _ in campaign.SUITES}
+    )
     build = tmp_path / "build"
     out = tmp_path / "out"
     build.mkdir()
@@ -106,7 +111,9 @@ def test_campaign_finishes_other_suites_after_launch_failure(tmp_path, monkeypat
     for index, (name, executable) in enumerate(campaign.SUITES):
         witness = build / executable
         markers = "\n".join(marker + " witness=1" for marker in campaign.REQUIRED[name])
-        report = markers + "\nPASS: fixture\nResults: 1 passed, 0 failed"
+        names = declared_native_cases(executable)
+        report = markers + "\n" + "\n".join("PASS: " + name for name in names)
+        report += f"\nResults: {len(names)} passed, 0 failed"
         witness.write_text(
             f"#!/usr/bin/env python3\nprint({report!r})\n", encoding="utf-8"
         )
@@ -123,3 +130,80 @@ def test_campaign_finishes_other_suites_after_launch_failure(tmp_path, monkeypat
         == len(campaign.SUITES) - 1
     )
     assert summary["suites"][1]["error"] == "cannot launch executable"
+
+
+def declared_native_cases(executable):
+    """Fixture roster independently derived from static native run_case calls."""
+    import re
+
+    p = (
+        Path(__file__).resolve().parents[2]
+        / "tests"
+        / "validation"
+        / (executable + ".cpp")
+    )
+    return re.findall(r'run_case\("([^"]+)"', p.read_text(encoding="utf-8"))
+
+
+@pytest.mark.parametrize(
+    ("mutation", "expected"),
+    [
+        ("none", ("PASS", 0)),
+        ("drop", ("FAIL", 1)),
+        ("substitute", ("FAIL", 1)),
+        ("repeat", ("FAIL", 1)),
+        ("duplicate", ("FAIL", 1)),
+        ("duplicate_space", ("FAIL", 1)),
+        ("unique_extra", ("PASS", 0)),
+    ],
+)
+def test_complete_native_case_identities(tmp_path, monkeypatch, mutation, expected):
+    build = tmp_path / "build"
+    out = tmp_path / "out"
+    build.mkdir()
+    original_count = 0
+    for name, executable in campaign.SUITES:
+        f = build / executable
+        names = declared_native_cases(executable)
+        assert names
+        original_count += len(names)
+        if name == "thermal_challenge":
+            if mutation == "drop":
+                names.pop(0)
+            elif mutation == "substitute":
+                names[0] = "unrelated_case"
+            elif mutation == "repeat":
+                names[0] = names[1]
+            elif mutation == "duplicate":
+                names.append(names[0])
+            elif mutation == "duplicate_space":
+                names.append(names[0] + "  ")
+            elif mutation == "unique_extra":
+                names.append("new_native_case")
+        markers = "\n".join(marker + " witness=1" for marker in campaign.REQUIRED[name])
+        report = "\n".join(
+            [f"Running {len(names)} test cases...", markers]
+            + ["  PASS: " + case for case in names]
+            + [f"Results: {len(names)} passed, 0 failed"]
+        )
+        f.write_text(f"#!/usr/bin/env python3\nprint({report!r})\n", encoding="utf-8")
+        f.chmod(0o755)
+    assert original_count >= 52
+    monkeypatch.setattr(
+        sys, "argv", ["tool", "--build-dir", str(build), "--output-dir", str(out)]
+    )
+    rc = campaign.main()
+    summary = json.loads((out / "thermal-radiation-regression.json").read_text())
+    assert (summary["status"], rc) == expected
+
+
+def test_required_case_registry_matches_native_sources():
+    total = 0
+    for name, executable in campaign.SUITES:
+        names = declared_native_cases(executable)
+        expected = campaign.REQUIRED_CASES[name]
+        assert len(names) == len(set(names))
+        assert len(expected) == len(set(expected))
+        assert set(expected) <= set(names)
+        total += len(expected)
+    assert total >= 52
