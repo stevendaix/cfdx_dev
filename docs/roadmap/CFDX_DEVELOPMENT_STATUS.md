@@ -7,6 +7,19 @@ Ce fichier donne la photographie et l’ordre de travail, pas un deuxième backl
 
 
 
+## Jalon vérifié le 24 décembre 2026 à 21 h 30 Paris
+
+Master `4dc0586c98d8316ce8920e59454752add6244054`, 27 PR (15 drafts). #1291 HEAD `c616264f4b076a210f4c584a8e5b9afc54d6e55d` [CI native](https://github.com/stevendaix/cfdx_dev/actions/runs/51653124185) in_progress, CI master et #1313 actives. Aucun nouveau push, fusion ou déclenchement dans cette mission.
+
+| Lot | Témoin et décision |
+|---|---|
+| #1236 — synchronisation nouveau master | Arbre exact candidat `c1ca5b3315c3209e017996d7621a66a2bed8fbdd`, delta original quatre blobs/modes identique. 64 Python hérités du nouveau master vérifiés individuellement et disjoints. Binaries quatre cibles + core Release/San hash avant/après build identiques, CTest 4/4 par profil, 66 configurations service et 720 systèmes CSR rejoués identiques, Python ciblé 114/114, précommit + audit24. Archive `aa6f8ddc0a342423da216afaf5a8d0384f6723ffc459e43d1ed126defc781966` contrôlée au SHA ; manifeste interne indique un fichier San non inclus (demande de clarification, ne pas confondre empreinte et fichier de preuve). Aucun N128 ou qualification totale, blocage physique inchangé. |
+| #1240 — synchronisation nouveau master | Overlay exact `224601a274b1b700d3ef0c1de53d19f23b4e6f21`, candidat `871d0e4d06e6e0de6a8704c716cb83cc75bf2b02`, 6 blobs PR inchangés, 64 chemins hérités disjoints. 39/39 ciblés face/shear/y+ (-W error, autoload plugin isolé), 24/24 auto-tests et23 sous-tests, Rule Gold et précommit deux deltas. Archives et hashes internes vérifiés `e140d6ff30b573184068cf4c53f5d570c87d0262eb153a85a7a1ecdab8a510a7`. Ancien témoin export natif préservé, pas recompté, pas de qualification physique. Draft, aucune publication. |
+| #1285 — expérience performance négative | Réutilisation expérimentale d'un scratch Ax après V-cycle pour certificat borné opt-in, base locale historique `630b469eb983efe0afdfa1b4061dacb0d966cfe6` différente du HEAD live, source numérique inchangée par master Python. 65 paires Release randomisées mêmes CSR/critères; 70 946 304 octets de résultats identiques, résidu réel max7,71e−11. 48 allocations (1 435 392 octets de trafic) éliminées en60 appels chauds, mais médianes temps hot candidat/base N4096=1,162 et N13824=1,054, setup+solve1,001/1,067 ; même contrôle OFF bruité. 380 cas/760 appels alias/dimensions dont 87 fallbacks et58 refus concordants. Aucun gain robuste ni preuve RSS, donc **écarté**, pas de code ni de seuil retenu. Archive et hashes internes contrôlés `6c3db1f3ad2275e0a8570c2e524fbbcc696018ec53fba0bf5fb6d50484916caa`. |
+| SST V107 | Archive et manifestes parent vérifiés, oracle confirme 12 formes invalides, 60 verdicts/état, 3 lignes valides +1095 historiques identiques RED/GREEN. Garder hors production tant que le HEAD #1194 et la qualification ne sont pas repris. |
+
+Prochaine décision : attendre les campagnes actives, vérifier et synchroniser localement #1290, #1270 et #1291 sur le nouveau master (agents séparés), conserver le diagnostic N128 sans relance identique. Aucun changement de formulations ou de seuils. 
+
 ## Jalon vérifié le 24 décembre 2026 à 21 h Paris
 
 [#1312](https://github.com/stevendaix/cfdx_dev/pull/1312) fusionnée par la consolidation à 20 h 51 Paris, merge SHA `4dc0586c98d8316ce8920e59454752add6244054`, master courant `4dc0586c98d8316ce8920e59454752add6244054`. CI native précédente #1312 réussie ; nouvelle CI master [51656368480](https://github.com/stevendaix/cfdx_dev/actions/runs/51656368480) active. 27 PR ouvertes (15 brouillons), la baisse est compensée par l'ouverture externe de [#1313](https://github.com/stevendaix/cfdx_dev/pull/1313) en cours de qualification. #1291 HEAD `c616264f4b076a210f4c584a8e5b9afc54d6e55d` précommit success, [CI native](https://github.com/stevendaix/cfdx_dev/actions/runs/51653124185) in_progress. Ne pas reproduire une campagne ni déplacer une branche pendant ces CI.
