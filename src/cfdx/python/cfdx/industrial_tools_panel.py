@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+from pathlib import Path
 
 from PySide6.QtCore import QObject, QRunnable, QThreadPool, Signal
 from PySide6.QtWidgets import (
@@ -37,9 +38,11 @@ class _Job(QRunnable):
 
     def run(self):
         try:
-            self.events.done.emit(self.callback(), None)
+            result = self.callback()
         except Exception as exc:  # noqa: BLE001
-            self.events.done.emit(None, str(exc))
+            self.events.done.emit(None, str(exc) or type(exc).__name__)
+        else:
+            self.events.done.emit(result, None)
 
 
 class IndustrialToolsPanel(QWidget):
@@ -54,6 +57,12 @@ class IndustrialToolsPanel(QWidget):
         self._pool = QThreadPool.globalInstance()
         self._jobs = []
         self._last_report = None
+        self._revisions = {}
+        # Inputs of the last successful scalar comparison; the signed
+        # difference is only offered for exactly those inputs.
+        self._compared_inputs = None
+        self._compared_cells = None
+        self._comparison_in_flight = False
         layout = QVBoxLayout(self)
         self.tabs = QTabWidget(self)
         layout.addWidget(self.tabs)
@@ -129,11 +138,9 @@ class IndustrialToolsPanel(QWidget):
         cf.addRow(compare_button)
         self.difference_button = QPushButton("Show signed difference in 3D (bounded)")
         self.difference_button.setEnabled(False)
-        self.difference_button.clicked.connect(
-            lambda: self.show_difference.emit(
-                self.left_file.text(), self.right_file.text(), self.compare_field.text()
-            )
-        )
+        self.difference_button.clicked.connect(self._emit_difference)
+        for control in (self.left_file, self.right_file, self.compare_field):
+            control.textChanged.connect(self._update_difference_button)
         cf.addRow(self.difference_button)
         cf.addRow(self.compare_text)
         remap_button = QPushButton("Conservative comparison (Cartesian hexahedra)")
@@ -169,7 +176,7 @@ class IndustrialToolsPanel(QWidget):
         mf.addRow(self.telemetry_text)
         self.tabs.addTab(monitor_panel, "Solver metrics")
         self.disclaimer = QLabel(
-            "Data diagnostics only: identical mesh, unit and time checks are mandatory. Conservative remapping is opt-in and restricted to Cartesian boxes; never a V&V verdict."
+            "Data diagnostics only: identical mesh, unit and time checks are mandatory. Conservative remapping is opt-in and restricted to validated Cartesian boxes or convex polyhedra; never a V&V verdict."
         )
         self.disclaimer.setWordWrap(True)
         layout.addWidget(self.disclaimer)
@@ -179,10 +186,63 @@ class IndustrialToolsPanel(QWidget):
             self, "Choose CFDX HDF5", "", "CFDX HDF5 (*.h5);;All files (*)"
         )
         if chosen:
+            # textChanged refreshes the difference button when a compared
+            # input changes; choosing an unrelated file must not disable it.
             target.setText(chosen)
-            self.difference_button.setEnabled(False)
 
-    def _launch(self, callback, target, on_success=None):
+    def _current_inputs(self):
+        return (
+            self.left_file.text().strip(),
+            self.right_file.text().strip(),
+            self.compare_field.text().strip(),
+        )
+
+    def _update_difference_button(self, *_args):
+        self.difference_button.setEnabled(
+            self._compared_inputs is not None
+            and not self._comparison_in_flight
+            and self._current_inputs() == self._compared_inputs
+            and isinstance(self._compared_cells, int)
+            and self._compared_cells <= 250_000
+        )
+
+    def _emit_difference(self):
+        if (
+            self._compared_inputs is not None
+            and self._current_inputs() == self._compared_inputs
+        ):
+            self.show_difference.emit(*self._compared_inputs)
+
+    def _clear_comparison(self):
+        self._compared_inputs = None
+        self._compared_cells = None
+        self._comparison_in_flight = False
+        self._update_difference_button()
+
+    @staticmethod
+    def _inputs_valid(target, paths, field=None):
+        for label, value in paths:
+            if not value or any(ord(char) < 32 or ord(char) == 127 for char in value):
+                target.setPlainText(
+                    f"{label} is required: choose or type a path first."
+                )
+                return False
+        if field is not None and (
+            not field.startswith("/fields/")
+            or len(field) <= len("/fields/")
+            or ".." in Path(field).parts
+        ):
+            target.setPlainText(
+                "Field must be an absolute /fields/... HDF5 dataset path."
+            )
+            return False
+        return True
+
+    def _launch(self, callback, target, on_success=None, on_error=None):
+        # A newer job for the same target supersedes older completions,
+        # which must not overwrite fresher results or button state.
+        revision = self._revisions.get(id(target), 0) + 1
+        self._revisions[id(target)] = revision
         target.setPlainText("Analyzing... (data worker, GUI remains responsive)")
         job = _Job(callback)
         self._jobs.append(job)
@@ -190,15 +250,28 @@ class IndustrialToolsPanel(QWidget):
         def finished(result, error):
             if job in self._jobs:
                 self._jobs.remove(job)
+            if revision != self._revisions.get(id(target)):
+                return
             if error:
                 target.setPlainText("Analysis rejected: " + error)
-                self.difference_button.setEnabled(False)
-            else:
+                if on_error is not None:
+                    on_error()
+                return
+            try:
+                # Serialize and validate before any state mutation: a
+                # malformed result is a rejection, not a GUI-slot crash.
+                text = json.dumps(result, indent=2, allow_nan=False, ensure_ascii=False)
                 if on_success is not None:
                     on_success(result)
+            except (AttributeError, KeyError, TypeError, ValueError) as exc:
                 target.setPlainText(
-                    json.dumps(result, indent=2, allow_nan=False, ensure_ascii=False)
+                    "Analysis rejected: malformed result "
+                    f"({str(exc) or type(exc).__name__})"
                 )
+                if on_error is not None:
+                    on_error()
+                return
+            target.setPlainText(text)
 
         job.events.done.connect(finished)
         self._pool.start(job)
@@ -206,63 +279,120 @@ class IndustrialToolsPanel(QWidget):
     def inspect(self):
         from dataclasses import asdict
 
-        path, field = self.source_file.text(), self.field.text()
+        path, field = self.source_file.text().strip(), self.field.text().strip()
+        if not self._inputs_valid(self.stats_text, (("HDF5 file", path),), field):
+            return
         self._launch(
             lambda: asdict(stream_field_statistics(path, field)), self.stats_text
         )
 
+    def _compare_inputs(self):
+        left, right, field = self._current_inputs()
+        if not self._inputs_valid(
+            self.compare_text,
+            (("Reference HDF5", left), ("Candidate HDF5", right)),
+            field,
+        ):
+            return None
+        return left, right, field
+
     def compare(self):
-        left, right, field = (
-            self.left_file.text(),
-            self.right_file.text(),
-            self.compare_field.text(),
-        )
-        self.difference_button.setEnabled(False)
+        inputs = self._compare_inputs()
+        if inputs is None:
+            return
+        left, right, field = inputs
+        self._comparison_in_flight = True
+        self._update_difference_button()
+
+        def accept(result):
+            cells = result.get("cells") if isinstance(result, dict) else None
+            if isinstance(cells, bool) or not isinstance(cells, int) or cells < 0:
+                raise ValueError("comparison result has no valid cell count")
+            self._compared_inputs = inputs
+            self._compared_cells = cells
+            self._comparison_in_flight = False
+            self._update_difference_button()
+
         self._launch(
             lambda: compare_scalar_fields(left, right, field).to_dict(),
             self.compare_text,
-            lambda value: self.difference_button.setEnabled(value["cells"] <= 250_000),
+            accept,
+            self._clear_comparison,
         )
 
     def compare_conservative(self):
-        left, right, field = (
-            self.left_file.text(),
-            self.right_file.text(),
-            self.compare_field.text(),
-        )
-        self.difference_button.setEnabled(False)
+        inputs = self._compare_inputs()
+        if inputs is None:
+            return
+        left, right, field = inputs
         self._launch(
             lambda: conservative_box_remap(left, right, field)[1].to_dict(),
             self.compare_text,
+            lambda _result: self._clear_comparison(),
+            self._clear_comparison,
         )
 
     def compare_convex(self):
-        left, right, field = (
-            self.left_file.text(),
-            self.right_file.text(),
-            self.compare_field.text(),
-        )
-        self.difference_button.setEnabled(False)
+        inputs = self._compare_inputs()
+        if inputs is None:
+            return
+        left, right, field = inputs
         self._launch(
             lambda: conservative_convex_remap(left, right, field)[1].to_dict(),
             self.compare_text,
+            lambda _result: self._clear_comparison(),
+            self._clear_comparison,
         )
 
     def request_volume_partition(self):
         path = self.volume_file.text().strip()
-        if not path:
+        candidate = Path(path) if path else None
+        if candidate is None or candidate.is_symlink() or not candidate.is_file():
             self.volume_note.setText(
-                "Choose an HDF5 file containing the native CFDX volume mesh"
+                "Choose an existing regular HDF5 file containing the native "
+                "CFDX volume mesh"
             )
             return
         field = self.volume_scalar.text().strip() or None
+        if field is not None and (
+            not field.startswith("/fields/")
+            or len(field) <= len("/fields/")
+            or ".." in Path(field).parts
+        ):
+            self.volume_note.setText(
+                "Optional scalar must be an absolute /fields/... HDF5 dataset path"
+            )
+            return
+        start, count = self.volume_start.value(), self.volume_count.value()
+        if (
+            isinstance(start, bool)
+            or not isinstance(start, int)
+            or not 0 <= start <= 1_000_000_000
+            or isinstance(count, bool)
+            or not isinstance(count, int)
+            or not 1 <= count <= 512
+        ):
+            self.volume_note.setText(
+                "Volume tile range is outside the supported bounds"
+            )
+            return
         self.volume_note.setText(
-            "Reading selected volume tile in background; no full mesh allocation"
+            f"Requested volume tile {start}-{start + count - 1}; only that "
+            "range is loaded, in the 3D view"
         )
-        self.volume_partition_requested.emit(
-            path, self.volume_start.value(), self.volume_count.value(), field
-        )
+        self.volume_partition_requested.emit(path, start, count, field)
 
     def compare_telemetry(self):
-        left, right = self.reference_run.text(), self.candidate_run.text()
+        left, right = (
+            self.reference_run.text().strip(),
+            self.candidate_run.text().strip(),
+        )
+        if not self._inputs_valid(
+            self.telemetry_text,
+            (
+                ("Reference output directory", left),
+                ("Candidate output directory", right),
+            ),
+        ):
+            return
         self._launch(lambda: compare_run_reports(left, right), self.telemetry_text)

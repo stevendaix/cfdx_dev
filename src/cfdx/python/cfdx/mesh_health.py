@@ -98,7 +98,9 @@ def _validated_signature(
     if not isinstance(file_signature, (tuple, list)) or len(file_signature) != 4:
         raise ValueError("invalid source signature")
     values = tuple(_exact_int(v) for v in file_signature)
-    if any(v is None or v < 0 for v in values):
+    # st_dev/st_ino/st_size are non-negative, but st_mtime_ns is negative
+    # for a file timestamped before the epoch.
+    if any(v is None for v in values) or any(v < 0 for v in values[:3]):  # type: ignore[operator]
         raise ValueError("invalid source signature")
     return values  # type: ignore[return-value]
 
@@ -137,12 +139,47 @@ def _validated_limit(limit: object, name: str) -> float:
     return value
 
 
+def _reject_coerced_values(values: object, *, name: str, depth: int = 0) -> None:
+    """Reject inputs NumPy would silently read as plausible measurements.
+
+    A bool array is caught by the dtype check, but a bool mixed into a
+    list of floats is coerced to 1.0/0.0 before any dtype exists, and
+    bytearray/bytes-like memoryviews are read as their octet values.
+    """
+    if isinstance(values, (bool, np.bool_, bytes, bytearray)) or (
+        isinstance(values, memoryview) and values.format in (None, "B", "b", "c")
+    ):
+        raise ValueError(f"{name} must contain real numbers")
+    if depth > 8:
+        raise ValueError(f"{name} must contain real numbers")
+    if isinstance(values, (list, tuple)):
+        for item in values:
+            _reject_coerced_values(item, name=name, depth=depth + 1)
+    elif isinstance(values, np.ndarray) and values.dtype.kind in "bO":
+        for item in values.flat:
+            _reject_coerced_values(item, name=name, depth=depth + 1)
+
+
 def _metric_array(values: object, *, name: str) -> np.ndarray:
+    _reject_coerced_values(values, name=name)
     data = np.asarray(values)
     # Bool/complex/string arrays would silently coerce to plausible floats
     # (True -> 1.0, 0.5+2j -> 0.5); only real numeric measurements count.
     if data.dtype.kind not in "fiu":
         raise ValueError(f"{name} must contain real numbers")
+    if data.dtype.kind == "f" and data.dtype.itemsize > 8:
+        # Wider floats (longdouble) must survive the float64 summary:
+        # a finite 1e4000 would become inf and 1e-4000 a silent 0.0.
+        with np.errstate(over="ignore", under="ignore"):
+            converted = data.astype(float)
+        unrepresentable = (
+            np.isfinite(data)
+            & (data != 0)
+            & ((converted == 0) | ~np.isfinite(converted))
+        )
+        if np.any(unrepresentable):
+            raise ValueError(f"{name} must be representable in float64")
+        return converted
     return data.astype(float)
 
 

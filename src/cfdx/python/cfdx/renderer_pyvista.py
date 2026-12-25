@@ -1,4 +1,5 @@
 """Optional PyVista renderer adapter for CFDX result datasets."""
+
 from __future__ import annotations
 
 from pathlib import Path
@@ -21,11 +22,25 @@ class PyVistaRenderer:
         self.selected: str | None = None
 
     def load(self, source: str) -> tuple[RenderObject, ...]:
+        # Same source contract as NullRenderer, plus a real file: an empty
+        # string would otherwise resolve to "." and a directory would fail
+        # inside PyVista with an opaque error. Validation and reading happen
+        # before any state changes, so a failed load keeps the old scene.
+        if not isinstance(source, str):
+            raise TypeError(f"renderer source must be a string, got {source!r}")
+        if not source.strip():
+            raise ValueError("renderer source must not be empty")
+        if "\0" in source:
+            raise ValueError("renderer source must not contain NUL")
         path = Path(source)
         if not path.exists():
             raise FileNotFoundError(source)
-        self.dataset = self._pv.read(path)
+        if not path.is_file():
+            raise ValueError(f"renderer source is not a file: {source}")
+        dataset = self._pv.read(path)
+        self.dataset = dataset
         self.source = str(path)
+        self.selected = None
         return (RenderObject("dataset", path.name),)
 
     def clear(self) -> None:
@@ -46,6 +61,10 @@ class PyVistaRenderer:
     def contour(self, isosurfaces: Any, scalars: str) -> Any:
         if self.dataset is None:
             raise RuntimeError("no dataset loaded")
+        if not isinstance(scalars, str):
+            raise TypeError(f"contour scalars must be a string, got {scalars!r}")
+        if not scalars.strip():
+            raise ValueError("contour scalars must not be empty")
         return self.dataset.contour(isosurfaces=isosurfaces, scalars=scalars)
 
     def glyph(self, **kwargs: Any) -> Any:

@@ -27,6 +27,14 @@ class InitializationSpec:
     def validate(self) -> None:
         if not isinstance(self.mode, InitializationMode):
             raise ValueError(f"unsupported initialization mode: {self.mode!r}")  # noqa: TRY004
+        # A padded or control-character field name would not match the
+        # solver field it is meant to initialize or read from.
+        field_ok = (
+            isinstance(self.field, str)
+            and bool(self.field.strip())
+            and self.field == self.field.strip()
+            and not any(ord(char) < 0x20 or ord(char) == 0x7F for char in self.field)
+        )
         if self.mode is InitializationMode.UNIFORM:
             if self.value is None:
                 raise ValueError("uniform initialization requires a value")
@@ -40,10 +48,15 @@ class InitializationSpec:
                 finite = False
             if not finite:
                 raise ValueError("uniform initialization value must be finite")
-            if not isinstance(self.field, str) or not self.field.strip():
+            if not field_ok:
                 raise ValueError("uniform initialization requires a field")
-        elif not isinstance(self.field, str) or not self.field.strip():
-            raise ValueError("field initialization requires a source field")
+        else:
+            if not field_ok:
+                raise ValueError("field initialization requires a source field")
+            # A value alongside a source field would be silently ignored,
+            # hiding a case definition the solver never applies.
+            if self.value is not None:
+                raise ValueError("field initialization does not take a value")
 
 
 def supported_initialization_modes() -> tuple[InitializationMode, ...]:

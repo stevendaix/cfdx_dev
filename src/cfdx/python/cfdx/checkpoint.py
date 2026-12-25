@@ -11,6 +11,9 @@ from pathlib import Path
 from .session import Checkpoint
 
 CHECKPOINT_SCHEMA_VERSION = 1
+# A checkpoint payload is a few hundred bytes; anything larger is not one.
+MAX_CHECKPOINT_BYTES = 64 * 1024
+_MAX_INTEGER = 2**63 - 1
 _CHECKPOINT_FIELDS = {
     "schema_version",
     "case_revision",
@@ -27,7 +30,31 @@ def _validate_integer(value: object, field: str) -> int:
         raise ValueError(f"checkpoint field {field!r} must be an integer")  # noqa: TRY004
     if value < 0:
         raise ValueError(f"checkpoint field {field!r} must be non-negative")
+    if value > _MAX_INTEGER:
+        raise ValueError(f"checkpoint field {field!r} exceeds the int64 range")
     return value
+
+
+def validate_checkpoint_path(value: object) -> Path:
+    """Return ``value`` as a checkpoint file path, or reject it cleanly.
+
+    Empty paths and directories previously reached ``os.replace`` and
+    failed with a raw ``OSError`` after a temporary file had been created
+    next to them; reject them before any filesystem mutation.
+    """
+    if isinstance(value, (bytes, bytearray)) or not isinstance(
+        value, (str, os.PathLike)
+    ):
+        raise TypeError("checkpoint path must be a string or path-like object")
+    raw = os.fspath(value)
+    if not isinstance(raw, str) or not raw.strip() or "\x00" in raw:
+        raise ValueError("checkpoint path must be a non-empty file path")
+    path = Path(raw)
+    if path.name in ("", ".", ".."):
+        raise ValueError("checkpoint path must name a file")
+    if path.is_dir():
+        raise ValueError("checkpoint path is a directory")
+    return path
 
 
 def _validate_time(value: object) -> float:
@@ -48,7 +75,7 @@ def save_checkpoint(checkpoint: Checkpoint, path: Path) -> None:
     """Persist checkpoint metadata atomically."""
     if not isinstance(checkpoint, Checkpoint):
         raise TypeError("checkpoint must be a Checkpoint")
-    path = Path(path)
+    path = validate_checkpoint_path(path)
     payload = {
         "schema_version": CHECKPOINT_SCHEMA_VERSION,
         "case_revision": checkpoint.case_revision,
@@ -116,10 +143,20 @@ def _reject_constant(name: str) -> object:
 
 def load_checkpoint(path: Path) -> Checkpoint:
     """Load a checkpoint and reject invalid metadata."""
-    path = Path(path)
+    path = validate_checkpoint_path(path)
+    with path.open("rb") as stream:
+        raw = stream.read(MAX_CHECKPOINT_BYTES + 1)
+    if len(raw) > MAX_CHECKPOINT_BYTES:
+        raise ValueError(
+            f"CFDX checkpoint exceeds the bounded read ({MAX_CHECKPOINT_BYTES} bytes)"
+        )
+    try:
+        text = raw.decode("utf-8")
+    except UnicodeDecodeError:
+        raise ValueError("CFDX checkpoint is not valid UTF-8") from None
     try:
         data = json.loads(
-            path.read_text(encoding="utf-8"),
+            text,
             object_pairs_hook=_object_without_duplicates,
             parse_constant=_reject_constant,
         )

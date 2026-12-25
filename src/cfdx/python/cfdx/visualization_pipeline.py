@@ -39,6 +39,7 @@ def _clean_field_name(value: object) -> bool:
     return (
         isinstance(value, str)
         and bool(value.strip())
+        and value == value.strip()
         and all(ord(char) >= 0x20 and ord(char) != 0x7F for char in value)
         and not any(0xD800 <= ord(char) <= 0xDFFF for char in value)
     )
@@ -76,11 +77,15 @@ class VisualizationOperation:
                 raise ValueError(f"{self.kind} requires a scalar or vector field name")
         elif self.scalars is not None:
             raise ValueError(f"{self.kind} does not take a field name")
-        if (
-            isinstance(self.isosurfaces, bool)
-            or not isinstance(self.isosurfaces, int)
-            or not 1 <= self.isosurfaces <= 1000
-        ):
+        if isinstance(self.isosurfaces, bool):
+            raise ValueError("isosurfaces must be between 1 and 1000")  # noqa: TRY004
+        try:
+            # __index__ accepts int and integer-like (e.g. numpy) values,
+            # like the pipeline indices below, but rejects floats.
+            isosurfaces = _index(self.isosurfaces)
+        except TypeError as exc:
+            raise ValueError("isosurfaces must be between 1 and 1000") from exc
+        if not 1 <= isosurfaces <= 1000:
             raise ValueError("isosurfaces must be between 1 and 1000")
         factor = _finite_number(self.factor, "glyph factor")
         if factor <= 0:
@@ -99,6 +104,7 @@ class VisualizationOperation:
             raise ValueError(f"{self.kind} does not support invert")
         # Normalize to immutable floats so later mutation of a caller-owned
         # list (or a Fraction/Decimal-like Real) cannot bypass validation.
+        object.__setattr__(self, "isosurfaces", isosurfaces)
         object.__setattr__(self, "normal", normal)
         object.__setattr__(self, "origin", origin)
         object.__setattr__(self, "factor", factor)

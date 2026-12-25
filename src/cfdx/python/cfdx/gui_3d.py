@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import operator
 from pathlib import Path
 from typing import Any
 
@@ -12,7 +13,7 @@ from .selection import parse_selection_id, selection_label
 from .surface_streaming import read_surface_preview
 from .theme import TOKENS
 from .visualization_pipeline import VisualizationOperation, VisualizationPipeline
-from .volume_partitions import read_volume_partition
+from .volume_partitions import MAX_TILE_CELLS, read_volume_partition
 
 try:
     from PySide6.QtCore import QObject, QRunnable, QThreadPool, Signal
@@ -195,26 +196,30 @@ class PyVistaQtView(QWidget if QWidget is not None else object):
         return set(dataset.point_data.keys()) | set(dataset.cell_data.keys())
 
     def load(self, source: str) -> None:
-        self._preview_revision += 1
         path = Path(source)
         if not path.exists():
             raise FileNotFoundError(source)
         # Decode the source before changing the current scene. Reuse it for
         # subsequent filter replays rather than rereading the whole file.
+        # A failed decode must neither clear the scene nor invalidate an
+        # in-flight progressive preview.
         dataset = self._pv.read(path)
         scalars = (
             self._selected_field
             if self._selected_field in self._available_fields(dataset)
             else None
         )
+        self._preview_revision += 1
         self.plotter.disable_picking()
         self.plotter.clear()
         self._actors.clear()
         self._visualization_pipeline = VisualizationPipeline()
         self._reset_selection_state()
         self._current_result = path
+        self._selected_field = scalars
         self._loaded_mesh_for_hotspots = None
         self._hotspot_trace = None
+        self._hotspot_frame = None
         self._dat_dataset = None
         self._source_dataset = dataset
         self._dat_fields = []
@@ -234,6 +239,8 @@ class PyVistaQtView(QWidget if QWidget is not None else object):
         """
         path = Path(source)
         inspected = summary or inspect_cfdx_file(path)
+        if Path(inspected.path).resolve() != path.resolve():
+            raise ValueError("mesh preview summary belongs to a different file")
         if not inspected.has_mesh or not inspected.is_cfdx:
             raise ValueError("no recognised CFDX mesh to preview")
         if inspected.file_signature is None:
@@ -261,6 +268,19 @@ class PyVistaQtView(QWidget if QWidget is not None else object):
         path = Path(source)
         if not path.is_file() or path.is_symlink():
             raise ValueError("volume tile source must be a regular local HDF5 file")
+        # Reject invalid tiles synchronously, before invalidating any
+        # in-flight preview or scheduling a job that can only fail.
+        if isinstance(start_cell, bool) or isinstance(count, bool):
+            raise ValueError("invalid volume tile cell count/start")  # noqa: TRY004
+        try:
+            start_cell = operator.index(start_cell)
+            count = operator.index(count)
+        except TypeError:
+            raise ValueError("invalid volume tile cell count/start") from None
+        if start_cell < 0 or not 1 <= count <= MAX_TILE_CELLS:
+            raise ValueError("invalid volume tile cell count/start")
+        if field is not None and (not isinstance(field, str) or not field.strip()):
+            raise ValueError("volume tile field must be a dataset path string")
         self._preview_revision += 1
         revision = self._preview_revision
         job = _VolumeJob(revision, path, start_cell, count, field)
@@ -292,6 +312,7 @@ class PyVistaQtView(QWidget if QWidget is not None else object):
             self._actors.clear()
             self._reset_selection_state()
             self._hotspot_trace = None
+            self._hotspot_frame = None
             self._loaded_mesh_for_hotspots = None  # Partial cells != all cell IDs.
             self._current_result = None
             self._dat_dataset = None
@@ -335,6 +356,7 @@ class PyVistaQtView(QWidget if QWidget is not None else object):
             self._reset_selection_state()
             self._loaded_mesh_for_hotspots = None
             self._hotspot_trace = None
+            self._hotspot_frame = None
             self._current_result = None
             self._selected_field = None
             self._dat_dataset = None
@@ -365,8 +387,18 @@ class PyVistaQtView(QWidget if QWidget is not None else object):
 
     @staticmethod
     def patch_actor_id(stable_id: str) -> str:
-        """Return the renderer actor ID for a stable application patch ID."""
-        if not stable_id.startswith("patch:") or not stable_id.split(":", 1)[1]:
+        """Return the renderer actor ID for a stable application patch ID.
+
+        Only canonical default-region patch IDs may name an actor: anything
+        the shared selection parser rejects (face/region IDs, names with
+        ``/``, ``:`` or surrounding whitespace, non-strings) must never be
+        registered, or selection summaries would fail on a live actor.
+        """
+        try:
+            target = parse_selection_id(stable_id)
+        except (TypeError, ValueError):
+            raise ValueError(f"invalid patch stable ID: {stable_id!r}") from None
+        if target.kind != "patch" or target.region is not None:
             raise ValueError(f"invalid patch stable ID: {stable_id!r}")
         return stable_id
 
@@ -378,8 +410,6 @@ class PyVistaQtView(QWidget if QWidget is not None else object):
         if not path.exists():
             raise FileNotFoundError(source)
         inspected = _require_previewable_mesh(path, summary)
-        if self is not None:
-            self._preview_revision += 1
         import h5py
         import numpy as np
 
@@ -402,22 +432,22 @@ class PyVistaQtView(QWidget if QWidget is not None else object):
                 n_faces=int(inspected.n_faces),
                 n_patches=len(metadata),
             )
-            self.plotter.disable_picking()
-            self.plotter.clear()
-            self._actors.clear()
-            self._visualization_pipeline = VisualizationPipeline()
-            self._source_dataset = None
-            self._rendered_dataset = None
-            self._rendered_scalars = None
-            self._dat_dataset = None
-            self._current_result = None
-            self._reset_selection_state()
-            self._mesh_points = points
+            # Parse metadata and build every patch mesh before touching the
+            # current scene: invalid or duplicate patch names previously
+            # cleared the view (or silently overwrote an actor) and only
+            # then failed, or never failed at all.
+            prepared: list[tuple[str, object, tuple[tuple[int, ...], ...]]] = []
+            seen_actor_ids: set[str] = set()
             for index, item in enumerate(metadata):
                 fields = item.split(":")
                 if len(fields) < 4:
                     raise ValueError(f"invalid boundary patch metadata: {item!r}")
-                name = fields[0]
+                actor_id = self.patch_actor_id(f"patch:{fields[0]}")
+                if actor_id in seen_actor_ids:
+                    raise ValueError(
+                        f"boundary patch names must be unique: {fields[0]!r}"
+                    )
+                seen_actor_ids.add(actor_id)
                 start, end = int(patch_offsets[index]), int(patch_offsets[index + 1])
                 faces = []
                 patch_faces: list[tuple[int, ...]] = []
@@ -427,20 +457,38 @@ class PyVistaQtView(QWidget if QWidget is not None else object):
                     vertices = tuple(int(v) for v in face_vertices[begin:stop])
                     patch_faces.append(vertices)
                     faces.extend([len(vertices), *vertices])
-                actor_id = self.patch_actor_id(f"patch:{name}")
                 mesh = self._pv.PolyData(points, np.asarray(faces, dtype=np.int64))
-                self._actors[actor_id] = self.plotter.add_mesh(mesh, name=actor_id)
-                self._patch_face_vertices[actor_id] = tuple(patch_faces)
-                self._actor_regions[actor_id] = "default"
-            self._loaded_mesh_for_hotspots = path.resolve()
-            self._hotspot_trace = None
-            self.plotter.reset_camera()
-            self.plotter.enable_mesh_picking(
-                callback=self._on_mesh_picked,
-                use_actor=True,
-                show=False,
-            )
-            self.plotter.render()
+                prepared.append((actor_id, mesh, tuple(patch_faces)))
+
+        self._preview_revision += 1
+        self.plotter.disable_picking()
+        self.plotter.clear()
+        self._actors.clear()
+        self._visualization_pipeline = VisualizationPipeline()
+        self._source_dataset = None
+        self._rendered_dataset = None
+        self._rendered_scalars = None
+        self._dat_dataset = None
+        self._dat_fields = []
+        self._selected_field = None
+        self._current_result = None
+        self._loaded_mesh_for_hotspots = None
+        self._hotspot_trace = None
+        self._hotspot_frame = None
+        self._reset_selection_state()
+        self._mesh_points = points
+        for actor_id, mesh, patch_faces in prepared:
+            self._actors[actor_id] = self.plotter.add_mesh(mesh, name=actor_id)
+            self._patch_face_vertices[actor_id] = patch_faces
+            self._actor_regions[actor_id] = "default"
+        self._loaded_mesh_for_hotspots = path.resolve()
+        self.plotter.reset_camera()
+        self.plotter.enable_mesh_picking(
+            callback=self._on_mesh_picked,
+            use_actor=True,
+            show=False,
+        )
+        self.plotter.render()
 
     def _stable_id_for_actor(self, picked_actor: object) -> str | None:
         """Resolve a picked VTK/PyVista actor to its registered mesh patch ID."""
@@ -475,8 +523,6 @@ class PyVistaQtView(QWidget if QWidget is not None else object):
         if not mesh_path.exists():
             raise FileNotFoundError(case_path)
         inspected = _require_previewable_dat_mesh(mesh_path, summary)
-        if self is not None:
-            self._preview_revision += 1
         import h5py
         import numpy as np
 
@@ -548,19 +594,23 @@ class PyVistaQtView(QWidget if QWidget is not None else object):
             )
             dataset.cell_data[name] = values[:, 0] if field.dimension == 1 else values
 
+        # Commit point: everything above validated without touching the
+        # current scene or invalidating an in-flight preview.
+        self._preview_revision += 1
         self.plotter.disable_picking()
         self.plotter.clear()
         self._actors.clear()
         self._visualization_pipeline = VisualizationPipeline()
         self._reset_selection_state()
         self._current_result = None
-        self._selected_field = None
         self._dat_dataset = dataset
         self._loaded_mesh_for_hotspots = mesh_path.resolve()
         self._hotspot_trace = None
+        self._hotspot_frame = None
         self._source_dataset = None
         self._dat_fields = list(restart.fields)
         scalars = self._dat_fields[0] if self._dat_fields else None
+        self._selected_field = scalars
         self.plotter.add_mesh(dataset, scalars=scalars)
         self._rendered_dataset = dataset
         self._rendered_scalars = scalars
@@ -912,18 +962,33 @@ class PyVistaQtView(QWidget if QWidget is not None else object):
         self._render_visualization(self._visualization_pipeline.clear())
 
     def select(self, stable_id: str) -> None:
-        """Highlight one stable selection target (patch, region or face)."""
+        """Highlight one stable selection target (patch, region or face).
+
+        The target is fully validated (and a face highlight mesh built)
+        before the previous highlight is removed or any actor is dimmed:
+        a failed selection must leave the displayed selection untouched.
+        """
         target = parse_selection_id(stable_id)
-        self._remove_selection_highlight()
+        face_mesh = None
         if target.kind == "patch":
             if stable_id not in self._actors:
                 raise KeyError(stable_id)
+        elif target.kind == "region":
+            if not any(
+                self._actor_regions.get(actor_id) == target.name
+                for actor_id in self._actors
+            ):
+                raise KeyError(stable_id)
+        else:
+            face_mesh = self._face_highlight_mesh(target)
+        self._remove_selection_highlight()
+        if target.kind == "patch":
             for actor_id, actor in self._actors.items():
                 actor.GetProperty().SetOpacity(1.0 if actor_id == stable_id else 0.2)
         elif target.kind == "region":
             self._select_region(target)
         else:
-            self._select_face(target)
+            self._select_face(target, face_mesh)
         self._selection_id = stable_id
         self.plotter.render()
 
@@ -941,8 +1006,8 @@ class PyVistaQtView(QWidget if QWidget is not None else object):
         for actor in region_actors:
             actor.GetProperty().SetOpacity(1.0)
 
-    def _select_face(self, target: Any) -> None:
-        """Add a dedicated highlight actor for one face of a loaded patch."""
+    def _face_highlight_mesh(self, target: Any):
+        """Validate a face target and build its highlight mesh, mutating nothing."""
         import numpy as np
 
         patch_id = target.stable_id.rsplit("/face:", 1)[0]
@@ -953,12 +1018,18 @@ class PyVistaQtView(QWidget if QWidget is not None else object):
             raise KeyError(target.stable_id)
         vertices = patch_faces[target.face_index]
         face_mesh = np.asarray([len(vertices), *vertices], dtype=np.int64)
-        mesh = self._pv.PolyData(self._mesh_points, face_mesh)
-        for actor in self._actors.values():
-            actor.GetProperty().SetOpacity(0.2)
-        self._selection_highlight = self.plotter.add_mesh(
+        return self._pv.PolyData(self._mesh_points, face_mesh)
+
+    def _select_face(self, target: Any, mesh: Any = None) -> None:
+        """Add a dedicated highlight actor for one face of a loaded patch."""
+        if mesh is None:
+            mesh = self._face_highlight_mesh(target)
+        highlight = self.plotter.add_mesh(
             mesh, color="#ff9f43", name="workbench.selection.face"
         )
+        for actor in self._actors.values():
+            actor.GetProperty().SetOpacity(0.2)
+        self._selection_highlight = highlight
 
     def _remove_selection_highlight(self) -> None:
         """Drop the face-highlight actor without touching the mesh actors."""

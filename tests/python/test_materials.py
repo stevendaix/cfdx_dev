@@ -38,3 +38,10 @@ def test_material_spec_rejects_unserializable_name_and_huge_values() -> None:
     ):
         with pytest.raises(ValueError):
             spec.validate()
+
+
+def test_material_spec_rejects_padded_name() -> None:
+    with pytest.raises(ValueError, match="surrounding whitespace"):
+        MaterialSpec(" air ", 1.2, 1.0).validate()
+    # Inner spaces stay valid: only padding aliases another material.
+    MaterialSpec("dry air", 1.2, 1.0).validate()

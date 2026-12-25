@@ -652,7 +652,7 @@ def test_case_file_panel_runs_surface_quality_action(tmp_path):
     panel.mesh_quality_button.click()
     report = panel.preview.toPlainText()
     assert "faces: 1 · valid: 1 · degenerate: 0" in report
-    assert "area min/max: 1 / 1" in report
+    assert "area min/max: 1.0 / 1.0" in report
     assert "Volume-cell skewness" in report
     panel.close()
     app.processEvents()

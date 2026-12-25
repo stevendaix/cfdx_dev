@@ -28,6 +28,10 @@ class MaterialSpec:
     def validate(self) -> None:
         if not isinstance(self.name, str) or not self.name.strip():
             raise ValueError("material name must not be empty")
+        # A padded name is a distinct material from its stripped form in
+        # case/HDF5 artifacts, so " air " would silently not be "air".
+        if self.name != self.name.strip():
+            raise ValueError("material name must not have surrounding whitespace")
         # The name is written to case/HDF5 artifacts: control characters and
         # lone surrogates would corrupt or crash that serialization later.
         if any(ord(char) < 0x20 or ord(char) == 0x7F for char in self.name):

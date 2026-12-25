@@ -94,8 +94,13 @@ def make_simple_boundary(
         vector = None
     else:
         # Bytes would iterate as integer codes, a mapping as its keys and a
-        # set in arbitrary order: none of them is a velocity vector.
-        if isinstance(velocity, (str, bytes, bytearray, Mapping, set, frozenset)):
+        # set in arbitrary order: none of them is a velocity vector. A
+        # bytes-like memoryview iterates as integer codes too, so it must
+        # not bypass the bytes rejection (a numeric memoryview stays valid).
+        if isinstance(velocity, (str, bytes, bytearray, Mapping, set, frozenset)) or (
+            isinstance(velocity, memoryview)
+            and velocity.format in (None, "B", "b", "c")
+        ):
             raise ValueError(
                 "la vitesse doit contenir 3 composantes reelles finies (m/s)"
             )
