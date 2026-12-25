@@ -4,6 +4,7 @@ from __future__ import annotations
 
 from pathlib import Path
 
+from .case import validated_mpi_ranks
 from .case_io import read_case, read_case_with_dat, save_case, save_case_with_dat
 from .dat_io import read_dat_restart
 from .execution import ExecutionController
@@ -397,13 +398,9 @@ if QApplication is not None:
                         "A DAT restart is loaded but no solver restart option is configured"
                     )
                 command.extend([restart_option, str(self._restart_dat)])
-            if self.session.case.execution.mpi_ranks > 1:
-                command = [
-                    "mpiexec",
-                    "-n",
-                    str(self.session.case.execution.mpi_ranks),
-                    *command,
-                ]
+            mpi_ranks = validated_mpi_ranks(self.session.case.execution)
+            if mpi_ranks > 1:
+                command = ["mpiexec", "-n", str(mpi_ranks), *command]
             return command
 
         def _ensure_controller(self) -> ExecutionController:

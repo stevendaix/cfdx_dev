@@ -211,3 +211,63 @@ def test_runtime_support_fails_closed_on_kind_and_geometric_conditions():
             "velocity_value": [0.0, 0.0, 0.0],
         }
     )[0]
+
+
+def test_condition_for_field_declaration_is_authoritative():
+    # A staged condition for an undeclared field is not a configured
+    # condition, even though validate/runtime still reject the orphan.
+    orphan = {
+        "type": "wall",
+        "fields": ["velocity"],
+        "velocity_type": "FIXED_VALUE",
+        "velocity_value": [0.0, 0.0, 0.0],
+        "field_conditions": {
+            "pressure": {"scalar_type": "FIXED_VALUE", "value": 999.0, "gradient": 0.0}
+        },
+    }
+    assert condition_for_field(orphan, "pressure") == {}
+    with pytest.raises(ValueError):
+        validate_boundary_definition(orphan)
+    # A malformed staged entry/container must not resurrect legacy keys.
+    for staged in ({"pressure": "junk"}, "junk"):
+        malformed = {
+            "type": "inlet",
+            "fields": ["pressure"],
+            "scalar_type": "FIXED_VALUE",
+            "value": 5.0,
+            "gradient": 0.0,
+            "field_conditions": staged,
+        }
+        assert condition_for_field(malformed, "pressure") == {}
+    # Legacy velocity without a field list is unambiguous; a legacy
+    # scalar without one cannot be attributed to a specific field.
+    legacy_velocity = {
+        "type": "inlet",
+        "velocity_type": "FIXED_VALUE",
+        "velocity_value": [10.0, 0.0, 0.0],
+    }
+    assert condition_for_field(legacy_velocity, "velocity")["velocity_value"] == [
+        10.0,
+        0.0,
+        0.0,
+    ]
+    legacy_scalar = {
+        "type": "inlet",
+        "scalar_type": "FIXED_VALUE",
+        "value": 101325.0,
+        "gradient": 0.0,
+    }
+    assert condition_for_field(legacy_scalar, "pressure") == {}
+    assert condition_for_field(legacy_scalar, "temperature") == {}
+    # Mutating a returned vector must not rewrite the stored boundary.
+    staged = apply_boundary_condition(
+        apply_boundary_condition(
+            {}, patch_type="inlet", field="pressure", mode="FIXED_VALUE", value=1.0
+        ),
+        patch_type="inlet",
+        field="velocity",
+        mode="FIXED_VALUE",
+        velocity=(1.0, 0.0, 0.0),
+    )
+    condition_for_field(staged, "velocity")["velocity_value"][0] = 99.0
+    assert condition_for_field(staged, "velocity")["velocity_value"] == [1.0, 0.0, 0.0]

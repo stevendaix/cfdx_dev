@@ -111,20 +111,64 @@ def _mode(field: str, mode: str) -> str:
     return mode
 
 
+def _copy_condition(condition: Mapping[str, object]) -> dict[str, object]:
+    # Copy list values (velocity_value) so mutating the returned condition
+    # cannot rewrite the stored boundary through aliasing.
+    return {
+        key: list(value) if isinstance(value, list) else value
+        for key, value in condition.items()
+    }
+
+
 def condition_for_field(
     boundary: Mapping[str, object], field: str
 ) -> dict[str, object]:
-    """Return stored condition for exactly one selected field, if present."""
+    """Return stored condition for exactly one selected field, if present.
+
+    The ``fields`` list is the declaration authority: a staged condition
+    for a field that is not declared there is not a configured condition
+    (validate/runtime still reject the orphan), and a malformed staged
+    entry must not resurrect the legacy keys it replaced. A legacy
+    velocity condition without a field list is unambiguous and readable;
+    a legacy scalar condition without one cannot be attributed to a
+    specific scalar field, so it is not guessed.
+    """
     if not isinstance(boundary, Mapping):
         raise ValueError("boundary definition must be a mapping")  # noqa: TRY004
     if not isinstance(field, str) or field not in FIELD_SPECS:
         raise ValueError(f"unsupported field: {field!r}")
-    staged = boundary.get("field_conditions", {})
-    if isinstance(staged, dict) and field in staged and isinstance(staged[field], dict):
-        return dict(staged[field])
     recorded = boundary.get("fields")
-    if isinstance(recorded, list) and recorded == [field]:
-        return {key: boundary[key] for key in _LEGACY_KEYS if key in boundary}
+    declared = (
+        list(recorded)
+        if isinstance(recorded, (list, tuple))
+        and all(isinstance(name, str) for name in recorded)
+        else []
+    )
+    if "field_conditions" in boundary:
+        staged = boundary["field_conditions"]
+        if not isinstance(staged, Mapping):
+            return {}
+        if field in staged:
+            entry = staged[field]
+            if field not in declared or not isinstance(entry, Mapping):
+                return {}
+            return _copy_condition(entry)
+    if declared == [field]:
+        return _copy_condition(
+            {key: boundary[key] for key in _LEGACY_KEYS if key in boundary}
+        )
+    if (
+        field == "velocity"
+        and (recorded is None or recorded == [] or recorded == ())
+        and any(key in boundary for key in ("velocity_type", "velocity_value"))
+    ):
+        return _copy_condition(
+            {
+                key: boundary[key]
+                for key in ("velocity_type", "velocity_value")
+                if key in boundary
+            }
+        )
     return {}
 
 

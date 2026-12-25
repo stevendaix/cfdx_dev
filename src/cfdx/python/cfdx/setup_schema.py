@@ -11,7 +11,8 @@ from collections.abc import Callable
 from dataclasses import dataclass
 from typing import Any
 
-from .boundary_setup import fields_for_boundary_type
+from .boundary_editor import condition_for_field
+from .boundary_setup import fields_for_boundary_type, fields_for_field
 from .case import Case
 from .physics_setup import TURBULENCE_MODELS, physics_spec
 from .setup_model import (
@@ -190,8 +191,25 @@ def _boundary_fields(case: Case) -> tuple[SetupField, ...]:
         boundary_type = boundary.get("type")
         if not isinstance(boundary_type, str):
             continue
+        # A single declared field determines the exposed specs: a pressure
+        # outlet exposes value/gradient, not velocity components. Without
+        # a single declaration, fall back to the patch-type specs.
+        declared = boundary.get("fields")
+        single_field = (
+            declared[0]
+            if isinstance(declared, (list, tuple))
+            and len(declared) == 1
+            and isinstance(declared[0], str)
+            else None
+        )
         try:
-            specs = fields_for_boundary_type(boundary_type)
+            patch_specs = fields_for_boundary_type(boundary_type)
+            specs = (
+                fields_for_field(single_field)
+                if single_field is not None
+                and any(spec.name != "type" for spec in patch_specs)
+                else patch_specs
+            )
         except KeyError:
             continue
         for spec in specs:
@@ -199,12 +217,33 @@ def _boundary_fields(case: Case) -> tuple[SetupField, ...]:
                 continue
             key = f"boundaries.{name}.{spec.name}"
 
-            def reader(c: Case, bn: str = name, fn: str = spec.name) -> Any:
+            def reader(
+                c: Case,
+                bn: str = name,
+                fn: str = spec.name,
+                field: str | None = single_field,
+            ) -> Any:
                 current = (
                     c.boundaries.get(bn) if isinstance(c.boundaries, dict) else None
                 )
                 if not isinstance(current, dict):
                     return None
+                # value_x/value_y/value_z are virtual per-component names
+                # for the canonical velocity_value vector (legacy, staged
+                # or single-field); no producer stores them as wire keys.
+                # A stored component is only a fallback when no canonical
+                # vector is present.
+                if fn in ("value_x", "value_y", "value_z"):
+                    vector = condition_for_field(current, "velocity").get(
+                        "velocity_value"
+                    )
+                    if isinstance(vector, (list, tuple)) and len(vector) == 3:
+                        return vector[("value_x", "value_y", "value_z").index(fn)]
+                    return current.get(fn)
+                if field is not None and field != "velocity":
+                    condition = condition_for_field(current, field)
+                    if fn in condition:
+                        return condition[fn]
                 return current.get(fn)
 
             fields.append(

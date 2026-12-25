@@ -94,6 +94,39 @@ def test_setup_schema_skips_unaddressable_boundaries():
     assert wall.value(case) is None
 
 
+def test_setup_schema_reads_canonical_velocity_components() -> None:
+    # value_x/value_y/value_z are virtual component names: the canonical
+    # producer stores velocity_value, and the schema must read it instead
+    # of reporting the components as unset.
+    case = Case()
+    case.set_boundary(
+        "inlet",
+        type="inlet",
+        fields=["velocity"],
+        velocity_type="FIXED_VALUE",
+        velocity_value=[10.0, -2.0, 0.5],
+    )
+    schema = build_setup_schema(case)
+    assert schema.field("boundaries.inlet.value_x").value(case) == 10.0
+    assert schema.field("boundaries.inlet.value_y").value(case) == -2.0
+    assert schema.field("boundaries.inlet.value_z").value(case) == 0.5
+    # A single declared scalar field exposes value/gradient, not velocity
+    # components.
+    case.set_boundary(
+        "outlet",
+        type="outlet",
+        fields=["pressure"],
+        scalar_type="FIXED_VALUE",
+        value=101325.0,
+        gradient=0.0,
+    )
+    schema = build_setup_schema(case)
+    assert schema.field("boundaries.outlet.value").value(case) == 101325.0
+    assert "boundaries.outlet.value_x" not in {
+        field.key for field in schema.domain("boundaries").fields
+    }
+
+
 def test_setup_schema_rejects_malformed_metadata():
     import pytest
     from cfdx.setup_schema import SetupDomain, SetupField, SetupSchema
