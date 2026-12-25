@@ -29,6 +29,11 @@ int main() {
                     interior_breakdown.max_residual_diffusion)<1e-14 &&
            std::abs(interior_breakdown.max_residual_lhs-1.0)<1e-13,
            "interior worst-row advection/diffusion balance is inconsistent");
+    expect(interior_breakdown.max_residual_gradient_norm==0.0 &&
+           interior_breakdown.max_residual_ux==0.0 &&
+           interior_breakdown.max_residual_uy==0.0 &&
+           interior_breakdown.max_residual_uz==0.0,
+           "symmetric ridge must report zero signed direction");
     // Zero field must retain the unit source even when U is undefined/zero.
     std::fill(d.begin(),d.end(),0.0);
     expect(std::abs(wall_distance_pde_residual_inf(
@@ -63,6 +68,10 @@ int main() {
            std::abs(cut_breakdown.max_residual_inf-
                     std::abs(cut_breakdown.max_residual_lhs-1.0))<1e-13,
            "cut-cell worst-row advection/diffusion balance is inconsistent");
+    expect(std::abs(cut_breakdown.max_residual_gradient_norm-.15)<1e-13 &&
+           std::abs(cut_breakdown.max_residual_ux-1.0)<1e-13 &&
+           cut_breakdown.max_residual_uy==0.0 && cut_breakdown.max_residual_uz==0.0,
+           "fractional-cut gradient provenance is inconsistent");
     // A stationary fractional-cut row with nonzero U also distinguishes the
     // operators without relying on the old zero-gradient skip: d_P=.2,
     // d_E=.95 gives transport=4/3 and the assembled Laplacian=20/3.
@@ -127,6 +136,20 @@ int main() {
             "exhausted transport reported a residual from a different iterate");
         expect(!trace.history.empty() && trace.history.back().iteration==budget,
             "transport trace omitted the returned iterate");
+        if(budget==5) {
+            WallDistanceAdvectionDiffusionDiagnostics dense;
+            dense.dense_tail_sweeps=5;
+            const auto dense_result=compute_wall_distance(
+                WallDistanceMethod::ADVECTION_DIFFUSION,finite_wall,budget_grid,budget,&dense);
+            expect(dense_result.distance==exhausted.distance &&
+                   dense_result.residual_inf==exhausted.residual_inf &&
+                   dense_result.iterations==exhausted.iterations &&
+                   dense_result.converged==exhausted.converged,
+                   "dense diagnostic changed the transport result");
+            expect(dense.history.size()==5,"dense diagnostic omitted a sweep");
+            for(std::size_t i=0;i<dense.history.size();++i)
+                expect(dense.history[i].iteration==i+1,"dense diagnostic sweep order incorrect");
+        }
         if(budget==0 && !trace.history.empty())
             expect(std::isinf(trace.history.back().max_change),
                 "a zero-sweep diagnostic must not invent a measured update");

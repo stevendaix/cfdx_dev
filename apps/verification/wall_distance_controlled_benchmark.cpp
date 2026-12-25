@@ -429,6 +429,7 @@ int main(int argc, char** argv)
             const std::size_t budget = wall_distance_iteration_budget(method, n);
             const auto t0 = std::chrono::steady_clock::now();
             WallDistanceAdvectionDiffusionDiagnostics advection_diagnostics;
+            advection_diagnostics.dense_tail_sweeps=24;
             auto* diagnostics =
                 method==WallDistanceMethod::ADVECTION_DIFFUSION &&
                 advection_trace_path && *advection_trace_path
@@ -451,7 +452,8 @@ int main(int argc, char** argv)
                              "max_residual_i,max_residual_j,max_residual_k,"
                              "max_residual_x,max_residual_y,max_residual_z,max_residual_distance,"
                              "fixed_wall_seed_samples,fixed_outer_boundary_samples,"
-                             "active_wall_adjacent_samples\n";
+                             "active_wall_adjacent_samples,gradient_x,gradient_y,gradient_z,"
+                             "gradient_norm,direction_x,direction_y,direction_z\n";
                 trace << std::setprecision(16);
                 for(const auto& sample:advection_diagnostics.history) {
                     const auto& b=sample.residual;
@@ -466,7 +468,10 @@ int main(int argc, char** argv)
                           << ',' << b.max_residual_i << ',' << b.max_residual_j << ',' << b.max_residual_k
                           << ',' << b.max_residual_x << ',' << b.max_residual_y << ',' << b.max_residual_z
                           << ',' << b.max_residual_distance << ',' << b.fixed_wall_seed_samples
-                          << ',' << b.fixed_outer_boundary_samples << ',' << b.active_wall_adjacent_samples << '\n';
+                          << ',' << b.fixed_outer_boundary_samples << ',' << b.active_wall_adjacent_samples
+                          << ',' << b.max_residual_gx << ',' << b.max_residual_gy << ',' << b.max_residual_gz
+                          << ',' << b.max_residual_gradient_norm << ',' << b.max_residual_ux
+                          << ',' << b.max_residual_uy << ',' << b.max_residual_uz << '\n';
                 }
                 advection_trace_header_written=true;
             }
