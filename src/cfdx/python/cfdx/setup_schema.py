@@ -16,10 +16,10 @@ from .case import Case
 from .physics_setup import TURBULENCE_MODELS, physics_spec
 from .setup_model import (
     ChangeImpact,
+    Parameter,
     ParameterType,
-    _normalize_choices,
     _require_text,
-    _value_matches_kind,
+    _validate_choices,
 )
 
 ValueReader = Callable[[Case], Any]
@@ -39,28 +39,32 @@ class SetupField:
     impact: ChangeImpact = ChangeImpact.HOT
 
     def __post_init__(self) -> None:
-        _require_text(self.key, "setup field key", allow_whitespace=False)
-        _require_text(self.label, "setup field label")
+        _require_text(
+            self.key, "setup field key", max_length=1024, allow_whitespace=False
+        )
+        _require_text(self.label, "setup field label", max_length=1024)
         if not isinstance(self.kind, ParameterType):
             raise ValueError(f"{self.key}: kind must be a ParameterType")  # noqa: TRY004
         if not callable(self.reader):
             raise ValueError(f"{self.key}: reader must be callable")  # noqa: TRY004
         if self.unit is not None:
-            _require_text(self.unit, f"{self.key}: unit")
-        choices = _normalize_choices(self.choices, f"{self.key}: choices")
-        for choice in choices:
-            if not _value_matches_kind(choice, self.kind):
-                raise ValueError(
-                    f"{self.key}: choice {choice!r} does not match {self.kind.value}"
-                )
-        object.__setattr__(self, "choices", choices)
+            _require_text(self.unit, f"{self.key} unit", max_length=256)
+        _validate_choices(self.key, self.kind, self.choices)
         if not isinstance(self.editable, bool):
-            raise ValueError(f"{self.key}: editable must be a bool")  # noqa: TRY004
+            raise ValueError(f"{self.key}: editable must be bool")  # noqa: TRY004
         if not isinstance(self.impact, ChangeImpact):
             raise ValueError(f"{self.key}: impact must be a ChangeImpact")  # noqa: TRY004
 
     def value(self, case: Case) -> Any:
-        return self.reader(case)
+        if not isinstance(case, Case):
+            raise ValueError("setup field value requires a Case")  # noqa: TRY004
+        result = self.reader(case)
+        if result is None:
+            # An unset boundary value is a legitimate absence, not a
+            # mistyped value.
+            return None
+        Parameter(self.key, result, self.kind, self.unit, self.choices).validate()
+        return result
 
 
 @dataclass(frozen=True)
@@ -72,17 +76,17 @@ class SetupDomain:
     fields: tuple[SetupField, ...]
 
     def __post_init__(self) -> None:
-        _require_text(self.key, "setup domain key", allow_whitespace=False)
-        _require_text(self.label, "setup domain label")
-        if isinstance(self.fields, list):
-            object.__setattr__(self, "fields", tuple(self.fields))
+        _require_text(
+            self.key, "setup domain key", max_length=256, allow_whitespace=False
+        )
+        _require_text(self.label, "setup domain label", max_length=1024)
         if not isinstance(self.fields, tuple) or not all(
             isinstance(field, SetupField) for field in self.fields
         ):
-            raise ValueError(f"{self.key}: fields must be a tuple of SetupField")
+            raise ValueError("setup domain fields must be a tuple of SetupField")
         keys = [field.key for field in self.fields]
         if len(set(keys)) != len(keys):
-            raise ValueError(f"{self.key}: duplicate setup field keys")
+            raise ValueError(f"duplicate setup field key in domain {self.key!r}")
 
 
 @dataclass(frozen=True)
@@ -92,18 +96,16 @@ class SetupSchema:
     domains: tuple[SetupDomain, ...]
 
     def __post_init__(self) -> None:
-        if isinstance(self.domains, list):
-            object.__setattr__(self, "domains", tuple(self.domains))
         if not isinstance(self.domains, tuple) or not all(
             isinstance(domain, SetupDomain) for domain in self.domains
         ):
-            raise ValueError("domains must be a tuple of SetupDomain")
+            raise ValueError("setup schema domains must be a tuple of SetupDomain")
         domain_keys = [domain.key for domain in self.domains]
         if len(set(domain_keys)) != len(domain_keys):
-            raise ValueError("duplicate setup domain keys")
+            raise ValueError("duplicate setup domain key")
         field_keys = [field.key for domain in self.domains for field in domain.fields]
         if len(set(field_keys)) != len(field_keys):
-            raise ValueError("duplicate setup field keys")
+            raise ValueError("duplicate setup field key")
 
     def domain(self, key: str) -> SetupDomain:
         if not isinstance(key, str):
@@ -129,28 +131,42 @@ def _physics_fields(case: Case) -> tuple[SetupField, ...]:
     for spec_key in ("incompressible", "energy", "turbulence"):
         spec = physics_spec(spec_key)
         model = physics.get(spec_key)
-        if not isinstance(model, dict) or model.get("enabled", False) is not True:
+        if not isinstance(model, dict):
+            continue
+        # A present model without an explicit flag is enabled, matching
+        # validation and the setup panel; a non-bool flag such as the
+        # string "false" must not read as enabled through truthiness.
+        enabled = model.get("enabled", True)
+        if not isinstance(enabled, bool):
+            raise ValueError(f"physics.{spec_key}.enabled must be bool")  # noqa: TRY004
+        if not enabled:
             continue
         for field in spec.fields:
             key = f"physics.{spec_key}.{field.name}"
-            choices = (
-                TURBULENCE_MODELS
-                if spec_key == "turbulence" and field.kind is ParameterType.CHOICE
-                else ()
-            )
+
+            def reader(
+                c: Case,
+                sk: str = spec_key,
+                fn: str = field.name,
+                default: Any = field.default,
+            ) -> Any:
+                current = c.physics.get(sk) if isinstance(c.physics, dict) else None
+                if not isinstance(current, dict):
+                    return default
+                return current.get(fn, default)
+
             fields.append(
                 SetupField(
                     key,
                     f"{spec.label}: {field.name.replace('_', ' ').title()}",
                     field.kind,
-                    lambda c, sk=spec_key, fn=field.name, default=field.default: (
-                        c.physics[sk].get(fn, default)
-                        if isinstance(c.physics, dict)
-                        and isinstance(c.physics.get(sk), dict)
-                        else default
-                    ),
+                    reader,
                     field.unit,
-                    choices,
+                    TURBULENCE_MODELS
+                    if spec_key == "turbulence"
+                    and field.name == "model"
+                    and field.kind is ParameterType.CHOICE
+                    else (),
                     True,
                     ChangeImpact.REQUIRES_RESTART,
                 )
@@ -160,17 +176,16 @@ def _physics_fields(case: Case) -> tuple[SetupField, ...]:
 
 def _boundary_fields(case: Case) -> tuple[SetupField, ...]:
     fields: list[SetupField] = []
-    boundaries = case.boundaries if isinstance(case.boundaries, dict) else {}
-    for name, boundary in sorted(boundaries.items(), key=lambda item: str(item[0])):
+    for name, boundary in sorted(
+        case.boundaries.items(), key=lambda item: str(item[0])
+    ):
+        _require_text(name, "boundary name", max_length=1024)
         if not isinstance(boundary, dict):
             continue
-        # The field key is dot-separated, so a boundary name that is not
-        # clean text without dots cannot be addressed unambiguously.
-        try:
-            _require_text(name, "boundary name", allow_whitespace=False)
-        except ValueError:
-            continue
-        if "." in name:
+        # The field key is dot-separated, so a boundary name with dots or
+        # whitespace cannot be addressed unambiguously; skip it rather
+        # than exposing a colliding key.
+        if "." in name or any(char.isspace() for char in name):
             continue
         boundary_type = boundary.get("type")
         if not isinstance(boundary_type, str):
@@ -183,17 +198,21 @@ def _boundary_fields(case: Case) -> tuple[SetupField, ...]:
             if spec.name == "type":
                 continue
             key = f"boundaries.{name}.{spec.name}"
+
+            def reader(c: Case, bn: str = name, fn: str = spec.name) -> Any:
+                current = (
+                    c.boundaries.get(bn) if isinstance(c.boundaries, dict) else None
+                )
+                if not isinstance(current, dict):
+                    return None
+                return current.get(fn)
+
             fields.append(
                 SetupField(
                     key,
                     f"{name}: {spec.name.replace('_', ' ').title()}",
                     spec.kind,
-                    lambda c, bn=name, fn=spec.name: (
-                        c.boundaries[bn].get(fn)
-                        if isinstance(c.boundaries, dict)
-                        and isinstance(c.boundaries.get(bn), dict)
-                        else None
-                    ),
+                    reader,
                     spec.unit,
                     (),
                     True,
@@ -206,7 +225,22 @@ def _boundary_fields(case: Case) -> tuple[SetupField, ...]:
 def build_setup_schema(case: Case) -> SetupSchema:
     """Build the current schema without copying or mutating case state."""
     if not isinstance(case, Case):
-        raise TypeError("case must be a Case")
+        raise ValueError("setup schema requires a Case")  # noqa: TRY004
+    for attribute in ("physics", "boundaries", "numerics"):
+        if not isinstance(getattr(case, attribute), dict):
+            raise ValueError(f"case.{attribute} must be a mapping")  # noqa: TRY004
+    if not hasattr(case.execution, "solver"):
+        raise ValueError("case.execution must carry a solver")
+
+    def cfl_reader(c: Case) -> Any:
+        if not isinstance(c.numerics, dict):
+            return 1.0
+        return c.numerics.get("cfl", 1.0)
+
+    def solver_reader(c: Case) -> Any:
+        solver = getattr(c.execution, "solver", None)
+        return solver or ""
+
     numerics = SetupDomain(
         "numerics",
         "Numerics",
@@ -215,9 +249,7 @@ def build_setup_schema(case: Case) -> SetupSchema:
                 "numerics.cfl",
                 "CFL",
                 ParameterType.REAL,
-                lambda c: (
-                    c.numerics.get("cfl", 1.0) if isinstance(c.numerics, dict) else 1.0
-                ),
+                cfl_reader,
                 impact=ChangeImpact.HOT,
             ),
         ),
@@ -230,11 +262,7 @@ def build_setup_schema(case: Case) -> SetupSchema:
                 "execution.solver",
                 "Solver executable",
                 ParameterType.STRING,
-                lambda c: (
-                    c.execution.solver
-                    if isinstance(getattr(c.execution, "solver", None), str)
-                    else ""
-                ),
+                solver_reader,
                 impact=ChangeImpact.REQUIRES_RESTART,
             ),
         ),

@@ -325,19 +325,21 @@ def test_api_guards_reject_malformed_arguments(tmp_path):
         read_cell_trace(fixture_trace(tmp_path), max_bytes=100000.5)  # type: ignore[arg-type]
     with pytest.raises(CellConvergenceError, match="path"):
         read_cell_trace(123)  # type: ignore[arg-type]
-    for cell_id in (-1, trace.n_cells, True):
-        frame = CellFrame(
-            4,
-            6,
-            0,
-            5,
-            2,
-            True,
-            (2.0, 1.0, 1.0),
-            (CellSample(cell_id, (0, 0, 0), (0, 0, 0), 9.9, 0, 0),),  # type: ignore[arg-type]
-        )
-        with pytest.raises(ValueError, match="cell ID"):
-            sampled_cell_scalar_map(trace, frame)
+    for cell_id in (-1, True):
+        with pytest.raises(ValueError, match="cell_id"):
+            CellSample(cell_id, (0, 0, 0), (0, 0, 0), 9.9, 0, 0)  # type: ignore[arg-type]
+    frame = CellFrame(
+        4,
+        6,
+        0,
+        5,
+        2,
+        True,
+        (2.0, 1.0, 1.0),
+        (CellSample(trace.n_cells, (0, 0, 0), (0, 0, 0), 9.9, 0, 0),),
+    )
+    with pytest.raises(ValueError, match="cell ID"):
+        sampled_cell_scalar_map(trace, frame)
 
 
 def test_trace_rejects_unencodable_mesh_source_and_huge_counts(tmp_path) -> None:
@@ -370,17 +372,14 @@ def test_direct_frame_rejects_nonfinite_metrics(tmp_path) -> None:
 
     trace = read_cell_trace(fixture_trace(tmp_path))
     for score in (float("nan"), float("inf"), -1.0, True):
-        frame = CellFrame(
-            4,
-            6,
-            0,
-            5,
-            2,
-            True,
-            (2.0, 1.0, 1.0),
-            (CellSample(2, (0, 0, 0), (0, 0, 0), score, 0, 0),),  # type: ignore[arg-type]
-        )
-        with pytest.raises(ValueError, match="finite"):
-            frame.ranked()
-        with pytest.raises(ValueError, match="finite"):
-            sampled_cell_scalar_map(trace, frame)
+        # Direct construction rejects garbage metrics immediately.
+        with pytest.raises(ValueError, match="finite|numeric"):
+            CellSample(2, (0, 0, 0), (0, 0, 0), score, 0, 0)  # type: ignore[arg-type]
+    # A sample mutated after construction is still rejected by consumers.
+    sample = CellSample(2, (0, 0, 0), (0, 0, 0), 1.0, 0, 0)
+    frame = CellFrame(4, 6, 0, 5, 2, True, (2.0, 1.0, 1.0), (sample,))
+    object.__setattr__(sample, "momentum_scaled", float("nan"))
+    with pytest.raises(ValueError, match="finite"):
+        frame.ranked()
+    with pytest.raises(ValueError, match="finite"):
+        sampled_cell_scalar_map(trace, frame)

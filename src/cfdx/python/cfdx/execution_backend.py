@@ -36,6 +36,22 @@ _TIME_LIMIT = re.compile(
 )
 
 
+def _valid_time_limit(value: str) -> bool:
+    """Reject zero durations and minute/second fields of 60 or more."""
+    if value in {"UNLIMITED", "INFINITE"}:
+        return True
+    days, _, rest = value.partition("-")
+    fields = (rest or days).split(":")
+    numbers = [int(field) for field in fields]
+    if rest:
+        numbers.insert(0, int(days))
+    if not any(numbers):
+        return False
+    # Trailing fields are minutes/seconds in every colon form; a lone
+    # minutes count may exceed 59.
+    return all(number < 60 for number in numbers[1:]) if len(fields) > 1 else True
+
+
 def _validate_count(value: int, name: str) -> int:
     if isinstance(value, bool) or not isinstance(value, int):
         raise TypeError(f"{name} must be an integer")
@@ -63,6 +79,7 @@ class SlurmConfig:
         if self.time_limit is not None and (
             not isinstance(self.time_limit, str)
             or _TIME_LIMIT.fullmatch(self.time_limit) is None
+            or not _valid_time_limit(self.time_limit)
         ):
             raise ValueError(
                 "time_limit must be a Slurm duration "

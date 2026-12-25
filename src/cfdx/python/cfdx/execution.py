@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import os
 from collections.abc import Callable
 from dataclasses import dataclass
 from pathlib import Path
@@ -17,7 +18,12 @@ from .convergence_evidence import (
 from .metrics import SolverMetrics, SolverMetricsParser
 from .monitors import MonitorSample, MonitorSeries
 from .probe_stream import ProbeStreamSample, parse_probe_stream_line
-from .runner import ProcessResult, SolverRunner
+from .runner import (
+    ProcessResult,
+    SolverRunner,
+    validate_command,
+    validate_timeout,
+)
 from .session import CFDXSession, SimulationState
 
 
@@ -26,11 +32,20 @@ class ExecutionError:
     returncode: int
     command: tuple[str, ...]
 
+    def __post_init__(self) -> None:
+        if isinstance(self.returncode, bool) or not isinstance(self.returncode, int):
+            raise TypeError("returncode must be an integer")
+        object.__setattr__(self, "command", validate_command(self.command))
+
 
 class ExecutionController:
     """Drive solver execution without blocking the caller."""
 
     def __init__(self, session: CFDXSession, runner: SolverRunner) -> None:
+        if not isinstance(session, CFDXSession):
+            raise TypeError("session must be a CFDXSession")
+        if not isinstance(runner, SolverRunner):
+            raise TypeError("runner must be a SolverRunner")
         self.session = session
         self.runner = runner
         self.parser = SolverMetricsParser()
@@ -58,13 +73,25 @@ class ExecutionController:
         Do not guess a directory from the current working directory.
         """
         candidate = self.session.case.execution.output_dir
+        if candidate is not None and (
+            not isinstance(candidate, (str, os.PathLike))
+            or not str(candidate).strip()
+            or "\x00" in str(candidate)
+        ):
+            raise ValueError("case execution output_dir must be a non-blank path")
         if not candidate:
-            command = tuple(self.runner.command)
+            # Revalidate: a mutated command must not be scanned (or later
+            # exec'd) as something other than an argument tuple.
+            command = validate_command(self.runner.command)
             for index, arg in enumerate(command):
-                if arg == "--output-dir" and index + 1 < len(command):
+                if arg == "--output-dir":
+                    if index + 1 >= len(command) or command[index + 1].startswith("-"):
+                        raise ValueError("--output-dir requires a directory value")
                     candidate = command[index + 1]
                 elif arg.startswith("--output-dir="):
                     candidate = arg.split("=", 1)[1]
+                    if not candidate.strip():
+                        raise ValueError("--output-dir requires a directory value")
         directory = Path(candidate) if candidate else None
         if directory is not None and not directory.is_absolute() and self.runner.cwd:
             directory = Path(self.runner.cwd) / directory
@@ -81,7 +108,10 @@ class ExecutionController:
         This check prevents known loss of multiple fields on direct Run/Restart;
         it does not claim that a native bridge exists for legacy boundaries.
         """
-        for name, boundary in self.session.case.boundaries.items():
+        boundaries = self.session.case.boundaries
+        if not isinstance(boundaries, dict):
+            raise TypeError("case boundaries must be a mapping")
+        for name, boundary in boundaries.items():
             try:
                 validate_boundary_definition(boundary)
             except (ValueError, KeyError, TypeError) as exc:
@@ -89,8 +119,20 @@ class ExecutionController:
                     f"boundary {name!r} cannot be sent to the native solver: {exc}"
                 ) from exc
 
+    def _assert_launchable(self) -> None:
+        for name in ("on_output", "on_metrics", "on_probe_sample", "on_complete"):
+            callback = getattr(self, name)
+            if callback is not None and not callable(callback):
+                raise TypeError(f"{name} must be callable or None")
+        if self.runner.running:
+            # Do not move the session to FAILED for a process that is
+            # still running under this runner.
+            raise RuntimeError("solver is already running")
+
     def restart(self, dat_path: str | Path) -> None:
         """Restart through the runner using the case-configured checkpoint option."""
+        if not isinstance(dat_path, (str, os.PathLike)) or not str(dat_path).strip():
+            raise TypeError("dat_path must be a non-blank path")
         path = Path(dat_path)
         if not path.is_file():
             raise FileNotFoundError(path)
@@ -101,6 +143,7 @@ class ExecutionController:
             raise ValueError(
                 "A DAT restart is loaded but no solver restart option is configured"
             )
+        self._assert_launchable()
         self._assert_native_boundary_ready()
         output_dir = self._prepare_run_evidence()
         self.session.run()
@@ -125,6 +168,7 @@ class ExecutionController:
             raise
 
     def start(self) -> None:
+        self._assert_launchable()
         self._assert_native_boundary_ready()
         output_dir = self._prepare_run_evidence()
         self.session.run()
@@ -147,6 +191,10 @@ class ExecutionController:
             raise
 
     def _output(self, line: str, is_stderr: bool) -> None:
+        if not isinstance(line, str):
+            raise TypeError("output line must be text")
+        if not isinstance(is_stderr, bool):
+            raise TypeError("is_stderr must be a bool")
         is_probe_stream_line = not is_stderr and (
             line == "CFDX_PROBE_SAMPLE_V1" or line.startswith("CFDX_PROBE_SAMPLE_V1\t")
         )
@@ -224,6 +272,18 @@ class ExecutionController:
         self.convergence_evidence = None
         self.convergence_verdict = None
         self.convergence_evidence_error = None
+        try:
+            if not isinstance(result, ProcessResult):
+                raise TypeError("result must be a ProcessResult")
+            result = ProcessResult(
+                result.returncode, result.command, output_dir=result.output_dir
+            )
+        except (TypeError, ValueError) as exc:
+            self.convergence_evidence_error = f"invalid process result: {exc}"
+            self.session.state = SimulationState.FAILED
+            if self.on_complete:
+                self.on_complete(result)
+            return
         if self._stop_requested:
             self.session.state = SimulationState.STOPPED
         elif result.returncode in (0, 1) and result.output_dir is not None:
@@ -271,6 +331,10 @@ class ExecutionController:
         self.session.run()
 
     def stop(self, timeout: float = 5.0) -> None:
+        # Validate first: an invalid timeout must not leave
+        # _stop_requested set, or a later natural completion would be
+        # misreported as a user stop.
+        timeout = validate_timeout(timeout)
         if self.session.state not in {SimulationState.RUNNING, SimulationState.PAUSED}:
             return
         self._stop_requested = True

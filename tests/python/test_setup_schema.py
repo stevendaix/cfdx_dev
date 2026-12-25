@@ -54,18 +54,34 @@ def test_setup_schema_physics_defaults_are_per_field():
     assert model.choices == ("LAMINAR",)
 
 
-def test_setup_schema_survives_malformed_case_sections():
+def test_setup_schema_rejects_malformed_case_sections():
+    import pytest
+
+    # A non-bool enabled flag is rejected, not read through truthiness.
     case = Case()
     case.physics = {"incompressible": {"enabled": "false"}}
+    with pytest.raises(ValueError, match="enabled must be bool"):
+        build_setup_schema(case)
+    # A non-text boundary name is rejected.
+    case = Case()
+    case.boundaries = {17: {"type": "inlet"}}
+    with pytest.raises(ValueError, match="boundary name"):
+        build_setup_schema(case)
+    # A non-mapping section is rejected.
+    case = Case()
+    case.numerics = "bad"
+    with pytest.raises(ValueError, match="numerics must be a mapping"):
+        build_setup_schema(case)
+
+
+def test_setup_schema_skips_unaddressable_boundaries():
+    case = Case()
     case.boundaries = {
-        17: {"type": "inlet"},
         "a.b": {"type": "inlet"},
         "inlet": {"type": "unknown_type"},
         "wall": {"type": "wall", "value_x": 1.0},
     }
-    case.numerics = "bad"
     schema = build_setup_schema(case)
-    assert schema.domain("physics").fields == ()
     boundary_keys = {field.key for field in schema.domain("boundaries").fields}
     assert boundary_keys == {
         "boundaries.wall.value_x",
@@ -95,7 +111,7 @@ def test_setup_schema_rejects_malformed_metadata():
         SetupDomain("d", "Domain", (field, field))
     with pytest.raises(ValueError):
         SetupSchema((SetupDomain("d", "A", ()), SetupDomain("d", "B", ())))
-    with pytest.raises(TypeError):
+    with pytest.raises(ValueError):
         build_setup_schema(None)
     with pytest.raises(TypeError):
         setup_fields_for_selection(Case(), 17)

@@ -1,5 +1,7 @@
 from __future__ import annotations
 
+import copy
+import os
 import subprocess
 from dataclasses import dataclass, field
 from pathlib import Path
@@ -19,6 +21,17 @@ class ExecutionConfig:
     restart_option: str | None = "--restart"
 
 
+def _is_argv_text(value: object) -> bool:
+    """Non-blank text usable as one argv token (no NUL/surrogate)."""
+    if not isinstance(value, str) or not value.strip() or "\x00" in value:
+        return False
+    try:
+        value.encode("utf-8")
+    except UnicodeEncodeError:
+        return False
+    return True
+
+
 @dataclass
 class Case:
     """Python-side case orchestration; numerical kernels remain in C++."""
@@ -32,7 +45,19 @@ class Case:
     probes: list[Probe] = field(default_factory=list)
 
     def enable(self, model: str) -> Case:
-        self.physics[model] = {"enabled": True}
+        if not isinstance(model, str) or not model.strip():
+            raise ValueError("physics model name must be non-blank text")
+        if not isinstance(self.physics, dict):
+            raise ValueError("case physics must be a mapping")  # noqa: TRY004
+        existing = self.physics.get(model)
+        if existing is None and model not in self.physics:
+            self.physics[model] = {"enabled": True}
+        elif isinstance(existing, dict):
+            # Preserve parameters already configured for the model;
+            # replacing the mapping silently discarded them.
+            existing["enabled"] = True
+        else:
+            raise ValueError(f"physics definition for {model!r} must be a mapping")
         return self
 
     def set_numerics(self, **values: Any) -> Case:
@@ -44,12 +69,14 @@ class Case:
         return self
 
     def as_dict(self) -> dict[str, Any]:
+        # Deep copies: mutating the returned document (e.g. while
+        # preparing a save) must not mutate the live case sections.
         return {
             "name": self.name,
-            "physics": self.physics,
-            "numerics": self.numerics,
-            "boundaries": self.boundaries,
-            "materials": self.materials,
+            "physics": copy.deepcopy(self.physics),
+            "numerics": copy.deepcopy(self.numerics),
+            "boundaries": copy.deepcopy(self.boundaries),
+            "materials": copy.deepcopy(self.materials),
             "probes": [probe.to_dict() for probe in self.probes],
             "execution": {
                 "policy": self.execution.policy,
@@ -63,41 +90,56 @@ class Case:
         }
 
     def run(self, case_file: Path, extra_args: list[str] | None = None) -> int:
-        if not self.execution.solver:
+        execution = self.execution
+        solver = getattr(execution, "solver", None)
+        if solver is None or (isinstance(solver, str) and not solver.strip()):
             raise ValueError("execution.solver must be set before run()")
+        if not _is_argv_text(solver):
+            raise ValueError("execution.solver must be a non-blank string")
+        if isinstance(case_file, bytes) or not isinstance(
+            case_file, (str, os.PathLike)
+        ):
+            raise ValueError("case_file must be a path")  # noqa: TRY004
+        case_path = os.fspath(case_file)
+        if not _is_argv_text(case_path):
+            raise ValueError("case_file must be a non-blank path")
+        if extra_args is None:
+            extra: list[str] = []
+        elif isinstance(extra_args, (list, tuple)) and all(
+            _is_argv_text(arg) or arg == "" for arg in extra_args
+        ):
+            # A bare string here was extended character by character
+            # into the solver argv ("--fast" -> "-", "-", "f", ...).
+            extra = list(extra_args)
+        else:
+            raise ValueError("extra_args must be a list of strings")
+        ranks = getattr(execution, "mpi_ranks", None)
+        mpi_ranks: int | None = None
+        if not isinstance(ranks, bool):
+            try:
+                mpi_ranks = ranks.__index__()
+            except AttributeError:
+                mpi_ranks = None
+        if mpi_ranks is None or mpi_ranks < 1:
+            raise ValueError("execution.mpi_ranks must be a positive integer")
+
         from .native_solver_preflight import (
             is_native_production_solver,
             native_production_command,
         )
 
-        if is_native_production_solver(self.execution.solver):
+        if is_native_production_solver(solver):
+            if not isinstance(self.numerics, dict):
+                raise ValueError("case numerics must be a mapping")
             command = native_production_command(
-                self.execution.solver,
-                Path(case_file),
-                output_dir=self.execution.output_dir
-                or Path(case_file).parent / "results",
+                solver,
+                Path(case_path),
+                output_dir=execution.output_dir or Path(case_path).parent / "results",
                 max_iterations=self.numerics.get("max_iterations", 500),
             )
         else:
-            command = [self.execution.solver, str(case_file)]
-        from .native_solver_preflight import (
-            is_native_production_solver,
-            native_production_command,
-        )
-
-        if is_native_production_solver(self.execution.solver):
-            command = native_production_command(
-                self.execution.solver,
-                Path(case_file),
-                output_dir=(
-                    self.execution.output_dir or Path(case_file).parent / "results"
-                ),
-                max_iterations=self.numerics.get("max_iterations", 500),
-            )
-        else:
-            command = [self.execution.solver, str(case_file)]
-        if extra_args:
-            command.extend(extra_args)
-        if self.execution.mpi_ranks > 1:
-            command = ["mpiexec", "-n", str(self.execution.mpi_ranks), *command]
+            command = [solver, case_path]
+        command.extend(extra)
+        if mpi_ranks > 1:
+            command = ["mpiexec", "-n", str(mpi_ranks), *command]
         return subprocess.call(command)

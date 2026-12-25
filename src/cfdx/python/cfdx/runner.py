@@ -41,6 +41,10 @@ def validate_command(command: Sequence[str]) -> tuple[str, ...]:
             raise TypeError("command arguments must be strings")
         if "\x00" in item:
             raise ValueError("command arguments must not contain NUL bytes")
+        try:
+            os.fsencode(item)
+        except UnicodeEncodeError:
+            raise ValueError("command arguments must be encodable for exec") from None
     if not items[0]:
         raise ValueError("command executable must not be empty")
     return items
@@ -64,9 +68,17 @@ def _validate_path(value: Path | str | os.PathLike[str], name: str) -> Path:
         value, (str, os.PathLike)
     ):
         raise TypeError(f"{name} must be a path")
+    # Path("") is Path("."), so check the raw text first: an empty cwd or
+    # output_dir must not silently become the current directory.
+    if isinstance(value, str) and not value.strip():
+        raise ValueError(f"{name} must not be empty or blank")
     path = Path(value)
-    if not str(path) or "\x00" in str(path):
+    if not str(path).strip() or "\x00" in str(path):
         raise ValueError(f"{name} must not be empty or contain NUL bytes")
+    try:
+        os.fsencode(str(path))
+    except UnicodeEncodeError:
+        raise ValueError(f"{name} must be encodable for exec") from None
     return path
 
 
@@ -141,20 +153,33 @@ class SolverRunner:
             raise ValueError("restart_option must be configured for a restart")
         if restart_option is not None and (
             not isinstance(restart_option, str)
-            or not restart_option
-            or any(char.isspace() or char == "\x00" for char in restart_option)
+            or len(restart_option) < 2
+            or not restart_option.startswith("-")
+            or "=" in restart_option
+            or any(
+                char.isspace() or char == "\x00" or ord(char) < 0x20
+                for char in restart_option
+            )
         ):
+            # "foo" would become a positional argument and "--x=y" would
+            # leave the restart path as a stray positional; the path is
+            # always appended as the following argument.
             raise ValueError("restart_option must be a single option token")
         checked_output_dir = (
             None if output_dir is None else _validate_path(output_dir, "output_dir")
         )
+        # Revalidate in case the public attributes were mutated after
+        # construction (a bare string command would otherwise be exec'd
+        # as a program name).
+        self.command = validate_command(self.command)
+        self.cwd = None if self.cwd is None else _validate_path(self.cwd, "cwd")
         command = self.command
         if restart_path is not None:
             assert restart_option is not None
-            command = command + (
-                restart_option,
-                str(_validate_path(restart_path, "restart_path")),
-            )
+            checked_restart = _validate_path(restart_path, "restart_path")
+            if not checked_restart.is_file():
+                raise FileNotFoundError(checked_restart)
+            command = command + (restart_option, str(checked_restart))
         with self._lock:
             if self.running:
                 raise RuntimeError("solver is already running")
