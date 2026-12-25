@@ -31,7 +31,10 @@ def test_hot_and_restart_edits_are_explicit() -> None:
     assert session.edit("output.frequency", 10) is ChangeImpact.HOT
     assert not session.requires_restart
 
-    assert session.edit("pressure.solver", "gmres", ChangeImpact.REBUILD) is ChangeImpact.REBUILD
+    assert (
+        session.edit("pressure.solver", "gmres", ChangeImpact.REBUILD)
+        is ChangeImpact.REBUILD
+    )
     assert session.requires_restart
 
     session.acknowledge_restart()
@@ -52,8 +55,17 @@ def test_case_tree_is_stable() -> None:
     session = CFDXSession()
     ids = [node.id for node in session.case_tree()]
     assert ids == [
-        "geometry", "mesh", "physics", "materials", "boundaries",
-        "numerics", "solver", "run", "monitors", "results", "reports",
+        "geometry",
+        "mesh",
+        "physics",
+        "materials",
+        "boundaries",
+        "numerics",
+        "solver",
+        "run",
+        "monitors",
+        "results",
+        "reports",
     ]
 
 
@@ -69,3 +81,62 @@ def test_tui_is_headless_and_reflects_state() -> None:
     assert "State: PAUSED" in rendered
     assert "[RUN]" in rendered
     assert "restart/rebuild required" in rendered
+
+
+def test_session_rejects_invalid_state_values() -> None:
+    import math
+
+    for kwargs in (
+        {"iteration": -1},
+        {"iteration": 1.5},
+        {"iteration": True},
+        {"time": -1.0},
+        {"time": math.nan},
+        {"time": math.inf},
+        {"case_revision": -1},
+        {"state": "READY"},
+    ):
+        with pytest.raises(ValueError):
+            CFDXSession(**kwargs)  # type: ignore[arg-type]
+
+
+def test_validate_does_not_interrupt_running_session() -> None:
+    session = CFDXSession()
+    session.validate()
+    session.run()
+    with pytest.raises(RuntimeError, match="cannot validate"):
+        session.validate()
+    assert session.state is SimulationState.RUNNING
+
+
+def test_advance_rejects_invalid_values_without_mutating() -> None:
+    import math
+
+    session = CFDXSession()
+    session.validate()
+    session.run()
+    session.advance(iterations=2, dt=0.5)
+    for iterations, dt in (
+        (2.5, 0.1),
+        (True, 0.1),
+        (-1, 0.1),
+        (1, -0.1),
+        (1, math.nan),
+        (1, math.inf),
+        (10**400, 1.0),
+        (1, 10**400),
+    ):
+        with pytest.raises(ValueError):
+            session.advance(iterations=iterations, dt=dt)  # type: ignore[arg-type]
+        assert session.iteration == 2
+        assert session.time == pytest.approx(1.0)
+
+
+def test_edit_rejects_invalid_key_and_impact() -> None:
+    session = CFDXSession()
+    session.validate()
+    for key, impact in ((123, ChangeImpact.HOT), ("", ChangeImpact.HOT), ("k", "HOT")):
+        with pytest.raises(ValueError):
+            session.edit(key, 1, impact)  # type: ignore[arg-type]
+    assert session.case_revision == 0
+    assert not session.requires_restart

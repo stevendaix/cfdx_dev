@@ -260,6 +260,27 @@ def test_comparison_rejects_nonfinite_physical_time(tmp_path):
         compare_scalar_fields(a, b, "/fields/scalar/p")
 
 
+def test_comparison_rejects_malformed_time_and_units(tmp_path):
+    a = _h5(tmp_path / "a.h5")
+    for name, mutate in (
+        ("time_array", lambda h: h.attrs.__setitem__("physical_time", [2.0, 3.0])),
+        ("time_bool", lambda h: h.attrs.__setitem__("physical_time", True)),
+        (
+            "units_int",
+            lambda h: h["fields/scalar/p"].attrs.__setitem__("units", 42),
+        ),
+        (
+            "units_bytes",
+            lambda h: h["fields/scalar/p"].attrs.__setitem__("units", b"\xff"),
+        ),
+    ):
+        b = _h5(tmp_path / f"{name}.h5")
+        with h5py.File(b, "r+") as h:
+            mutate(h)
+        with pytest.raises(IncompatibleSimulations, match="physical time|units"):
+            compare_scalar_fields(a, b, "/fields/scalar/p")
+
+
 def _run_fixture(path, residual=0.2, force=1.0):
     path.mkdir()
     (path / "execution.json").write_text(
@@ -339,3 +360,96 @@ def test_progressive_catalog_rejects_symlinked_group(tmp_path):
         h["fields/scalar"] = h5py.SoftLink("/real")
     with pytest.raises(ValueError, match="hard-linked"):
         field_catalog(case)
+
+
+def test_native_bridge_rejects_malformed_inputs_without_loss(tmp_path):
+    def existing(**patch_kw):
+        patch = {"patch_name": "inlet", "type": "inlet", "sst_scalar_conditions": []}
+        patch.update(patch_kw)
+        return {"boundary_conditions": [patch]}
+
+    def editor(**kw):
+        patch = {
+            "type": "inlet",
+            "fields": ["pressure"],
+            "field_conditions": {
+                "pressure": {"scalar_type": "FIXED_VALUE", "value": 1, "gradient": 0}
+            },
+        }
+        patch.update(kw)
+        return {"inlet": patch}
+
+    cases = [
+        # Huge ints must not escape as a raw OverflowError.
+        (
+            existing(),
+            editor(
+                field_conditions={
+                    "pressure": {"scalar_type": "FIXED_VALUE", "value": 10**400}
+                }
+            ),
+        ),
+        (existing(), editor(type=["inlet"])),
+        (existing(), editor(fields=[["pressure"]])),
+        (existing(), {"inlet": "inlet"}),
+        (existing(), "inlet"),
+        (existing(), 3),
+        # A non-dict entry must not be dropped or misaligned by zip().
+        (
+            {"boundary_conditions": [existing()["boundary_conditions"][0], "junk"]},
+            editor(),
+        ),
+        ({"boundary_conditions": []}, {}),
+        (existing(field_conditions="ab"), editor()),
+        (existing(field_conditions=[["x", 1]]), editor()),
+        (existing(sst_scalar_conditions={"k": 1}), editor()),
+        (existing(sst_scalar_conditions=[{"type": "x"}]), editor()),
+        (
+            existing(
+                sst_scalar_conditions=[
+                    {"field": "k", "type": "a", "value": 1},
+                    {"field": "k", "type": "b", "value": 2},
+                ]
+            ),
+            editor(),
+        ),
+        (
+            existing(),
+            editor(
+                field_conditions={
+                    "pressure": {"scalar_type": ["FIXED_VALUE"], "value": 1}
+                }
+            ),
+        ),
+        # FIXED_VALUE without a value must not invent 0.
+        (
+            existing(),
+            editor(field_conditions={"pressure": {"scalar_type": "FIXED_VALUE"}}),
+        ),
+        (
+            {"boundary_conditions": [{"patch_name": "in\nlet", "type": "inlet"}]},
+            {"in\nlet": {"type": "inlet", "fields": []}},
+        ),
+    ]
+    for payload, boundaries in cases:
+        with pytest.raises(NativeBoundaryError):
+            build_native_boundary_payload(payload, boundaries)
+
+    dup = (
+        '{"boundary_conditions":[{"patch_name":"other","patch_name":"inlet",'
+        '"type":"wall","type":"inlet"}]}'
+    )
+    nan = '{"boundary_conditions":[{"patch_name":"inlet","type":"inlet"}],"x":NaN}'
+    for label, raw in (("dup", dup), ("nan", nan), ("bad", "{nope")):
+        src = tmp_path / f"{label}.cfdx.h5"
+        with h5py.File(src, "w") as h:
+            h.attrs["case_setup_json"] = raw
+        with pytest.raises(NativeBoundaryError):
+            write_native_boundary_case(src, tmp_path / f"{label}-out.cfdx.h5", editor())
+    with pytest.raises(NativeBoundaryError):
+        write_native_boundary_case(123, tmp_path / "o.cfdx.h5", editor())
+    src = tmp_path / "ok.cfdx.h5"
+    with h5py.File(src, "w") as h:
+        h.attrs["case_setup_json"] = json.dumps(existing())
+    with pytest.raises(NativeBoundaryError, match="destination directory"):
+        write_native_boundary_case(src, src / "o.cfdx.h5", editor())

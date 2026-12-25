@@ -52,3 +52,29 @@ def test_run_center_forwards_and_restores_probe_sample_callback() -> None:
     assert previous_samples == [sample]
     model.close()
     assert controller.on_probe_sample is previous_callback
+
+
+def test_run_center_stale_close_does_not_clobber_newer_model() -> None:
+    controller = FakeController()
+    stale = RunCenterModel(controller)
+    current = RunCenterModel(controller)
+
+    stale.close()
+    assert controller.on_output == current._on_output
+    controller.on_output("still received", False)
+    assert current.state.output == ("still received",)
+
+    current.close()
+    assert controller.on_output is None
+    # A repeated close after a newer model attached must stay a no-op.
+    newer = RunCenterModel(controller)
+    current.close()
+    assert controller.on_output == newer._on_output
+
+
+def test_run_center_rejects_invalid_max_output_lines() -> None:
+    import pytest
+
+    for value in (-1, True, 2.5, "10"):
+        with pytest.raises(ValueError, match="max_output_lines"):
+            RunCenterModel(FakeController(), max_output_lines=value)

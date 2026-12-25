@@ -162,3 +162,85 @@ def test_application_open_dat_restart_round_trip_keeps_controller_contract(tmp_p
     )
     assert application.restart_dat == canonical_dat
     assert calls == [(loaded, dat_path)]
+
+
+def test_bare_dat_restart_requires_mesh_and_output_dir(tmp_path) -> None:
+    import pytest
+
+    dat_path = tmp_path / "restart.dat"
+    dat_path.write_bytes(b"x")
+    application = Application(CFDXSession())
+    with patch("cfdx.application.application.read_dat_restart", return_value=object()):
+        application.load_restart(dat_path, solver="/bin/solver")
+    with pytest.raises(ValueError, match="execution.mesh"):
+        application.ensure_controller()
+    application.session.case.execution.mesh = "mesh.cgns"
+    with pytest.raises(ValueError, match="execution.output_dir"):
+        application.ensure_controller()
+
+
+def test_load_restart_dirties_and_invalidates_validation(tmp_path) -> None:
+    dat_path = tmp_path / "restart.dat"
+    dat_path.write_bytes(b"x")
+    application = Application(CFDXSession())
+
+    class Report:
+        diagnostics = ()
+
+    application.validate(lambda case, mesh: Report())
+    assert application.state.validation_current is True
+    with patch("cfdx.application.application.read_dat_restart", return_value=object()):
+        application.load_restart(
+            dat_path, solver="/bin/other", mesh="m.cgns", output_dir="out"
+        )
+    assert application.dirty is True
+    assert application.state.validation_current is False
+
+
+def test_configure_probes_marks_application_dirty() -> None:
+    from cfdx.application.commands import ConfigureProbes
+    from cfdx.probe import ProbeCatalog
+
+    application = Application(CFDXSession())
+    application.execute(
+        ConfigureProbes(ProbeCatalog([Probe("p", 0, 0, 0, ProbeField.PRESSURE)]))
+    )
+    assert application.dirty is True
+
+
+def test_ensure_controller_rebuilds_after_restart_or_project_change(tmp_path) -> None:
+    application = Application(CFDXSession(), project_path=tmp_path / "case.cfdx.h5")
+    application.session.case.execution.solver = "/bin/solver"
+    dat_path = tmp_path / "checkpoint.dat"
+    with patch("cfdx.application.application.read_dat_restart", return_value=object()):
+        application.load_dat(dat_path, use_for_restart=True)
+    first = application.ensure_controller()
+    assert "--restart" in first.runner.command
+
+    application.clear_restart()
+    second = application.ensure_controller()
+    assert second is not first
+    assert "--restart" not in second.runner.command
+
+    application.set_project_path(tmp_path / "other.cfdx.h5")
+    third = application.ensure_controller()
+    assert third is not second
+    assert str(tmp_path / "other.cfdx.h5") in third.runner.command
+    # Unchanged inputs keep the same controller.
+    assert application.ensure_controller() is third
+
+
+def test_application_rejects_mismatched_controller_and_string_inputs(tmp_path) -> None:
+    import pytest
+
+    application = Application(CFDXSession())
+    with pytest.raises(ValueError, match="different session"):
+        application.attach_controller(MinimalController(CFDXSession()))
+    with pytest.raises(ValueError, match="capabilities"):
+        Application(CFDXSession(), capabilities="solver.steady")
+    with pytest.raises(ValueError, match="diagnostics"):
+        application.set_diagnostics("one error")
+    with pytest.raises(ValueError, match="with_dat"):
+        application.open_project(
+            tmp_path / "case.cfdx.h5", dat_path=tmp_path / "case.dat.h5"
+        )

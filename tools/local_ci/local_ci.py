@@ -25,14 +25,9 @@ def suite(root, directory, pattern):
         raise ValueError(f"missing test suite: {directory}/{pattern}")
     return [
         sys.executable,
-        "-m",
-        "unittest",
-        "discover",
-        "-s",
+        str(Path(__file__).with_name("strict_unittest.py")),
         directory,
-        "-p",
         pattern,
-        "-v",
     ]
 
 

@@ -141,7 +141,11 @@ IncompressiblePointProbe parse_probe(const std::string& spec)
         const std::string token = point.substr(
             begin, comma == std::string::npos ? std::string::npos : comma - begin);
         try {
-            coordinates.push_back(std::stod(token));
+            std::size_t used = 0;
+            const double coordinate = std::stod(token, &used);
+            if (used != token.size() || !std::isfinite(coordinate))
+                throw std::invalid_argument("trailing or non-finite coordinate");
+            coordinates.push_back(coordinate);
         } catch (const std::exception&) {
             throw std::invalid_argument("--probe coordinates must be numeric: " + token);
         }
@@ -707,7 +711,19 @@ Options parse(int argc, char** argv)
         if (arg == "--mesh") o.mesh = value("--mesh");
         else if (arg == "--output-dir") o.output_dir = value("--output-dir");
         else if (arg == "--restart") o.restart = value("--restart");
-        else if (arg == "--iterations") o.iterations = std::stoull(value("--iterations"));
+        else if (arg == "--iterations") {
+            const auto raw = value("--iterations");
+            std::size_t used = 0;
+            try { o.iterations = std::stoull(raw, &used); }
+            catch (const std::exception&) {
+                throw std::invalid_argument("invalid --iterations");
+            }
+            // stoull wraps a leading '-' to a huge count and stops at the
+            // first non-digit, so "-1" and "10abc" must be rejected here
+            // rather than silently accepted as a positive iteration count.
+            if (used != raw.size() || raw.empty() || raw[0] < '0' || raw[0] > '9')
+                throw std::invalid_argument("--iterations must be a positive integer");
+        }
         else if (arg == "--adaptive-convergence") o.adaptive_convergence = true;
         else if (arg == "--initial-velocity-field") o.initial_velocity_field = true;
         else if (arg == "--initial-pressure-field") o.initial_pressure_field = true;

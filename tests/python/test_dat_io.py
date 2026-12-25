@@ -438,3 +438,168 @@ def test_hdf5_dat_preserves_binary64_face_precision(tmp_path: Path) -> None:
     assert [v.hex() for v in result.face_fields["mdot"].values] == [
         v.hex() for v in values
     ]
+
+
+@pytest.mark.parametrize(
+    "dtype, invalid",
+    [
+        ("int8", -1),
+        (">i8", -2),
+        ("float32", 1.5),
+        ("float64", 1.0),
+        ("float64", -0.75),
+        ("S3", b"4"),
+        ("bool", True),
+        ("complex128", 5 + 2j),
+    ],
+)
+def test_hdf5_cell_ids_reject_lossy_cast(tmp_path, dtype, invalid):
+    import numpy as np
+
+    path = tmp_path / "cell-ids.dat.h5"
+    with h5py.File(path, "w") as h5:
+        h5.attrs.update(format="CFDX-DAT", version=2, cells=1, iteration=0, time=0.0)
+        h5.create_group("fields").create_dataset("p", data=[4.0])
+        h5.create_dataset("cell_ids", data=np.array([invalid], dtype=dtype))
+    with pytest.raises(ValueError, match="non-negative integers"):
+        read_dat_restart(path)
+
+
+@pytest.mark.parametrize(
+    "dtype, high", [("int16", 32767), (">i8", 2**63 - 1), (">u8", 2**64 - 1)]
+)
+def test_hdf5_cell_ids_keep_exact_integer_bits_across_byte_orders(
+    tmp_path, dtype, high
+):
+    import numpy as np
+
+    path = tmp_path / "cell-ids.dat.h5"
+    with h5py.File(path, "w") as h5:
+        h5.attrs.update(format="CFDX-DAT", version=2, cells=2, iteration=0, time=0.0)
+        h5.create_group("fields").create_dataset("p", data=[4.0, 7.0])
+        h5.create_dataset("cell_ids", data=np.array([0, high], dtype=dtype))
+    data = read_dat_restart(path)
+    assert data.cell_ids == (0, high)
+    assert remap_dat_restart(data, [high, 0]).fields["p"].values == [7.0, 4.0]
+
+
+@pytest.mark.parametrize(
+    "payload",
+    [
+        # Negative physical time.
+        "CFDX-DAT 2\ncells 1\niteration 0\ntime -5\nfield p 1\n1\n",
+        # Python-only numeric spellings the native reader rejects.
+        "CFDX-DAT 2\ncells 1_0\niteration 0\ntime 0\nfield p 1\n" + "1 " * 10 + "\n",
+        "CFDX-DAT +2\ncells 1\niteration 0\ntime 0\nfield p 1\n1\n",
+        "CFDX-DAT 2\ncells 1\niteration 0\ntime 1_0\nfield p 1\n1\n",
+        "CFDX-DAT 2\ncells 1\niteration 0\ntime 0\nfield p 1\n1_0\n",
+        "CFDX-DAT 2\ncells ١\niteration 0\ntime 0\nfield p 1\n1\n",
+        # The optional-fields marker is a single section marker.
+        (
+            "CFDX-DAT 2\ncells 1\niteration 0\ntime 0\noptional_fields\n"
+            "optional_fields\nfield p 1\n1\n"
+        ),
+        # A '/' in a field name cannot round-trip through HDF5 groups.
+        "CFDX-DAT 2\ncells 1\niteration 0\ntime 0\nfield a/b 1\n1\n",
+    ],
+)
+def test_read_dat_rejects_non_native_tokens(tmp_path: Path, payload: str) -> None:
+    path = tmp_path / "invalid.dat"
+    path.write_text(payload, encoding="utf-8")
+    with pytest.raises(ValueError):
+        read_dat_restart(path)
+
+
+def _restart(**overrides) -> DatRestart:
+    values = {
+        "version": 2,
+        "cells": 1,
+        "iteration": 0,
+        "time": 0.0,
+        "fields": {"p": DatField("p", 1, [1.0])},
+    }
+    values.update(overrides)
+    return DatRestart(**values)
+
+
+@pytest.mark.parametrize(
+    "restart",
+    [
+        _restart(version=True),
+        _restart(time=-1.0),
+        _restart(time="1"),
+        _restart(fields={"p": DatField("q", 1, [1.0])}),
+        _restart(fields={"a/b": DatField("a/b", 1, [1.0])}),
+        _restart(fields={"p": DatField("p", 1, [True])}),
+        _restart(fields={"p": DatField("p", 1, ["1.0"])}),
+        _restart(cell_ids=(2**64,)),
+        _restart(cell_ids=(True,)),
+        _restart(mesh_identity=(8, 6, 1, 42)),
+    ],
+)
+def test_write_dat_rejects_invalid_restart(tmp_path: Path, restart) -> None:
+    with pytest.raises(ValueError):
+        write_dat_hdf5(tmp_path / "bad.h5", restart)
+
+
+def test_write_dat_attributes_cannot_overwrite_or_destroy(tmp_path: Path) -> None:
+    path = tmp_path / "checkpoint.h5"
+    write_dat_hdf5(path, _restart())
+    with pytest.raises(ValueError, match="reserved"):
+        write_dat_hdf5(path, _restart(), {"cells": 99})
+    with pytest.raises(ValueError):
+        write_dat_hdf5(path, _restart(), {"revision": object()})
+    # The pre-existing checkpoint survived both rejected writes.
+    assert read_dat_restart(path).cells == 1
+
+
+@pytest.mark.parametrize(
+    "attrs, fields",
+    [
+        ({"version": 2.9}, {"p": [1.0]}),
+        ({"cells": 1.9}, {"p": [1.0]}),
+        ({"version": "2"}, {"p": [1.0]}),
+        ({"time": -3.0}, {"p": [1.0]}),
+        ({}, {"p": [1.0 + 9.0j]}),
+        ({}, {"p": [True]}),
+        ({}, {"p": [b"0.5"]}),
+    ],
+)
+def test_hdf5_dat_rejects_lossy_metadata_and_fields(tmp_path, attrs, fields) -> None:
+    path = tmp_path / "checkpoint.h5"
+    base = {"format": "CFDX-DAT", "version": 2, "cells": 1, "iteration": 0, "time": 0.0}
+    base.update(attrs)
+    with h5py.File(path, "w") as h5:
+        h5.attrs.update(base)
+        group = h5.create_group("fields")
+        for name, values in fields.items():
+            group[name] = values
+    with pytest.raises(ValueError):
+        read_dat_restart(path)
+
+
+def test_hdf5_dat_missing_attribute_is_value_error(tmp_path: Path) -> None:
+    path = tmp_path / "checkpoint.h5"
+    with h5py.File(path, "w") as h5:
+        h5.attrs.update(format="CFDX-DAT", version=2, iteration=0, time=0.0)
+        h5.create_group("fields")["p"] = [1.0]
+    with pytest.raises(ValueError, match="missing attribute"):
+        read_dat_restart(path)
+
+
+def test_remap_rejects_coerced_target_ids() -> None:
+    restart = _restart(
+        cells=2,
+        fields={"p": DatField("p", 1, [10.0, 20.0])},
+        cell_ids=(1, 2),
+    )
+    for target in ("12", [True, 2.0], [], [1, 2**64]):
+        with pytest.raises(ValueError):
+            remap_dat_restart(restart, target)
+
+
+def test_component_rejects_coerced_index() -> None:
+    field = DatField("U", 3, [1.0, 2.0, 3.0])
+    for index in (True, 0.5, "1"):
+        with pytest.raises(ValueError):
+            field.component(index)

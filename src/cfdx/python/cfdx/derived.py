@@ -2,19 +2,59 @@
 
 from __future__ import annotations
 
+import math
 from collections.abc import Mapping, Sequence
+from fractions import Fraction
+
+
+def _finite_components(values: Sequence[float], label: str) -> tuple[float, ...]:
+    # A mapping/set would silently iterate keys/members in arbitrary order
+    # instead of the ordered field values the caller meant to pass.
+    if isinstance(values, (str, bytes, Mapping, set, frozenset)):
+        raise ValueError(f"{label} must be a sequence of finite numbers")  # noqa: TRY004
+    try:
+        iterator = iter(values)
+    except TypeError:
+        raise ValueError(f"{label} must be a sequence of finite numbers") from None
+    components = []
+    for value in iterator:
+        if isinstance(value, bool) or not isinstance(value, (int, float)):
+            raise ValueError(f"{label} must contain finite numbers")  # noqa: TRY004
+        try:
+            number = float(value)
+        except OverflowError:
+            raise ValueError(f"{label} must contain finite numbers") from None
+        if not math.isfinite(number):
+            raise ValueError(f"{label} must contain finite numbers")
+        components.append(number)
+    return tuple(components)
+
+
+def _finite_result(value: float, label: str) -> float:
+    if not math.isfinite(value):
+        raise ValueError(f"{label} overflowed the finite range")
+    return value
 
 
 def derived_magnitude(values: Mapping[str, Sequence[float]]) -> tuple[float, ...]:
     """Compute Euclidean magnitude from vector component arrays."""
-    if not values:
+    if not isinstance(values, Mapping) or not values:
         raise ValueError("at least one component is required")
-    names = tuple(values)
-    size = len(values[names[0]])
-    if any(len(values[name]) != size for name in names):
+    if any(not isinstance(name, str) or not name.strip() for name in values):
+        raise ValueError("component names must be non-empty strings")
+    columns = {
+        name: _finite_components(component, f"component {name!r}")
+        for name, component in values.items()
+    }
+    names = tuple(columns)
+    size = len(columns[names[0]])
+    if any(len(columns[name]) != size for name in names):
         raise ValueError("component lengths must match")
+    # math.hypot avoids the intermediate overflow of sum(x**2) for large
+    # but representable magnitudes.
     return tuple(
-        sum(float(values[name][i]) ** 2 for name in names) ** 0.5 for i in range(size)
+        _finite_result(math.hypot(*(columns[name][i] for name in names)), "magnitude")
+        for i in range(size)
     )
 
 
@@ -29,19 +69,44 @@ def derived_vector_magnitude(vector: Sequence[Sequence[float]]) -> tuple[float, 
     than from separately named component scalars) keeps the derived field
     aligned with how the dataset actually stores the velocity.
     """
-    if not vector:
+    if isinstance(vector, (str, bytes, Mapping, set, frozenset)):
+        raise ValueError("at least one cell is required")  # noqa: TRY004
+    try:
+        cells = tuple(vector)
+    except TypeError:
+        raise ValueError("at least one cell is required") from None
+    if not cells:
         raise ValueError("at least one cell is required")
-    components = tuple(vector)
+    components = tuple(_finite_components(cell, "vector cell") for cell in cells)
+    if not components[0]:
+        raise ValueError("at least one component is required")
     if any(len(cell) != len(components[0]) for cell in components):
         raise ValueError("vector component lengths must match")
-    return tuple(sum(float(value) ** 2 for value in cell) ** 0.5 for cell in components)
+    return tuple(_finite_result(math.hypot(*cell), "magnitude") for cell in components)
 
 
 def derived_sum(*fields: Sequence[float]) -> tuple[float, ...]:
     """Compute pointwise sum of equally-sized scalar fields."""
     if not fields:
         raise ValueError("at least one field is required")
-    size = len(fields[0])
-    if any(len(field) != size for field in fields):
+    columns = tuple(_finite_components(field, "field") for field in fields)
+    size = len(columns[0])
+    if any(len(field) != size for field in columns):
         raise ValueError("field lengths must match")
-    return tuple(sum(float(field[i]) for field in fields) for i in range(size))
+    return tuple(_pointwise_sum(field[i] for field in columns) for i in range(size))
+
+
+def _pointwise_sum(values) -> float:
+    materialized = tuple(values)
+    try:
+        return _finite_result(math.fsum(materialized), "sum")
+    except OverflowError:
+        # fsum overflows on intermediate partials even when cancellation
+        # brings the true sum back in range (1e308 + 1e308 - 1e308); fall
+        # back to exact rational arithmetic, rejecting only a genuine
+        # overflow of the final result instead of returning inf.
+        exact = sum((Fraction(value) for value in materialized), Fraction(0))
+        try:
+            return _finite_result(float(exact), "sum")
+        except OverflowError:
+            raise ValueError("sum overflowed the finite range") from None

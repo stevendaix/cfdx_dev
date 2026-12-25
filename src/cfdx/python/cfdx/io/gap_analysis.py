@@ -7,19 +7,43 @@ Corresponds to the C++ header:
 from __future__ import annotations
 
 import json
-from dataclasses import dataclass, field
-from typing import Optional
+from dataclasses import dataclass
 
 from cfdx.io.schema import Severity
 
 
-@dataclass
+@dataclass(frozen=True)
 class Finding:
     severity: Severity
     category: str
     feature: str
     detail: str = ""
     suggestion: str = ""
+
+    def __post_init__(self) -> None:
+        # Accept the plain string value ("unsupported_blocking") as well
+        # as the enum, but reject anything else here: an unknown severity
+        # used to be stored verbatim, counted in the total but in no
+        # category, never blocking, and crashed to_json() on .value.
+        # Frozen: a finding validated here must not be mutated back
+        # into an invalid state through GapAnalysis.findings (an
+        # unknown severity used to crash to_json() on .value).
+        object.__setattr__(self, "severity", Severity(self.severity))
+        for name in ("category", "feature", "detail", "suggestion"):
+            value = getattr(self, name)
+            if not isinstance(value, str):
+                raise TypeError(
+                    f"Finding.{name} must be str, got {type(value).__name__}"
+                )
+            try:
+                value.encode("utf-8")
+            except UnicodeEncodeError as exc:
+                # Reports are written as UTF-8 files; a lone surrogate
+                # (e.g. from a decoded solver message) would crash the
+                # write long after the finding was recorded.
+                raise ValueError(
+                    f"Finding.{name} is not UTF-8 encodable: {value!r}"
+                ) from exc
 
 
 class GapAnalysis:
@@ -39,25 +63,33 @@ class GapAnalysis:
         feature: str,
         detail: str = "",
         suggestion: str = "",
-    ) -> "GapAnalysis":
-        self._findings.append(
-            Finding(severity, category, feature, detail, suggestion)
-        )
+    ) -> GapAnalysis:
+        self._findings.append(Finding(severity, category, feature, detail, suggestion))
         return self
 
-    def supported(self, category: str, feature: str, detail: str = "") -> "GapAnalysis":
+    def supported(self, category: str, feature: str, detail: str = "") -> GapAnalysis:
         return self.add(Severity.SUPPORTED, category, feature, detail)
 
-    def approximated(self, category: str, feature: str, detail: str, suggestion: str = "") -> "GapAnalysis":
+    def approximated(
+        self, category: str, feature: str, detail: str, suggestion: str = ""
+    ) -> GapAnalysis:
         return self.add(Severity.APPROXIMATED, category, feature, detail, suggestion)
 
-    def unsupported_nonblocking(self, category: str, feature: str, detail: str, suggestion: str = "") -> "GapAnalysis":
-        return self.add(Severity.UNSUPPORTED_NONBLOCK, category, feature, detail, suggestion)
+    def unsupported_nonblocking(
+        self, category: str, feature: str, detail: str, suggestion: str = ""
+    ) -> GapAnalysis:
+        return self.add(
+            Severity.UNSUPPORTED_NONBLOCK, category, feature, detail, suggestion
+        )
 
-    def unsupported_blocking(self, category: str, feature: str, detail: str, suggestion: str = "") -> "GapAnalysis":
-        return self.add(Severity.UNSUPPORTED_BLOCK, category, feature, detail, suggestion)
+    def unsupported_blocking(
+        self, category: str, feature: str, detail: str, suggestion: str = ""
+    ) -> GapAnalysis:
+        return self.add(
+            Severity.UNSUPPORTED_BLOCK, category, feature, detail, suggestion
+        )
 
-    def unavailable(self, category: str, feature: str, detail: str) -> "GapAnalysis":
+    def unavailable(self, category: str, feature: str, detail: str) -> GapAnalysis:
         return self.add(Severity.UNAVAILABLE, category, feature, detail)
 
     @property
@@ -68,26 +100,62 @@ class GapAnalysis:
         return any(f.severity == Severity.UNSUPPORTED_BLOCK for f in self._findings)
 
     def n_supported(self) -> int:
-        return sum(1 for f in self._findings if f.severity in (Severity.SUPPORTED, Severity.APPROXIMATED))
+        return sum(
+            1
+            for f in self._findings
+            if f.severity in (Severity.SUPPORTED, Severity.APPROXIMATED)
+        )
 
     def n_approximated(self) -> int:
         return sum(1 for f in self._findings if f.severity == Severity.APPROXIMATED)
 
     def n_unsupported_nonblocking(self) -> int:
-        return sum(1 for f in self._findings if f.severity == Severity.UNSUPPORTED_NONBLOCK)
+        return sum(
+            1 for f in self._findings if f.severity == Severity.UNSUPPORTED_NONBLOCK
+        )
 
     def n_unsupported_blocking(self) -> int:
-        return sum(1 for f in self._findings if f.severity == Severity.UNSUPPORTED_BLOCK)
+        return sum(
+            1 for f in self._findings if f.severity == Severity.UNSUPPORTED_BLOCK
+        )
 
     def n_unavailable(self) -> int:
         return sum(1 for f in self._findings if f.severity == Severity.UNAVAILABLE)
 
 
+def _markdown_cell(text: str) -> str:
+    """Escape a finding field for a Markdown table cell.
+
+    Details routinely embed solver messages and paths; a raw ``|`` or
+    newline would split the row and corrupt the table.
+    """
+    escaped = (
+        text.replace("\\", "\\\\")
+        .replace("|", "\\|")
+        .replace("\r\n", "<br>")
+        .replace("\n", "<br>")
+        .replace("\r", "<br>")
+        .replace("\u2028", "<br>")
+        .replace("\u2029", "<br>")
+    )
+    # Remaining C0/DEL controls (NUL, BEL, ESC from solver output) have
+    # no Markdown meaning and corrupt the rendered table; show them
+    # literally instead of emitting them raw. Tab stays readable.
+    return "".join(
+        ch if ch == "\t" or 0x20 <= ord(ch) != 0x7F else f"\\x{ord(ch):02x}"
+        for ch in escaped
+    )
+
+
+@dataclass(frozen=True)
 class GapAnalysisReport:
     """Generates Markdown and JSON reports from a GapAnalysis."""
 
-    def __init__(self, gap: GapAnalysis) -> None:
-        self.gap = gap
+    gap: GapAnalysis
+
+    def __post_init__(self) -> None:
+        if not isinstance(self.gap, GapAnalysis):
+            raise TypeError(f"gap must be GapAnalysis, got {type(self.gap).__name__}")
 
     def to_json(self) -> str:
         data = {
@@ -121,9 +189,15 @@ class GapAnalysisReport:
         lines.append("|----------|-------|")
         lines.append(f"| Supported / Mapped | {self.gap.n_supported()} |")
         lines.append(f"| Approximated | {self.gap.n_approximated()} |")
-        lines.append(f"| Unsupported (non-blocking) | {self.gap.n_unsupported_nonblocking()} |")
-        lines.append(f"| Unsupported (blocking) | {self.gap.n_unsupported_blocking()} |")
-        lines.append(f"| Unavailable (source info missing) | {self.gap.n_unavailable()} |")
+        lines.append(
+            f"| Unsupported (non-blocking) | {self.gap.n_unsupported_nonblocking()} |"
+        )
+        lines.append(
+            f"| Unsupported (blocking) | {self.gap.n_unsupported_blocking()} |"
+        )
+        lines.append(
+            f"| Unavailable (source info missing) | {self.gap.n_unavailable()} |"
+        )
         lines.append(f"| **Total** | {len(self.gap.findings)} |")
         lines.append("")
 
@@ -137,7 +211,10 @@ class GapAnalysisReport:
             ("## 1. Supported / Mapped Features", Severity.SUPPORTED),
             ("## 2. Approximated / Fallback Mappings", Severity.APPROXIMATED),
             ("## 3. Unavailable Source Information", Severity.UNAVAILABLE),
-            ("## 4. Unsupported Features (non-blocking)", Severity.UNSUPPORTED_NONBLOCK),
+            (
+                "## 4. Unsupported Features (non-blocking)",
+                Severity.UNSUPPORTED_NONBLOCK,
+            ),
             ("## 5. Unsupported Features (blocking)", Severity.UNSUPPORTED_BLOCK),
         ]
 
@@ -150,8 +227,10 @@ class GapAnalysisReport:
                 lines.append("|----------|---------|--------|------------|")
                 for f in items:
                     lines.append(
-                        f"| {f.category} | {f.feature} | {f.detail} | "
-                        f"{f.suggestion if f.suggestion else '—'} |"
+                        f"| {_markdown_cell(f.category)} "
+                        f"| {_markdown_cell(f.feature)} "
+                        f"| {_markdown_cell(f.detail)} "
+                        f"| {_markdown_cell(f.suggestion) if f.suggestion else '—'} |"
                     )
             else:
                 lines.append("_None._")

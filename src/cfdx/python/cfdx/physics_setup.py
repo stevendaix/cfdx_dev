@@ -10,6 +10,7 @@ from __future__ import annotations
 
 from dataclasses import dataclass
 from enum import Enum
+from math import isfinite
 
 from .setup_model import Parameter, ParameterType
 
@@ -319,11 +320,18 @@ TURBULENCE_MODEL_GAPS: dict[str, tuple[tuple[str, ...], tuple[str, ...]]] = {
 }
 
 
+def _normalized_model_key(key: object) -> str:
+    if not isinstance(key, str):
+        raise KeyError(key)
+    return key.strip().upper()
+
+
 def turbulence_model_requirements(
     key: str,
 ) -> tuple[tuple[str, ...], tuple[str, ...]]:
+    normalized = _normalized_model_key(key)
     try:
-        return TURBULENCE_MODEL_GAPS[key.upper()]
+        return TURBULENCE_MODEL_GAPS[normalized]
     except KeyError as exc:
         raise KeyError(key) from exc
 
@@ -426,9 +434,11 @@ TURBULENCE_CORRECTIONS: tuple[TurbulenceCorrectionSpec, ...] = (
 def turbulence_corrections_for_model(
     key: str,
 ) -> tuple[TurbulenceCorrectionSpec, ...]:
-    key = key.upper()
+    normalized = _normalized_model_key(key)
     return tuple(
-        correction for correction in TURBULENCE_CORRECTIONS if key in correction.models
+        correction
+        for correction in TURBULENCE_CORRECTIONS
+        if normalized in correction.models
     )
 
 
@@ -459,8 +469,9 @@ class TurbulenceRecommendation:
 
 
 def turbulence_model(key: str) -> TurbulenceModelSpec:
+    normalized = _normalized_model_key(key)
     for model in TURBULENCE_CATALOG:
-        if model.key == key:
+        if model.key == normalized:
             return model
     raise KeyError(key)
 
@@ -474,10 +485,24 @@ def recommend_turbulence_models(
     automatic selector. Future models can be added to the catalogue without
     changing the case-file format.
     """
-    if context.dimensions not in (2, 3):
+    if (
+        isinstance(context.dimensions, bool)
+        or not isinstance(context.dimensions, int)
+        or context.dimensions not in (2, 3)
+    ):
         raise ValueError("dimensions must be 2 or 3")
-    if context.target_y_plus is not None and context.target_y_plus < 0:
-        raise ValueError("target_y_plus must be non-negative")
+    if context.target_y_plus is not None:
+        try:
+            valid_y_plus = (
+                not isinstance(context.target_y_plus, bool)
+                and isinstance(context.target_y_plus, (int, float))
+                and isfinite(context.target_y_plus)
+                and context.target_y_plus >= 0
+            )
+        except OverflowError:
+            valid_y_plus = False
+        if not valid_y_plus:
+            raise ValueError("target_y_plus must be a finite non-negative number")
 
     candidates = [
         "SST",
@@ -603,9 +628,16 @@ PHYSICS_SPECS = (INCOMPRESSIBLE, ENERGY, TURBULENCE)
 
 
 def default_parameters(spec: PhysicsSpec) -> tuple[Parameter, ...]:
-    choices = TURBULENCE_MODELS if spec.key == "turbulence" else ()
     return tuple(
-        Parameter(field.name, field.default, field.kind, field.unit, choices)
+        Parameter(
+            field.name,
+            field.default,
+            field.kind,
+            field.unit,
+            TURBULENCE_MODELS
+            if spec.key == "turbulence" and field.kind is ParameterType.CHOICE
+            else (),
+        )
         for field in spec.fields
     )
 
@@ -619,8 +651,13 @@ def physics_spec(key: str) -> PhysicsSpec:
 
 def turbulence_model_from_case(values: dict[str, object]) -> dict[str, object]:
     """Normalize legacy flat turbulence settings to the structured contract."""
-    model = str(values.get("model", "LAMINAR")).upper()
+    if not isinstance(values, dict):
+        raise ValueError("turbulence settings must be a mapping")  # noqa: TRY004
+    model = _normalized_model_key(values.get("model", "LAMINAR"))
     spec = turbulence_model(model)
+    corrections = values.get("corrections", {})
+    if not isinstance(corrections, dict):
+        raise ValueError("turbulence corrections must be a mapping")  # noqa: TRY004
     family = spec.family.value.upper()
     return {
         **values,
@@ -630,7 +667,7 @@ def turbulence_model_from_case(values: dict[str, object]) -> dict[str, object]:
             "wall_treatment", "resolved" if spec.wall_bounded else "none"
         ),
         "transition": values.get("transition", {"model": "none"}),
-        "corrections": dict(values.get("corrections", {})),
+        "corrections": dict(corrections),
     }
 
 
@@ -659,15 +696,10 @@ def validate_turbulence_selection(values: dict[str, object]) -> dict[str, object
             f"{model.label} is {model.status.value}; it is not available in the production solver. "
             "No fallback to laminar is performed."
         )
-    if normalized["wall_treatment"] not in {
-        "resolved",
-        "wall_function",
-        "all_y_plus",
-        "none",
-    }:
+    if not isinstance(normalized["wall_treatment"], str) or normalized[
+        "wall_treatment"
+    ] not in {"resolved", "wall_function", "all_y_plus", "none"}:
         raise ValueError("unsupported turbulence wall treatment")
-    if not isinstance(normalized["corrections"], dict):
-        raise TypeError("turbulence corrections must be a mapping")
     if not isinstance(normalized["transition"], dict):
-        raise TypeError("turbulence transition must be a mapping")
+        raise ValueError("turbulence transition must be a mapping")  # noqa: TRY004
     return normalized

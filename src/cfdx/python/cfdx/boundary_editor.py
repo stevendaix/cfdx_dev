@@ -80,17 +80,19 @@ BOUNDARY_PRESETS = (
 
 
 def _number(value: object, name: str) -> float:
-    if (
-        isinstance(value, bool)
-        or not isinstance(value, (int, float))
-        or not isfinite(value)
-    ):
+    if isinstance(value, bool) or not isinstance(value, (int, float)):
+        raise ValueError(f"{name} must be a finite real number")  # noqa: TRY004
+    try:
+        number = float(value)
+    except OverflowError as exc:
+        raise ValueError(f"{name} must be a finite real number") from exc
+    if not isfinite(number):
         raise ValueError(f"{name} must be a finite real number")
-    return float(value)
+    return number
 
 
 def _mode(field: str, mode: str) -> str:
-    if field not in FIELD_SPECS:
+    if not isinstance(field, str) or field not in FIELD_SPECS:
         raise ValueError(f"unsupported field: {field!r}")
     allowed = (
         VELOCITY_TYPES
@@ -104,7 +106,7 @@ def _mode(field: str, mode: str) -> str:
             else ()
         )
     )
-    if mode not in allowed:
+    if not isinstance(mode, str) or mode not in allowed:
         raise ValueError(f"unsupported {field} condition: {mode!r}")
     return mode
 
@@ -113,7 +115,9 @@ def condition_for_field(
     boundary: Mapping[str, object], field: str
 ) -> dict[str, object]:
     """Return stored condition for exactly one selected field, if present."""
-    if field not in FIELD_SPECS:
+    if not isinstance(boundary, Mapping):
+        raise ValueError("boundary definition must be a mapping")  # noqa: TRY004
+    if not isinstance(field, str) or field not in FIELD_SPECS:
         raise ValueError(f"unsupported field: {field!r}")
     staged = boundary.get("field_conditions", {})
     if isinstance(staged, dict) and field in staged and isinstance(staged[field], dict):
@@ -162,8 +166,12 @@ def apply_boundary_condition(
     A second field is staged losslessly; validate_case reports the unimplemented
     native multi-field mapping as a blocking error.
     """
-    if patch_type not in BOUNDARY_FIELD_SPECS:
+    if not isinstance(patch_type, str) or patch_type not in BOUNDARY_FIELD_SPECS:
         raise ValueError(f"unsupported patch type: {patch_type!r}")
+    if existing is not None and not isinstance(existing, Mapping):
+        raise ValueError("existing boundary definition must be a mapping")
+    if not isinstance(allow_type_change, bool):
+        raise ValueError("allow_type_change must be a boolean")  # noqa: TRY004
     previous = dict(existing or {})
     old_type = previous.get("type")
     if old_type is not None and old_type != patch_type and not allow_type_change:
@@ -189,6 +197,17 @@ def apply_boundary_condition(
         raise ValueError("existing boundary fields are invalid")
     if len(old_fields) != len(set(old_fields)):
         raise ValueError("duplicate boundary fields")
+    staged_existing = previous.get("field_conditions", {})
+    if not isinstance(staged_existing, dict):
+        raise ValueError("existing field conditions must be a mapping")  # noqa: TRY004
+    if staged_existing and len(old_fields) <= 1:
+        # Staged conditions without a multi-field list would be silently
+        # dropped by the legacy single-field shape below.
+        raise ValueError("existing staged field conditions are inconsistent")
+    if not old_fields and any(key in previous for key in _LEGACY_KEYS):
+        # A stored condition with no field list cannot be staged losslessly;
+        # overwriting it would silently erase the previous condition.
+        raise ValueError("existing boundary condition has no field list")
     updated_fields = list(old_fields)
     if field not in updated_fields:
         updated_fields.append(field)
@@ -199,12 +218,14 @@ def apply_boundary_condition(
             result.pop(key, None)
         result.update(condition)
         return result
-    staged = previous.get("field_conditions", {})
-    if not isinstance(staged, dict):
-        raise ValueError("existing field conditions must be a mapping")  # noqa: TRY004
-    conditions = {
-        name: dict(entry) for name, entry in staged.items() if isinstance(entry, dict)
-    }
+    staged = staged_existing
+    conditions = {}
+    for name, entry in staged.items():
+        if not isinstance(name, str) or name not in old_fields:
+            raise ValueError(f"staged condition for undeclared field: {name!r}")
+        if not isinstance(entry, dict):
+            raise ValueError(f"staged condition for {name} must be a mapping")  # noqa: TRY004
+        conditions[name] = dict(entry)
     for name in old_fields:
         if name not in conditions:
             legacy = condition_for_field(previous, name)
@@ -221,10 +242,21 @@ def apply_boundary_condition(
 
 def boundary_runtime_support(boundary: Mapping[str, object]) -> tuple[bool, str]:
     """Fail closed on staged multi-field conditions without a native mapping."""
+    if not isinstance(boundary, Mapping):
+        return False, "invalid boundary definition"
     fields = boundary.get("fields", [])
-    if not isinstance(fields, list):
+    if (
+        not isinstance(fields, list)
+        or any(not isinstance(name, str) or name not in FIELD_SPECS for name in fields)
+        or len(fields) != len(set(fields))
+    ):
         return False, "invalid field list"
-    if len(fields) > 1 or boundary.get("field_conditions"):
+    staged = boundary.get("field_conditions", {})
+    if not isinstance(staged, dict) or any(
+        not isinstance(name, str) or name not in fields for name in staged
+    ):
+        return False, "invalid staged field conditions"
+    if len(fields) > 1 or staged:
         return (
             False,
             "multi-field boundaries require explicit native CaseSetup export before CLI execution",

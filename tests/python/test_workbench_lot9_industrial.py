@@ -106,6 +106,30 @@ def test_conservative_remap_rejects_partial_domain_and_skew(tmp_path):
         conservative_box_remap(a, b, "/fields/scalar/T")
 
 
+def test_conservative_remap_rejects_malformed_metadata_and_rank(tmp_path):
+    a = make_cartesian_case(tmp_path / "a.h5", [(0, 1)], [1])
+    for name, mutate in (
+        ("time_array", lambda h: h.attrs.__setitem__("physical_time", [1.0, 2.0])),
+        ("time_complex", lambda h: h.attrs.__setitem__("physical_time", 1 + 2j)),
+        (
+            "units_bytes",
+            lambda h: h["fields/scalar/T"].attrs.__setitem__("units", b"\xff"),
+        ),
+    ):
+        b = make_cartesian_case(tmp_path / f"{name}.h5", [(0, 1)], [1])
+        with h5py.File(b, "r+") as h:
+            mutate(h)
+        with pytest.raises(IncompatibleSimulations, match="physical time|units"):
+            conservative_box_remap(a, b, "/fields/scalar/T")
+    b = make_cartesian_case(tmp_path / "rank.h5", [(0, 1)], [1])
+    with h5py.File(b, "r+") as h:
+        offsets = h["face_offsets"][:]
+        del h["face_offsets"]
+        h.create_dataset("face_offsets", data=offsets.reshape(-1, 1))
+    with pytest.raises(IncompatibleSimulations, match="geometry rank"):
+        conservative_box_remap(a, b, "/fields/scalar/T")
+
+
 def test_surface_sample_bounded_source_indices_and_coverage(tmp_path):
     intervals = [(i / 24, (i + 1) / 24) for i in range(24)]
     p = make_cartesian_case(tmp_path / "mesh.h5", intervals, [1] * 24)
@@ -230,3 +254,34 @@ def test_conservative_remap_refuses_symlink_input(tmp_path):
     link.symlink_to(a)
     with pytest.raises(IncompatibleSimulations, match="symbolic"):
         conservative_box_remap(link, b, "/fields/scalar/T")
+
+
+def test_surface_preview_rejects_malformed_budgets_paths_and_offsets(tmp_path):
+    p = make_cartesian_case(tmp_path / "mesh.h5", [(0, 1)], [2])
+    for kwargs in (
+        {"max_faces": True},
+        {"max_faces": 2.5},
+        {"max_faces": "5"},
+        {"max_faces": 10**400},
+        {"max_vertices": 10.5},
+        {"max_vertices": False},
+    ):
+        with pytest.raises(ValueError, match="budget"):
+            read_surface_preview(p, **kwargs)
+    for bad_path in (123, b"/tmp/x.h5", ""):
+        with pytest.raises(ValueError, match="path"):
+            read_surface_preview(bad_path)
+    # face_offsets endpoints must describe the whole vertex table.
+    q = make_cartesian_case(tmp_path / "shifted.h5", [(0, 1)], [2])
+    with h5py.File(q, "r+") as h:
+        offsets = h["face_offsets"][:]
+        del h["face_offsets"]
+        h.create_dataset("face_offsets", data=offsets + 1)
+    with pytest.raises(ValueError, match="offsets"):
+        read_surface_preview(q)
+    # A degenerate polygon repeating a vertex is not renderable.
+    r = make_cartesian_case(tmp_path / "degenerate.h5", [(0, 1)], [2])
+    with h5py.File(r, "r+") as h:
+        h["face_vertices"][1] = h["face_vertices"][0]
+    with pytest.raises(ValueError, match="repeated"):
+        read_surface_preview(r)

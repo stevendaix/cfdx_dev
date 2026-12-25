@@ -9,7 +9,24 @@ availability rules stay testable headlessly and reusable by CLI/TUI clients.
 
 from __future__ import annotations
 
+from collections.abc import Mapping
 from dataclasses import dataclass
+from types import MappingProxyType
+
+
+def _text(value: object, name: str) -> str:
+    if (
+        not isinstance(value, str)
+        or not value.strip()
+        or value != value.strip()
+        or any(ord(character) < 32 or ord(character) == 127 for character in value)
+    ):
+        raise ValueError(f"{name} must be non-empty text without control characters")
+    try:
+        value.encode("utf-8")
+    except UnicodeEncodeError as exc:
+        raise ValueError(f"{name} must be UTF-8 encodable") from exc
+    return value
 
 
 @dataclass(frozen=True)
@@ -17,15 +34,23 @@ class Prerequisite:
     key: str
     description: str
 
+    def __post_init__(self) -> None:
+        _text(self.key, "prerequisite key")
+        _text(self.description, "prerequisite description")
 
-PREREQUISITES = {
-    "renderer": Prerequisite("renderer", "a 3D renderer"),
-    "dataset": Prerequisite("dataset", "a mesh or result loaded in the 3D viewport"),
-    "idle": Prerequisite("idle", "no simulation currently running or paused"),
-    "active": Prerequisite("active", "a running or paused simulation"),
-    "undo": Prerequisite("undo", "an edit to undo"),
-    "redo": Prerequisite("redo", "an edit to redo"),
-}
+
+PREREQUISITES: Mapping[str, Prerequisite] = MappingProxyType(
+    {
+        "renderer": Prerequisite("renderer", "a 3D renderer"),
+        "dataset": Prerequisite(
+            "dataset", "a mesh or result loaded in the 3D viewport"
+        ),
+        "idle": Prerequisite("idle", "no simulation currently running or paused"),
+        "active": Prerequisite("active", "a running or paused simulation"),
+        "undo": Prerequisite("undo", "an edit to undo"),
+        "redo": Prerequisite("redo", "an edit to redo"),
+    }
+)
 
 
 @dataclass(frozen=True)
@@ -38,6 +63,17 @@ class CapabilityContext:
     undo_available: bool = False
     redo_available: bool = False
 
+    def __post_init__(self) -> None:
+        for name in (
+            "renderer_ready",
+            "dataset_loaded",
+            "simulation_active",
+            "undo_available",
+            "redo_available",
+        ):
+            if not isinstance(getattr(self, name), bool):
+                raise ValueError(f"{name} must be a boolean")  # noqa: TRY004
+
 
 @dataclass(frozen=True)
 class Capability:
@@ -45,6 +81,24 @@ class Capability:
     label: str
     lot: int
     prerequisites: tuple[Prerequisite, ...]
+
+    def __post_init__(self) -> None:
+        _text(self.id, "capability id")
+        if any(character.isspace() for character in self.id):
+            raise ValueError("capability id must not contain whitespace")
+        _text(self.label, "capability label")
+        if isinstance(self.lot, bool) or not isinstance(self.lot, int) or self.lot < 1:
+            raise ValueError("capability lot must be a positive integer")
+        if not isinstance(self.prerequisites, tuple) or any(
+            not isinstance(item, Prerequisite) for item in self.prerequisites
+        ):
+            raise ValueError("capability prerequisites must be Prerequisite values")
+        keys = [item.key for item in self.prerequisites]
+        if len(keys) != len(set(keys)):
+            raise ValueError("capability prerequisites must not repeat")
+        unknown = [key for key in keys if key not in PREREQUISITES]
+        if unknown:
+            raise ValueError(f"unknown capability prerequisite: {unknown[0]}")
 
     @property
     def prerequisites_tip(self) -> str:
@@ -59,6 +113,22 @@ class CapabilityStatus:
     capability: Capability
     available: bool
     missing: tuple[Prerequisite, ...]
+
+    def __post_init__(self) -> None:
+        if not isinstance(self.capability, Capability):
+            raise ValueError("status capability must be a Capability")  # noqa: TRY004
+        if not isinstance(self.available, bool):
+            raise ValueError("status availability must be a boolean")  # noqa: TRY004
+        if not isinstance(self.missing, tuple) or any(
+            not isinstance(item, Prerequisite) for item in self.missing
+        ):
+            raise ValueError("status missing prerequisites must be Prerequisite values")
+        if any(item not in self.capability.prerequisites for item in self.missing):
+            raise ValueError(
+                "status missing prerequisites must belong to the capability"
+            )
+        if self.available != (not self.missing):
+            raise ValueError("status availability must match its missing prerequisites")
 
     @property
     def reason(self) -> str:
@@ -136,19 +206,25 @@ _CAPABILITY_DEFS = (
     Capability("workbench.workspace.validate", "Validate workspace", 1, ()),
 )
 
-CAPABILITIES: dict[str, Capability] = {c.id: c for c in _CAPABILITY_DEFS}
+CAPABILITIES: Mapping[str, Capability] = MappingProxyType(
+    {c.id: c for c in _CAPABILITY_DEFS}
+)
 
 
 def get_capability(capability_id: str) -> Capability | None:
+    if not isinstance(capability_id, str):
+        return None
     return CAPABILITIES.get(capability_id)
 
 
 def evaluate_capability(
     capability_id: str, context: CapabilityContext
 ) -> CapabilityStatus:
-    capability = CAPABILITIES.get(capability_id)
+    if not isinstance(context, CapabilityContext):
+        raise ValueError("capability context must be a CapabilityContext")  # noqa: TRY004
+    capability = get_capability(capability_id)
     if capability is None:
-        raise KeyError(f"unknown capability: {capability_id}")
+        raise KeyError(f"unknown capability: {capability_id!r}")
     missing = tuple(
         prerequisite
         for prerequisite in capability.prerequisites

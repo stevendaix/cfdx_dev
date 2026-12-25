@@ -1,4 +1,3 @@
-#!/usr/bin/env python3
 """CFDX Convert CLI - Python-side entry point for format conversion.
 
 This module provides the Python-side conversion logic called by the C++ CLI.
@@ -38,7 +37,9 @@ def write_cfdx_h5(result: ConversionResult, output_path: Path) -> None:
             cells = result.mesh.get("cells", {})
 
             mesh_grp = f.create_group("mesh/topology")
-            mesh_grp.attrs["cell_count"] = len(cells) if cells else 0
+            mesh_grp.attrs["cell_count"] = (
+                sum(len(v) for v in cells.values()) if cells else 0
+            )
             mesh_grp.attrs["point_count"] = points.shape[0] if points is not None else 0
             mesh_grp.attrs["dimension"] = (
                 points.shape[1] if points is not None and len(points.shape) > 1 else 3
@@ -93,7 +94,7 @@ def write_cfdx_h5(result: ConversionResult, output_path: Path) -> None:
                 avail_grp.attrs[category] = json.dumps(fields)
 
         if result.field_data_source:
-            f.attrs["field_data_source"] = result.field_data_source
+            f.attrs["field_data_source"] = str(result.field_data_source)
 
 
 def build_summary(result: ConversionResult, output_path: Path) -> dict:

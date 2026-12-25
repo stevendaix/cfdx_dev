@@ -9,18 +9,65 @@ can be executed via the native solver.
 from __future__ import annotations
 
 import json
+import os
 from pathlib import Path
 
 import h5py
 
+_NATIVE_EXECUTABLES = {
+    "cfdx_production_solver",
+    "cfdx_production_solver.exe",
+}
 
-def is_native_production_solver(executable: str | None) -> bool:
-    if not executable:
+# The native CLI parses the iteration count as a C++ int.
+_MAX_ITERATIONS = 2_147_483_647
+
+
+def is_native_production_solver(executable: str | os.PathLike[str] | None) -> bool:
+    if not isinstance(executable, (str, os.PathLike)):
         return False
-    return Path(executable).name.lower() in {
-        "cfdx_production_solver",
-        "cfdx_production_solver.exe",
-    }
+    text = os.fspath(executable)
+    if not isinstance(text, str) or not text or "\x00" in text:
+        return False
+    # A trailing separator names a directory, not the solver binary.
+    if text.endswith(("/", "\\")):
+        return False
+    return Path(text).name.lower() in _NATIVE_EXECUTABLES
+
+
+def _strict_json(raw: object, message: str) -> object:
+    """Decode a stored JSON document, rejecting ambiguous encodings.
+
+    Duplicate keys must not let a later value silently override an earlier
+    one (an empty boundary list followed by a full one, or GUI boundaries
+    followed by an empty list), and the non-JSON constants NaN/Infinity
+    are not accepted.
+    """
+    if isinstance(raw, bytes):
+        try:
+            raw = raw.decode("utf-8")
+        except UnicodeDecodeError as exc:
+            raise ValueError(message) from exc
+    if not isinstance(raw, str):
+        raise ValueError(message)  # noqa: TRY004
+
+    def no_duplicates(pairs: list[tuple[str, object]]) -> dict[str, object]:
+        result: dict[str, object] = {}
+        for key, value in pairs:
+            if key in result:
+                raise ValueError(message)
+            result[key] = value
+        return result
+
+    def no_constant(name: str) -> object:
+        raise ValueError(message)
+
+    try:
+        return json.loads(
+            raw, object_pairs_hook=no_duplicates, parse_constant=no_constant
+        )
+    except (TypeError, ValueError, RecursionError) as exc:
+        raise ValueError(message) from exc
 
 
 def check_native_production_case(case_path: Path) -> None:
@@ -30,6 +77,8 @@ def check_native_production_case(case_path: Path) -> None:
     translation/synchronisation contract we cannot prove the GUI values are
     the values consumed by the C++ solver. Reject that ambiguous state.
     """
+    if not isinstance(case_path, (str, os.PathLike)) or isinstance(case_path, bytes):
+        raise TypeError("le chemin du cas natif doit etre un chemin")
     path = Path(case_path)
     if not path.name.lower().endswith(".cfdx.h5"):
         raise ValueError("le solveur natif exige un cas .cfdx.h5")
@@ -41,29 +90,53 @@ def check_native_production_case(case_path: Path) -> None:
                 "ne renseigne pas les conditions limites du solveur natif. "
                 "Exporter un cas de production au schema natif avant Run."
             )
-        if isinstance(raw, bytes):
-            raw = raw.decode("utf-8")
-        try:
-            setup = json.loads(raw)
-        except (TypeError, ValueError) as exc:
-            raise ValueError("case_setup_json du solveur natif est invalide") from exc
+        setup = _strict_json(raw, "case_setup_json du solveur natif est invalide")
         if not isinstance(setup, dict) or not isinstance(
             setup.get("boundary_conditions"), list
         ):
             raise ValueError("case_setup_json doit declarer boundary_conditions")  # noqa: TRY004
-        if not setup["boundary_conditions"]:
+        boundaries = setup["boundary_conditions"]
+        if not boundaries:
             raise ValueError("case_setup_json ne contient aucune condition limite")
+        # The native reader silently skips non-object entries and looks
+        # boundaries up by patch name, so anything else would not reach
+        # the runtime as declared.
+        seen_patches: set[str] = set()
+        for boundary in boundaries:
+            patch = boundary.get("patch_name") if isinstance(boundary, dict) else None
+            if (
+                not isinstance(patch, str)
+                or not patch.strip()
+                or patch != patch.strip()
+                or any(ord(char) < 0x20 or ord(char) == 0x7F for char in patch)
+            ):
+                raise ValueError(
+                    "case_setup_json contient une condition limite sans "
+                    "patch_name valide"
+                )
+            if patch in seen_patches:
+                raise ValueError(
+                    "case_setup_json declare plusieurs conditions limites "
+                    f"pour le patch {patch}"
+                )
+            seen_patches.add(patch)
         if "case/config" in h5:
-            raw_gui = h5["case/config"][()]
-            if isinstance(raw_gui, bytes):
-                raw_gui = raw_gui.decode("utf-8")
-            try:
-                gui_config = json.loads(raw_gui)
-            except (TypeError, ValueError) as exc:
-                raise ValueError("configuration GUI /case/config invalide") from exc
+            node = h5["case/config"]
+            if not isinstance(node, h5py.Dataset):
+                raise ValueError("configuration GUI /case/config non reconnue")
+            gui_config = _strict_json(
+                node[()], "configuration GUI /case/config invalide"
+            )
             if not isinstance(gui_config, dict):
                 raise ValueError("configuration GUI /case/config non reconnue")
-            if gui_config.get("boundaries"):
+            # The GUI stores boundaries as a name -> spec mapping; a list
+            # form is also recognised so it cannot slip past the check.
+            gui_boundaries = gui_config.get("boundaries")
+            if gui_boundaries is not None and not isinstance(
+                gui_boundaries, (dict, list)
+            ):
+                raise ValueError("configuration GUI /case/config non reconnue")
+            if gui_boundaries:
                 raise ValueError(
                     "conditions limites GUI et natives coexistent sans "
                     "synchronisation prouvee : une modification dans le GUI "
@@ -81,21 +154,30 @@ def native_production_command(
     """Use the actual native C++ CLI, never a positional GUI case argument."""
     if not is_native_production_solver(executable):
         raise ValueError("executable different de cfdx_production_solver")
-    if (
-        isinstance(max_iterations, bool)
-        or not isinstance(max_iterations, int)
-        or max_iterations <= 0
-    ):
+    if isinstance(max_iterations, bool):
+        raise ValueError(  # noqa: TRY004
+            "max_iterations doit etre un entier strictement positif"
+        )
+    try:
+        iterations = max_iterations.__index__()
+    except AttributeError as exc:
+        raise ValueError(
+            "max_iterations doit etre un entier strictement positif"
+        ) from exc
+    if not 0 < iterations <= _MAX_ITERATIONS:
         raise ValueError("max_iterations doit etre un entier strictement positif")
-    if not str(output_dir).strip():
+    if not isinstance(output_dir, (str, os.PathLike)) or isinstance(output_dir, bytes):
+        raise ValueError("output_dir du solveur natif est vide")  # noqa: TRY004
+    output = os.fspath(output_dir)
+    if not isinstance(output, str) or not output.strip() or "\x00" in output:
         raise ValueError("output_dir du solveur natif est vide")
     check_native_production_case(case_path)
     return [
-        executable,
+        os.fspath(executable),
         "--mesh",
         str(case_path),
         "--output-dir",
-        str(output_dir),
+        output,
         "--iterations",
-        str(max_iterations),
+        str(iterations),
     ]

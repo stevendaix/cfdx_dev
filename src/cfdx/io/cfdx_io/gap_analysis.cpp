@@ -16,15 +16,48 @@ namespace io {
 // JSON serialisation (manual, no external dependency)
 // ---------------------------------------------------------------------------
 static std::string json_escape(const std::string& s) {
+    static const char* hex = "0123456789abcdef";
     std::string out;
     out.reserve(s.size() + 8);
-    for (char c : s) {
+    for (unsigned char c : s) {
         switch (c) {
             case '"':  out += "\\\""; break;
             case '\\': out += "\\\\"; break;
+            case '\b': out += "\\b";  break;
+            case '\f': out += "\\f";  break;
             case '\n': out += "\\n";  break;
             case '\r': out += "\\r";  break;
             case '\t': out += "\\t";  break;
+            default:
+                if (c < 0x20) {
+                    // Raw control characters are invalid in JSON strings.
+                    out += "\\u00";
+                    out += hex[c >> 4];
+                    out += hex[c & 0x0f];
+                } else {
+                    out += static_cast<char>(c);
+                }
+                break;
+        }
+    }
+    return out;
+}
+
+// Escape a value for a Markdown table cell: a raw '|' or newline would
+// split the row into extra columns/lines. Mirrors the Python report.
+static std::string markdown_cell(const std::string& s) {
+    std::string out;
+    out.reserve(s.size() + 8);
+    for (std::size_t i = 0; i < s.size(); ++i) {
+        char c = s[i];
+        switch (c) {
+            case '\\': out += "\\\\"; break;
+            case '|':  out += "\\|";  break;
+            case '\r':
+                out += "<br>";
+                if (i + 1 < s.size() && s[i + 1] == '\n') ++i;
+                break;
+            case '\n': out += "<br>"; break;
             default:   out += c;      break;
         }
     }
@@ -101,8 +134,9 @@ std::string GapAnalysis::to_markdown() const {
                     ss << "|----------|---------|--------|------------|\n";
                     any = true;
                 }
-                ss << "| " << f.category << " | " << f.feature
-                   << " | " << f.detail << " | " << (f.suggestion.empty() ? "—" : f.suggestion) << " |\n";
+                ss << "| " << markdown_cell(f.category) << " | " << markdown_cell(f.feature)
+                   << " | " << markdown_cell(f.detail) << " | "
+                   << (f.suggestion.empty() ? "—" : markdown_cell(f.suggestion)) << " |\n";
             }
         }
         if (!any) {

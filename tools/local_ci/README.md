@@ -43,7 +43,9 @@ Timeout kills the POSIX process group. A local report is not signed or
 independently attested and must never be published as a protected GitHub
 check. Native CTest writes fresh JUnit evidence per run. Release and sanitizer
 runs report passing and skipped counts and require at least one test to
-actually pass; an all-skipped run cannot be a PASS.
+actually pass; an all-skipped run cannot be a PASS. Discovered Python
+unittest suites likewise require at least one actual successful test;
+all-skipped or expected-failure-only suites cannot qualify.
 
 ## Agent workflow
 

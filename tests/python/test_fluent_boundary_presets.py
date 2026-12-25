@@ -81,3 +81,35 @@ def test_parameters_are_not_silently_assigned_to_wrong_bc():
         make_simple_boundary(
             "in", "velocity-inlet", velocity=(1, 0, 0), wall_temperature_k=300
         )
+
+
+@pytest.mark.parametrize("patch_name", [123, ["in"], "a\nb", "a\udcff", "  "])
+def test_patch_name_must_be_clean_text(patch_name):
+    with pytest.raises(ValueError, match="patch"):
+        make_simple_boundary(patch_name, "symmetry")
+
+
+def test_kind_must_be_text_and_is_normalised():
+    with pytest.raises(ValueError, match="inconnue"):
+        make_simple_boundary("patch", ["symmetry"])
+    assert make_simple_boundary("patch", " Symmetry ").type == BCType.SYMMETRY
+
+
+@pytest.mark.parametrize(
+    "velocity",
+    [b"\x01\x02\x03", {1: 0, 2: 0, 3: 0}, {1.0, 2.0, 3.0}, (10**400, 0, 0), 5],
+)
+def test_velocity_must_be_an_ordered_real_vector(velocity):
+    with pytest.raises(ValueError, match="vitesse"):
+        make_simple_boundary("in", "velocity-inlet", velocity=velocity)
+
+
+@pytest.mark.parametrize("pressure", ["1", 1j, 10**400])
+def test_pressure_must_be_a_finite_real(pressure):
+    with pytest.raises(ValueError, match="pression"):
+        make_simple_boundary("out", "pressure-outlet", pressure_pa=pressure)
+
+
+def test_wall_temperature_huge_int_is_rejected_cleanly():
+    with pytest.raises(ValueError, match="kelvins"):
+        make_simple_boundary("wall", "no-slip-wall", wall_temperature_k=10**400)

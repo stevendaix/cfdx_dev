@@ -124,6 +124,53 @@ class LocalCITests(unittest.TestCase):
         self.assertEqual(result.returncode, 1)
         self.assertIn("AssertionError", result.stderr)
 
+    def test_only_actual_success_can_qualify_unittest_suite(self):
+        path = self.root / "tools/knowledge/test_sample.py"
+        path.parent.mkdir(parents=True)
+        (self.root / "fixture_helper.py").write_text("EXPECTED = True\n")
+        for label, body, expected in (
+            ("empty", "", False),
+            (
+                "skipped",
+                "    @unittest.skip('fixture')\n    def test_one(self): pass\n",
+                False,
+            ),
+            (
+                "expected_failure",
+                "    @unittest.expectedFailure\n    def test_one(self): self.fail()\n",
+                False,
+            ),
+            (
+                "actual_success",
+                "    def test_one(self): self.assertTrue(EXPECTED)\n",
+                True,
+            ),
+            (
+                "mixed",
+                (
+                    "    @unittest.skip('fixture')\n    def test_one(self): pass\n"
+                    "    def test_two(self): pass\n"
+                ),
+                True,
+            ),
+            (
+                "unexpected_success",
+                "    @unittest.expectedFailure\n    def test_one(self): pass\n",
+                False,
+            ),
+        ):
+            with self.subTest(label=label):
+                path.write_text(
+                    "import unittest\nfrom fixture_helper import EXPECTED\n"
+                    "class Test(unittest.TestCase):\n    pass\n" + body
+                )
+                self.git("add", ".")
+                self.git("commit", "-qm", label)
+                result = self.run_ci()
+                report = json.loads(Path(result.stdout.splitlines()[-1]).read_text())
+                self.assertEqual(report["status"], "PASS" if expected else "FAIL")
+                self.assertEqual(result.returncode, 0 if expected else 1)
+
     def test_missing_suite_and_dirty_tree(self):
         self.assertNotEqual(self.run_ci().returncode, 0)
         self.add_test(True)

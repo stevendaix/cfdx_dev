@@ -11,14 +11,35 @@ It is a deliberately leaf module: only the standard library is imported, so it
 can be used by :mod:`cfdx.case` and :mod:`cfdx.application.commands` without
 introducing import cycles.
 """
+
 from __future__ import annotations
 
+import math
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass, field
 from enum import Enum
 from pathlib import Path
 from typing import Any
-import math
+
+
+def _finite_number(value: object, name: str) -> float:
+    if isinstance(value, bool) or not isinstance(value, (int, float)):
+        raise ValueError(f"{name} must be a finite real number")  # noqa: TRY004
+    try:
+        number = float(value)
+    except OverflowError as exc:
+        raise ValueError(f"{name} must be a finite real number") from exc
+    if not math.isfinite(number):
+        raise ValueError(f"{name} must be a finite real number")
+    return number
+
+
+def _sequence(value: object, name: str) -> Sequence[object]:
+    if isinstance(value, (str, bytes, bytearray, Mapping)) or not isinstance(
+        value, Sequence
+    ):
+        raise ValueError(f"{name} must be a sequence")  # noqa: TRY004
+    return value
 
 
 def nearest_probe(
@@ -27,18 +48,46 @@ def nearest_probe(
     point: Sequence[float],
 ) -> float:
     """Return the value at the nearest sample point."""
-    if len(coordinates) != len(values) or not coordinates:
+    raw_coordinates = _sequence(coordinates, "coordinates")
+    raw_values = _sequence(values, "values")
+    raw_point = _sequence(point, "probe point")
+    if len(raw_coordinates) != len(raw_values) or not raw_coordinates:
         raise ValueError("coordinates and values must be non-empty and aligned")
-    if not point:
+    if not raw_point:
         raise ValueError("probe point must not be empty")
-    dimensions = len(point)
-    if any(len(coord) != dimensions for coord in coordinates):
-        raise ValueError("coordinate dimensions must match the probe")
-    index = min(
-        range(len(coordinates)),
-        key=lambda i: sum((coordinates[i][j] - point[j]) ** 2 for j in range(dimensions)),
+    target = tuple(
+        _finite_number(component, "probe point component") for component in raw_point
     )
-    return float(values[index])
+    samples = []
+    for coord in raw_coordinates:
+        row = _sequence(coord, "coordinate")
+        if len(row) != len(target):
+            raise ValueError("coordinate dimensions must match the probe")
+        samples.append(
+            tuple(_finite_number(component, "coordinate") for component in row)
+        )
+    checked_values = tuple(_finite_number(value, "probe value") for value in raw_values)
+
+    # Halve before subtracting and scale every sample by one global factor
+    # so extreme-but-finite coordinates cannot overflow the squared
+    # distance; a per-sample scale would make all 1-D distances equal.
+    all_differences = [
+        [sample[j] / 2.0 - target[j] / 2.0 for j in range(len(target))]
+        for sample in samples
+    ]
+    scale = max(
+        (abs(difference) for row in all_differences for difference in row),
+        default=0.0,
+    )
+    if scale == 0.0:
+        return checked_values[0]
+    index = min(
+        range(len(samples)),
+        key=lambda i: math.fsum(
+            (difference / scale) ** 2 for difference in all_differences[i]
+        ),
+    )
+    return checked_values[index]
 
 
 class ProbeField(Enum):
@@ -61,8 +110,10 @@ class ProbeField(Enum):
         self.unit = unit
 
     @classmethod
-    def from_cli(cls, token: str) -> "ProbeField":
-        token = (token or "").strip()
+    def from_cli(cls, token: str) -> ProbeField:
+        if not isinstance(token, str):
+            raise ValueError("--probe field must be text")  # noqa: TRY004
+        token = token.strip()
         for member in cls:
             if member.cli == token:
                 return member
@@ -82,18 +133,36 @@ class Probe:
     field: ProbeField = ProbeField.PRESSURE
 
     def __post_init__(self) -> None:
-        if not self.name or any(
-            character in self.name for character in ",\r\n"
-        ):
-            raise ValueError(
-                "probe name must be non-empty and free of commas/newlines: "
-                f"{self.name!r}"
+        if (
+            not isinstance(self.name, str)
+            or not self.name.strip()
+            or self.name != self.name.strip()
+            or any(
+                character in ",:" or ord(character) < 32 or ord(character) == 127
+                for character in self.name
             )
+        ):
+            # ':' and ',' are the --probe spec separators, control
+            # characters would break the CSV/stream framing.
+            raise ValueError(
+                "probe name must be non-blank, unpadded and free of commas, "
+                f"colons and control characters: {self.name!r}"
+            )
+        try:
+            self.name.encode("utf-8")
+        except UnicodeEncodeError as exc:
+            raise ValueError(
+                f"probe name must be UTF-8 encodable: {self.name!r}"
+            ) from exc
+        if not isinstance(self.field, ProbeField):
+            raise ValueError(f"probe {self.name!r} field must be a ProbeField")  # noqa: TRY004
         for axis_name, coordinate in (("x", self.x), ("y", self.y), ("z", self.z)):
-            if not math.isfinite(coordinate):
+            try:
+                _finite_number(coordinate, f"{axis_name} coordinate")
+            except ValueError as exc:
                 raise ValueError(
                     f"probe {self.name!r} has a non-finite {axis_name} coordinate"
-                )
+                ) from exc
 
     def spec(self) -> str:
         """Serialize to the token accepted by the solver ``--probe`` option."""
@@ -110,13 +179,21 @@ class Probe:
         }
 
     @classmethod
-    def from_dict(cls, data: Mapping[str, Any]) -> "Probe":
+    def from_dict(cls, data: Mapping[str, Any]) -> Probe:
         """Rebuild a probe from its case-file representation."""
+        if not isinstance(data, Mapping):
+            raise ValueError("probe definition must be a mapping")  # noqa: TRY004
+        unknown = [key for key in data if key not in {"name", "x", "y", "z", "field"}]
+        if unknown:
+            raise ValueError(f"unknown probe definition field: {unknown[0]!r}")
+        missing = [key for key in ("name", "x", "y", "z") if key not in data]
+        if missing:
+            raise ValueError(f"probe definition is missing {missing[0]!r}")
         return cls(
             name=data["name"],
-            x=float(data["x"]),
-            y=float(data["y"]),
-            z=float(data["z"]),
+            x=_finite_number(data["x"], "x coordinate"),
+            y=_finite_number(data["y"], "y coordinate"),
+            z=_finite_number(data["z"], "z coordinate"),
             field=ProbeField.from_cli(data.get("field", ProbeField.PRESSURE.cli)),
         )
 
@@ -135,11 +212,21 @@ class ProbeCatalog:
 
     probes: list[Probe] = field(default_factory=list)
 
+    def __post_init__(self) -> None:
+        if not isinstance(self.probes, (list, tuple)):
+            raise ValueError("probe catalogue must contain a list of probes")  # noqa: TRY004
+        # Copy so catalogue edits never alias the caller's list (e.g. the
+        # case probe list handed in by the application layer).
+        self.probes = list(self.probes)
+        self.validate()
+
     def add(self, probe: Probe) -> None:
         self._validate_insertion(probe)
         self.probes.append(probe)
 
     def remove(self, name: str) -> bool:
+        if not isinstance(name, str):
+            return False
         before = len(self.probes)
         self.probes = [probe for probe in self.probes if probe.name != name]
         return len(self.probes) != before
@@ -152,22 +239,40 @@ class ProbeCatalog:
         return [probe.name for probe in self.probes]
 
     def has(self, name: str) -> bool:
-        return any(probe.name == name for probe in self.probes)
+        return isinstance(name, str) and any(
+            probe.name == name for probe in self.probes
+        )
 
     def csv_path(self, project_path: str | Path) -> Path:
         """Resolve the ``--probe-csv`` target next to a saved case file."""
-        case_path = Path(project_path)
+        if isinstance(project_path, str) and (
+            not project_path.strip() or "\x00" in project_path
+        ):
+            raise ValueError("probe CSV project path must be a non-empty path")
+        try:
+            case_path = Path(project_path)
+        except (TypeError, ValueError) as exc:
+            raise ValueError("probe CSV project path must be a path") from exc
+        if not case_path.name or case_path.stem in {"", ".", ".."}:
+            raise ValueError("probe CSV project path must name a case file")
         destination = case_path.parent / f"{case_path.stem}.probes.csv"
         destination.parent.mkdir(parents=True, exist_ok=True)
         return destination
 
     def _validate_insertion(self, probe: Probe) -> None:
+        if not isinstance(probe, Probe):
+            raise ValueError("probe catalogue entries must be Probe values")  # noqa: TRY004
+        probe.__post_init__()
         if self.has(probe.name):
             raise ValueError(f"probe name must be unique: {probe.name!r}")
 
     def validate(self) -> None:
+        if not isinstance(self.probes, list):
+            raise ValueError("probe catalogue must contain a list of probes")  # noqa: TRY004
         seen: set[str] = set()
         for probe in self.probes:
+            if not isinstance(probe, Probe):
+                raise ValueError("probe catalogue entries must be Probe values")  # noqa: TRY004
             probe.__post_init__()
             if probe.name in seen:
                 raise ValueError(f"probe name must be unique: {probe.name!r}")

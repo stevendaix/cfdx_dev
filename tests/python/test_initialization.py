@@ -1,17 +1,51 @@
 import pytest
-from cfdx.initialization import InitializationMode, InitializationSpec, supported_initialization_modes
+from cfdx.initialization import (
+    InitializationMode,
+    InitializationSpec,
+    supported_initialization_modes,
+)
+
 
 def test_supported_initialization_modes_are_explicit():
-    assert supported_initialization_modes()==(InitializationMode.UNIFORM,InitializationMode.FIELD)
+    assert supported_initialization_modes() == (
+        InitializationMode.UNIFORM,
+        InitializationMode.FIELD,
+    )
+
 
 def test_uniform_initialization_requires_field_and_value():
-    InitializationSpec(InitializationMode.UNIFORM,"U",0.0).validate()
-    with pytest.raises(ValueError): InitializationSpec(InitializationMode.UNIFORM,"U").validate()
+    InitializationSpec(InitializationMode.UNIFORM, "U", 0.0).validate()
+    with pytest.raises(ValueError):
+        InitializationSpec(InitializationMode.UNIFORM, "U").validate()
+
 
 def test_field_initialization_requires_source():
-    InitializationSpec(InitializationMode.FIELD,"restart/U").validate()
-    with pytest.raises(ValueError): InitializationSpec(InitializationMode.FIELD).validate()
+    InitializationSpec(InitializationMode.FIELD, "restart/U").validate()
+    with pytest.raises(ValueError):
+        InitializationSpec(InitializationMode.FIELD).validate()
+
 
 def test_initialization_requires_restart():
     from cfdx.setup_model import ChangeImpact
-    assert InitializationSpec(InitializationMode.UNIFORM,"U",1.0).change_impact is ChangeImpact.REQUIRES_RESTART
+
+    assert (
+        InitializationSpec(InitializationMode.UNIFORM, "U", 1.0).change_impact
+        is ChangeImpact.REQUIRES_RESTART
+    )
+
+
+def test_uniform_initialization_rejects_nonfinite_value():
+    for bad in (float("nan"), float("inf"), True, "1"):
+        with pytest.raises(ValueError):
+            InitializationSpec(InitializationMode.UNIFORM, "p", bad).validate()  # type: ignore[arg-type]
+
+
+def test_initialization_rejects_malformed_mode_field_and_value():
+    for spec in (
+        InitializationSpec("uniform", None, None),  # type: ignore[arg-type]
+        InitializationSpec(InitializationMode.UNIFORM, 123, 1.0),  # type: ignore[arg-type]
+        InitializationSpec(InitializationMode.FIELD, 123),  # type: ignore[arg-type]
+        InitializationSpec(InitializationMode.UNIFORM, "p", 10**400),  # type: ignore[arg-type]
+    ):
+        with pytest.raises(ValueError):
+            spec.validate()

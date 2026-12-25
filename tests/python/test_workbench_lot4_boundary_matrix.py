@@ -116,3 +116,59 @@ def test_direct_launch_and_restart_block_staged_boundary_before_process(tmp_path
         controller.restart(dat)
     assert session.state.value == "CREATED"
     assert controller.runner._thread is None
+
+
+def test_setup_advice_rejects_malformed_names_and_field_list() -> None:
+    import pytest
+
+    advice = setup_advice({"inlet": {"type": "inlet", "fields": 123}})
+    assert any("invalid field list" in message for message in advice)
+    with pytest.raises(ValueError, match="mesh patch names"):
+        setup_advice({"inlet": {"type": "inlet", "fields": []}}, "inlet")
+    with pytest.raises(ValueError, match="patch names"):
+        setup_advice({1: {"type": "inlet", "fields": []}}, ("inlet",))
+
+
+def test_matrix_rejects_unknown_modes_and_huge_components():
+    with pytest.raises(ValueError, match="unsupported pressure"):
+        field_rows(
+            "out",
+            {
+                "type": "outlet",
+                "fields": ["pressure"],
+                "scalar_type": "GARBAGE",
+                "value": 3,
+            },
+        )
+    with pytest.raises(ValueError, match="non-finite velocity"):
+        field_rows(
+            "in",
+            {
+                "type": "inlet",
+                "fields": ["velocity"],
+                "velocity_type": "FIXED_VALUE",
+                "velocity_value": [10**400, 0, 0],
+            },
+        )
+    # Wall-specific scalar modes remain valid display rows.
+    rows = field_rows(
+        "wall",
+        {"type": "wall", "fields": ["k"], "scalar_type": "WALL_K_ZERO", "value": 0},
+    )
+    assert rows[0].mode == "WALL_K_ZERO"
+
+
+def test_matrix_and_advice_reject_malformed_containers():
+    with pytest.raises(ValueError, match="patch names"):
+        boundary_matrix({1: {"type": "outlet"}, "a": {"type": "outlet"}})
+    with pytest.raises(ValueError, match="field is not configured"):
+        remove_field_condition(
+            {"type": "outlet", "fields": [{"x": 1}, "pressure"]}, "pressure"
+        )
+    assert any(
+        "invalid patch type" in item for item in setup_advice({"a": {"type": ["wall"]}})
+    )
+    assert any(
+        "invalid boundary field list" in item
+        for item in setup_advice({"a": {"type": "outlet", "fields": ["bogus"]}})
+    )

@@ -10,6 +10,7 @@ AMR or distributed rendering capability is implied by this reader.
 from __future__ import annotations
 
 import math
+import operator
 import stat
 from dataclasses import dataclass
 from pathlib import Path
@@ -122,15 +123,28 @@ def read_volume_partition(
     field: str | None = None,
     max_bytes: int = MAX_TILE_BYTES,
 ) -> VolumePartition:
+    try:
+        if isinstance(start_cell, bool) or isinstance(count, bool):
+            raise TypeError
+        if isinstance(max_bytes, bool):
+            raise TypeError
+        start_cell = operator.index(start_cell)
+        count = operator.index(count)
+        max_bytes = operator.index(max_bytes)
+    except TypeError:
+        raise ValueError(
+            "invalid volume tile cell count/start or memory budget"
+        ) from None
     if (
-        type(start_cell) is not int
-        or start_cell < 0
-        or type(count) is not int
+        start_cell < 0
         or not 1 <= count <= MAX_TILE_CELLS
-        or type(max_bytes) is not int
         or not 1024 * 1024 <= max_bytes <= MAX_TILE_BYTES
     ):
         raise ValueError("invalid volume tile cell count/start or memory budget")
+    if field is not None and not isinstance(field, str):
+        raise ValueError("volume tile field must be a dataset path string")
+    if not isinstance(path, (str, Path)) and not hasattr(path, "__fspath__"):
+        raise TypeError("volume partition path must be a string or path-like")
     path = Path(path)
     if path.is_symlink():
         raise ValueError("volume partition cannot read symbolic-link input")
@@ -175,6 +189,39 @@ def read_volume_partition(
             or unique_faces[-1] >= fo.size - 1
         ):
             raise ValueError("volume tile references invalid faces")
+        # The native CSR layout stores each internal face once, oriented
+        # for its owner. A neighbour cell must use the reversed ring.
+        # Older standalone polyhedral witnesses without ownership metadata
+        # already supply a separate outward ring for each cell.
+        has_owner = "owner" in h5
+        has_neighbour = "neighbour" in h5
+        topology = h5.attrs.get("mesh_topology", "")
+        native_csr = isinstance(topology, (str, bytes)) and topology in (
+            "cfdx-csr-v1",
+            b"cfdx-csr-v1",
+        )
+        if has_owner != has_neighbour or (native_csr and not has_owner):
+            raise ValueError("volume tile has incomplete face ownership")
+        ownership = None
+        owners = neighbours = np.empty(0, dtype=np.int64)
+        if has_owner:
+            owner_data = _dataset(h5, "owner", 1, "iu")
+            neighbour_data = _dataset(h5, "neighbour", 1, "i")
+            if owner_data.size != fo.size - 1 or neighbour_data.size != fo.size - 1:
+                raise ValueError("volume tile face ownership size mismatch")
+            owners = np.asarray(owner_data[unique_faces], dtype=np.int64)
+            neighbours = np.asarray(neighbour_data[unique_faces], dtype=np.int64)
+            if (
+                np.any(owners < 0)
+                or np.any(owners >= total)
+                or np.any(neighbours < -1)
+                or np.any(neighbours >= total)
+                or np.any(owners == neighbours)
+            ):
+                raise ValueError("volume tile has invalid face ownership")
+            ownership = dict(
+                zip(map(int, unique_faces), zip(map(int, owners), map(int, neighbours)))
+            )
         starts = np.asarray(fo[unique_faces], dtype=np.int64)
         stops = np.asarray(fo[unique_faces + 1], dtype=np.int64)
         sizes = stops - starts
@@ -217,16 +264,29 @@ def read_volume_partition(
             # Avoid handing VTK a surface with missing/duplicated edges: a
             # polyhedron must have two incident faces per undirected edge.
             edges: dict[tuple[int, int], int] = {}
+            directed: dict[tuple[int, int], int] = {}
             vertices_in_cell: set[int] = set()
             stream.append(len(face_ids))
+            oriented_rings = []
             for fid in face_ids:
                 vertices = local_faces[int(fid)]
+                if ownership is not None:
+                    owner, neighbour = ownership[int(fid)]
+                    cell_id = start_cell + local_cell
+                    if cell_id == neighbour:
+                        vertices = vertices[::-1]
+                    elif cell_id != owner:
+                        raise ValueError(
+                            "volume tile cell is not incident to referenced face"
+                        )
+                oriented_rings.append(vertices)
                 if len(set(map(int, vertices))) != len(vertices):
                     raise ValueError("volume tile polyhedral face repeats vertices")
                 for k in range(len(vertices)):
                     a, b = int(vertices[k]), int(vertices[(k + 1) % len(vertices)])
                     key = (min(a, b), max(a, b))
                     edges[key] = edges.get(key, 0) + 1
+                    directed[(a, b)] = directed.get((a, b), 0) + 1
                     vertices_in_cell.add(a)
                 stream.append(len(vertices))
                 stream.extend(map(int, vertices))
@@ -234,8 +294,38 @@ def read_volume_partition(
                 len(vertices_in_cell) < 4
                 or not edges
                 or any(v != 2 for v in edges.values())
+                or any(v != 1 for v in directed.values())
             ):
                 raise ValueError("volume tile has open/nonmanifold polyhedral cell")
+            # A closed oriented surface can still be geometrically flat or
+            # inverted (all faces flipped); VTK would receive a degenerate
+            # polyhedron.  Signed volume in units of the largest coordinate
+            # offset (exact power of two) is scale invariant.
+            vertex_ids = sorted(vertices_in_cell)
+            cell_coords = coords[vertex_ids]
+            with np.errstate(over="ignore"):
+                offsets_xyz = cell_coords - cell_coords[0]
+            if not np.isfinite(offsets_xyz).all():
+                # A finite pair of coordinates can have an overflowing
+                # difference. Scale coordinates first only on this path.
+                exponent = math.frexp(float(np.max(np.abs(cell_coords))))[1]
+                scaled_coords = np.ldexp(cell_coords, -exponent)
+                offsets_xyz = scaled_coords - scaled_coords[0]
+            scale = float(np.max(np.abs(offsets_xyz)))
+            if not math.isfinite(scale) or scale == 0.0:
+                raise ValueError("volume tile has degenerate polyhedral cell")
+            # Scale the array directly: 2**1024 need not be representable
+            # even though its reciprocal and the scaled offsets are finite.
+            normalized = np.ldexp(offsets_xyz, -math.frexp(scale)[1])
+            local = dict(zip(vertex_ids, normalized))
+            terms = []
+            for vertices in oriented_rings:
+                ring = [local[int(v)] for v in vertices]
+                for k in range(1, len(ring) - 1):
+                    terms.append(float(np.dot(ring[0], np.cross(ring[k], ring[k + 1]))))
+            signed_volume = math.fsum(terms)
+            if not math.isfinite(signed_volume) or signed_volume <= 0.0:
+                raise ValueError("volume tile has degenerate/inverted polyhedral cell")
         values = None
         if field is not None:
             ds = _field(h5, field)
@@ -253,6 +343,8 @@ def read_volume_partition(
             + cell_faces.nbytes
             + starts.nbytes
             + stops.nbytes
+            + owners.nbytes
+            + neighbours.nbytes
             + all_ids.nbytes
             + unique_points.nbytes
             + coords.nbytes

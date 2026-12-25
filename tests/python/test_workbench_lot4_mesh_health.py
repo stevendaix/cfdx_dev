@@ -1,3 +1,5 @@
+from dataclasses import replace
+
 import numpy as np
 import pytest
 from cfdx.mesh_health import (
@@ -63,6 +65,47 @@ def test_negative_and_infinite_mesh_metrics_are_rejected():
         summarize_mesh_health(original, source_file="mesh", file_signature=(0, 1, 2, 3))
 
 
+def test_malformed_identity_and_counts_are_rejected():
+    # Bool/negative/list signatures and fractional/negative face counts
+    # used to be stored verbatim (or truncated) in the exported summary.
+    for signature in [(True, False, -1, 0), (1, 2, 3), None, "1234"]:
+        with pytest.raises(ValueError, match="signature"):
+            summarize_mesh_health(
+                _report(), source_file="mesh", file_signature=signature
+            )
+    for face_count in [-3, 2.7, True, "3"]:
+        report = replace(_report(), internal_face_count=face_count)
+        with pytest.raises(ValueError, match="internal_face_count"):
+            summarize_mesh_health(
+                report, source_file="mesh", file_signature=(0, 1, 2, 3)
+            )
+    for source in [None, "", "   ", 42]:
+        with pytest.raises(ValueError, match="source_file"):
+            summarize_mesh_health(
+                _report(), source_file=source, file_signature=(0, 1, 2, 3)
+            )
+    # A list signature is normalized to the declared tuple type.
+    snapshot = summarize_mesh_health(
+        _report(), source_file="mesh", file_signature=[1, 2, 3, 4]
+    )
+    assert snapshot.file_signature == (1, 2, 3, 4)
+
+
+def test_non_real_metrics_are_not_silently_coerced():
+    # True -> 1.0 skewness and 0.5+2j -> 0.5 (imaginary part dropped)
+    # used to pass as plausible measurements.
+    for values in [
+        np.array([True, False, True, False]),
+        np.array([0.5 + 2j, 0.1, 0.2, 0.3]),
+        np.array(["0.5", "0.1", "0.2", "0.3"]),
+    ]:
+        report = replace(_report(), cell_skewness=values)
+        with pytest.raises(ValueError, match="real numbers"):
+            summarize_mesh_health(
+                report, source_file="mesh", file_signature=(0, 1, 2, 3)
+            )
+
+
 def test_hdf5_health_snapshot_is_from_real_mesh(tmp_path):
     h5py = pytest.importorskip("h5py")
     from test_volume_mesh_quality import two_tetrahedra
@@ -90,3 +133,46 @@ def test_hdf5_health_snapshot_is_from_real_mesh(tmp_path):
         analyze_mesh_health_file(
             path, expected_signature=(st.st_dev, st.st_ino, st.st_size, 0)
         )
+
+
+def test_mesh_health_rejects_unphysical_or_unrenderable_identity():
+    # Angle above 180 deg, an empty cell range, a huge alert limit and a
+    # surrogate/NUL source used to be stored verbatim in the summary.
+    report = replace(
+        _report(), cell_non_orthogonality_deg=np.array([5.0, 999.0, np.nan, 88.0])
+    )
+    with pytest.raises(ValueError, match="exceeds 180"):
+        summarize_mesh_health(report, source_file="mesh", file_signature=(1, 2, 3, 4))
+    empty = replace(
+        _report(),
+        cell_skewness=np.array([]),
+        cell_non_orthogonality_deg=np.array([]),
+    )
+    with pytest.raises(ValueError, match="at least one cell"):
+        summarize_mesh_health(empty, source_file="mesh", file_signature=(1, 2, 3, 4))
+    with pytest.raises(ValueError, match="threshold"):
+        summarize_mesh_health(
+            _report(),
+            source_file="mesh",
+            file_signature=(1, 2, 3, 4),
+            skewness_alert=10**400,
+        )
+    for source in ["\udcff", "a\x00b", b"mesh"]:
+        with pytest.raises(ValueError, match="source_file"):
+            summarize_mesh_health(
+                _report(), source_file=source, file_signature=(1, 2, 3, 4)
+            )
+    with pytest.raises(ValueError, match="VolumeSkewnessReport"):
+        summarize_mesh_health(None, source_file="mesh", file_signature=(1, 2, 3, 4))
+
+
+def test_mesh_health_worst_cell_ties_keep_ascending_ids():
+    report = replace(
+        _report(),
+        cell_skewness=np.array([0.6, 0.6, 0.6, 0.1]),
+        cell_non_orthogonality_deg=np.array([5.0, 5.0, 5.0, 5.0]),
+    )
+    snapshot = summarize_mesh_health(
+        report, source_file="mesh", file_signature=(1, 2, 3, 4), top_n=3
+    )
+    assert [cell for cell, _, _ in snapshot.worst_cells] == [0, 1, 2]

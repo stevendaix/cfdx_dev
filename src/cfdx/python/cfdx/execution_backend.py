@@ -1,11 +1,15 @@
 """Execution backend contracts for local and scheduler-based runs."""
+
 from __future__ import annotations
 
+import re
+import shlex
+from collections.abc import Sequence
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Protocol, Sequence
+from typing import Protocol
 
-from .runner import SolverRunner
+from .runner import SolverRunner, validate_command, validate_timeout
 
 
 class ExecutionBackend(Protocol):
@@ -21,7 +25,23 @@ class LocalExecutionBackend:
         self.runner.start()
 
     def stop(self, timeout: float = 5.0) -> None:
-        self.runner.stop(timeout)
+        self.runner.stop(validate_timeout(timeout))
+
+
+_PARTITION = re.compile(r"[A-Za-z0-9_][A-Za-z0-9_.\-]*(,[A-Za-z0-9_][A-Za-z0-9_.\-]*)*")
+# Slurm --time forms: minutes, minutes:seconds, hours:minutes:seconds,
+# days-hours[:minutes[:seconds]], plus the unlimited keywords.
+_TIME_LIMIT = re.compile(
+    r"(UNLIMITED|INFINITE|\d{1,9}(:\d{1,2}(:\d{1,2})?|-\d{1,2}(:\d{1,2}(:\d{1,2})?)?)?)"
+)
+
+
+def _validate_count(value: int, name: str) -> int:
+    if isinstance(value, bool) or not isinstance(value, int):
+        raise TypeError(f"{name} must be an integer")
+    if value < 1 or value > 2**31 - 1:
+        raise ValueError(f"{name} must be a positive count")
+    return value
 
 
 @dataclass(frozen=True)
@@ -31,15 +51,51 @@ class SlurmConfig:
     tasks: int = 1
     time_limit: str | None = None
 
+    def __post_init__(self) -> None:
+        _validate_count(self.nodes, "nodes")
+        _validate_count(self.tasks, "tasks")
+        if self.partition is not None and (
+            not isinstance(self.partition, str)
+            or len(self.partition) > 255
+            or _PARTITION.fullmatch(self.partition) is None
+        ):
+            raise ValueError("partition must be a Slurm partition name")
+        if self.time_limit is not None and (
+            not isinstance(self.time_limit, str)
+            or _TIME_LIMIT.fullmatch(self.time_limit) is None
+        ):
+            raise ValueError(
+                "time_limit must be a Slurm duration "
+                "(minutes, HH:MM:SS, D-HH:MM:SS, or UNLIMITED)"
+            )
+
 
 def slurm_command(command: Sequence[str], config: SlurmConfig) -> tuple[str, ...]:
     """Build an sbatch command without submitting it."""
-    if not command:
-        raise ValueError("command must not be empty")
-    result = ["sbatch", "--wait", "--nodes", str(config.nodes), "--ntasks", str(config.tasks)]
+    if not isinstance(config, SlurmConfig):
+        raise TypeError("config must be a SlurmConfig")
+    # Revalidate in case a frozen instance was mutated behind the dataclass.
+    SlurmConfig(
+        partition=config.partition,
+        nodes=config.nodes,
+        tasks=config.tasks,
+        time_limit=config.time_limit,
+    )
+    checked = validate_command(command)
+    result = [
+        "sbatch",
+        "--wait",
+        "--nodes",
+        str(config.nodes),
+        "--ntasks",
+        str(config.tasks),
+    ]
     if config.partition:
         result += ["--partition", config.partition]
     if config.time_limit:
         result += ["--time", config.time_limit]
-    result += ["--wrap", " ".join(str(item) for item in command)]
+    # --wrap takes a shell command line: quote each argument so spaces or
+    # shell metacharacters in an argument stay part of that argument
+    # instead of splitting it or injecting extra shell commands.
+    result += ["--wrap", shlex.join(checked)]
     return tuple(result)

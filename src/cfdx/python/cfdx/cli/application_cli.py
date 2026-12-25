@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import argparse
 import json
+import math
 import time
 from pathlib import Path
 
@@ -108,6 +109,15 @@ def cmd_run(args: argparse.Namespace) -> int:
     return code
 
 
+def _positive_timeout(value: str) -> float:
+    timeout = float(value)
+    if not math.isfinite(timeout) or timeout <= 0:
+        raise argparse.ArgumentTypeError(
+            f"timeout must be a positive finite number of seconds: {value!r}"
+        )
+    return timeout
+
+
 def build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(prog="cfdx", description="CFDX application CLI")
     sub = parser.add_subparsers(dest="command", required=True)
@@ -127,7 +137,7 @@ def build_parser() -> argparse.ArgumentParser:
     run.add_argument("case", type=Path)
     run.add_argument("--solver", type=Path, required=True)
     run.add_argument("--dat", type=Path)
-    run.add_argument("--timeout", type=float)
+    run.add_argument("--timeout", type=_positive_timeout)
     run.add_argument("solver_args", nargs=argparse.REMAINDER)
     run.set_defaults(func=cmd_run)
     return parser
