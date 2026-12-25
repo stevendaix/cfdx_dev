@@ -7,6 +7,8 @@ a VTK volume streaming renderer, which requires piece-aware topology readers.
 from __future__ import annotations
 
 import math
+import operator
+import os
 from dataclasses import dataclass
 from pathlib import Path
 
@@ -27,28 +29,61 @@ class FieldStatistics:
     minimum: float | None
     maximum: float | None
     mean: float | None
-    preview: tuple[float, ...]
+    # None marks a sampled non-finite value, so the statistics stay
+    # JSON-serializable with allow_nan=False like min/max/mean.
+    preview: tuple[float | None, ...]
 
 
 def _exact_int(value, label: str) -> int:
-    if isinstance(value, bool):
+    if isinstance(value, (bool, np.bool_)):
         raise ValueError(f"{label} must be an integer")  # noqa: TRY004
     try:
-        return value.__index__()
-    except AttributeError:
+        return operator.index(value)
+    except TypeError:
         raise ValueError(f"{label} must be an integer") from None
 
 
+def _validated_path(path: str | Path) -> str:
+    if isinstance(path, str):
+        text = path
+    elif isinstance(path, os.PathLike):
+        text = os.fspath(path)
+        if not isinstance(text, str):
+            raise TypeError("field path must be a string or path-like object")
+    else:
+        raise TypeError("field path must be a string or path-like object")
+    if not text or "\x00" in text:
+        # HDF5 truncates a NUL-containing name at the C boundary and
+        # would silently open a different file.
+        raise ValueError("field path must not be empty or contain NUL")
+    return text
+
+
 def _field(h5, name: str):
+    components = name.split("/")[1:] if isinstance(name, str) else []
     if (
         not isinstance(name, str)
-        or not name.startswith("/fields/")
-        or ".." in Path(name).parts
+        or len(components) < 2
+        or components[0] != "fields"
+        or any(component in ("", ".", "..") for component in components)
+        or any(ord(char) < 0x20 or 0x7F <= ord(char) <= 0x9F for char in name)
     ):
         raise ValueError("field must be an absolute /fields/... HDF5 dataset path")
-    link = h5.get(name, getlink=True)
+    try:
+        name.encode("utf-8")
+    except UnicodeEncodeError:
+        raise ValueError(
+            "field must be an absolute /fields/... HDF5 dataset path"
+        ) from None
+    # Every component, not just the dataset, must be hard-linked:
+    # an intermediate soft/external link would otherwise stream a
+    # dataset from outside this file.
+    for depth in range(1, len(components) + 1):
+        prefix = "/" + "/".join(components[:depth])
+        if not isinstance(h5.get(prefix, getlink=True), h5py.HardLink):
+            raise ValueError("field is not an internal hard-linked dataset")  # noqa: TRY004
     data = h5.get(name)
-    if not isinstance(link, h5py.HardLink) or not isinstance(data, h5py.Dataset):
+    if not isinstance(data, h5py.Dataset):
         raise ValueError("field is not an internal hard-linked dataset")  # noqa: TRY004
     if data.is_virtual or data.external:
         raise ValueError("external and virtual fields are not streamed")
@@ -70,10 +105,12 @@ def field_catalog(path: str | Path, *, max_fields: int = 4096) -> tuple[str, ...
     if max_fields < 0:
         raise ValueError("max_fields must be nonnegative")
     found = []
-    with h5py.File(path, "r") as h5:
+    with h5py.File(_validated_path(path), "r") as h5:
         root = h5.get("/fields", getlink=True)
-        if not isinstance(root, h5py.HardLink):
+        if root is None:
             return ()
+        if not isinstance(root, h5py.HardLink):
+            raise ValueError("field catalog group must be internal and hard-linked")  # noqa: TRY004
         for prefix in ("/fields/scalar", "/fields/cell"):
             link = h5.get(prefix, getlink=True)
             if link is None:
@@ -110,7 +147,7 @@ def stream_field_statistics(
         1 <= preview_count <= MAX_PREVIEW
     ):
         raise ValueError("invalid streaming memory or preview budget")
-    with h5py.File(path, "r") as h5:
+    with h5py.File(_validated_path(path), "r") as h5:
         field = _field(h5, name)
         before = (field.shape, field.dtype.str)
         block = max(1, max_block_bytes // field.dtype.itemsize)
@@ -141,7 +178,8 @@ def stream_field_statistics(
             first = ((start + interval - 1) // interval) * interval
             for idx in range(first, end, interval):
                 if len(samples) < preview_count:
-                    samples.append(float(values[idx - start]))
+                    sample = float(values[idx - start])
+                    samples.append(sample if math.isfinite(sample) else None)
         if (field.shape, field.dtype.str) != before:
             raise RuntimeError("HDF5 field changed during inspection")
         units = field.attrs.get("units", "unknown")
@@ -150,7 +188,11 @@ def stream_field_statistics(
                 units = units.decode("utf-8")
             except UnicodeDecodeError:
                 raise ValueError("invalid field units") from None
-        if not isinstance(units, str) or len(units) > 128:
+        if (
+            not isinstance(units, str)
+            or len(units) > 128
+            or any(ord(char) < 0x20 or 0x7F <= ord(char) <= 0x9F for char in units)
+        ):
             raise ValueError("invalid field units")
         try:
             units.encode("utf-8")
