@@ -6,7 +6,7 @@ import struct
 
 import numpy as np
 import pytest
-from cfdx.cell_field_map import CellFieldMap, CellMapError
+from cfdx.cell_field_map import CellFieldMap, CellMapError, CellMapFrame
 
 VALID = (1e-3, 0.25, 3, 1)
 UNASSESSED = (np.nan, np.nan, 0, 0)
@@ -123,3 +123,29 @@ def test_use_after_close_is_clean(tmp_path):
     cell_map.close()
     with pytest.raises(CellMapError, match="closed"):
         cell_map.rows()
+
+
+def test_nul_path_is_a_clean_map_error():
+    with pytest.raises(CellMapError, match="cannot safely open"):
+        CellFieldMap("map\0.bin")
+
+
+@pytest.mark.parametrize("mesh", [b"/mesh\x00.h5", b"/mesh\x1b[31m.h5", b"/mesh\n.h5"])
+def test_mesh_provenance_rejects_control_characters(tmp_path, mesh):
+    with pytest.raises(CellMapError, match="control"):
+        CellFieldMap(_map(tmp_path / "map.bin", mesh=mesh))
+
+
+def test_frame_after_close_is_clean(tmp_path):
+    cell_map = CellFieldMap(_map(tmp_path / "map.bin"))
+    assert isinstance(cell_map.frames, tuple)
+    cell_map.close()
+    with pytest.raises(CellMapError, match="closed"):
+        cell_map.frame()
+
+
+def test_tampered_frame_offset_is_a_clean_map_error(tmp_path):
+    with CellFieldMap(_map(tmp_path / "map.bin")) as cell_map:
+        cell_map.frames = (CellMapFrame(99, 10**9, True),)
+        with pytest.raises(CellMapError, match="offset"):
+            cell_map.rows(99)
