@@ -59,6 +59,61 @@ def test_degenerate_or_inverted_cells_rejected(tmp_path, points, faces):
         read_volume_partition(path, 0, count=1)
 
 
+@pytest.mark.parametrize(
+    "points,faces",
+    [
+        # Two disjoint tetrahedra claimed as one cell.
+        (
+            [
+                (0, 0, 0),
+                (1, 0, 0),
+                (0, 1, 0),
+                (0, 0, 1),
+                (2, 0, 0),
+                (3, 0, 0),
+                (2, 1, 0),
+                (2, 0, 1),
+            ],
+            [*_TETRA, *[(a + 4, b + 4, c + 4) for a, b, c in _TETRA]],
+        ),
+        # A reversed inner shell (hole) inside the outer tetrahedron.
+        (
+            [
+                (0, 0, 0),
+                (1, 0, 0),
+                (0, 1, 0),
+                (0, 0, 1),
+                (0.1, 0.1, 0.1),
+                (0.2, 0.1, 0.1),
+                (0.1, 0.2, 0.1),
+                (0.1, 0.1, 0.2),
+            ],
+            [*_TETRA, *[(a + 4, c + 4, b + 4) for a, b, c in _TETRA]],
+        ),
+        # Two tetrahedra touching at a single vertex (pinch point).
+        (
+            [
+                (0, 0, 0),
+                (1, 0, 0),
+                (0, 1, 0),
+                (0, 0, 1),
+                (2, 0, 0),
+                (2, 1, 0),
+                (2, 0, 1),
+            ],
+            [
+                *_TETRA,
+                *[tuple(0 if v == 0 else v + 3 for v in face) for face in _TETRA],
+            ],
+        ),
+    ],
+)
+def test_disconnected_cell_shells_rejected(tmp_path, points, faces):
+    path = _write(tmp_path / "shells.h5", points, faces)
+    with pytest.raises(ValueError, match="disconnected|nonmanifold"):
+        read_volume_partition(path, 0, count=1)
+
+
 def test_malformed_argument_types(tmp_path):
     path = _write(tmp_path / "ok.h5", [(0, 0, 0), (1, 0, 0), (0, 1, 0), (0, 0, 1)])
     with pytest.raises(TypeError, match="path"):

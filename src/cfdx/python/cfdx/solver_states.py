@@ -22,7 +22,7 @@ _MAX_UNKNOWN_LENGTH = 128
 
 
 def _clean_text(value: object, name: str, limit: int) -> str:
-    if not isinstance(value, str) or not value.strip():
+    if not isinstance(value, str) or not value.strip() or value != value.strip():
         raise ValueError(f"solver state {name} must be a non-empty string")
     if len(value) > limit:
         raise ValueError(f"solver state {name} is too long")
@@ -116,7 +116,7 @@ CONVERGENCE_STATUS_VIEWS: Mapping[str, SolverStateView] = MappingProxyType(
 
 
 def session_state_view(value: object) -> SolverStateView:
-    if isinstance(value, str):
+    if type(value) is str:
         view = SESSION_STATE_VIEWS.get(value)
         if view is not None:
             return view
@@ -124,7 +124,7 @@ def session_state_view(value: object) -> SolverStateView:
 
 
 def convergence_status_view(value: object) -> SolverStateView:
-    if isinstance(value, str):
+    if type(value) is str:
         view = CONVERGENCE_STATUS_VIEWS.get(value)
         if view is not None:
             return view
@@ -146,12 +146,15 @@ def unknown_state_view(value: object) -> SolverStateView:
             text = str(value)
         except Exception:  # noqa: BLE001 -- a broken __str__ must not crash the GUI
             text = f"<{type(value).__name__}>"
+    # Only the displayed prefix is ever shown, so scan just past it
+    # instead of walking an arbitrarily long unrecognized value.
+    text = text.strip()[: _MAX_UNKNOWN_LENGTH + 1]
     cleaned = "".join(
         "\ufffd" if unicodedata.category(char) in {"Cc", "Cf", "Cs"} else char
         for char in text
     )
     if len(cleaned) > _MAX_UNKNOWN_LENGTH:
         cleaned = cleaned[: _MAX_UNKNOWN_LENGTH - 1] + "\u2026"
-    if not cleaned.strip():
+    if not cleaned:
         cleaned = "(empty)"
     return SolverStateView(cleaned, cleaned, "?", "status.warning")

@@ -7,6 +7,7 @@ physical convergence certificate. A bounded trace is parsed on a worker thread.
 from __future__ import annotations
 
 import json
+import math
 import os
 import stat
 import tempfile
@@ -40,7 +41,10 @@ def _error_text(exc: BaseException) -> str:
 
 class _ReadJob(QRunnable):
     def __init__(
-        self, revision: int, path: Path, signature: tuple[int, int] | None = None
+        self,
+        revision: int,
+        path: Path,
+        signature: tuple[int, int, int, int] | None = None,
     ) -> None:
         super().__init__()
         self.revision = revision
@@ -70,6 +74,8 @@ class _MapJob(QRunnable):
 
     def run(self):
         diagnostic = None
+        payload = None
+        error = None
         try:
             diagnostic = CellFieldMap(self.source)
             if (
@@ -88,12 +94,18 @@ class _MapJob(QRunnable):
                 "clim": clim,
                 "title": title,
             }
-            self.events.finished.emit(self.revision, payload, None)
         except Exception as exc:  # noqa: BLE001 - always report to the panel
-            self.events.finished.emit(self.revision, None, _error_text(exc))
+            payload = None
+            error = _error_text(exc)
         finally:
             if diagnostic is not None:
-                diagnostic.close()
+                try:
+                    diagnostic.close()
+                except Exception as exc:  # noqa: BLE001 - close must not mask
+                    if error is None:
+                        payload = None
+                        error = _error_text(exc)
+        self.events.finished.emit(self.revision, payload, error)
 
 
 class CellHotspotsPanel(QWidget):
@@ -102,18 +114,26 @@ class CellHotspotsPanel(QWidget):
     frame_selected = Signal(object, object, str)  # trace, frame, metric
     full_map_selected = Signal(object)  # values + scale, on originating mesh
     cell_selected = Signal(object, object)  # trace, sample
+    # Clear contract: the 3D overlay must not keep showing a trace/frame/
+    # map/selection this panel no longer displays as current evidence.
+    overlay_cleared = Signal()
+    full_map_cleared = Signal()
+    cell_selection_cleared = Signal()
 
     def __init__(self, parent: QWidget | None = None) -> None:
         super().__init__(parent)
         self.setObjectName("workbench.cell_hotspots")
         self._source: Path | None = None
-        self._signature: tuple[int, int] | None = None
+        self._signature: tuple[int, int, int, int] | None = None
         self._revision = 0
         self._busy = False
         self._refresh_pending = False
         self._summary = ""
+        self._base_status: str | None = None
         self._map_revision = 0
         self._map_jobs = {}
+        self._map_attempt: tuple[str, int, int, int, int, int, str] | None = None
+        self._map_error: str | None = None
         self._read_jobs: dict[int, _ReadJob] = {}
         self.trace = None
         self.status = QLabel(
@@ -196,8 +216,12 @@ class CellHotspotsPanel(QWidget):
         return self._source
 
     def _clear_trace(self) -> None:
+        """Drop every displayed trace artefact and invalidate map jobs."""
         self.trace = None
         self._summary = ""
+        self._map_error = None
+        self._map_attempt = None
+        self._map_revision += 1
         self.frame_choice.clear()
         self.table.setRowCount(0)
         self.history_table.setRowCount(0)
@@ -205,9 +229,23 @@ class CellHotspotsPanel(QWidget):
             "Select a cell to see its actually recorded samples (gaps are unknown)."
         )
         self.export_button.setEnabled(False)
+        self.overlay_cleared.emit()
 
     def _status_with_summary(self, message: str) -> str:
         return f"{self._summary} | {message}" if self._summary else message
+
+    def _restore_status(self) -> None:
+        if not self._summary:
+            if self._base_status is not None:
+                self.status.setText(self._base_status)
+            return
+        if self._map_error:
+            self.status.setText(
+                f"{self._summary} | Full-cell map unavailable; "
+                f"sparse hotspots remain: {self._map_error}"
+            )
+        else:
+            self.status.setText(self._summary)
 
     def set_source(self, path: str | Path | None, *, automatic: bool = False) -> None:
         if not isinstance(automatic, bool):
@@ -216,9 +254,15 @@ class CellHotspotsPanel(QWidget):
             source = None
         elif isinstance(path, (str, os.PathLike)):
             text = os.fspath(path)
-            if not isinstance(text, str) or not text.strip() or "\x00" in text:
+            if not isinstance(text, str):
+                raise TypeError("cell trace source must be text, not bytes")
+            if not text.strip() or "\x00" in text:
                 raise ValueError("cell trace source must be a non-empty text path")
             source = Path(text)
+            if not source.is_absolute():
+                # Anchor now: a later cwd change must not silently retarget
+                # the watched trace (and its sibling map) to another file.
+                source = Path.cwd() / source
             if source.is_dir():
                 raise ValueError("cell trace source must be a file, not a directory")
         else:
@@ -226,17 +270,18 @@ class CellHotspotsPanel(QWidget):
         if source == self._source:
             return
         self._revision += 1
-        self._map_revision += 1
         self._source = source
         self._signature = None
         self._clear_trace()
         if source is None:
-            self.status.setText("No per-cell diagnostic is attached to this run.")
+            self._base_status = "No per-cell diagnostic is attached to this run."
+            self.status.setText(self._base_status)
         else:
-            self.status.setText(
+            self._base_status = (
                 f"{'Observing native run' if automatic else 'Reading spatial diagnostic'}: "
                 f"{source} (waiting for the first committed record)"
             )
+            self.status.setText(self._base_status)
             self.refresh(force=True)
 
     def _choose_file(self) -> None:
@@ -247,6 +292,8 @@ class CellHotspotsPanel(QWidget):
             self.set_source(path)
 
     def refresh(self, *, force: bool = False) -> None:
+        if not isinstance(force, bool):
+            raise TypeError("force must be a boolean")
         source = self._source
         if source is None:
             return
@@ -258,41 +305,65 @@ class CellHotspotsPanel(QWidget):
             info = source.stat()
         except FileNotFoundError:
             # A previous trace at this path is not evidence for a new run.
-            if self.trace is not None:
+            if self.trace is not None or self._signature is not None:
                 self._signature = None
-                self._map_revision += 1
                 self._clear_trace()
-                self.status.setText(
+                self._base_status = (
                     "Cell trace no longer exists; waiting for a new native write."
                 )
+                self.status.setText(self._base_status)
+            else:
+                self._restore_status()
             return  # Solver has not yet written its opt-in header.
         except OSError as exc:
-            self.status.setText(f"Cannot inspect trace: {exc}")
+            self.status.setText(
+                self._status_with_summary(f"Cannot inspect trace: {exc}")
+            )
             return
-        signature = (info.st_size, info.st_mtime_ns)
+        # dev/ino included: a replacement file with identical size and
+        # mtime is a different trace and must be reloaded.
+        signature = (info.st_dev, info.st_ino, info.st_size, info.st_mtime_ns)
         if not force and signature == self._signature:
+            if self._refresh_pending:
+                self._refresh_pending = False
+                self.refresh(force=True)
+                return
+            # Trace unchanged, but the sibling full-cell map may have been
+            # committed after the trace frame that references it.
+            self._maybe_request_map()
+            self._restore_status()
             return
         if not stat.S_ISREG(info.st_mode):
             self._signature = signature
-            self._map_revision += 1
             self._clear_trace()
-            self.status.setText(f"Cell trace source is not a regular file: {source}")
+            self._base_status = f"Cell trace source is not a regular file: {source}"
+            self.status.setText(self._base_status)
             return
         if info.st_size > 32 * 1024 * 1024:
             self._signature = signature
-            self._map_revision += 1
             self._clear_trace()
-            self.status.setText(
-                "Trace exceeds 32 MiB: increase --cell-hotspots-every or inspect via CLI."
-            )
+            self._base_status = "Trace exceeds 32 MiB: increase --cell-hotspots-every or inspect via CLI."
+            self.status.setText(self._base_status)
             return
         self._revision += 1
         revision = self._revision
         self._busy = True
         job = _ReadJob(revision, source, signature)
         self._read_jobs[revision] = job
-        job.events.finished.connect(self._read_finished)
-        self._pool.start(job)
+        try:
+            job.events.finished.connect(self._read_finished)
+            self._pool.start(job)
+        except Exception as exc:  # noqa: BLE001 - never wedge _busy
+            self._read_jobs.pop(revision, None)
+            self._busy = False
+            # Retry on the next watch tick instead of recording the
+            # signature of a read that never ran.
+            self._refresh_pending = True
+            self.status.setText(
+                self._status_with_summary(
+                    f"Cannot start cell trace read: {_error_text(exc)}"
+                )
+            )
 
     def _read_finished(self, revision: int, trace, error: str | None) -> None:
         job = self._read_jobs.pop(revision, None)
@@ -334,13 +405,15 @@ class CellHotspotsPanel(QWidget):
             except (AttributeError, TypeError, ValueError) as exc:
                 error = _error_text(exc)
         if error:
-            self._map_revision += 1
             self._clear_trace()
-            self.status.setText(
+            self._base_status = (
                 f"Diagnostic rejected (no unverified data displayed): {error}"
             )
+            self.status.setText(self._base_status)
         else:
             self.trace = trace
+            self._map_error = None
+            self._base_status = None
             self._summary = summary
             self.export_button.setEnabled(True)
             self.status.setText(summary)
@@ -377,11 +450,14 @@ class CellHotspotsPanel(QWidget):
         frame = self._current_frame()
         trace = self.trace
         if frame is None or trace is None:
+            self._map_revision += 1  # discard any pending full-map result
+            self._map_attempt = None
             self.table.setRowCount(0)
             self.history_table.setRowCount(0)
             self.history_note.setText(
                 "Select a cell to see its actually recorded samples (gaps are unknown)."
             )
+            self.overlay_cleared.emit()
             return
         metric = self.metric_choice.currentData()
         if metric not in ("momentum", "mass", "persistence"):
@@ -390,6 +466,7 @@ class CellHotspotsPanel(QWidget):
             self.status.setText(
                 self._status_with_summary(f"Unknown hotspot metric: {metric!r}")
             )
+            self.overlay_cleared.emit()
             return
         try:
             ranked = frame.ranked(metric, 72)
@@ -414,6 +491,7 @@ class CellHotspotsPanel(QWidget):
                     f"Hotspot frame rejected (nothing displayed): {_error_text(exc)}"
                 )
             )
+            self.overlay_cleared.emit()
             return
         self.history_table.setRowCount(0)
         self.history_note.setText(
@@ -427,49 +505,163 @@ class CellHotspotsPanel(QWidget):
                     item.setData(0x0100, cell)  # Qt.UserRole
                 self.table.setItem(row, col, item)
         self.frame_selected.emit(trace, frame, metric)
+        self._map_revision += 1  # invalidate map jobs for the previous frame
+        self._map_attempt = None
+        if not self._request_full_map(frame, metric):
+            # No full-cell map for this frame: a previous frame's map is
+            # stale evidence and must leave the 3D view.
+            self.full_map_cleared.emit()
+
+    def _maybe_request_map(self) -> None:
+        frame = self._current_frame()
+        if frame is None or self.trace is None:
+            return
+        metric = self.metric_choice.currentData()
+        if metric not in ("momentum", "mass", "persistence"):
+            return
+        self._request_full_map(frame, metric)
+
+    def _request_full_map(self, frame, metric: str) -> bool:
+        """Start a map job if needed; False when no usable map file exists."""
+        if self._source is None or self.trace is None:
+            return False
+        native_map = self._source.with_name("cell_convergence_map.bin")
+        try:
+            info = native_map.stat()
+        except OSError:
+            info = None
+        if info is None or not stat.S_ISREG(info.st_mode):
+            if self._map_attempt is not None:
+                self._map_attempt = None
+                self._map_error = None
+                self._map_revision += 1
+                self._restore_status()
+            return False
+        attempt = (
+            str(native_map),
+            info.st_dev,
+            info.st_ino,
+            info.st_size,
+            info.st_mtime_ns,
+            frame.iteration,
+            metric,
+        )
+        if attempt == self._map_attempt:
+            return True  # already shown, pending, or rejected for this map state
+        self._map_attempt = attempt
+        self._map_error = None
+        self._restore_status()
         self._map_revision += 1
-        if self._source is not None:
-            native_map = self._source.with_name("cell_convergence_map.bin")
-            if native_map.is_file():
-                revision = self._map_revision
-                job = _MapJob(
-                    revision,
-                    native_map,
-                    frame.iteration,
-                    metric,
-                    trace.mesh_source,
-                    trace.n_cells,
-                )
-                self._map_jobs[revision] = job
-                job.events.finished.connect(self._map_finished)
-                self._pool.start(job)
+        revision = self._map_revision
+        job = _MapJob(
+            revision,
+            native_map,
+            frame.iteration,
+            metric,
+            self.trace.mesh_source,
+            self.trace.n_cells,
+        )
+        self._map_jobs[revision] = job
+        try:
+            job.events.finished.connect(self._map_finished)
+            self._pool.start(job)
+        except Exception as exc:  # noqa: BLE001 - retry on the next tick
+            self._map_jobs.pop(revision, None)
+            self._map_attempt = None
+            self._map_error = f"cannot start full-cell map read: {_error_text(exc)}"
+            self._restore_status()
+            self.full_map_cleared.emit()
+        return True
+
+    def _map_payload_error(self, payload) -> str | None:
+        """Cross-check a map payload against the displayed trace/frame."""
+        if not isinstance(payload, dict):
+            return "malformed full-cell map payload"
+        frame = self._current_frame()
+        if frame is None or self.trace is None:
+            return "full-cell map arrived without a displayed trace frame"
+        n_cells = payload.get("n_cells")
+        if (
+            isinstance(n_cells, bool)
+            or not isinstance(n_cells, int)
+            or n_cells != self.trace.n_cells
+        ):
+            return "full-cell map cell count differs from the trace"
+        iteration = payload.get("iteration")
+        if (
+            isinstance(iteration, bool)
+            or not isinstance(iteration, int)
+            or iteration != frame.iteration
+        ):
+            return "full-cell map iteration differs from the displayed frame"
+        mesh_source = payload.get("mesh_source")
+        if not isinstance(mesh_source, str) or not mesh_source:
+            return "full-cell map mesh provenance is malformed"
+        try:
+            same_mesh = (
+                Path(mesh_source).resolve() == Path(self.trace.mesh_source).resolve()
+            )
+        except (OSError, RuntimeError) as exc:
+            return f"full-cell map mesh provenance is unusable: {_error_text(exc)}"
+        if not same_mesh:
+            return "full-cell map mesh differs from the trace mesh"
+        try:
+            values_len = len(payload.get("values"))
+        except TypeError:
+            return "full-cell map values are malformed"
+        if values_len != n_cells:
+            return "full-cell map values do not cover every trace cell"
+        clim = payload.get("clim")
+        if (
+            not isinstance(clim, (tuple, list))
+            or len(clim) != 2
+            or any(
+                isinstance(value, bool)
+                or not isinstance(value, (int, float))
+                or not math.isfinite(value)
+                for value in clim
+            )
+            or not isinstance(payload.get("title"), str)
+        ):
+            return "full-cell map scale is malformed"
+        return None
 
     def _map_finished(self, revision, payload, error) -> None:
         self._map_jobs.pop(revision, None)
         if revision != self._map_revision or self.trace is None:
             return
-        if error or not isinstance(payload, dict):
-            detail = error or "malformed full-cell map payload"
-            self.status.setText(
-                self._status_with_summary(
-                    f"Full-cell map unavailable; sparse hotspots remain: {detail}"
+        if not error:
+            error = self._map_payload_error(payload)
+        if error:
+            self._map_error = error
+            self._restore_status()
+            if not self._summary:
+                self.status.setText(
+                    "Full-cell map unavailable; sparse hotspots remain: "
+                    f"{self._map_error}"
                 )
-            )
+            self.full_map_cleared.emit()
         else:
+            self._map_error = None
+            self._restore_status()
             self.full_map_selected.emit(payload)
 
     def _select_cell(self) -> None:
         row = self.table.currentRow()
-        if row < 0 or self.trace is None:
-            return
-        item = self.table.item(row, 0)
+        item = self.table.item(row, 0) if row >= 0 else None
         cell = item.data(0x0100) if item is not None else None
-        if cell is None:
+        if cell is None or self.trace is None:
+            self.history_table.setRowCount(0)
+            self.history_note.setText(
+                "Select a cell to see its actually recorded samples (gaps are unknown)."
+            )
+            self.cell_selection_cleared.emit()
             return
         cell_id = getattr(cell, "cell_id", None)
         if isinstance(cell_id, bool) or not isinstance(cell_id, int):
             self.history_table.setRowCount(0)
             self.history_note.setText("Selected row does not identify a cell.")
+            self.cell_selection_cleared.emit()
             return
         try:
             history = self.trace.observed_history(cell_id)
@@ -488,6 +680,7 @@ class CellHotspotsPanel(QWidget):
                 f"Cell {cell_id} is not part of the loaded trace; "
                 "select a cell from the current frame."
             )
+            self.cell_selection_cleared.emit()
             return
         self.history_table.setRowCount(len(rows))
         for line, values in enumerate(rows):
@@ -515,11 +708,20 @@ class CellHotspotsPanel(QWidget):
         try:
             if destination.is_dir():
                 raise ValueError("export destination is a directory")
-            if self._source is not None and (
-                destination.resolve() == self._source.resolve()
+            protected = []
+            if self._source is not None:
+                protected = [
+                    self._source,
+                    self._source.with_name("cell_convergence_map.bin"),
+                ]
+            if any(
+                destination.resolve() == item.resolve()
                 or (
-                    destination.exists() and os.path.samefile(destination, self._source)
+                    destination.exists()
+                    and item.exists()
+                    and os.path.samefile(destination, item)
                 )
+                for item in protected
             ):
                 raise ValueError(
                     "export destination is the source trace itself; choose another file"
@@ -547,7 +749,7 @@ class CellHotspotsPanel(QWidget):
                 except OSError:
                     pass
                 raise
-        except (OSError, ValueError) as exc:
+        except (OSError, ValueError, TypeError, RuntimeError) as exc:
             self.status.setText(
                 self._status_with_summary(
                     f"Cannot export diagnostic report: {_error_text(exc)}"

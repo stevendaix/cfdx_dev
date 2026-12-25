@@ -48,7 +48,14 @@ def normalize_recent_projects(
             }:
                 continue
             # Never offer symlinks as reusable entry points to a case.
-            if candidate.is_symlink() or (require_existing and not candidate.is_file()):
+            # require_existing=False tolerates a missing file only: an
+            # existing directory/FIFO wearing a project suffix is never
+            # a reusable case, whichever mode the caller asked for.
+            if (
+                candidate.is_symlink()
+                or (candidate.exists() and not candidate.is_file())
+                or (require_existing and not candidate.is_file())
+            ):
                 continue
             normalized = str(candidate.resolve(strict=require_existing))
         except (OSError, RuntimeError, UnicodeEncodeError, ValueError):

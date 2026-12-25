@@ -144,7 +144,7 @@ def test_full_application_workflow_quantitative(tmp_path: Path) -> None:
         "conductivity": 0.026,
     }
     session.case.set_numerics(cfl=0.5)
-    session.case.set_boundary("inlet", type="inlet", value="1.0")
+    session.case.set_boundary("inlet", type="inlet", value=1.0)
     session.case.physics["initialization"] = {
         "mode": "uniform",
         "field": "U",

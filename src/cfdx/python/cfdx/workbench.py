@@ -1406,6 +1406,11 @@ if QMainWindow is not object:
             monitor.cell_frame_selected.connect(self._show_cell_hotspot_frame)
             monitor.full_cell_map_selected.connect(self._show_full_cell_map)
             monitor.cell_hotspot_selected.connect(self._show_cell_hotspot)
+            monitor.cell_overlay_cleared.connect(self._clear_cell_hotspot_overlay)
+            monitor.full_cell_map_cleared.connect(self._clear_full_cell_map)
+            monitor.cell_hotspot_selection_cleared.connect(
+                self._clear_cell_hotspot_selection
+            )
             self._add_dock(
                 "Monitors / Console",
                 "workbench.dock.monitor",
@@ -1425,6 +1430,9 @@ if QMainWindow is not object:
                     f"{len(frame.cells)} sampled cells (not a full-cell heatmap)"
                 )
             except (RuntimeError, ValueError, OSError) as exc:
+                # The rejected frame is not displayed; the previous overlay
+                # must not remain as if it described the current trace.
+                self.view3d.clear_cell_hotspots()
                 self.statusBar().showMessage(f"Hotspot overlay unavailable: {exc}")
 
         def _show_full_cell_map(self, payload) -> None:
@@ -1437,6 +1445,7 @@ if QMainWindow is not object:
                     f"Full per-cell diagnostics: accepted iteration {payload['iteration']} (not qualification)"
                 )
             except (OSError, RuntimeError, ValueError, KeyError) as exc:
+                self.view3d.clear_full_cell_map()
                 self.statusBar().showMessage(f"Full cell map rejected: {exc}")
 
         def _show_cell_hotspot(self, trace, cell) -> None:
@@ -1451,7 +1460,20 @@ if QMainWindow is not object:
                     f"non-decrease streak={cell.nondecrease_streak}"
                 )
             except (RuntimeError, ValueError, OSError) as exc:
+                self.view3d.clear_cell_hotspot_selection()
                 self.statusBar().showMessage(f"Cannot locate cell: {exc}")
+
+        def _clear_cell_hotspot_overlay(self) -> None:
+            if self.view3d is not None:
+                self.view3d.clear_cell_hotspots()
+
+        def _clear_full_cell_map(self) -> None:
+            if self.view3d is not None:
+                self.view3d.clear_full_cell_map()
+
+        def _clear_cell_hotspot_selection(self) -> None:
+            if self.view3d is not None:
+                self.view3d.clear_cell_hotspot_selection()
 
         def _build_properties_panel(self) -> QWidget:
             """Compose the typed contextual inspector over the selection."""

@@ -250,3 +250,69 @@ def test_run_rejects_invalid_case_file(case_file) -> None:
     ):
         case.run(case_file)
     call.assert_not_called()
+
+
+class _IndexLike:
+    """Integer-like value whose __index__ result is caller-controlled."""
+
+    def __init__(self, result=None, error=None):
+        self._result = result
+        self._error = error
+
+    def __index__(self):
+        if self._error is not None:
+            raise self._error
+        return self._result
+
+
+@pytest.mark.parametrize(
+    "ranks",
+    [
+        _IndexLike(True),
+        _IndexLike(3.5),
+        _IndexLike("3"),
+        _IndexLike(None),
+        _IndexLike(error=RuntimeError("boom")),
+    ],
+)
+def test_run_rejects_hostile_mpi_ranks_index(ranks) -> None:
+    # A hostile __index__ must not reach the mpiexec argv ("-n 3.5")
+    # or leak a raw TypeError/RuntimeError out of run().
+    case = _configured_case()
+    case.execution.mpi_ranks = ranks
+    with (
+        mock.patch.object(subprocess, "call") as call,
+        pytest.raises(ValueError, match="mpi_ranks"),
+    ):
+        case.run(Path("case.cfdx.h5"))
+    call.assert_not_called()
+
+
+def test_run_accepts_integer_like_mpi_ranks() -> None:
+    case = _configured_case()
+    case.execution.mpi_ranks = _IndexLike(4)
+    rc, command = _run(case)
+    assert rc == 0
+    assert command[:3] == ["mpiexec", "-n", "4"]
+
+
+@pytest.mark.parametrize(
+    "value",
+    [
+        _IndexLike(True),
+        _IndexLike(3.5),
+        _IndexLike("3"),
+        _IndexLike(None),
+        _IndexLike(error=RuntimeError("boom")),
+    ],
+)
+def test_hostile_max_iterations_index_is_reported(value) -> None:
+    case = _configured_case()
+    case.numerics["max_iterations"] = value
+    assert "MAX_ITERATIONS" in _codes(case)
+
+
+def test_integer_like_max_iterations_validates() -> None:
+    case = _configured_case()
+    case.numerics["max_iterations"] = _IndexLike(500)
+    assert "MAX_ITERATIONS" not in _codes(case)

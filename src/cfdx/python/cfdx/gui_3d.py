@@ -658,6 +658,39 @@ class PyVistaQtView(QWidget if QWidget is not None else object):
         self._rendered_dataset = derived
         self._rendered_scalars = scalars
 
+    _HOTSPOT_ACTORS = (
+        "workbench.cell_hotspots",
+        "workbench.cell_hotspots.map",
+        "workbench.cell_hotspots.full_map",
+        "workbench.cell_hotspot.selected",
+    )
+
+    def _remove_hotspot_actors(self, names=_HOTSPOT_ACTORS) -> None:
+        for name in names:
+            self.plotter.remove_actor(name, render=False)
+
+    def clear_cell_hotspots(self) -> None:
+        """Remove every hotspot overlay actor and forget the shown frame.
+
+        Called when the panel clears/rejects its trace: without this the
+        3D view kept displaying the previous trace as current evidence.
+        Idempotent; safe when no overlay was ever shown.
+        """
+        self._remove_hotspot_actors()
+        self._hotspot_trace = None
+        self._hotspot_frame = None
+        self.plotter.render()
+
+    def clear_full_cell_map(self) -> None:
+        """Remove only the full-cell map; sparse hotspots remain valid."""
+        self._remove_hotspot_actors(("workbench.cell_hotspots.full_map",))
+        self.plotter.render()
+
+    def clear_cell_hotspot_selection(self) -> None:
+        """Remove only the selected-cell marker."""
+        self._remove_hotspot_actors(("workbench.cell_hotspot.selected",))
+        self.plotter.render()
+
     def _hotspot_overlay_dataset(self, trace):
         """Return only the unfiltered DAT volume retaining original cell IDs.
 
@@ -691,9 +724,13 @@ class PyVistaQtView(QWidget if QWidget is not None else object):
 
         title = cell_trace_metric_name(metric)
         samples = frame.ranked(metric, 72)
-        self.plotter.remove_actor("workbench.cell_hotspots", render=False)
-        self.plotter.remove_actor("workbench.cell_hotspots.map", render=False)
+        # A new frame supersedes every overlay actor of the previous one:
+        # the full-cell map and the selected-cell marker describe the old
+        # frame/trace and must not survive as stale evidence.
+        self._remove_hotspot_actors()
         if not samples:
+            self._hotspot_trace = trace
+            self._hotspot_frame = frame
             self.plotter.render()
             return
         overlay = self._hotspot_overlay_dataset(trace)

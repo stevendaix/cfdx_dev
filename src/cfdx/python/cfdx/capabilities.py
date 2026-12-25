@@ -9,19 +9,26 @@ availability rules stay testable headlessly and reusable by CLI/TUI clients.
 
 from __future__ import annotations
 
+import unicodedata
 from collections.abc import Mapping
 from dataclasses import dataclass
 from types import MappingProxyType
 
 
-def _text(value: object, name: str) -> str:
+def _text(value: object, name: str, limit: int) -> str:
     if (
         not isinstance(value, str)
         or not value.strip()
         or value != value.strip()
-        or any(ord(character) < 32 or ord(character) == 127 for character in value)
+        or len(value) > limit
+        or any(
+            unicodedata.category(character) in {"Cc", "Cf", "Cs"} for character in value
+        )
     ):
-        raise ValueError(f"{name} must be non-empty text without control characters")
+        raise ValueError(
+            f"{name} must be non-empty bounded text without control "
+            "or format characters"
+        )
     try:
         value.encode("utf-8")
     except UnicodeEncodeError as exc:
@@ -35,8 +42,8 @@ class Prerequisite:
     description: str
 
     def __post_init__(self) -> None:
-        _text(self.key, "prerequisite key")
-        _text(self.description, "prerequisite description")
+        _text(self.key, "prerequisite key", 64)
+        _text(self.description, "prerequisite description", 256)
 
 
 PREREQUISITES: Mapping[str, Prerequisite] = MappingProxyType(
@@ -83,10 +90,10 @@ class Capability:
     prerequisites: tuple[Prerequisite, ...]
 
     def __post_init__(self) -> None:
-        _text(self.id, "capability id")
+        _text(self.id, "capability id", 128)
         if any(character.isspace() for character in self.id):
             raise ValueError("capability id must not contain whitespace")
-        _text(self.label, "capability label")
+        _text(self.label, "capability label", 256)
         if isinstance(self.lot, bool) or not isinstance(self.lot, int) or self.lot < 1:
             raise ValueError("capability lot must be a positive integer")
         if not isinstance(self.prerequisites, tuple) or any(
@@ -96,9 +103,17 @@ class Capability:
         keys = [item.key for item in self.prerequisites]
         if len(keys) != len(set(keys)):
             raise ValueError("capability prerequisites must not repeat")
-        unknown = [key for key in keys if key not in PREREQUISITES]
-        if unknown:
-            raise ValueError(f"unknown capability prerequisite: {unknown[0]}")
+        for item in self.prerequisites:
+            registered = PREREQUISITES.get(item.key)
+            if registered is None:
+                raise ValueError(f"unknown capability prerequisite: {item.key}")
+            if item != registered:
+                # A known key with a rewritten description would make the
+                # clear-text tip lie about what the action requires.
+                raise ValueError(
+                    "capability prerequisites must be the registered "
+                    f"prerequisites: {item.key}"
+                )
 
     @property
     def prerequisites_tip(self) -> str:
@@ -123,6 +138,9 @@ class CapabilityStatus:
             not isinstance(item, Prerequisite) for item in self.missing
         ):
             raise ValueError("status missing prerequisites must be Prerequisite values")
+        missing_keys = [item.key for item in self.missing]
+        if len(missing_keys) != len(set(missing_keys)):
+            raise ValueError("status missing prerequisites must not repeat")
         if any(item not in self.capability.prerequisites for item in self.missing):
             raise ValueError(
                 "status missing prerequisites must belong to the capability"
@@ -212,7 +230,9 @@ CAPABILITIES: Mapping[str, Capability] = MappingProxyType(
 
 
 def get_capability(capability_id: str) -> Capability | None:
-    if not isinstance(capability_id, str):
+    # Exact str only: a str subclass can carry a hostile __hash__/__eq__
+    # and must not crash (or spoof) the registry lookup.
+    if type(capability_id) is not str:
         return None
     return CAPABILITIES.get(capability_id)
 
@@ -224,7 +244,13 @@ def evaluate_capability(
         raise ValueError("capability context must be a CapabilityContext")  # noqa: TRY004
     capability = get_capability(capability_id)
     if capability is None:
-        raise KeyError(f"unknown capability: {capability_id!r}")
+        if type(capability_id) is str:
+            shown = repr(capability_id[:64])
+            if len(capability_id) > 64:
+                shown += "…"
+        else:
+            shown = f"<{type(capability_id).__name__}>"
+        raise KeyError(f"unknown capability: {shown}")
     missing = tuple(
         prerequisite
         for prerequisite in capability.prerequisites

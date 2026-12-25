@@ -191,3 +191,23 @@ def test_malformed_existing_boundary_is_not_silently_dropped():
     assert not boundary_runtime_support({"fields": ["pressure", "pressure"]})[0]
     assert not boundary_runtime_support({"fields": [123]})[0]
     assert not boundary_runtime_support({"fields": ["bogus"]})[0]
+
+
+def test_runtime_support_fails_closed_on_kind_and_geometric_conditions():
+    assert not boundary_runtime_support({"type": "bogus", "fields": ["pressure"]})[0]
+    assert not boundary_runtime_support({"fields": ["pressure"]})[0]
+    assert not boundary_runtime_support(
+        {"type": "symmetry", "fields": ["pressure"], "scalar_type": "FIXED_VALUE"}
+    )[0]
+    assert not boundary_runtime_support(
+        {"type": "symmetry", "scalar_type": "FIXED_VALUE", "value": 5.0}
+    )[0]
+    assert boundary_runtime_support({"type": "symmetry"})[0]
+    assert boundary_runtime_support(
+        {
+            "type": "wall",
+            "fields": ["velocity"],
+            "velocity_type": "FIXED_VALUE",
+            "velocity_value": [0.0, 0.0, 0.0],
+        }
+    )[0]

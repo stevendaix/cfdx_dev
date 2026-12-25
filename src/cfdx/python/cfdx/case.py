@@ -118,9 +118,12 @@ class Case:
         if not isinstance(ranks, bool):
             try:
                 mpi_ranks = ranks.__index__()
-            except AttributeError:
+            except Exception:  # noqa: BLE001 - a hostile __index__ is invalid input
                 mpi_ranks = None
-        if mpi_ranks is None or mpi_ranks < 1:
+        # The __index__ result itself must be an exact int: a hostile
+        # __index__ returning True/3.5/"3" previously reached the
+        # mpiexec argv ("-n 3.5") or crashed the comparison below.
+        if type(mpi_ranks) is not int or mpi_ranks < 1:
             raise ValueError("execution.mpi_ranks must be a positive integer")
 
         from .native_solver_preflight import (
