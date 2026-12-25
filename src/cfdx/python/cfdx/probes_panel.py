@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+import math
+import re
 from collections import deque
 from pathlib import Path
 from weakref import ref
@@ -33,6 +35,9 @@ from .theme import DEFAULT_THEME, style_scientific_plot
 
 _FIELD_CHOICES = [field.cli for field in ProbeField]
 _MAX_LIVE_SAMPLES_PER_PROBE = 2000
+# Plain decimal/scientific notation only: float() would also accept
+# "nan", "inf" and digit-group underscores such as "1_0".
+_COORDINATE_RE = re.compile(r"[+-]?(?:\d+(?:\.\d*)?|\.\d+)(?:[eE][+-]?\d+)?")
 
 
 class ProbesPanel(QWidget):
@@ -116,6 +121,7 @@ class ProbesPanel(QWidget):
             self._probe_plot_unavailable = None
 
         self._dirty = False
+        self._applying = False
 
         controls = QHBoxLayout()
         for button in (self._add_button, self._remove_button, self._apply_button):
@@ -187,6 +193,15 @@ class ProbesPanel(QWidget):
         if catalog == self._rendered_probe_catalog:
             self._update_live_run_state()
             return
+        if self._dirty and not self._applying:
+            # An external catalogue change must not silently discard
+            # unsaved editor rows; applying overwrites it explicitly.
+            self._rendered_probe_catalog = catalog
+            self._show_results_message(
+                "Probe catalogue changed outside the editor; unsaved probe edits kept"
+            )
+            self._update_live_run_state()
+            return
         self._table.blockSignals(True)
         try:
             self._table.setRowCount(0)
@@ -213,6 +228,10 @@ class ProbesPanel(QWidget):
         self._live_samples.clear()
         self._live_metadata.clear()
         self._display_probe_series = ()
+        # Previously loaded results are no longer displayed, so they must
+        # not stay exportable behind the live-run summary.
+        self._loaded_probe_series = ()
+        self._export_results_button.setEnabled(False)
         self._live_dirty = False
         self._export_live_button.setEnabled(False)
         self._results_summary.setText("Waiting for live probe samples…")
@@ -297,15 +316,22 @@ class ProbesPanel(QWidget):
         combo = QComboBox()
         combo.addItems(_FIELD_CHOICES)
         combo.setCurrentText(probe.field.cli if probe else _FIELD_CHOICES[0])
+        # Connect after the initial value so rendering a catalogue does
+        # not mark the editor dirty, but a later field change does.
+        combo.currentIndexChanged.connect(self._on_item_changed)
         self._table.setCellWidget(row, 4, combo)
+        if not probe:
+            self._set_dirty(True)
 
     def _remove_selected(self) -> None:
-        for index in sorted(
+        rows = sorted(
             {index.row() for index in self._table.selectionModel().selectedRows()},
             reverse=True,
-        ):
-            self._table.removeRow(index)
-        self._set_dirty(True)
+        )
+        for row in rows:
+            self._table.removeRow(row)
+        if rows:
+            self._set_dirty(True)
 
     def _on_item_changed(self, *_args: object) -> None:
         self._set_dirty(True)
@@ -320,28 +346,60 @@ class ProbesPanel(QWidget):
         self._apply_button.setEnabled(dirty)
 
     def _apply(self) -> None:
+        """Validate every editor row before committing anything.
+
+        An invalid row rejects the whole catalogue: rows are never
+        silently dropped, names are never silently trimmed, and a failed
+        commit keeps the editor dirty so the edits are not lost.
+        """
         catalog = ProbeCatalog()
         for row in range(self._table.rowCount()):
-            name = (self._table.item(row, 0).text() or "").strip()
             try:
-                x = float(self._table.item(row, 1).text())
-                y = float(self._table.item(row, 2).text())
-                z = float(self._table.item(row, 3).text())
-            except (TypeError, ValueError, AttributeError):
-                continue
-            combo = self._table.cellWidget(row, 4)
-            field_token = combo.currentText() if combo is not None else ""
-            if not name or field_token not in _FIELD_CHOICES:
-                continue
-            catalog.add(
-                Probe(name=name, x=x, y=y, z=z, field=ProbeField.from_cli(field_token))
-            )
+                name_item = self._table.item(row, 0)
+                if name_item is None:
+                    raise ValueError("missing probe name")
+                coordinates = []
+                for column, axis in ((1, "x"), (2, "y"), (3, "z")):
+                    item = self._table.item(row, column)
+                    text = item.text().strip() if item is not None else ""
+                    if not _COORDINATE_RE.fullmatch(text):
+                        raise ValueError(
+                            f"{axis} coordinate {text!r} is not a plain decimal number"
+                        )
+                    value = float(text)
+                    if not math.isfinite(value):
+                        raise ValueError(f"{axis} coordinate {text!r} is not finite")
+                    coordinates.append(value)
+                combo = self._table.cellWidget(row, 4)
+                field_token = combo.currentText() if combo is not None else ""
+                if field_token not in _FIELD_CHOICES:
+                    raise ValueError(f"unknown probe field {field_token!r}")
+                catalog.add(
+                    Probe(
+                        name=name_item.text(),
+                        x=coordinates[0],
+                        y=coordinates[1],
+                        z=coordinates[2],
+                        field=ProbeField.from_cli(field_token),
+                    )
+                )
+            except ValueError as exc:
+                message = f"Probes row {row + 1}: {exc} — nothing applied"
+                self._results_summary.setText(message)
+                self._show_results_message(message)
+                self._set_dirty(True)
+                return
+        self._applying = True
         try:
             self.application.execute(ConfigureProbes(catalog))
         except ValueError as exc:
-            parent = self.window()
-            if parent is not None and hasattr(parent, "statusBar"):
-                parent.statusBar().showMessage(f"Probes: {exc}")
+            message = f"Probes: {exc} — nothing applied"
+            self._results_summary.setText(message)
+            self._show_results_message(message)
+            self._set_dirty(True)
+            return
+        finally:
+            self._applying = False
         self._set_dirty(False)
 
     def _load_results(self) -> None:
@@ -402,6 +460,7 @@ class ProbesPanel(QWidget):
             return
 
         label_counts: dict[str, int] = {}
+        used_names: set[str] = set()
         comparison: list[ProbeSeries] = []
         for source, series in runs:
             base_label = source.stem or source.name
@@ -414,16 +473,25 @@ class ProbesPanel(QWidget):
                 if label_counts[base_label] == 1
                 else f"{base_label} ({label_counts[base_label]})"
             )
-            comparison.extend(
-                ProbeSeries(
-                    name=f"{run_label} / {probe.name}",
-                    point=probe.point,
-                    samples=probe.samples,
-                    field=probe.field,
-                    unit=probe.unit,
+            for probe in series:
+                # Series names key the plot selection and the export, so
+                # duplicates within one file (or via a crafted label)
+                # must be made unique instead of collapsing silently.
+                name = f"{run_label} / {probe.name}"
+                suffix = 2
+                while name in used_names:
+                    name = f"{run_label} / {probe.name} ({suffix})"
+                    suffix += 1
+                used_names.add(name)
+                comparison.append(
+                    ProbeSeries(
+                        name=name,
+                        point=probe.point,
+                        samples=probe.samples,
+                        field=probe.field,
+                        unit=probe.unit,
+                    )
                 )
-                for probe in series
-            )
 
         combined = tuple(comparison)
         self._loaded_probe_series = combined

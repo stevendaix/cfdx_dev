@@ -81,6 +81,27 @@ def test_derived_sum_cancellation_is_exact_and_overflow_rejected() -> None:
         derived_sum((1e308,), (1e308,))
 
 
+@pytest.mark.parametrize(
+    "call",
+    [
+        lambda: derived_magnitude({"x": bytearray(b"\x03"), "y": (4.0,)}),
+        lambda: derived_magnitude({"x": memoryview(b"\x03"), "y": (4.0,)}),
+        lambda: derived_vector_magnitude([bytearray(b"\x03\x04")]),
+        lambda: derived_vector_magnitude([memoryview(b"\x03\x04")]),
+        lambda: derived_sum(bytearray(b"\x01\x02")),
+        lambda: derived_sum(memoryview(b"\x01\x02")),
+        lambda: derived_magnitude({" x": (3.0,), "x": (4.0,)}),
+        lambda: derived_magnitude({"x\ny": (3.0,)}),
+        lambda: derived_magnitude({"x": (), "y": ()}),
+        lambda: derived_sum(()),
+        lambda: derived_sum((), ()),
+    ],
+)
+def test_derived_rejects_bytes_like_padded_names_and_empty_fields(call) -> None:
+    with pytest.raises(ValueError):
+        call()
+
+
 def test_derived_magnitude_overflow_rejected() -> None:
     with pytest.raises(ValueError, match="overflow"):
         derived_magnitude({"x": (1.5e308,), "y": (1.5e308,)})

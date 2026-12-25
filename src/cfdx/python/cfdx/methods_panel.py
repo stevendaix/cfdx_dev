@@ -84,35 +84,61 @@ class MethodsPanel(QWidget):
         self.integration.currentIndexChanged.connect(self._populate)
         self.search.textChanged.connect(self._populate)
         self.method.currentIndexChanged.connect(self._update)
-        self.compare_with.currentIndexChanged.connect(self._update_comparison_button)
+        self.compare_with.currentIndexChanged.connect(self._compare_target_changed)
         self.compare_button.clicked.connect(self._compare)
         self._populate(self.family.currentText())
 
     def _populate(self, *_args) -> None:
+        # Filter first: an invalid filter (control characters pasted into
+        # the search box, stale combo data) must be reported without
+        # clearing the current list or leaving its signals blocked.
+        try:
+            filtered = search_methods(
+                self.search.text(),
+                family=self.family.currentData() or "",
+                integration=self.integration.currentData() or "all",
+            )
+        except (TypeError, ValueError) as exc:
+            self.details.setPlainText(f"Invalid method filter: {exc}")
+            self._clear_comparison()
+            self.compare_button.setEnabled(False)
+            return
         previous_key = self.method.currentData()
-        self.method.blockSignals(True)
-        self.method.clear()
-        filtered = search_methods(
-            self.search.text(),
-            family=self.family.currentData() or "",
-            integration=self.integration.currentData() or "all",
-        )
-        for item in filtered:
-            self.method.addItem(item.label, item.key)
-        if isinstance(previous_key, str):
-            index = self.method.findData(previous_key)
-            if index >= 0:
-                self.method.setCurrentIndex(index)
-        self.method.blockSignals(False)
+        was_blocked = self.method.blockSignals(True)
+        try:
+            self.method.clear()
+            for item in filtered:
+                self.method.addItem(item.label, item.key)
+            if isinstance(previous_key, str):
+                index = self.method.findData(previous_key)
+                if index >= 0:
+                    self.method.setCurrentIndex(index)
+        finally:
+            self.method.blockSignals(was_blocked)
         self._update()
 
+    def _clear_comparison(self) -> None:
+        """Drop a comparison that no longer matches the current selection."""
+        self.comparison.clear()
+        self.comparison.setVisible(False)
+
+    def _compare_target_changed(self, *_args) -> None:
+        self._clear_comparison()
+        self._update_comparison_button()
+
     def _update(self, *_args) -> None:
+        self._clear_comparison()
         key = self.method.currentData()
-        if not isinstance(key, str):
+        if not isinstance(key, str) or not key:
             self.details.setPlainText("No methods match the current filters.")
             self._update_comparison_button()
             return
-        method = method_by_key(key)
+        try:
+            method = method_by_key(key)
+        except KeyError:
+            self.details.setPlainText("The selected method is no longer available.")
+            self._update_comparison_button()
+            return
         self.details.setPlainText(
             f"{method.label}\n\nIntegration status: {method.integration}\n\n"
             f"Purpose\n{method.purpose}\n\n"
@@ -123,18 +149,27 @@ class MethodsPanel(QWidget):
         self._update_comparison_button()
 
     def _update_comparison_button(self, *_args) -> None:
+        known = {item.key for item in METHODS}
         left, right = self.method.currentData(), self.compare_with.currentData()
         self.compare_button.setEnabled(
             isinstance(left, str)
             and isinstance(right, str)
-            and bool(right)
+            and left in known
+            and right in known
             and left != right
         )
 
     def _compare(self) -> None:
         if not self.compare_button.isEnabled():
             return
-        self.comparison.setPlainText(
-            compare_methods(self.method.currentData(), self.compare_with.currentData())
-        )
+        try:
+            text = compare_methods(
+                self.method.currentData(), self.compare_with.currentData()
+            )
+        except (KeyError, TypeError, ValueError) as exc:
+            self.comparison.setPlainText(f"Comparison unavailable: {exc}")
+            self.comparison.setVisible(True)
+            self._update_comparison_button()
+            return
+        self.comparison.setPlainText(text)
         self.comparison.setVisible(True)

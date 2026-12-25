@@ -6,10 +6,15 @@ an optional dependency for core CFDX users and command-line workflows.
 
 from __future__ import annotations
 
+from collections.abc import Mapping
+from types import MappingProxyType
+
 # Presentation colors are not scientific color maps or numerical settings.
 DEFAULT_THEME = "black"
-THEME_LABELS = {"black": "OLED Black", "graphite": "Graphite", "light": "Light"}
-THEMES: dict[str, dict[str, str]] = {
+THEME_LABELS: Mapping[str, str] = MappingProxyType(
+    {"black": "OLED Black", "graphite": "Graphite", "light": "Light"}
+)
+_THEME_TOKENS: dict[str, dict[str, str]] = {
     "black": {
         "surface.canvas": "#000000",
         "surface.panel": "#101114",
@@ -59,10 +64,15 @@ THEMES: dict[str, dict[str, str]] = {
         "status.info": "#2457A3",
     },
 }
-TOKENS: dict[str, str] = THEMES[DEFAULT_THEME]
+# Read-only views: a caller mutating returned tokens must not corrupt the
+# palettes shared by every window and by stylesheet compilation.
+THEMES: Mapping[str, Mapping[str, str]] = MappingProxyType(
+    {name: MappingProxyType(tokens) for name, tokens in _THEME_TOKENS.items()}
+)
+TOKENS: Mapping[str, str] = THEMES[DEFAULT_THEME]
 
 
-def theme_tokens(theme: str = DEFAULT_THEME) -> dict[str, str]:
+def theme_tokens(theme: str = DEFAULT_THEME) -> Mapping[str, str]:
     """Return tokens for an explicitly supported theme (never silent fallback)."""
     if not isinstance(theme, str) or theme not in THEMES:
         raise ValueError(f"unsupported CFDX theme: {theme!r}")
@@ -340,6 +350,13 @@ def apply_workbench_theme(window: object, theme: str = DEFAULT_THEME) -> None:
     except ImportError as exc:  # pragma: no cover - depends on optional extra
         raise RuntimeError("PySide6 is required to apply the CFDX GUI theme") from exc
 
+    # Validate the target before mutating it: a widget missing one of the
+    # setters must not be left with a new palette and the old stylesheet.
+    for setter in ("setPalette", "setStyleSheet", "setProperty"):
+        if not callable(getattr(window, setter, None)):
+            raise TypeError(f"theme target must provide a callable {setter}")
+    stylesheet = workbench_stylesheet(theme)
+
     palette = QPalette()
     roles = {
         QPalette.ColorRole.Window: "surface.canvas",
@@ -367,16 +384,33 @@ def apply_workbench_theme(window: object, theme: str = DEFAULT_THEME) -> None:
         )
 
     window.setPalette(palette)
-    window.setStyleSheet(workbench_stylesheet(theme))
+    window.setStyleSheet(stylesheet)
     window.setProperty("cfdxTheme", theme)
 
 
 def style_scientific_plot(plot: object, theme: str = DEFAULT_THEME) -> None:
     """Style pyqtgraph axes/background only; do not touch data or scalings."""
     tokens = theme_tokens(theme)
-    plot.setBackground(tokens["surface.canvas"])
-    axes = plot.getPlotItem()
+    # Resolve and validate every axis before changing the background, so a
+    # malformed plot is not left half-styled.
+    if not callable(getattr(plot, "setBackground", None)) or not callable(
+        getattr(plot, "getPlotItem", None)
+    ):
+        raise TypeError("plot must provide callable setBackground and getPlotItem")
+    axes_item = plot.getPlotItem()
+    if not callable(getattr(axes_item, "getAxis", None)):
+        raise TypeError("plot item must provide a callable getAxis")
+    axes = []
     for direction in ("left", "bottom"):
-        axis = axes.getAxis(direction)
+        axis = axes_item.getAxis(direction)
+        if not callable(getattr(axis, "setPen", None)) or not callable(
+            getattr(axis, "setTextPen", None)
+        ):
+            raise TypeError(
+                f"plot {direction} axis must provide callable setPen and setTextPen"
+            )
+        axes.append(axis)
+    plot.setBackground(tokens["surface.canvas"])
+    for axis in axes:
         axis.setPen(tokens["border.subtle"])
         axis.setTextPen(tokens["text.secondary"])

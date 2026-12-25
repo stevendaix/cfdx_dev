@@ -3,6 +3,8 @@
 from __future__ import annotations
 
 import json
+import os
+import tempfile
 from pathlib import Path
 from weakref import ref
 
@@ -26,7 +28,15 @@ from PySide6.QtWidgets import (
 from .application import Application, ApplicationStateChanged
 from .cell_hotspots_panel import CellHotspotsPanel
 from .convergence_diagnostics import analyze_monitor_series, metric_group
+from .runner import validate_command
 from .theme import DEFAULT_THEME, style_scientific_plot
+
+
+def _exact_number(value: object) -> str:
+    """Render a reported quantity without ``:g`` precision loss."""
+    if isinstance(value, bool) or not isinstance(value, (int, float)):
+        return str(value)
+    return repr(value)
 
 
 class RunCenterPanel(QWidget):
@@ -179,6 +189,9 @@ class RunCenterPanel(QWidget):
         self.tabs.addTab(self.output, "Logs")
         layout.addWidget(self.tabs)
         self._trends = ()
+        # Flags this panel appended to the runner command; preconfigured
+        # flags are never claimed or removed by the checkboxes.
+        self._spatial_flags_added: set[str] = set()
         self._last_series = None
         self._last_evidence = None
         self._last_evidence_error = None
@@ -220,7 +233,11 @@ class RunCenterPanel(QWidget):
             self.status.setText("No execution controller attached")
             return
         runner = center.controller.runner
-        command = tuple(runner.command)
+        try:
+            command = validate_command(runner.command)
+        except (TypeError, ValueError) as exc:
+            self.status.setText(f"No valid solver command configured: {exc}")
+            return
         if self.spatial_diagnostics.isChecked() or self.full_cell_map.isChecked():
             executable = Path(command[0]).name.casefold()
             if executable not in (
@@ -232,30 +249,28 @@ class RunCenterPanel(QWidget):
                     "Configure that executable or turn off the checkbox."
                 )
                 return
+            desired = {"--cell-hotspots"}
+            if self.full_cell_map.isChecked():
+                desired.add("--cell-map-full")
+            # Drop only flags this panel added and no longer wants;
+            # preconfigured flags stay untouched either way.
+            remove = self._spatial_flags_added - desired
+            new_command = tuple(arg for arg in command if arg not in remove)
+            self._spatial_flags_added -= remove
             extra = tuple(
                 flag
                 for flag in ("--cell-hotspots", "--cell-map-full")
-                if flag not in command
-                and (flag != "--cell-map-full" or self.full_cell_map.isChecked())
+                if flag in desired and flag not in new_command
             )
             if extra:
-                runner.command = command + extra
-                self._spatial_flag_added = True
-            elif (
-                not self.full_cell_map.isChecked()
-                and "--cell-map-full" in command
-                and self._spatial_flag_added
-            ):
-                runner.command = tuple(
-                    arg for arg in command if arg != "--cell-map-full"
-                )
-        elif getattr(self, "_spatial_flag_added", False):
+                new_command += extra
+                self._spatial_flags_added |= set(extra)
+            runner.command = new_command
+        elif self._spatial_flags_added:
             runner.command = tuple(
-                arg
-                for arg in command
-                if arg not in {"--cell-hotspots", "--cell-map-full"}
+                arg for arg in command if arg not in self._spatial_flags_added
             )
-            self._spatial_flag_added = False
+            self._spatial_flags_added = set()
         self._invoke("run")
 
     def _invoke(self, action: str) -> None:
@@ -301,9 +316,10 @@ class RunCenterPanel(QWidget):
         state = center.state
         self.status.setText(f"Process state: {state.simulation_state.value}")
         cfl = state.latest_metrics.cfl if state.latest_metrics else None
-        cfl_text = f"{cfl:g}" if cfl is not None else "—"
+        cfl_text = _exact_number(cfl) if cfl is not None else "—"
         self.metrics.setText(
-            f"Iteration: {state.iteration} | Time: {state.time:g} | CFL: {cfl_text}"
+            f"Iteration: {state.iteration} | Time: {_exact_number(state.time)} "
+            f"| CFL: {cfl_text}"
         )
         if state.convergence_verdict is True:
             verdict_text = "Native execution verdict: converged (two fresh artifacts). Independent physical qualification remains required."
@@ -318,15 +334,16 @@ class RunCenterPanel(QWidget):
         # Link the spatial trace only to runs launched with the native opt-in.
         # Never auto-load an old file from a directory used by another run.
         controller = center.controller
-        command = tuple(controller.runner.command)
+        try:
+            command = validate_command(controller.runner.command)
+        except (TypeError, ValueError):
+            command = ()
         output_dir = getattr(controller, "_run_output_dir", None)
         if "--cell-hotspots" in command and output_dir is not None:
             self.cell_hotspots.set_source(
                 Path(output_dir) / "cell_convergence.jsonl", automatic=True
             )
-        elif self.cell_hotspots.source is not None and getattr(
-            self, "_spatial_flag_added", False
-        ):
+        elif self.cell_hotspots.source is not None and self._spatial_flags_added:
             self.cell_hotspots.set_source(None)
 
         output = state.output
@@ -407,14 +424,30 @@ class RunCenterPanel(QWidget):
         )
         if not path:
             return
+        destination = Path(path)
         try:
-            Path(path).write_text(
+            # Serialize fully, then replace atomically: a failed export
+            # must never truncate an evidence file already on disk.
+            payload = (
                 json.dumps(
                     evidence.to_dict(), indent=2, sort_keys=True, allow_nan=False
                 )
-                + "\n",
-                encoding="utf-8",
+                + "\n"
+            ).encode("utf-8")
+            if destination.is_dir():
+                raise IsADirectoryError(f"{destination} is a directory")
+            handle, temporary = tempfile.mkstemp(
+                dir=destination.parent,
+                prefix=destination.name + ".",
+                suffix=".tmp",
             )
+            try:
+                with os.fdopen(handle, "wb") as stream:
+                    stream.write(payload)
+                os.replace(temporary, destination)
+            except BaseException:
+                Path(temporary).unlink(missing_ok=True)
+                raise
         except (OSError, TypeError, ValueError) as exc:
             self.evidence_summary.setText(f"Evidence export failed: {exc}")
 

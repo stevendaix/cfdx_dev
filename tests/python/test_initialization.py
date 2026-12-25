@@ -49,3 +49,21 @@ def test_initialization_rejects_malformed_mode_field_and_value():
     ):
         with pytest.raises(ValueError):
             spec.validate()
+
+
+def test_initialization_rejects_padded_or_control_field() -> None:
+    for spec in (
+        InitializationSpec(InitializationMode.UNIFORM, " U ", 0.0),
+        InitializationSpec(InitializationMode.FIELD, " restart/U "),
+        InitializationSpec(InitializationMode.FIELD, "restart/U\n"),
+    ):
+        with pytest.raises(ValueError):
+            spec.validate()
+
+
+def test_field_initialization_rejects_ignored_value() -> None:
+    for bad in (5.0, float("nan"), "x"):
+        with pytest.raises(ValueError, match="does not take a value"):
+            InitializationSpec(  # type: ignore[arg-type]
+                InitializationMode.FIELD, "restart/U", bad
+            ).validate()
