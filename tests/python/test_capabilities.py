@@ -306,3 +306,49 @@ def test_capability_registry_rejects_malformed_values() -> None:
         Capability("workbench.action.bad", "Bad", 0, ())
     with pytest.raises(TypeError):
         CAPABILITIES["workbench.action.run"] = run  # type: ignore[index]
+
+
+def test_capability_prerequisites_must_be_the_registered_ones() -> None:
+    from cfdx.capabilities import Prerequisite
+
+    # A known key with a rewritten description would make the clear-text
+    # tip lie about what the action actually requires.
+    fake = Prerequisite("renderer", "nothing at all, go ahead")
+    with pytest.raises(ValueError, match="registered prerequisites"):
+        Capability("workbench.action.fake", "Fake", 1, (fake,))
+    with pytest.raises(ValueError, match="unknown capability prerequisite"):
+        Capability(
+            "workbench.action.fake",
+            "Fake",
+            1,
+            (Prerequisite("nope", "a made-up requirement"),),
+        )
+    run = CAPABILITIES["workbench.action.run"]
+    idle = PREREQUISITES["idle"]
+    with pytest.raises(ValueError, match="must not repeat"):
+        CapabilityStatus(run, False, (idle, idle))
+
+
+def test_capability_text_rejects_format_characters_and_overflow() -> None:
+    # Bidi overrides / zero-width characters spoof labels and ids while
+    # plain control characters were already rejected.
+    with pytest.raises(ValueError):
+        Capability("workbench.action.fake", "Run\u202egnp", 1, ())
+    with pytest.raises(ValueError):
+        Capability("workbench.action.fake\u200b", "Fake", 1, ())
+    with pytest.raises(ValueError):
+        Capability("workbench.action.fake", "L" * 100_000, 1, ())
+
+
+def test_capability_lookup_survives_hostile_str_subclass() -> None:
+    class Evil(str):
+        def __hash__(self) -> int:
+            raise RuntimeError("boom")
+
+    assert get_capability(Evil("workbench.action.run")) is None  # type: ignore[arg-type]
+    with pytest.raises(KeyError, match="unknown capability"):
+        evaluate_capability(Evil("workbench.action.run"), CapabilityContext())  # type: ignore[arg-type]
+    with pytest.raises(KeyError) as excinfo:
+        evaluate_capability("x\x1b[31m" + "y" * 100_000, CapabilityContext())
+    assert "\x1b" not in str(excinfo.value)
+    assert len(str(excinfo.value)) < 200

@@ -256,6 +256,13 @@ def boundary_runtime_support(boundary: Mapping[str, object]) -> tuple[bool, str]
         not isinstance(name, str) or name not in fields for name in staged
     ):
         return False, "invalid staged field conditions"
+    kind = boundary.get("type")
+    if not isinstance(kind, str) or kind not in BOUNDARY_FIELD_SPECS:
+        return False, "invalid boundary type"
+    if kind in _NO_FIELDS and (
+        fields or staged or any(key in boundary for key in _LEGACY_KEYS)
+    ):
+        return False, f"{kind} must not declare field conditions"
     if len(fields) > 1 or staged:
         return (
             False,

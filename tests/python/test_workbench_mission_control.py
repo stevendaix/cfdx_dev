@@ -177,6 +177,15 @@ def test_recent_cases_survive_malformed_settings_entries(tmp_path: Path):
     assert normalize_recent_projects(str(case_a)) == (str(case_a),)
     # Lone surrogates cannot round-trip through settings storage.
     assert normalize_recent_projects(["/tmp/\udcff.h5"], require_existing=False) == ()
+    # require_existing=False tolerates a missing file, never an existing
+    # directory wearing a project suffix.
+    directory = tmp_path / "folder.cfdx.h5"
+    directory.mkdir()
+    assert normalize_recent_projects([str(directory)], require_existing=False) == ()
+    missing = tmp_path / "missing.cfdx.h5"
+    assert normalize_recent_projects([str(missing)], require_existing=False) == (
+        str(missing),
+    )
     # Invalid remember targets preserve the previous list instead of raising.
     previous = (str(case_a),)
     for invalid in (None, 17, b"/tmp/a.h5", "/tmp/a\x00.h5"):

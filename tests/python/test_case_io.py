@@ -27,7 +27,7 @@ def make_session() -> CFDXSession:
         "conductivity": 0.026,
     }
     session.case.set_numerics(cfl=2.5, scheme="upwind")
-    session.case.set_boundary("inlet", type="inlet", value="1.0")
+    session.case.set_boundary("inlet", type="inlet", value=1.0)
     session.case.execution.solver = "cfdx-solver"
     session.case.execution.mpi_ranks = 4
     session.case_revision = 7

@@ -11,7 +11,7 @@ def make_session() -> CFDXSession:
     session.case.name = "channel"
     session.case.enable("incompressible")
     session.case.set_numerics(cfl=1.0)
-    session.case.set_boundary("inlet", type="inlet", value="1.0")
+    session.case.set_boundary("inlet", type="inlet", value=1.0)
     session.case_revision = 3
     session.mesh_revision = 2
     session.physics_revision = 4
@@ -79,3 +79,16 @@ def test_project_validate_delegates_to_case_bundle(tmp_path: Path) -> None:
 def test_project_rejects_malformed_paths(bad) -> None:
     with pytest.raises(ValueError):
         Project(bad)
+
+
+def test_project_rejects_existing_directory(tmp_path: Path) -> None:
+    # A directory wearing the canonical suffix is not a case artifact:
+    # exists() reported False for it and save() failed deep in HDF5.
+    directory = tmp_path / "channel.cfdx.h5"
+    directory.mkdir()
+    with pytest.raises(ValueError, match="must be a file"):
+        Project(directory)
+    link = tmp_path / "linked.cfdx.h5"
+    link.symlink_to(directory, target_is_directory=True)
+    with pytest.raises(ValueError, match="must be a file"):
+        Project(link)

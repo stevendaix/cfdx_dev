@@ -589,7 +589,10 @@ def test_hotspots_oversize_and_non_regular_sources_are_honest(tmp_path):
     assert "exceeds 32 MiB" in panel.status.text()
     panel.status.setText("sentinel")
     panel.refresh()
-    assert panel.status.text() == "sentinel"  # unchanged: no re-clear loop
+    # Unchanged oversize trace: no re-read/re-clear, but the honest status
+    # is restored instead of leaving a stale transient message.
+    assert "exceeds 32 MiB" in panel.status.text()
+    assert _Pool.instance.jobs == []
 
     fifo = tmp_path / "trace.fifo"
     os.mkfifo(fifo)

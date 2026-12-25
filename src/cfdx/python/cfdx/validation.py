@@ -194,9 +194,11 @@ def validate_case(case: Case, mesh: MeshInfo | None = None) -> ValidationReport:
         if not isinstance(max_iterations, bool):
             try:
                 iterations = max_iterations.__index__()
-            except AttributeError:
+            except Exception:  # noqa: BLE001 - a hostile __index__ is invalid input
                 iterations = None
-        if iterations is None or not 0 < iterations <= _MAX_ITERATIONS:
+        # Exact int only: True/3.5 from a hostile __index__ previously
+        # validated clean, "3" crashed validate_case with a TypeError.
+        if type(iterations) is not int or not 0 < iterations <= _MAX_ITERATIONS:
             diagnostics.append(
                 SetupDiagnostic(
                     "error",

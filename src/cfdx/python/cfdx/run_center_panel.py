@@ -46,6 +46,9 @@ class RunCenterPanel(QWidget):
     cell_frame_selected = Signal(object, object, str)
     full_cell_map_selected = Signal(object)
     cell_hotspot_selected = Signal(object, object)
+    cell_overlay_cleared = Signal()
+    full_cell_map_cleared = Signal()
+    cell_hotspot_selection_cleared = Signal()
     _GROUPS = (
         "All reported",
         "Nonlinear / equation",
@@ -186,6 +189,11 @@ class RunCenterPanel(QWidget):
         self.cell_hotspots.frame_selected.connect(self.cell_frame_selected.emit)
         self.cell_hotspots.full_map_selected.connect(self.full_cell_map_selected.emit)
         self.cell_hotspots.cell_selected.connect(self.cell_hotspot_selected.emit)
+        self.cell_hotspots.overlay_cleared.connect(self.cell_overlay_cleared.emit)
+        self.cell_hotspots.full_map_cleared.connect(self.full_cell_map_cleared.emit)
+        self.cell_hotspots.cell_selection_cleared.connect(
+            self.cell_hotspot_selection_cleared.emit
+        )
         self.tabs.addTab(self.output, "Logs")
         layout.addWidget(self.tabs)
         self._trends = ()

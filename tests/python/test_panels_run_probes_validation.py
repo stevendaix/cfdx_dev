@@ -448,6 +448,9 @@ def _load_panels():
         frame_selected = _Signal()
         full_map_selected = _Signal()
         cell_selected = _Signal()
+        overlay_cleared = _Signal()
+        full_map_cleared = _Signal()
+        cell_selection_cleared = _Signal()
 
         def __init__(self, parent=None):
             super().__init__(parent)

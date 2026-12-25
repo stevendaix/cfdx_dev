@@ -172,3 +172,94 @@ def test_matrix_and_advice_reject_malformed_containers():
         "invalid boundary field list" in item
         for item in setup_advice({"a": {"type": "outlet", "fields": ["bogus"]}})
     )
+
+
+def test_matrix_rejects_padded_format_and_huge_patch_names():
+    boundary = {
+        "type": "outlet",
+        "fields": ["pressure"],
+        "scalar_type": "FIXED_VALUE",
+        "value": 1,
+    }
+    for name in (" inlet ", "in\u202elet", "x" * 257):
+        with pytest.raises(ValueError, match="patch"):
+            field_rows(name, boundary)
+    with pytest.raises(ValueError, match="mesh patch names"):
+        setup_advice({"out": boundary}, mesh_patch_names=(" out ",))
+
+
+def test_matrix_rejects_hostile_str_subclasses():
+    class BadStr(str):
+        def __hash__(self):
+            raise RuntimeError("hash boom")
+
+    with pytest.raises(ValueError, match="invalid patch type"):
+        field_rows("out", {"type": BadStr("outlet"), "fields": []})
+    with pytest.raises(ValueError, match="field names"):
+        field_rows("out", {"type": "outlet", "fields": [BadStr("pressure")]})
+    with pytest.raises(ValueError, match="unsupported pressure"):
+        field_rows(
+            "out",
+            {
+                "type": "outlet",
+                "fields": ["pressure"],
+                "scalar_type": BadStr("FIXED_VALUE"),
+                "value": 1,
+            },
+        )
+    with pytest.raises(ValueError, match="mesh patch names"):
+        setup_advice({}, mesh_patch_names=[BadStr("out")])
+
+
+@pytest.mark.parametrize(
+    "remaining",
+    [
+        {"scalar_type": "FIXED_VALUE"},
+        {"scalar_type": "GARBAGE", "value": "hot"},
+        {"scalar_type": "FIXED_VALUE", "value": 300, "evil_key": "x"},
+        {"value": 300},
+    ],
+)
+def test_remove_field_rejects_incomplete_remaining_condition(remaining):
+    staged = {
+        "type": "outlet",
+        "fields": ["pressure", "temperature"],
+        "field_conditions": {
+            "pressure": {"scalar_type": "FIXED_VALUE", "value": 1, "gradient": 0},
+            "temperature": remaining,
+        },
+    }
+    original = {
+        **staged,
+        "field_conditions": dict(staged["field_conditions"]),
+    }
+    with pytest.raises(ValueError):
+        remove_field_condition(staged, "pressure")
+    assert staged == original
+
+
+def test_remove_field_rejects_invalid_patch_type():
+    with pytest.raises(ValueError, match="must not declare"):
+        remove_field_condition(
+            {
+                "type": "symmetry",
+                "fields": ["pressure", "temperature"],
+                "field_conditions": {
+                    "temperature": {
+                        "scalar_type": "FIXED_VALUE",
+                        "value": 300,
+                        "gradient": 0,
+                    }
+                },
+            },
+            "pressure",
+        )
+    with pytest.raises(ValueError, match="invalid patch type"):
+        remove_field_condition({"type": "garbage", "fields": ["pressure"]}, "pressure")
+
+
+def test_patch_field_row_rejects_garbage_direct_construction():
+    from cfdx.boundary_matrix import PatchFieldRow
+
+    with pytest.raises(ValueError):
+        PatchFieldRow("", "", "", "", "", "", "yes", None)

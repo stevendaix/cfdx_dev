@@ -8,6 +8,7 @@ as blocked; no silent projection to Fluent/OpenFOAM-specific BC semantics.
 
 from __future__ import annotations
 
+import unicodedata
 from collections.abc import Mapping
 from dataclasses import dataclass
 from math import isfinite
@@ -31,12 +32,19 @@ _SCALAR_MODES = frozenset(("FIXED_VALUE", "ZERO_GRADIENT", "FIXED_GRADIENT"))
 _VELOCITY_MODES = frozenset(("FIXED_VALUE", "ZERO_GRADIENT"))
 
 
+_MAX_PATCH_NAME_CHARS = 256
+
+
 def _clean_name(value: object) -> bool:
+    # Exact str only: a subclass may carry a hostile __hash__ into the
+    # sorted/set lookups below, and padded/format-char names would not
+    # match the mesh patch they claim to configure.
     return (
-        isinstance(value, str)
+        type(value) is str
         and bool(value.strip())
-        and all(ord(char) >= 0x20 and ord(char) != 0x7F for char in value)
-        and not any(0xD800 <= ord(char) <= 0xDFFF for char in value)
+        and value == value.strip()
+        and len(value) <= _MAX_PATCH_NAME_CHARS
+        and not any(unicodedata.category(char) in {"Cc", "Cf", "Cs"} for char in value)
     )
 
 
@@ -53,7 +61,7 @@ def _finite(value: object) -> float | None:
 def _valid_fields(fields: object) -> bool:
     return (
         isinstance(fields, list)
-        and all(isinstance(name, str) and name in FIELD_SPECS for name in fields)
+        and all(type(name) is str and name in FIELD_SPECS for name in fields)
         and len(fields) == len(set(fields))
     )
 
@@ -82,6 +90,24 @@ class PatchFieldRow:
     native_supported: bool
     runtime_note: str
 
+    def __post_init__(self) -> None:
+        if (
+            not _clean_name(self.patch)
+            or type(self.patch_type) is not str
+            or self.patch_type not in BOUNDARY_FIELD_SPECS
+            or type(self.field) is not str
+            or self.field not in FIELD_SPECS
+            or type(self.mode) is not str
+            or self.mode not in _allowed_modes(self.field)
+            or type(self.value) is not str
+            or not self.value
+            or self.units != FIELD_UNITS[self.field]
+            or type(self.native_supported) is not bool
+            or type(self.runtime_note) is not str
+            or not self.runtime_note
+        ):
+            raise ValueError("invalid patch field row")
+
 
 def field_rows(patch: str, boundary: Mapping[str, object]) -> tuple[PatchFieldRow, ...]:
     """Return one row per explicitly configured field, never inferred values."""
@@ -90,7 +116,7 @@ def field_rows(patch: str, boundary: Mapping[str, object]) -> tuple[PatchFieldRo
     if not isinstance(boundary, Mapping):
         raise ValueError("boundary definition must be a mapping")  # noqa: TRY004
     kind = boundary.get("type")
-    if not isinstance(kind, str) or kind not in BOUNDARY_FIELD_SPECS:
+    if type(kind) is not str or kind not in BOUNDARY_FIELD_SPECS:
         raise ValueError("invalid patch type")
     fields = boundary.get("fields", [])
     if not _valid_fields(fields):
@@ -102,7 +128,7 @@ def field_rows(patch: str, boundary: Mapping[str, object]) -> tuple[PatchFieldRo
     for field in fields:
         data = condition_for_field(boundary, field)
         mode = data.get("velocity_type" if field == "velocity" else "scalar_type")
-        if not isinstance(mode, str) or mode not in _allowed_modes(field):
+        if type(mode) is not str or mode not in _allowed_modes(field):
             raise ValueError(f"unsupported {field} boundary condition type: {mode!r}")
         if field == "velocity":
             vec = data.get("velocity_value")
@@ -145,8 +171,11 @@ def remove_field_condition(
     """
     if not isinstance(boundary, Mapping):
         raise ValueError("boundary definition must be a mapping")  # noqa: TRY004
+    kind = boundary.get("type")
+    if type(kind) is not str or kind not in BOUNDARY_FIELD_SPECS:
+        raise ValueError("invalid patch type")
     fields = boundary.get("fields", [])
-    if not _valid_fields(fields) or field not in fields:
+    if not _valid_fields(fields) or type(field) is not str or field not in fields:
         raise ValueError("field is not configured on this patch")
     remaining = [name for name in fields if name != field]
     values = {name: condition_for_field(boundary, name) for name in remaining}
@@ -163,6 +192,19 @@ def remove_field_condition(
         result.update(values[remaining[0]])
     elif len(remaining) > 1:
         result["field_conditions"] = values
+    # The collapsed/staged definition must itself be displayable: an
+    # incomplete or garbage remaining condition (or stray keys smuggled
+    # into the legacy wire shape) must not be certified by the removal.
+    for name in remaining:
+        allowed_keys = (
+            {"velocity_type", "velocity_value"}
+            if name == "velocity"
+            else {"scalar_type", "value", "gradient"}
+        )
+        if not set(values[name]) <= allowed_keys:
+            raise ValueError(f"invalid {name} boundary condition keys")
+    if remaining:
+        field_rows("patch", result)
     return result
 
 
@@ -216,7 +258,7 @@ def setup_advice(
             messages.append(f"{name}: invalid boundary object")
             continue
         kind = boundary.get("type")
-        if not isinstance(kind, str) or kind not in BOUNDARY_FIELD_SPECS:
+        if type(kind) is not str or kind not in BOUNDARY_FIELD_SPECS:
             messages.append(f"{name}: invalid patch type")
             continue
         if kind in _GEOMETRIC:

@@ -40,6 +40,11 @@ class Project:
             )
         if not path.name[: -len(".cfdx.h5")].strip():
             raise ValueError("CFDX project case must have a name before .cfdx.h5")
+        if path.exists() and not path.is_file():
+            # A directory/FIFO wearing the canonical suffix is not a case
+            # artifact; exists() would report False for it and save()
+            # would only fail deep inside HDF5.
+            raise ValueError("CFDX project case must be a file")
         object.__setattr__(self, "path", path)
 
     @property

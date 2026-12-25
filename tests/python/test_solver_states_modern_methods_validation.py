@@ -135,3 +135,21 @@ def test_catalog_valid_lookups_unchanged() -> None:
     assert search_methods("xxxxx") == ()
     with pytest.raises(ValueError, match="different numerical methods"):
         compare_methods("AMG", "AMG")
+
+
+def test_state_lookup_survives_hostile_str_subclass() -> None:
+    class Evil(str):
+        def __hash__(self) -> int:
+            raise RuntimeError("boom")
+
+    for lookup in (session_state_view, convergence_status_view):
+        view = lookup(Evil("CONVERGED"))  # type: ignore[arg-type]
+        assert view.marker == "?"
+        assert not view.converged
+
+
+def test_state_view_rejects_padded_text_and_unknown_is_trimmed() -> None:
+    fields = {"key": "X", "label": " padded ", "marker": "?", "token": "status.warning"}
+    with pytest.raises(ValueError):
+        SolverStateView(**fields)
+    assert unknown_state_view("  SOMETHING_NEW  ").label == "SOMETHING_NEW"
