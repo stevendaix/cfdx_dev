@@ -20,7 +20,10 @@ def test_monitor_series_upsert_reorders_out_of_order_callbacks():
     series = MonitorSeries("solver", [])
     series.upsert(MonitorSample(2, 0.2, {"p": 2.0}))
     series.upsert(MonitorSample(1, 0.1, {"CFL": 0.5}))
-    assert [(sample.iteration, sample.time) for sample in series.samples] == [(1, 0.1), (2, 0.2)]
+    assert [(sample.iteration, sample.time) for sample in series.samples] == [
+        (1, 0.1),
+        (2, 0.2),
+    ]
     assert series.at(1).values["CFL"] == 0.5
     assert series.at(2).values["p"] == 2.0
 
@@ -63,3 +66,65 @@ def test_monitor_series_rejects_non_monotonic_persisted_samples():
 
     with pytest.raises(ValueError, match="monotonic"):
         MonitorSeries.from_dict(payload)
+
+
+def test_monitor_upsert_rejects_time_inconsistent_with_neighbours():
+    import pytest
+
+    series = MonitorSeries("solver", [])
+    series.upsert(MonitorSample(1, 0.2, {"p": 1.0}))
+    with pytest.raises(ValueError, match="monotonic"):
+        series.upsert(MonitorSample(2, 0.1, {"p": 2.0}))
+    assert [(s.iteration, s.time) for s in series.samples] == [(1, 0.2)]
+    # A consistent out-of-order callback still merges and round-trips.
+    series.upsert(MonitorSample(2, 0.3, {"p": 2.0}))
+    series.upsert(MonitorSample(1, 0.2, {"CFL": 0.5}))
+    restored = MonitorSeries.from_dict(series.to_dict())
+    assert [(s.iteration, s.time) for s in restored.samples] == [(1, 0.2), (2, 0.3)]
+
+
+def test_monitor_append_and_upsert_reject_non_finite_or_malformed_samples():
+    import pytest
+
+    series = MonitorSeries("solver", [])
+    for sample in (
+        MonitorSample(1, float("nan"), {"p": 1.0}),
+        MonitorSample(1, 0.1, {"p": float("inf")}),
+        MonitorSample(1, -0.1, {"p": 1.0}),
+        MonitorSample(True, 0.1, {"p": 1.0}),  # type: ignore[arg-type]
+        MonitorSample(1, 0.1, {"p": 10**400}),  # type: ignore[dict-item]
+    ):
+        with pytest.raises(ValueError, match="invalid monitor"):
+            series.append(sample)
+        with pytest.raises(ValueError, match="invalid monitor"):
+            series.upsert(sample)
+    assert series.samples == []
+
+
+def test_monitor_from_dict_rejects_overflow_and_negative_time():
+    import pytest
+
+    for sample in (
+        {"iteration": 1, "time": 10**400, "values": {}},
+        {"iteration": 1, "time": 0.1, "values": {"p": 10**400}},
+        {"iteration": 1, "time": -1.0, "values": {}},
+    ):
+        with pytest.raises(ValueError, match="invalid monitor"):
+            MonitorSeries.from_dict({"name": "solver", "samples": [sample]})
+    with pytest.raises(ValueError, match="invalid monitor"):
+        MonitorSeries.from_dict([])  # type: ignore[arg-type]
+
+
+def test_monitor_read_json_rejects_duplicate_fields_and_deep_nesting(tmp_path):
+    import pytest
+
+    path = tmp_path / "monitor.json"
+    path.write_text('{"name": "a", "name": "b", "samples": []}')
+    with pytest.raises(ValueError, match="duplicate"):
+        MonitorSeries.read_json(path)
+    path.write_text("[" * 10000 + "]" * 10000)
+    with pytest.raises(ValueError, match="nested"):
+        MonitorSeries.read_json(path)
+    path.write_text("[]")
+    with pytest.raises(ValueError, match="invalid monitor"):
+        MonitorSeries.read_json(path)

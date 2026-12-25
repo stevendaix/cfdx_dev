@@ -10,6 +10,7 @@ from __future__ import annotations
 import math
 from dataclasses import dataclass, replace
 from numbers import Real
+from operator import index as _index
 from typing import Any
 
 
@@ -25,13 +26,22 @@ def _finite_number(value: float, label: str) -> float:
     return number
 
 
-def _vector3(vector: tuple[float, float, float], label: str) -> tuple[float, ...]:
-    try:
-        if len(vector) != 3:
-            raise ValueError(f"{label} must contain three finite coordinates")
-        return tuple(_finite_number(value, label) for value in vector)
-    except TypeError as exc:
-        raise ValueError(f"{label} must contain three finite coordinates") from exc
+def _vector3(
+    vector: tuple[float, float, float], label: str
+) -> tuple[float, float, float]:
+    if not isinstance(vector, (list, tuple)) or len(vector) != 3:
+        raise ValueError(f"{label} must contain three finite coordinates")
+    values = tuple(_finite_number(value, label) for value in vector)
+    return values  # type: ignore[return-value]
+
+
+def _clean_field_name(value: object) -> bool:
+    return (
+        isinstance(value, str)
+        and bool(value.strip())
+        and all(ord(char) >= 0x20 and ord(char) != 0x7F for char in value)
+        and not any(0xD800 <= ord(char) <= 0xDFFF for char in value)
+    )
 
 
 @dataclass(frozen=True, slots=True)
@@ -53,33 +63,47 @@ class VisualizationOperation:
     invert: bool = False
 
     def __post_init__(self) -> None:
-        if self.kind not in {"contour", "slice", "glyph", "clip", "threshold"}:
+        if not isinstance(self.kind, str) or self.kind not in {
+            "contour",
+            "slice",
+            "glyph",
+            "clip",
+            "threshold",
+        }:
             raise ValueError(f"unsupported visualization operation: {self.kind!r}")
-        if self.kind in {"contour", "glyph", "threshold"} and (
-            not isinstance(self.scalars, str) or not self.scalars.strip()
-        ):
-            raise ValueError(f"{self.kind} requires a scalar or vector field name")
-        if self.kind == "contour" and (
+        if self.kind in {"contour", "glyph", "threshold"}:
+            if not _clean_field_name(self.scalars):
+                raise ValueError(f"{self.kind} requires a scalar or vector field name")
+        elif self.scalars is not None:
+            raise ValueError(f"{self.kind} does not take a field name")
+        if (
             isinstance(self.isosurfaces, bool)
             or not isinstance(self.isosurfaces, int)
             or not 1 <= self.isosurfaces <= 1000
         ):
             raise ValueError("isosurfaces must be between 1 and 1000")
-        if self.kind == "glyph" and _finite_number(self.factor, "glyph factor") <= 0:
+        factor = _finite_number(self.factor, "glyph factor")
+        if factor <= 0:
             raise ValueError("glyph factor must be positive")
-        if self.kind in {"slice", "clip"}:
-            vector = _vector3(self.normal, "plane normal")
-            if not any(component != 0 for component in vector):
-                raise ValueError("plane normal must be a non-zero 3-vector")
-        if self.kind == "clip":
-            _vector3(self.origin, "plane origin")
-        if self.kind == "threshold":
-            lower = _finite_number(self.minimum, "threshold minimum")
-            upper = _finite_number(self.maximum, "threshold maximum")
-            if lower > upper:
-                raise ValueError("threshold minimum must not exceed maximum")
+        normal = _vector3(self.normal, "plane normal")
+        if not any(component != 0 for component in normal):
+            raise ValueError("plane normal must be a non-zero 3-vector")
+        origin = _vector3(self.origin, "plane origin")
+        lower = _finite_number(self.minimum, "threshold minimum")
+        upper = _finite_number(self.maximum, "threshold maximum")
+        if lower > upper:
+            raise ValueError("threshold minimum must not exceed maximum")
         if not isinstance(self.invert, bool):
             raise ValueError("invert must be a boolean")  # noqa: TRY004
+        if self.invert and self.kind not in {"clip", "threshold"}:
+            raise ValueError(f"{self.kind} does not support invert")
+        # Normalize to immutable floats so later mutation of a caller-owned
+        # list (or a Fraction/Decimal-like Real) cannot bypass validation.
+        object.__setattr__(self, "normal", normal)
+        object.__setattr__(self, "origin", origin)
+        object.__setattr__(self, "factor", factor)
+        object.__setattr__(self, "minimum", lower)
+        object.__setattr__(self, "maximum", upper)
 
     @classmethod
     def contour(cls, scalars: str, isosurfaces: int = 10) -> VisualizationOperation:
@@ -119,7 +143,11 @@ class VisualizationOperation:
 
     def apply(self, dataset: Any) -> Any:
         """Return a derived dataset without mutating the supplied source."""
-        fields = set(dataset.point_data.keys()) | set(dataset.cell_data.keys())
+        point_data = getattr(dataset, "point_data", None)
+        cell_data = getattr(dataset, "cell_data", None)
+        if point_data is None or cell_data is None:
+            raise TypeError("dataset must expose point_data and cell_data")
+        fields = set(point_data.keys()) | set(cell_data.keys())
         if self.scalars is not None and self.scalars not in fields:
             raise KeyError(self.scalars)
         if self.kind == "contour":
@@ -140,13 +168,14 @@ class VisualizationOperation:
                 invert=self.invert,
                 preference="cell",
             )
-        array = dataset.point_data.get(self.scalars)
+        array = point_data.get(self.scalars)
         if array is None:
-            array = dataset.cell_data.get(self.scalars)
+            array = cell_data.get(self.scalars)
         if array is None:
             raise KeyError(self.scalars)
         kwargs: dict[str, Any] = {"scale": self.scalars, "factor": self.factor}
-        if getattr(array, "ndim", 1) == 2 and array.shape[1] == 3:
+        shape = getattr(array, "shape", ())
+        if getattr(array, "ndim", 1) == 2 and len(shape) > 1 and shape[1] == 3:
             kwargs["orient"] = self.scalars
         return dataset.glyph(**kwargs)
 
@@ -157,39 +186,55 @@ class VisualizationPipeline:
 
     operations: tuple[VisualizationOperation, ...] = ()
 
+    def __post_init__(self) -> None:
+        if not isinstance(self.operations, (list, tuple)) or any(
+            not isinstance(operation, VisualizationOperation)
+            for operation in self.operations
+        ):
+            raise TypeError("operations must be VisualizationOperation values")
+        object.__setattr__(self, "operations", tuple(self.operations))
+
+    @staticmethod
+    def _checked_index(index: int, length: int) -> int:
+        if isinstance(index, bool):
+            raise TypeError("index must be an integer")
+        try:
+            position = _index(index)
+        except TypeError as exc:
+            raise TypeError("index must be an integer") from exc
+        if position < 0 or position >= length:
+            raise IndexError(index)
+        return position
+
     def append(self, operation: VisualizationOperation) -> VisualizationPipeline:
         if not isinstance(operation, VisualizationOperation):
             raise TypeError("operation must be a VisualizationOperation")
         return replace(self, operations=(*self.operations, operation))
 
     def remove(self, index: int) -> VisualizationPipeline:
-        if index < 0 or index >= len(self.operations):
-            raise IndexError(index)
+        position = self._checked_index(index, len(self.operations))
         return replace(
             self,
-            operations=self.operations[:index] + self.operations[index + 1 :],
+            operations=self.operations[:position] + self.operations[position + 1 :],
         )
 
     def replace(
         self, index: int, operation: VisualizationOperation
     ) -> VisualizationPipeline:
-        if index < 0 or index >= len(self.operations):
-            raise IndexError(index)
+        position = self._checked_index(index, len(self.operations))
         if not isinstance(operation, VisualizationOperation):
             raise TypeError(
                 f"operation must be a VisualizationOperation, got {operation!r}"
             )
         operations = list(self.operations)
-        operations[index] = operation
+        operations[position] = operation
         return replace(self, operations=tuple(operations))
 
     def move(self, from_index: int, to_index: int) -> VisualizationPipeline:
-        if from_index < 0 or from_index >= len(self.operations):
-            raise IndexError(from_index)
-        if to_index < 0 or to_index >= len(self.operations):
-            raise IndexError(to_index)
+        source = self._checked_index(from_index, len(self.operations))
+        target = self._checked_index(to_index, len(self.operations))
         operations = list(self.operations)
-        operations.insert(to_index, operations.pop(from_index))
+        operations.insert(target, operations.pop(source))
         return replace(self, operations=tuple(operations))
 
     def clear(self) -> VisualizationPipeline:

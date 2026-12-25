@@ -1,15 +1,16 @@
 """Headless case validation shared by CLI, TUI and GUI."""
+
 from __future__ import annotations
 
 from dataclasses import dataclass
 from math import isfinite
-from typing import Protocol
+from typing import Any, Protocol
 
 from .boundary_setup import validate_boundary_definition
 from .case import Case
 from .initialization import InitializationMode, InitializationSpec
 from .materials import MaterialSpec
-from .physics_setup import PHYSICS_SPECS, physics_spec
+from .physics_setup import PHYSICS_SPECS
 from .setup_model import SetupDiagnostic
 
 
@@ -38,56 +39,162 @@ class ValidationReport:
         return not self.errors
 
 
-def _enabled_models(case: Case) -> set[str]:
+def _enabled_models(physics: dict[str, Any]) -> set[str]:
     return {
-        key for key, value in case.physics.items()
-        if isinstance(value, dict) and bool(value.get("enabled", True))
+        key
+        for key, value in physics.items()
+        if isinstance(value, dict) and value.get("enabled", True) is True
     }
+
+
+def _finite_number(value: object) -> float | None:
+    """Return ``value`` as a finite float, or None when it is not one."""
+    if isinstance(value, bool) or not isinstance(value, (int, float)):
+        return None
+    try:
+        number = float(value)
+    except OverflowError:
+        return None
+    return number if isfinite(number) else None
+
+
+def _section(
+    diagnostics: list[SetupDiagnostic],
+    case: Case,
+    attribute: str,
+    code: str,
+) -> dict[str, Any]:
+    value = getattr(case, attribute, None)
+    if isinstance(value, dict):
+        return value
+    diagnostics.append(
+        SetupDiagnostic(
+            "error", code, f"{attribute} definition must be a mapping", attribute
+        )
+    )
+    return {}
 
 
 def validate_case(case: Case, mesh: MeshInfo | None = None) -> ValidationReport:
     diagnostics: list[SetupDiagnostic] = []
 
-    if not case.name.strip():
-        diagnostics.append(SetupDiagnostic("error", "CASE_NAME", "case name is empty", "name"))
+    name = getattr(case, "name", None)
+    if not isinstance(name, str) or not name.strip():
+        diagnostics.append(
+            SetupDiagnostic("error", "CASE_NAME", "case name is empty", "name")
+        )
 
-    ranks = case.execution.mpi_ranks
-    if not isinstance(ranks, int) or ranks < 1:
-        diagnostics.append(SetupDiagnostic("error", "MPI_RANKS", "mpi_ranks must be a positive integer", "execution.mpi_ranks"))
+    execution = getattr(case, "execution", None)
+    ranks = getattr(execution, "mpi_ranks", None)
+    if isinstance(ranks, bool) or not isinstance(ranks, int) or ranks < 1:
+        diagnostics.append(
+            SetupDiagnostic(
+                "error",
+                "MPI_RANKS",
+                "mpi_ranks must be a positive integer",
+                "execution.mpi_ranks",
+            )
+        )
 
-    cfl = case.numerics.get("cfl")
-    if cfl is not None and (
-        isinstance(cfl, bool)
-        or not isinstance(cfl, (int, float))
-        or not isfinite(float(cfl))
-        or cfl <= 0
-    ):
-        diagnostics.append(SetupDiagnostic("error", "CFL", "CFL must be a finite positive number", "numerics.cfl"))
+    numerics = _section(diagnostics, case, "numerics", "NUMERICS_SCHEMA")
+    cfl = numerics.get("cfl")
+    if cfl is not None:
+        cfl_value = _finite_number(cfl)
+        if cfl_value is None or cfl_value <= 0:
+            diagnostics.append(
+                SetupDiagnostic(
+                    "error",
+                    "CFL",
+                    "CFL must be a finite positive number",
+                    "numerics.cfl",
+                )
+            )
 
-    if not case.execution.solver:
-        diagnostics.append(SetupDiagnostic("warning", "SOLVER_UNSET", "no solver executable is configured", "execution.solver"))
+    solver = getattr(execution, "solver", None)
+    if solver is None or (isinstance(solver, str) and not solver.strip()):
+        diagnostics.append(
+            SetupDiagnostic(
+                "warning",
+                "SOLVER_UNSET",
+                "no solver executable is configured",
+                "execution.solver",
+            )
+        )
+    elif not isinstance(solver, str):
+        diagnostics.append(
+            SetupDiagnostic(
+                "error",
+                "SOLVER_INVALID",
+                "solver executable must be a string",
+                "execution.solver",
+            )
+        )
 
-    if mesh is not None and mesh.n_cells <= 0:
-        diagnostics.append(SetupDiagnostic("error", "EMPTY_MESH", "mesh contains no cells", "mesh"))
+    if mesh is not None:
+        n_cells = getattr(mesh, "n_cells", None)
+        if isinstance(n_cells, bool) or not isinstance(n_cells, int) or n_cells <= 0:
+            diagnostics.append(
+                SetupDiagnostic(
+                    "error",
+                    "EMPTY_MESH",
+                    "mesh cell count must be a positive integer",
+                    "mesh",
+                )
+            )
 
-    enabled = _enabled_models(case)
+    physics = _section(diagnostics, case, "physics", "PHYSICS_SCHEMA")
+    enabled = _enabled_models(physics)
     if not enabled:
-        diagnostics.append(SetupDiagnostic("error", "PHYSICS_UNSET", "no enabled physics model is configured", "physics"))
+        diagnostics.append(
+            SetupDiagnostic(
+                "error",
+                "PHYSICS_UNSET",
+                "no enabled physics model is configured",
+                "physics",
+            )
+        )
 
     known_models = {spec.key: spec for spec in PHYSICS_SPECS}
-    for model, value in case.physics.items():
+    for model, value in physics.items():
         if model == "initialization":
             continue
         if model not in known_models:
-            diagnostics.append(SetupDiagnostic("error", "PHYSICS_UNSUPPORTED", f"unsupported physics model {model!r}", f"physics.{model}"))
+            diagnostics.append(
+                SetupDiagnostic(
+                    "error",
+                    "PHYSICS_UNSUPPORTED",
+                    f"unsupported physics model {model!r}",
+                    f"physics.{model}",
+                )
+            )
             continue
         if not isinstance(value, dict):
-            diagnostics.append(SetupDiagnostic("error", "PHYSICS_SCHEMA", "physics definition must be a mapping", f"physics.{model}"))
+            diagnostics.append(
+                SetupDiagnostic(
+                    "error",
+                    "PHYSICS_SCHEMA",
+                    "physics definition must be a mapping",
+                    f"physics.{model}",
+                )
+            )
             continue
-        if not bool(value.get("enabled", True)):
+        enabled_flag = value.get("enabled", True)
+        if not isinstance(enabled_flag, bool):
+            diagnostics.append(
+                SetupDiagnostic(
+                    "error",
+                    "PHYSICS_SCHEMA",
+                    "enabled must be a boolean",
+                    f"physics.{model}.enabled",
+                )
+            )
+            continue
+        if not enabled_flag:
             continue
         spec = known_models[model]
-        missing = [dependency for dependency in spec.requires if dependency not in enabled]
+        missing = [
+            dependency for dependency in spec.requires if dependency not in enabled
+        ]
         for dependency in missing:
             diagnostics.append(
                 SetupDiagnostic(
@@ -98,43 +205,100 @@ def validate_case(case: Case, mesh: MeshInfo | None = None) -> ValidationReport:
                 )
             )
         supported_fields = {field.name: field for field in spec.fields}
-        for name, parameter in value.items():
-            if name == "enabled":
+        for parameter_name, parameter in value.items():
+            if parameter_name == "enabled":
                 continue
-            field = supported_fields.get(name)
+            field = supported_fields.get(parameter_name)
             if field is None:
                 diagnostics.append(
-                    SetupDiagnostic("error", "PHYSICS_PARAMETER", f"unsupported parameter {name!r} for {model}", f"physics.{model}.{name}")
+                    SetupDiagnostic(
+                        "error",
+                        "PHYSICS_PARAMETER",
+                        f"unsupported parameter {parameter_name!r} for {model}",
+                        f"physics.{model}.{parameter_name}",
+                    )
                 )
                 continue
             try:
                 from .setup_model import Parameter
-                Parameter(name, parameter, field.kind, field.unit).validate()
-            except (TypeError, ValueError) as exc:
-                diagnostics.append(SetupDiagnostic("error", "PHYSICS_VALUE", str(exc), f"physics.{model}.{name}"))
 
-    for name, raw_material in case.materials.items():
+                Parameter(parameter_name, parameter, field.kind, field.unit).validate()
+            except (OverflowError, TypeError, ValueError) as exc:
+                diagnostics.append(
+                    SetupDiagnostic(
+                        "error",
+                        "PHYSICS_VALUE",
+                        str(exc),
+                        f"physics.{model}.{parameter_name}",
+                    )
+                )
+
+    materials = _section(diagnostics, case, "materials", "MATERIAL_SCHEMA")
+    for material_name, raw_material in materials.items():
         if not isinstance(raw_material, dict):
-            diagnostics.append(SetupDiagnostic("error", "MATERIAL_SCHEMA", "material definition must be a mapping", f"materials.{name}"))
+            diagnostics.append(
+                SetupDiagnostic(
+                    "error",
+                    "MATERIAL_SCHEMA",
+                    "material definition must be a mapping",
+                    f"materials.{material_name}",
+                )
+            )
+            continue
+        properties: dict[str, float] = {}
+        invalid_property = None
+        for property_name in ("density", "dynamic_viscosity", "cp", "conductivity"):
+            property_value = _finite_number(raw_material.get(property_name, 0.0))
+            if property_value is None:
+                invalid_property = property_name
+                break
+            properties[property_name] = property_value
+        if invalid_property is not None:
+            diagnostics.append(
+                SetupDiagnostic(
+                    "error",
+                    "MATERIAL_VALUE",
+                    f"{invalid_property} must be a finite number",
+                    f"materials.{material_name}.{invalid_property}",
+                )
+            )
             continue
         try:
             MaterialSpec(
-                name,
-                float(raw_material.get("density", 0.0)),
-                float(raw_material.get("dynamic_viscosity", 0.0)),
-                float(raw_material.get("cp", 0.0)),
-                float(raw_material.get("conductivity", 0.0)),
+                material_name,
+                properties["density"],
+                properties["dynamic_viscosity"],
+                properties["cp"],
+                properties["conductivity"],
             ).validate()
-        except (TypeError, ValueError) as exc:
-            diagnostics.append(SetupDiagnostic("error", "MATERIAL_VALUE", str(exc), f"materials.{name}"))
+        except (OverflowError, TypeError, ValueError) as exc:
+            diagnostics.append(
+                SetupDiagnostic(
+                    "error", "MATERIAL_VALUE", str(exc), f"materials.{material_name}"
+                )
+            )
 
-    if enabled & {"incompressible", "energy", "turbulence"} and not case.materials:
-        diagnostics.append(SetupDiagnostic("error", "MATERIAL_UNSET", "enabled physics requires at least one material", "materials"))
+    if enabled & {"incompressible", "energy", "turbulence"} and not materials:
+        diagnostics.append(
+            SetupDiagnostic(
+                "error",
+                "MATERIAL_UNSET",
+                "enabled physics requires at least one material",
+                "materials",
+            )
+        )
 
-    initialization = case.physics.get("initialization")
+    initialization = physics.get("initialization")
     if initialization is not None:
         if not isinstance(initialization, dict):
-            diagnostics.append(SetupDiagnostic("error", "INITIALIZATION_SCHEMA", "initialization definition must be a mapping", "physics.initialization"))
+            diagnostics.append(
+                SetupDiagnostic(
+                    "error",
+                    "INITIALIZATION_SCHEMA",
+                    "initialization definition must be a mapping",
+                    "physics.initialization",
+                )
+            )
         else:
             try:
                 InitializationSpec(
@@ -142,40 +306,92 @@ def validate_case(case: Case, mesh: MeshInfo | None = None) -> ValidationReport:
                     initialization.get("field"),
                     initialization.get("value"),
                 ).validate()
-            except (KeyError, TypeError, ValueError) as exc:
-                diagnostics.append(SetupDiagnostic("error", "INITIALIZATION", str(exc), "physics.initialization"))
-
-    allowed = {"inlet", "outlet", "wall", "symmetry", "periodic", "interface", "empty"}
-    for name, boundary in case.boundaries.items():
-        if not name.strip():
-            diagnostics.append(SetupDiagnostic("error", "BOUNDARY_NAME", "boundary name is empty", "boundaries"))
-        if not isinstance(boundary, dict):
-            diagnostics.append(SetupDiagnostic("error", "BOUNDARY_TYPE", "boundary definition must be a mapping", f"boundaries.{name}"))
-            continue
-        boundary_type = boundary.get("type")
-        if boundary_type not in allowed:
-            diagnostics.append(SetupDiagnostic("error", "BOUNDARY_KIND", f"unsupported boundary type {boundary_type!r}", f"boundaries.{name}.type"))
-
-    for name, boundary in case.boundaries.items():
-        try:
-            validate_boundary_definition(
-                boundary,
-                known_fields=tuple(boundary.get("fields", ())) if isinstance(boundary, dict) else (),
-            )
-        except (KeyError, ValueError) as exc:
-            diagnostics.append(SetupDiagnostic("error", "BOUNDARY_SCHEMA", str(exc), f"boundaries.{name}"))
-
-    if mesh is not None:
-        mesh_patches = {patch.name if hasattr(patch, "name") else patch for patch in mesh.patches}
-        for name in case.boundaries:
-            if name not in mesh_patches:
+            except (KeyError, OverflowError, TypeError, ValueError) as exc:
                 diagnostics.append(
                     SetupDiagnostic(
-                        "error",
-                        "ORPHAN_BOUNDARY",
-                        f"boundary {name!r} is not present in the loaded mesh",
-                        f"boundaries.{name}",
+                        "error", "INITIALIZATION", str(exc), "physics.initialization"
                     )
                 )
+
+    boundaries = _section(diagnostics, case, "boundaries", "BOUNDARY_TYPE")
+    allowed = {"inlet", "outlet", "wall", "symmetry", "periodic", "interface", "empty"}
+    for boundary_name, boundary in boundaries.items():
+        if not isinstance(boundary_name, str) or not boundary_name.strip():
+            diagnostics.append(
+                SetupDiagnostic(
+                    "error", "BOUNDARY_NAME", "boundary name is empty", "boundaries"
+                )
+            )
+        if not isinstance(boundary, dict):
+            diagnostics.append(
+                SetupDiagnostic(
+                    "error",
+                    "BOUNDARY_TYPE",
+                    "boundary definition must be a mapping",
+                    f"boundaries.{boundary_name}",
+                )
+            )
+            continue
+        boundary_type = boundary.get("type")
+        if not isinstance(boundary_type, str) or boundary_type not in allowed:
+            diagnostics.append(
+                SetupDiagnostic(
+                    "error",
+                    "BOUNDARY_KIND",
+                    f"unsupported boundary type {boundary_type!r}",
+                    f"boundaries.{boundary_name}.type",
+                )
+            )
+
+    for boundary_name, boundary in boundaries.items():
+        fields = boundary.get("fields", ()) if isinstance(boundary, dict) else ()
+        known_fields = (
+            tuple(fields)
+            if isinstance(fields, (list, tuple))
+            and all(isinstance(field, str) for field in fields)
+            else ()
+        )
+        try:
+            validate_boundary_definition(boundary, known_fields=known_fields)
+        except (AttributeError, KeyError, OverflowError, TypeError, ValueError) as exc:
+            diagnostics.append(
+                SetupDiagnostic(
+                    "error", "BOUNDARY_SCHEMA", str(exc), f"boundaries.{boundary_name}"
+                )
+            )
+
+    if mesh is not None:
+        patches = getattr(mesh, "patches", None)
+        mesh_patches: set[str] = set()
+        patches_valid = isinstance(patches, (tuple, list, set, frozenset))
+        if patches_valid:
+            for patch in patches:
+                patch_name = (
+                    patch if isinstance(patch, str) else getattr(patch, "name", None)
+                )
+                if not isinstance(patch_name, str):
+                    patches_valid = False
+                    break
+                mesh_patches.add(patch_name)
+        if not patches_valid:
+            diagnostics.append(
+                SetupDiagnostic(
+                    "error",
+                    "MESH_SCHEMA",
+                    "mesh patches must be a sequence of patch names",
+                    "mesh.patches",
+                )
+            )
+        else:
+            for boundary_name in boundaries:
+                if boundary_name not in mesh_patches:
+                    diagnostics.append(
+                        SetupDiagnostic(
+                            "error",
+                            "ORPHAN_BOUNDARY",
+                            f"boundary {boundary_name!r} is not present in the loaded mesh",
+                            f"boundaries.{boundary_name}",
+                        )
+                    )
 
     return ValidationReport(tuple(diagnostics))

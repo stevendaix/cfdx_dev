@@ -184,3 +184,86 @@ def test_physical_time_acceptance_can_be_requested_during_discovery(
     )
     assert series.frames[0].time == 0.25
     assert series.frames[0].time_source == "metadata"
+
+
+def test_physical_time_acceptance_rejects_unusable_metadata_claims():
+    from pathlib import Path
+
+    from cfdx.results_series import ResultFrame, ResultSeries
+
+    for bad_time in (None, float("nan"), float("inf"), -1.0, True, "0.5"):
+        frame = ResultFrame(Path("step_1.vtu"), 0, bad_time, True, (), None, "metadata")
+        with pytest.raises(ValueError, match="authoritative physical-time"):
+            validate_physical_time_provenance(ResultSeries((frame,)))
+
+
+def test_physical_time_acceptance_ignores_incomplete_frames():
+    from pathlib import Path
+
+    from cfdx.results_series import ResultFrame, ResultSeries
+
+    usable = ResultFrame(Path("step_1.vtu"), 0, 0.25, True, (), 1, "metadata")
+    partial = ResultFrame(Path("step_2.vtu"), 1, 2.0, False, (), None, "filename")
+    validate_physical_time_provenance(ResultSeries((usable, partial)))
+
+
+def test_utf8_bom_xml_header_is_recognised(tmp_path):
+    (tmp_path / "step_1.vtu").write_bytes(b"\xef\xbb\xbf" + MINIMAL_VTU.encode("utf-8"))
+    assert discover_result_series(tmp_path).frames[0].complete is True
+
+
+def test_malformed_metadata_does_not_crash_inspection(monkeypatch, tmp_path):
+    path = tmp_path / "step_12.vtu"
+    path.write_text(MINIMAL_VTU, encoding="utf-8")
+
+    class Data:
+        point_data: ClassVar[dict] = {}
+        cell_data: ClassVar[dict] = {}
+        field_data: ClassVar[dict] = {
+            "physical_time": [10**400],
+            "time": [True],
+            "iteration": [-7],
+        }
+        n_points = 1
+        n_cells = 1
+
+    class PV:
+        @staticmethod
+        def read(_path):
+            return Data()
+
+    monkeypatch.setitem(__import__("sys").modules, "pyvista", PV)
+    frame = discover_result_series(tmp_path, inspect_fields=True).frames[0]
+    assert frame.complete is True
+    assert frame.time == 12.0
+    assert frame.time_source == "filename"
+    assert frame.iteration is None
+
+
+def test_vanishing_frame_is_flagged_incomplete(monkeypatch, tmp_path):
+    from pathlib import Path
+
+    (tmp_path / "step_1.vtu").write_text(MINIMAL_VTU, encoding="utf-8")
+    real_stat = Path.stat
+    calls = {"count": 0}
+
+    def flaky_stat(self, *args, **kwargs):
+        if self.name == "step_1.vtu":
+            calls["count"] += 1
+            # Listing (is_file) succeeds; the size probe then loses the race.
+            if calls["count"] > 1:
+                raise FileNotFoundError(self)
+        return real_stat(self, *args, **kwargs)
+
+    monkeypatch.setattr(Path, "stat", flaky_stat)
+    series = discover_result_series(tmp_path)
+    assert len(series.frames) == 1
+    assert series.frames[0].complete is False
+
+
+def test_frame_index_must_be_an_exact_integer(tmp_path):
+    (tmp_path / "step_1.vtu").write_text(MINIMAL_VTU, encoding="utf-8")
+    series = discover_result_series(tmp_path)
+    for bad_index in (True, 0.0, "0"):
+        with pytest.raises(TypeError, match="must be an integer"):
+            series.frame(bad_index)

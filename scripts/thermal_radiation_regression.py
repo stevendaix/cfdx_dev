@@ -143,7 +143,6 @@ def run_suite(build_dir, name, executable, log_dir):
         p = subprocess.run(
             [str(exe.absolute())],
             cwd=build_dir.parent,
-            text=True,
             stdout=subprocess.PIPE,
             stderr=subprocess.STDOUT,
             check=False,
@@ -163,20 +162,42 @@ def run_suite(build_dir, name, executable, log_dir):
             "log": str(log),
             "error": "cannot launch executable",
         }
-    log.write_text(p.stdout, encoding="utf-8")
-    summaries = list(RESULT_RE.finditer(p.stdout))
-    cases = list(CASE_RE.finditer(p.stdout))
+    try:
+        output = p.stdout.decode("utf-8")
+    except UnicodeDecodeError:
+        log.write_text(
+            "ERROR: native output is not valid UTF-8\n"
+            + p.stdout.decode("utf-8", errors="replace"),
+            encoding="utf-8",
+        )
+        return {
+            "suite": name,
+            "returncode": p.returncode,
+            "passed": 0,
+            "failed": 1,
+            "summary_verified": False,
+            "cases": [],
+            "markers": [],
+            "log": str(log),
+            "error": "invalid native output encoding",
+        }
+    # Match the universal-newline behavior of the former text-mode read.
+    output = output.replace("\r\n", "\n").replace("\r", "\n")
+    log.write_text(output, encoding="utf-8")
+    summaries = list(RESULT_RE.finditer(output))
+    cases = list(CASE_RE.finditer(output))
     pass_cases = [m.group(2) for m in cases if m.group(1) == "PASS"]
     fail_cases = [m.group(2) for m in cases if m.group(1) == "FAIL"]
     passed = len(pass_cases)
     failed = len(fail_cases)
     summary_verified = (
         len(summaries) == 1
-        and len(RESULT_PREFIX_RE.findall(p.stdout)) == 1
-        and len(CASE_PREFIX_RE.findall(p.stdout)) == len(cases)
+        and len(RESULT_PREFIX_RE.findall(output)) == 1
+        and len(CASE_PREFIX_RE.findall(output)) == len(cases)
         and passed > 0
         and all(m.end() <= summaries[0].start() for m in cases)
-        and tuple(map(int, summaries[0].groups())) == (passed, failed)
+        and tuple((digits.lstrip("0") or "0") for digits in summaries[0].groups())
+        == (str(passed), str(failed))
     )
     return {
         "suite": name,
@@ -185,7 +206,7 @@ def run_suite(build_dir, name, executable, log_dir):
         "failed": failed,
         "summary_verified": summary_verified,
         "cases": pass_cases + ["FAIL: " + x for x in fail_cases],
-        "markers": MARKER_RE.findall(p.stdout) + REG_RE.findall(p.stdout),
+        "markers": MARKER_RE.findall(output) + REG_RE.findall(output),
         "log": str(log),
     }
 

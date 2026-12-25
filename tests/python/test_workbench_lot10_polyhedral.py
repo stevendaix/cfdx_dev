@@ -258,3 +258,47 @@ def test_actual_polyhedron_tile_is_accepted_by_native_vtk(tmp_path):
     assert cell.GetCellType() == vtk.VTK_POLYHEDRON
     assert cell.GetNumberOfEdges() == 12
     assert cell.GetBounds() == pytest.approx((0, 1, 0, 1, 0, 1))
+
+
+def _scaled(path, scale):
+    with h5py.File(path, "r+") as h5:
+        points = h5["points"][:] * scale
+        del h5["points"]
+        h5.create_dataset("points", data=points)
+    return path
+
+
+@pytest.mark.parametrize("scale", [1e-30, 1e-9, 1e30, 1e100])
+def test_convex_remap_is_coordinate_scale_invariant(tmp_path, scale):
+    """The same mesh in nanometres or gigametres must remap identically.
+
+    Absolute tolerance floors used to reject small-scale meshes outright
+    (and Qhull overflowed at large scales), although the transfer only
+    depends on volume ratios.
+    """
+    a = _scaled(
+        make_cartesian_case(tmp_path / "a.h5", [(0, 0.5), (0.5, 1)], [1.0, 3.0]),
+        scale,
+    )
+    b = _scaled(make_cartesian_case(tmp_path / "b.h5", [(0, 1)], [2.0]), scale)
+    mapped, report = conservative_convex_remap(a, b, "/fields/scalar/T")
+    np.testing.assert_allclose(mapped, [2.0], rtol=1e-9)
+    assert report.source_integral == pytest.approx(2.0 * scale**3, rel=1e-9)
+    assert report.relative_conservation_error < 1e-9
+
+
+def test_convex_remap_rejects_unrepresentable_domain_volume(tmp_path):
+    a = _scaled(
+        make_cartesian_case(tmp_path / "a.h5", [(0, 0.5), (0.5, 1)], [1.0, 3.0]),
+        1e-150,
+    )
+    b = _scaled(make_cartesian_case(tmp_path / "b.h5", [(0, 1)], [2.0]), 1e-150)
+    with pytest.raises(IncompatibleSimulations, match="not representable"):
+        conservative_convex_remap(a, b, "/fields/scalar/T")
+
+
+def test_convex_remap_rejects_shifted_domain_at_small_scale(tmp_path):
+    a = _scaled(make_cartesian_case(tmp_path / "a.h5", [(0, 1)], [1.0]), 1e-9)
+    b = _scaled(make_cartesian_case(tmp_path / "b.h5", [(0.5, 1.5)], [1.0]), 1e-9)
+    with pytest.raises(IncompatibleSimulations, match="not fully covered"):
+        conservative_convex_remap(a, b, "/fields/scalar/T")

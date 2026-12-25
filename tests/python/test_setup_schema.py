@@ -2,6 +2,7 @@ from cfdx.case import Case
 from cfdx.setup_model import ChangeImpact, ParameterType
 from cfdx.setup_schema import build_setup_schema, setup_fields_for_selection
 
+
 def test_setup_schema_exposes_representative_domains_from_one_contract() -> None:
     case = Case()
     case.enable("incompressible")
@@ -9,11 +10,17 @@ def test_setup_schema_exposes_representative_domains_from_one_contract() -> None
     case.set_numerics(cfl=0.8)
     case.set_boundary("inlet", type="inlet")
     schema = build_setup_schema(case)
-    assert [domain.key for domain in schema.domains] == ["physics", "boundaries", "numerics", "solver"]
+    assert [domain.key for domain in schema.domains] == [
+        "physics",
+        "boundaries",
+        "numerics",
+        "solver",
+    ]
     assert schema.field("numerics.cfl").kind is ParameterType.REAL
     assert schema.field("numerics.cfl").value(case) == 0.8
     assert schema.field("execution.solver").impact is ChangeImpact.REQUIRES_RESTART
     assert schema.domain("physics").fields
+
 
 def test_setup_schema_reuses_existing_boundary_and_physics_capabilities() -> None:
     case = Case()
@@ -26,9 +33,69 @@ def test_setup_schema_reuses_existing_boundary_and_physics_capabilities() -> Non
     assert "boundaries.inlet.value_x" in boundary_keys
     assert "boundaries.inlet.value_y" in boundary_keys
 
+
 def test_setup_fields_for_selection_is_headless_and_value_based() -> None:
     case = Case()
     case.set_numerics(cfl=1.2)
     fields = setup_fields_for_selection(case, "numerics")
     assert [field.key for field in fields] == ["numerics.cfl"]
     assert fields[0].value(case) == 1.2
+
+
+def test_setup_schema_physics_defaults_are_per_field():
+    case = Case()
+    case.physics = {"turbulence": {"enabled": True}}
+    schema = build_setup_schema(case)
+    values = {field.key: field.value(case) for field in schema.domain("physics").fields}
+    assert values["physics.turbulence.model"] == "LAMINAR"
+    assert values["physics.turbulence.density"] == 1.0
+    assert values["physics.turbulence.omega_min"] == 1e-12
+    model = schema.field("physics.turbulence.model")
+    assert model.choices == ("LAMINAR",)
+
+
+def test_setup_schema_survives_malformed_case_sections():
+    case = Case()
+    case.physics = {"incompressible": {"enabled": "false"}}
+    case.boundaries = {
+        17: {"type": "inlet"},
+        "a.b": {"type": "inlet"},
+        "inlet": {"type": "unknown_type"},
+        "wall": {"type": "wall", "value_x": 1.0},
+    }
+    case.numerics = "bad"
+    schema = build_setup_schema(case)
+    assert schema.domain("physics").fields == ()
+    boundary_keys = {field.key for field in schema.domain("boundaries").fields}
+    assert boundary_keys == {
+        "boundaries.wall.value_x",
+        "boundaries.wall.value_y",
+        "boundaries.wall.value_z",
+    }
+    assert schema.field("numerics.cfl").value(case) == 1.0
+    wall = schema.field("boundaries.wall.value_x")
+    case.boundaries = {}
+    assert wall.value(case) is None
+
+
+def test_setup_schema_rejects_malformed_metadata():
+    import pytest
+    from cfdx.setup_schema import SetupDomain, SetupField, SetupSchema
+
+    with pytest.raises(ValueError):
+        SetupField(17, "Label", ParameterType.REAL, lambda c: 1.0)
+    with pytest.raises(ValueError):
+        SetupField("k", "Label", ParameterType.REAL, 42)
+    with pytest.raises(ValueError):
+        SetupField("k", "Label", "real", lambda c: 1.0)
+    with pytest.raises(ValueError):
+        SetupField("k", "Label", ParameterType.REAL, lambda c: 1.0, editable="false")
+    field = SetupField("k", "Label", ParameterType.REAL, lambda c: 1.0)
+    with pytest.raises(ValueError):
+        SetupDomain("d", "Domain", (field, field))
+    with pytest.raises(ValueError):
+        SetupSchema((SetupDomain("d", "A", ()), SetupDomain("d", "B", ())))
+    with pytest.raises(TypeError):
+        build_setup_schema(None)
+    with pytest.raises(TypeError):
+        setup_fields_for_selection(Case(), 17)

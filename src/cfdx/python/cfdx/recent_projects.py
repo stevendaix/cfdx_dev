@@ -9,31 +9,51 @@ from __future__ import annotations
 from pathlib import Path
 
 MAX_RECENTS = 8
+_MAX_PATH_LENGTH = 4096
 
 
 def normalize_recent_projects(
     raw: object, *, require_existing: bool = True
 ) -> tuple[str, ...]:
     """Deduplicate, validate and bound settings entries without globbing."""
-    if not isinstance(raw, (list, tuple)):
+    # QSettings may hand back a lone string instead of a one-element list
+    # (INI/native formats collapse single-element string lists), so a plain
+    # string is one candidate entry, still fully validated below.
+    if isinstance(raw, str):
+        entries: tuple[object, ...] = (raw,)
+    elif isinstance(raw, (list, tuple)):
+        entries = tuple(raw[:64])
+    else:
         return ()
     selected: list[str] = []
     seen: set[str] = set()
-    for value in raw[:64]:
-        if not isinstance(value, str) or not 0 < len(value) <= 4096 or "\x00" in value:
-            continue
-        candidate = Path(value).expanduser()
-        if not candidate.is_absolute() or candidate.suffix.lower() not in {
-            ".h5",
-            ".cfdx",
-        }:
+    for value in entries:
+        if (
+            not isinstance(value, str)
+            or not 0 < len(value) <= _MAX_PATH_LENGTH
+            or "\x00" in value
+        ):
             continue
         try:
+            # Settings storage (QSettings/JSON) cannot round-trip lone
+            # surrogates; never offer an entry that cannot be stored back.
+            value.encode("utf-8")
+            # expanduser raises RuntimeError for an unknown ~user or an
+            # undeterminable home directory: a stale settings entry must be
+            # skipped, never crash the recent-projects menu.
+            candidate = Path(value).expanduser()
+            if not candidate.is_absolute() or candidate.suffix.lower() not in {
+                ".h5",
+                ".cfdx",
+            }:
+                continue
             # Never offer symlinks as reusable entry points to a case.
             if candidate.is_symlink() or (require_existing and not candidate.is_file()):
                 continue
             normalized = str(candidate.resolve(strict=require_existing))
-        except (OSError, RuntimeError, ValueError):
+        except (OSError, RuntimeError, UnicodeEncodeError, ValueError):
+            continue
+        if len(normalized) > _MAX_PATH_LENGTH:
             continue
         if normalized not in seen:
             seen.add(normalized)
@@ -45,7 +65,10 @@ def normalize_recent_projects(
 
 def remember_recent_project(path: str | Path, previous: object) -> tuple[str, ...]:
     """Move a *confirmed* project to the front; ignore invalid targets."""
-    candidate = normalize_recent_projects([str(Path(path))])
+    try:
+        candidate = normalize_recent_projects([str(Path(path))])
+    except (TypeError, ValueError):
+        candidate = ()
     if not candidate:
         return normalize_recent_projects(previous)
     return normalize_recent_projects([*candidate, *normalize_recent_projects(previous)])

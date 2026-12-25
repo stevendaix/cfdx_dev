@@ -4,8 +4,10 @@ from __future__ import annotations
 
 import json
 import math
-from collections.abc import Sequence
+import re
+from collections.abc import Iterable, Mapping, Sequence
 from dataclasses import dataclass
+from numbers import Integral, Real
 from pathlib import Path
 
 # Schema written by the native probe exporter (`cfdx::io::write_probe_csv`) and
@@ -16,11 +18,51 @@ PROBE_CSV_VERSION = 1
 _PROBE_CSV_COLUMNS = ("probe", "iteration", "time", "value")
 
 
+def _finite_float(value: object, label: str) -> float:
+    """Return ``value`` as a finite float, rejecting disguised/non-numeric data.
+
+    Booleans, strings and integers too large for a double previously slipped
+    through (or raised a raw ``OverflowError``/``TypeError`` from ``math``),
+    so every numeric entry point funnels through here.
+    """
+    if isinstance(value, bool) or not isinstance(value, Real):
+        raise TypeError(f"{label} must be a finite number, got {value!r}")
+    try:
+        result = float(value)
+    except (OverflowError, ValueError) as exc:
+        raise ValueError(f"{label} must be a finite number, got {value!r}") from exc
+    if not math.isfinite(result):
+        raise ValueError(f"{label} must be finite, got {value!r}")
+    return result
+
+
+def _iteration(value: object, label: str = "probe iteration") -> int:
+    if isinstance(value, bool) or not isinstance(value, Integral):
+        raise TypeError(f"{label} must be a non-negative integer, got {value!r}")
+    result = int(value)
+    if result < 0:
+        raise ValueError(f"{label} must be non-negative, got {value!r}")
+    return result
+
+
 @dataclass(frozen=True)
 class ProbeSample:
     iteration: int
     time: float
     value: float
+
+    def __post_init__(self) -> None:
+        # Normalize once so writers never serialize ``True``/``1.5``/``"1"``
+        # iterations or non-finite times/values that the reader then rejects.
+        object.__setattr__(self, "iteration", _iteration(self.iteration))
+        object.__setattr__(
+            self, "time", _finite_float(self.time, "probe sample time (non-finite)")
+        )
+        object.__setattr__(
+            self,
+            "value",
+            _finite_float(self.value, "probe sample value (non-finite)"),
+        )
 
 
 @dataclass(frozen=True)
@@ -31,6 +73,44 @@ class ProbeSeries:
     field: str | None = None
     unit: str | None = None
 
+    def __post_init__(self) -> None:
+        if not isinstance(self.name, str):
+            raise TypeError(f"probe name must be a string, got {self.name!r}")
+        if not self.name:
+            raise ValueError("probe name must not be empty")
+        if any(character in self.name for character in ",\r\n"):
+            raise ValueError(
+                f"probe name must not contain a comma or newline: {self.name!r}"
+            )
+        for label, text in (("field", self.field), ("unit", self.unit)):
+            if text is not None and not isinstance(text, str):
+                raise TypeError(f"probe {label} must be a string, got {text!r}")
+        if isinstance(self.point, (str, bytes)) or not isinstance(self.point, Iterable):
+            raise TypeError(
+                f"probe point must be a sequence of coordinates, got {self.point!r}"
+            )
+        # Copy into an immutable tuple of floats: a caller-owned list must
+        # not alias into the frozen series, and bool/huge coordinates must
+        # not reach the CSV/JSON writers.
+        object.__setattr__(
+            self,
+            "point",
+            tuple(
+                _finite_float(coordinate, "probe coordinate (non-finite)")
+                for coordinate in self.point
+            ),
+        )
+        if isinstance(self.samples, (str, bytes)) or not isinstance(
+            self.samples, Iterable
+        ):
+            raise TypeError(
+                f"probe samples must be a sequence of ProbeSample, got {self.samples!r}"
+            )
+        samples = tuple(self.samples)
+        if any(not isinstance(sample, ProbeSample) for sample in samples):
+            raise TypeError("probe samples must be ProbeSample instances")
+        object.__setattr__(self, "samples", samples)
+
     def validate_monotonic(self) -> None:
         """Require samples to be ordered by iteration and by physical time.
 
@@ -40,6 +120,12 @@ class ProbeSeries:
         as iteration, because a solver that rewinds the clock between two
         successive iterations would be emitting an inconsistent history.
         """
+        # Re-check the sample contract: NaN comparisons are always false, so
+        # a NaN time/iteration would otherwise pass as "monotonic".
+        for sample in self.samples:
+            _iteration(sample.iteration)
+            _finite_float(sample.time, "probe sample time (non-finite)")
+            _finite_float(sample.value, "probe sample value (non-finite)")
         for a, b in zip(self.samples, self.samples[1:]):
             if b.iteration <= a.iteration:
                 raise ValueError(
@@ -48,24 +134,43 @@ class ProbeSeries:
             if b.time < a.time:
                 raise ValueError("probe samples must be monotonic in time")
 
-    def max_relative_error(self, reference: Sequence[float]) -> float:
-        if len(reference) != len(self.samples):
+    def _reference_values(self, reference: Sequence[float]) -> tuple[float, ...]:
+        if isinstance(reference, (str, bytes, Mapping)) or not isinstance(
+            reference, Iterable
+        ):
+            raise TypeError(
+                f"reference must be a sequence of finite numbers, got {reference!r}"
+            )
+        values = tuple(
+            _finite_float(expected, "reference value (non-finite)")
+            for expected in reference
+        )
+        if len(values) != len(self.samples):
             raise ValueError("reference and probe sample lengths differ")
+        return values
+
+    def max_relative_error(self, reference: Sequence[float]) -> float:
+        values = self._reference_values(reference)
         self.validate_monotonic()
         maximum = 0.0
-        for sample, expected in zip(self.samples, reference):
-            if not math.isfinite(sample.value) or not math.isfinite(float(expected)):
-                raise ValueError("probe validation requires finite values")
-            scale = max(abs(float(expected)), 1.0)
-            maximum = max(maximum, abs(sample.value - float(expected)) / scale)
+        for sample, expected in zip(self.samples, values):
+            scale = max(abs(expected), 1.0)
+            maximum = max(maximum, abs(sample.value - expected) / scale)
         return maximum
 
     def validate_against(
         self, reference: Sequence[float], *, atol: float = 1e-12, rtol: float = 1e-8
     ) -> float:
-        error = self.max_relative_error(reference)
-        for sample, expected in zip(self.samples, reference):
-            if abs(sample.value - float(expected)) > atol + rtol * abs(float(expected)):
+        # A NaN/infinite/negative tolerance silently passes (or fails) every
+        # comparison, so tolerances must be finite and non-negative.
+        atol_value = _finite_float(atol, "atol")
+        rtol_value = _finite_float(rtol, "rtol")
+        if atol_value < 0 or rtol_value < 0:
+            raise ValueError("probe validation tolerances must be non-negative")
+        values = self._reference_values(reference)
+        error = self.max_relative_error(values)
+        for sample, expected in zip(self.samples, values):
+            if abs(sample.value - expected) > atol_value + rtol_value * abs(expected):
                 raise ValueError(
                     f"probe {self.name!r} exceeds tolerance at iteration {sample.iteration}"
                 )
@@ -81,9 +186,7 @@ def _format_probe_csv_value(value: float) -> str:
     reproduces this verbatim, so the two implementations emit byte-identical
     values. See ``CANONICAL_FLOATS`` / ``test_canonical_float_format_matches_cpp``.
     """
-    if not math.isfinite(value):
-        raise ValueError("probe CSV values must be finite")
-    return repr(float(value))
+    return repr(_finite_float(value, "probe CSV value (non-finite)"))
 
 
 def _format_probe_metadata_line(
@@ -121,13 +224,40 @@ def _parse_probe_metadata_line(
         return None
     name = head[:at_index]
     coords = head[at_index + len(at_key) :].split(",")
-    if len(coords) != 3:
+    if not name or not field or not unit or len(coords) != 3:
         return None
-    try:
-        point = tuple(float(coordinate) for coordinate in coords)  # type: ignore[return-value]
-    except ValueError:
+    point = tuple(_parse_csv_float(coordinate) for coordinate in coords)
+    if any(coordinate is None for coordinate in point):
         return None
-    return name, point, field, unit
+    return name, point, field, unit  # type: ignore[return-value]
+
+
+_CSV_FLOAT = re.compile(r"-?[0-9]+(?:\.[0-9]+)?(?:[eE][+-]?[0-9]+)?\Z")
+_CSV_ITERATION = re.compile(r"[0-9]+\Z")
+
+
+def _parse_csv_float(token: str) -> float | None:
+    """Parse a canonical numeric token, rejecting ``nan``/``1_0``/``+1``/spaces."""
+    if not _CSV_FLOAT.fullmatch(token):
+        return None
+    value = float(token)
+    return value if math.isfinite(value) else None
+
+
+def _materialize_series(
+    series: Sequence[ProbeSeries], kind: str
+) -> tuple[ProbeSeries, ...]:
+    """Copy ``series`` once so generators cannot lose metadata on a second pass."""
+    if isinstance(series, (str, bytes)) or not isinstance(series, Iterable):
+        raise TypeError(
+            f"probe {kind} export requires a sequence of probe series, got {series!r}"
+        )
+    materialized = tuple(series)
+    if any(not isinstance(probe, ProbeSeries) for probe in materialized):
+        raise TypeError(f"probe {kind} export requires ProbeSeries instances")
+    if not materialized:
+        raise ValueError(f"probe {kind} export requires at least one probe series")
+    return materialized
 
 
 def write_probe_csv(path: str | Path, series: Sequence[ProbeSeries]) -> Path:
@@ -137,22 +267,23 @@ def write_probe_csv(path: str | Path, series: Sequence[ProbeSeries]) -> Path:
     ``cfdx::io::write_probe_csv``, so the same run produces the same bytes from
     either language.
     """
-    if not series:
-        raise ValueError("probe CSV export requires at least one probe series")
+    materialized = _materialize_series(series, "CSV")
     destination = Path(path)
 
     rows: list[tuple[str, int, float, float]] = []
     seen_names: set[str] = set()
-    for probe in series:
-        if not probe.name:
-            raise ValueError("probe name must not be empty")
-        if any(character in probe.name for character in ",\r\n"):
-            raise ValueError(
-                f"probe name must not contain a comma or newline: {probe.name!r}"
-            )
+    for probe in materialized:
+        if probe.name.startswith("#"):
+            # A data row starting with '#' would be read back as a comment,
+            # silently dropping every sample of this probe.
+            raise ValueError(f"probe name must not start with '#': {probe.name!r}")
         if probe.name in seen_names:
             raise ValueError(f"probe names must be unique: {probe.name!r}")
         seen_names.add(probe.name)
+        if not probe.samples:
+            # The CSV schema has no row for an empty probe, so it would
+            # silently disappear (or leave an unreadable header-only file).
+            raise ValueError(f"probe {probe.name!r} has no samples to export")
         has_metadata = (
             bool(probe.point) or probe.field is not None or probe.unit is not None
         )
@@ -163,18 +294,24 @@ def write_probe_csv(path: str | Path, series: Sequence[ProbeSeries]) -> Path:
                 f"probe {probe.name!r} has incomplete metadata; expected "
                 "three coordinates, field, and unit"
             )
+        if has_metadata and any(
+            text != text.strip() or any(c in text for c in "\r\n")
+            for text in (probe.field or "", probe.unit or "")
+        ):
+            # Newlines would inject extra rows; surrounding whitespace is
+            # stripped by the metadata-line reader, breaking the round-trip.
+            raise ValueError(
+                f"probe {probe.name!r} field/unit must not contain newlines "
+                "or surrounding whitespace"
+            )
         seen_iterations: set[int] = set()
         history: list[ProbeSample] = []
         for sample in probe.samples:
-            if sample.iteration < 0:
-                raise ValueError("probe iteration must be non-negative")
             if sample.iteration in seen_iterations:
                 raise ValueError(
                     f"probe {probe.name!r} has duplicate iteration {sample.iteration}"
                 )
             seen_iterations.add(sample.iteration)
-            if not math.isfinite(sample.time) or not math.isfinite(sample.value):
-                raise ValueError(f"probe {probe.name!r} has a non-finite sample")
             history.append(sample)
             rows.append((probe.name, sample.iteration, sample.time, sample.value))
         # Validate the same iteration-ordered history that will be serialized.
@@ -193,7 +330,7 @@ def write_probe_csv(path: str | Path, series: Sequence[ProbeSeries]) -> Path:
         f"# {PROBE_CSV_MAGIC} v{PROBE_CSV_VERSION}",
         "# columns: " + ",".join(_PROBE_CSV_COLUMNS),
     ]
-    by_name: dict[str, ProbeSeries] = {probe.name: probe for probe in series}
+    by_name: dict[str, ProbeSeries] = {probe.name: probe for probe in materialized}
     sampled_names = sorted({row[0] for row in rows})
     for name in sampled_names:
         probe = by_name.get(name)
@@ -223,16 +360,20 @@ def write_probe_json(
     max_samples_per_probe: int | None = None,
 ) -> Path:
     """Write a versioned JSON snapshot of probe series and their metadata."""
-    if not series:
-        raise ValueError("probe JSON export requires at least one probe series")
-    if max_samples_per_probe is not None and max_samples_per_probe <= 0:
-        raise ValueError("max_samples_per_probe must be positive")
+    materialized = _materialize_series(series, "JSON")
+    if max_samples_per_probe is not None and (
+        isinstance(max_samples_per_probe, bool)
+        or not isinstance(max_samples_per_probe, Integral)
+        or max_samples_per_probe <= 0
+    ):
+        raise ValueError("max_samples_per_probe must be a positive integer")
+    max_samples = (
+        int(max_samples_per_probe) if max_samples_per_probe is not None else None
+    )
 
     probes: list[dict[str, object]] = []
     seen_names: set[str] = set()
-    for probe in sorted(series, key=lambda item: item.name):
-        if not probe.name:
-            raise ValueError("probe name must not be empty")
+    for probe in sorted(materialized, key=lambda item: item.name):
         if probe.name in seen_names:
             raise ValueError(f"probe names must be unique: {probe.name!r}")
         seen_names.add(probe.name)
@@ -241,22 +382,13 @@ def write_probe_json(
                 f"probe {probe.name!r} has incomplete metadata; expected "
                 "three coordinates, field, and unit"
             )
-        if (
-            max_samples_per_probe is not None
-            and len(probe.samples) > max_samples_per_probe
-        ):
+        if max_samples is not None and len(probe.samples) > max_samples:
             raise ValueError(
                 f"probe {probe.name!r} exceeds the declared live buffer limit"
             )
-        if any(not math.isfinite(float(coordinate)) for coordinate in probe.point):
-            raise ValueError(f"probe {probe.name!r} has non-finite coordinates")
         probe.validate_monotonic()
         samples: list[dict[str, int | float]] = []
         for sample in probe.samples:
-            if sample.iteration < 0:
-                raise ValueError("probe iteration must be non-negative")
-            if not math.isfinite(sample.time) or not math.isfinite(sample.value):
-                raise ValueError(f"probe {probe.name!r} has a non-finite sample")
             samples.append(
                 {
                     "iteration": sample.iteration,
@@ -279,9 +411,9 @@ def write_probe_json(
         "version": 1,
         "probes": probes,
     }
-    if max_samples_per_probe is not None:
+    if max_samples is not None:
         document["source"] = "live-stream-buffer"
-        document["max_samples_per_probe"] = max_samples_per_probe
+        document["max_samples_per_probe"] = max_samples
     destination = Path(path)
     destination.parent.mkdir(parents=True, exist_ok=True)
     destination.write_text(
@@ -309,18 +441,21 @@ def read_probe_csv(path: str | Path) -> tuple[ProbeSeries, ...]:
     for line in text.splitlines():
         if line.startswith("#"):
             body = line[1:].strip()
-            if body.startswith(PROBE_CSV_MAGIC) and magic is None:
+            if body.startswith(PROBE_CSV_MAGIC):
+                if magic is not None:
+                    raise ValueError("duplicate probe CSV header")
                 parts = body.split()
                 if len(parts) != 2 or parts[0] != PROBE_CSV_MAGIC:
                     raise ValueError("malformed probe CSV header")
-                try:
-                    version = int(parts[1].removeprefix("v"))
-                except ValueError as exc:
-                    raise ValueError(f"malformed probe CSV header: {body}") from exc
-                if version != PROBE_CSV_VERSION:
+                version_text = parts[1].removeprefix("v")
+                if not _CSV_ITERATION.fullmatch(version_text):
+                    raise ValueError(f"malformed probe CSV header: {body}")
+                if version_text.lstrip("0") != str(PROBE_CSV_VERSION):
                     raise ValueError(f"unsupported probe CSV version: {parts[1]}")
                 magic = parts[0]
             elif body.startswith("columns:"):
+                if columns_ok:
+                    raise ValueError("duplicate probe CSV columns header")
                 expected_columns = "columns: " + ",".join(_PROBE_CSV_COLUMNS)
                 if body != expected_columns:
                     raise ValueError(
@@ -330,11 +465,21 @@ def read_probe_csv(path: str | Path) -> tuple[ProbeSeries, ...]:
                 columns_ok = True
             elif body.startswith("probe "):
                 parsed = _parse_probe_metadata_line(body)
-                if parsed is not None:
-                    name, point, field, unit = parsed
-                    metadata[name] = (point, field, unit)
+                if parsed is None:
+                    # A reserved metadata line that does not parse (bad or
+                    # non-finite coordinates, empty field/unit) must not be
+                    # silently dropped, losing the probe location.
+                    raise ValueError(f"malformed probe metadata line: {line!r}")
+                name, point, field, unit = parsed
+                if name in metadata:
+                    raise ValueError(f"duplicate probe metadata for {name!r}")
+                metadata[name] = (point, field, unit)
             continue
         if line.strip():
+            if magic is None:
+                raise ValueError(f"not a CFDX probe CSV: {source}")
+            if not columns_ok:
+                raise ValueError("probe CSV is missing the # columns: header")
             data_lines.append(line)
 
     if magic is None:
@@ -350,27 +495,29 @@ def read_probe_csv(path: str | Path) -> tuple[ProbeSeries, ...]:
         name, iteration_text, time_text, value_text = fields
         if not name:
             raise ValueError("probe CSV row has an empty probe name")
+        if not _CSV_ITERATION.fullmatch(iteration_text):
+            raise ValueError(f"probe CSV row has a non-integer iteration: {line!r}")
         try:
             iteration = int(iteration_text)
         except ValueError as exc:
             raise ValueError(
                 f"probe CSV row has a non-integer iteration: {line!r}"
             ) from exc
-        if iteration < 0:
-            raise ValueError("probe CSV iteration must be non-negative")
-        try:
-            time_value = float(time_text)
-            value = float(value_text)
-        except ValueError as exc:
+        time_value = _parse_csv_float(time_text)
+        value = _parse_csv_float(value_text)
+        if time_value is None or value is None:
             raise ValueError(
-                f"probe CSV row has a non-numeric value: {line!r}"
-            ) from exc
-        if not math.isfinite(time_value) or not math.isfinite(value):
-            raise ValueError(f"probe CSV row has a non-finite value: {line!r}")
+                f"probe CSV row has a non-numeric or non-finite value: {line!r}"
+            )
         grouped.setdefault(name, []).append(ProbeSample(iteration, time_value, value))
 
     if not grouped:
         raise ValueError("probe CSV contains no samples")
+    unknown_metadata = sorted(set(metadata) - set(grouped))
+    if unknown_metadata:
+        raise ValueError(
+            f"probe CSV metadata for unknown probe(s): {unknown_metadata!r}"
+        )
 
     series = []
     for name in sorted(grouped):

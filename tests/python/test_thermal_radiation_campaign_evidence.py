@@ -207,3 +207,63 @@ def test_required_case_registry_matches_native_sources():
         assert set(expected) <= set(names)
         total += len(expected)
     assert total >= 52
+
+
+@pytest.mark.parametrize("mutation", ["invalid_output_encoding", "oversized_count"])
+def test_malformed_native_output_replaces_old_pass_and_finishes_campaign(
+    tmp_path, monkeypatch, mutation
+):
+    build = tmp_path / "build"
+    out = tmp_path / "results"
+    build.mkdir()
+    reports = {}
+    for name, executable in campaign.SUITES:
+        names = declared_native_cases(executable)
+        markers = "\n".join(marker + " witness=1" for marker in campaign.REQUIRED[name])
+        report = markers + "\n" + "\n".join("PASS: " + case for case in names)
+        report += f"\nResults: {len(names)} passed, 0 failed\n"
+        reports[executable] = report
+        path = build / executable
+        path.write_text(
+            f"#!/usr/bin/env python3\nprint({report!r})\n", encoding="utf-8"
+        )
+        path.chmod(0o755)
+    monkeypatch.setattr(
+        sys, "argv", ["tool", "--build-dir", str(build), "--output-dir", str(out)]
+    )
+    assert campaign.main() == 0
+    target = campaign.SUITES[0][1]
+    path = build / target
+    report = reports[target]
+    if mutation == "invalid_output_encoding":
+        payload = report.encode("utf-8") + b"\xff\n"
+        path.write_text(
+            f"#!/usr/bin/env python3\nimport sys\nsys.stdout.buffer.write({payload!r})\n",
+            encoding="utf-8",
+        )
+    else:
+        report = (
+            report.split("Results:")[0]
+            + "Results: "
+            + "9" * 5000
+            + " passed, 0 failed\n"
+        )
+        path.write_text(
+            f"#!/usr/bin/env python3\nprint({report!r})\n", encoding="utf-8"
+        )
+    assert campaign.main() == 1
+    summary = json.loads((out / "thermal-radiation-regression.json").read_text())
+    assert summary["status"] == "FAIL"
+    assert summary["suite_count"] == len(campaign.SUITES)
+    assert summary["suites"][0]["status"] == "FAIL"
+    assert not summary["suites"][0]["summary_verified"]
+    assert all(suite["status"] == "PASS" for suite in summary["suites"][1:])
+    assert "**Status:** FAIL" in (out / "thermal-radiation-regression.md").read_text()
+
+
+def test_decimal_counter_and_universal_newlines_preserve_valid_reports(
+    tmp_path, monkeypatch
+):
+    assert check_campaign(
+        tmp_path, monkeypatch, "PASS: oracle\r\nResults: 0001 passed, 00 failed"
+    ) == ("PASS", 0)
