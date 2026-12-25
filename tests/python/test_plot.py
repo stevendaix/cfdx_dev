@@ -29,15 +29,22 @@ def test_metrics_history_rejects_bad_max_points(max_points: object) -> None:
 
 
 @pytest.mark.parametrize(
-    "metrics",
+    ("field", "value"),
     [
-        SolverMetrics(iteration=1, residuals=(("p", float("nan")),)),
-        SolverMetrics(iteration=1, residuals=(("p", float("inf")),)),
-        SolverMetrics(iteration=-1, residuals=(("p", 1.0),)),
-        SolverMetrics(iteration=True, residuals=(("p", 1.0),)),
+        ("residuals", (("p", float("nan")),)),
+        ("residuals", (("p", float("inf")),)),
+        ("iteration", -1),
+        ("iteration", True),
     ],
 )
-def test_metrics_history_rejects_junk_samples(metrics: SolverMetrics) -> None:
+def test_metrics_history_rejects_junk_samples(field: str, value: object) -> None:
+    # SolverMetrics itself now rejects these values at construction (covered
+    # by test_session_metrics_monitors_validation.py), so building them in
+    # the parametrize list would fail collection. Mutate a valid sample past
+    # the frozen dataclass instead: MetricsHistory.append must still reject
+    # junk that reaches it, however it was produced.
+    metrics = SolverMetrics(iteration=1, residuals=(("p", 1.0),))
+    object.__setattr__(metrics, field, value)
     history = MetricsHistory()
     with pytest.raises((TypeError, ValueError)):
         history.append(metrics, "p")
