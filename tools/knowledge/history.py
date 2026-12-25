@@ -64,6 +64,8 @@ def scalar_metadata(item, fields):
     result = {}
     for key in fields:
         value = item.get(key)
+        if key in IDENTITY_FIELDS and value is not None and not isinstance(value, str):
+            raise ValueError(f"invalid metadata identity type: {key}")
         if value is None or isinstance(value, (bool, int)):
             result[key] = value
         elif isinstance(value, str):

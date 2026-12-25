@@ -8,17 +8,50 @@ runs conversion, and exports GapAnalysis reports.
 from __future__ import annotations
 
 import json
+import os
 import re
 from pathlib import Path
+
+import numpy as np
 
 from cfdx.io.adapters.fluent import FluentAdapter
 from cfdx.io.adapters.openfoam import OpenFOAMAdapter
 from cfdx.io.adapters.saturne import SaturneAdapter
 from cfdx.io.adapters.starccm import StarCCMAdapter
 from cfdx.io.adapters.su2 import Su2Adapter
-from cfdx.io.gap_analysis import GapAnalysisReport
-from cfdx.io.interfaces import ConversionResult
-from cfdx.io.schema import SourceInfo
+from cfdx.io.gap_analysis import GapAnalysis, GapAnalysisReport
+from cfdx.io.interfaces import ConversionResult, mesh_has_points
+from cfdx.io.schema import CaseSetup, SourceInfo
+
+
+def _as_path(value: str | Path, name: str) -> Path:
+    """Validate a path argument instead of stringifying arbitrary objects.
+
+    ``Path(str(value))`` turned an integer output path into a directory
+    named ``12345`` in the current directory and ``""`` into ``"."``.
+    """
+    if not isinstance(value, (str, os.PathLike)):
+        raise TypeError(f"{name} must be a string or path, got {type(value).__name__}")
+    raw = os.fspath(value)
+    if isinstance(raw, bytes) or not isinstance(raw, str):
+        raise TypeError(f"{name} must be a text path, not bytes")
+    if not raw.strip():
+        raise ValueError(f"{name} must not be empty")
+    if "\x00" in raw:
+        raise ValueError(f"{name} must not contain NUL")
+    return Path(raw)
+
+
+def _require_bool(value: bool, name: str) -> bool:
+    if isinstance(value, (bool, np.bool_)):
+        return bool(value)
+    raise TypeError(f"{name} must be a bool, got {type(value).__name__}")
+
+
+def _safe_text(value: object) -> str:
+    """Text that can always be written as UTF-8 (no lone surrogates)."""
+    return str(value).encode("utf-8", "replace").decode("utf-8")
+
 
 _ADAPTER_REGISTRY = {
     "fluent": (FluentAdapter, (".cas",)),
@@ -31,7 +64,7 @@ _ADAPTER_REGISTRY = {
 
 def detect_adapter(path: str | Path) -> str | None:
     """Detect solver type from file extension and content."""
-    p = Path(str(path))
+    p = _as_path(path, "path")
 
     # Check for OpenFOAM case directory first. polyMesh must be a
     # directory: a regular file there is not a mesh, and claiming
@@ -132,11 +165,15 @@ def _import_requested_results(adapter, solver: str, path: Path, result) -> None:
     if importer is None:
         return
     if solver.strip().lower() == "saturne":
-        readable = [
-            f
-            for f in getattr(adapter, "readable_neutral_exports", [])
-            if Path(f) != path
-        ]
+        exports = getattr(adapter, "readable_neutral_exports", [])
+        if not isinstance(exports, (list, tuple)):
+            exports = []
+        readable = []
+        for entry in exports:
+            if isinstance(entry, (str, os.PathLike)):
+                candidate = os.fspath(entry)
+                if isinstance(candidate, str) and candidate and Path(candidate) != path:
+                    readable.append(candidate)
         if path.suffix.lower() not in {".vtk", ".vtu"} and readable:
             if len(readable) == 1:
                 importer(readable[0], result)
@@ -165,6 +202,82 @@ def create_adapter(solver_name: str):
     return adapter_cls()
 
 
+def _prepare_mesh_vtk(result: ConversionResult):
+    """Build the meshio mesh in memory, or record why it cannot be written.
+
+    Malformed adapter mesh data (cells as a string, flat points, ...)
+    used to crash output writing *after* the gap reports were already
+    on disk, leaving a partial output directory and no result.
+    """
+    mesh = result.mesh
+    if not isinstance(mesh, dict):
+        result.gap_report.unsupported_nonblocking(
+            "output",
+            "mesh_vtk",
+            f"Adapter returned a malformed mesh: {type(mesh).__name__}; "
+            "mesh.vtk was not written",
+        )
+        return None
+    points = mesh.get("points")
+    if points is None:
+        return None
+    if not mesh_has_points(mesh):
+        result.gap_report.unsupported_nonblocking(
+            "output",
+            "mesh_vtk",
+            "Mesh points are not finite (n, 3) coordinates; mesh.vtk was not written",
+        )
+        return None
+    cells = mesh.get("cells", {})
+    if not isinstance(cells, dict):
+        result.gap_report.unsupported_nonblocking(
+            "output",
+            "mesh_vtk",
+            f"Mesh cells are not a mapping: {type(cells).__name__}; "
+            "mesh.vtk was not written",
+        )
+        return None
+    cell_blocks = []
+    for cell_type, connectivity in cells.items():
+        if not isinstance(cell_type, str) or not cell_type:
+            result.gap_report.unsupported_nonblocking(
+                "output",
+                "mesh_vtk",
+                f"Invalid cell type {cell_type!r}; mesh.vtk was not written",
+            )
+            return None
+        conn = np.asarray(connectivity)
+        if conn.dtype.kind not in "iu" or conn.ndim != 2:
+            result.gap_report.unsupported_nonblocking(
+                "output",
+                "mesh_vtk",
+                f"Connectivity for {cell_type!r} is not a 2-D integer "
+                "array; mesh.vtk was not written",
+            )
+            return None
+        cell_blocks.append((cell_type, conn))
+    try:
+        import meshio
+    except ImportError:
+        result.gap_report.unsupported_blocking(
+            "output",
+            "mesh_vtk",
+            "meshio is not installed; mesh.vtk was not written",
+            "Install meshio to export the mesh",
+        )
+        return None
+    pts = np.asarray(points, dtype=np.float64).reshape(-1, 3)
+    try:
+        return meshio.Mesh(points=pts, cells=cell_blocks)
+    except Exception as exc:  # noqa: BLE001 - adapter mesh is untrusted
+        result.gap_report.unsupported_nonblocking(
+            "output",
+            "mesh_vtk",
+            f"Cannot build mesh.vtk: {type(exc).__name__}: {_safe_text(exc)}",
+        )
+        return None
+
+
 def convert(
     case_path: str | Path,
     output_path: str | Path | None = None,
@@ -189,7 +302,12 @@ def convert(
     Returns:
         ConversionResult with mesh, setup, fields, and gap_report.
     """
-    path = Path(str(case_path))
+    path = _as_path(case_path, "case_path")
+    out_dir = _as_path(output_path, "output_path") if output_path is not None else None
+    write_reports = _require_bool(write_reports, "write_reports")
+    include_results = _require_bool(include_results, "include_results")
+    if out_dir is not None and out_dir.exists() and not out_dir.is_dir():
+        raise ValueError(f"output_path is an existing file: {out_dir}")
 
     if solver is None:
         solver = detect_adapter(path)
@@ -199,46 +317,114 @@ def convert(
     adapter = create_adapter(solver)
 
     info = SourceInfo()
-    adapter.detect_source(str(path), info)
-
     result = ConversionResult(source=info)
-    adapter.convert(str(path), result)
+    detect = getattr(adapter, "detect_source", None)
+    if callable(detect):
+        try:
+            detect(str(path), info)
+        except Exception as exc:  # noqa: BLE001 - detection is best-effort
+            result.gap_report.unsupported_nonblocking(
+                "source",
+                "source_detection",
+                f"Source detection failed: {type(exc).__name__}: {_safe_text(exc)}",
+            )
+    try:
+        adapter.convert(str(path), result)
+    except Exception as exc:  # noqa: BLE001 - recorded like converter.py
+        if not isinstance(result.gap_report, GapAnalysis):
+            result.gap_report = GapAnalysis()
+        result.gap_report.unsupported_blocking(
+            "adapter",
+            "exception",
+            f"{solver} adapter raised {type(exc).__name__}: {_safe_text(exc)}",
+            "Report this as a bug with the source case attached",
+        )
+    if not isinstance(result.gap_report, GapAnalysis):
+        result.gap_report = GapAnalysis()
+        result.gap_report.unsupported_blocking(
+            "adapter", "gap_report", "Adapter returned a malformed gap report"
+        )
     if include_results:
-        _import_requested_results(adapter, solver, path, result)
+        try:
+            _import_requested_results(adapter, solver, path, result)
+        except Exception as exc:  # noqa: BLE001 - recorded, not raised
+            result.gap_report.unsupported_blocking(
+                "results",
+                "import_results",
+                f"Results import raised {type(exc).__name__}: {_safe_text(exc)}",
+            )
 
-    if output_path is not None:
-        out_dir = Path(str(output_path))
-        out_dir.mkdir(parents=True, exist_ok=True)
-
+    if out_dir is not None:
+        # Prepare every artifact before writing any of them, so a
+        # malformed mesh/setup/finding cannot leave a half-written
+        # output directory behind.
+        vtk_mesh = _prepare_mesh_vtk(result) if result.mesh is not None else None
+        setup_json = None
+        if result.setup is not None:
+            if isinstance(result.setup, CaseSetup):
+                try:
+                    setup_json = json.dumps(
+                        result.setup.model_dump(mode="json"),
+                        indent=2,
+                        ensure_ascii=False,
+                    )
+                    setup_json.encode("utf-8")
+                except (TypeError, ValueError, UnicodeEncodeError) as exc:
+                    result.gap_report.unsupported_nonblocking(
+                        "output",
+                        "case_setup_json",
+                        "Case setup is not writable as UTF-8 JSON: "
+                        f"{_safe_text(exc)}; case_setup.json was not written",
+                    )
+                    setup_json = None
+            else:
+                result.gap_report.unsupported_nonblocking(
+                    "output",
+                    "case_setup_json",
+                    "Adapter returned a malformed case setup: "
+                    f"{type(result.setup).__name__}; "
+                    "case_setup.json was not written",
+                )
+        csr = result.mesh.get("cfdx_csr") if isinstance(result.mesh, dict) else None
+        write_csr = csr is not None
+        if write_csr and not isinstance(csr, dict):
+            result.gap_report.unsupported_nonblocking(
+                "output",
+                "case_cfdx_h5",
+                f"Mesh cfdx_csr is not a mapping: {type(csr).__name__}; "
+                "case.cfdx.h5 was not written",
+            )
+            write_csr = False
+        report_md = report_json = None
         if write_reports:
             report = GapAnalysisReport(result.gap_report)
-            (out_dir / "gap_analysis.md").write_text(report.to_markdown())
-            (out_dir / "gap_analysis.json").write_text(report.to_json())
+            report_md = _safe_text(report.to_markdown())
+            report_json = _safe_text(report.to_json())
 
-        if result.mesh is not None:
-            import meshio
-
-            points = result.mesh.get("points", None)
-            cells = result.mesh.get("cells", {})
-            if points is not None:
-                mesh = meshio.Mesh(
-                    points=points,
-                    cells=[(k, v) for k, v in cells.items()],
-                )
-                mesh.write(str(out_dir / "mesh.vtk"))
-
-        if result.setup is not None:
-            setup_dict = result.setup.model_dump(mode="json")
-            with open(out_dir / "case_setup.json", "w") as f:
-                json.dump(setup_dict, f, indent=2)
+        out_dir.mkdir(parents=True, exist_ok=True)
+        if write_reports:
+            (out_dir / "gap_analysis.md").write_text(report_md, encoding="utf-8")
+            (out_dir / "gap_analysis.json").write_text(report_json, encoding="utf-8")
+        if vtk_mesh is not None:
+            vtk_mesh.write(str(out_dir / "mesh.vtk"))
+        if setup_json is not None:
+            (out_dir / "case_setup.json").write_text(setup_json, encoding="utf-8")
 
         # OpenFOAM's native face/owner/neighbour topology is directly
         # representable in CFDX CSR. Only emit the solver-ready HDF5 artifact
         # when that topology has been assembled and validated by the adapter.
-        if result.mesh is not None and result.mesh.get("cfdx_csr") is not None:
+        if write_csr:
             from cfdx.io.hdf5_writer import write_case_cfdx_h5
 
-            write_case_cfdx_h5(result, out_dir / "case.cfdx.h5")
+            try:
+                write_case_cfdx_h5(result, out_dir / "case.cfdx.h5")
+            except Exception as exc:  # noqa: BLE001 - recorded, not raised
+                result.gap_report.unsupported_blocking(
+                    "output",
+                    "case_cfdx_h5",
+                    f"Cannot write case.cfdx.h5: {type(exc).__name__}: "
+                    f"{_safe_text(exc)}",
+                )
 
     return result
 

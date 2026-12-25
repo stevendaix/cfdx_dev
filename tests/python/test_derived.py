@@ -54,3 +54,35 @@ def test_magnitude_does_not_overflow_on_large_components() -> None:
 def test_derived_rejects_non_finite_or_text_components(call) -> None:
     with pytest.raises(ValueError, match="finite"):
         call()
+
+
+@pytest.mark.parametrize(
+    "call",
+    [
+        lambda: derived_magnitude([("x", (3.0,))]),
+        lambda: derived_magnitude({1: (3.0,)}),
+        lambda: derived_magnitude({"x": {1: 2}}),
+        lambda: derived_magnitude({"x": (10**400,)}),
+        lambda: derived_vector_magnitude({0: (3.0, 4.0)}),
+        lambda: derived_vector_magnitude({(3.0, 4.0)}),
+        lambda: derived_vector_magnitude(42),
+        lambda: derived_sum({1: 2}),
+        lambda: derived_sum((10**400,)),
+    ],
+)
+def test_derived_rejects_malformed_containers(call) -> None:
+    with pytest.raises(ValueError):
+        call()
+
+
+def test_derived_sum_cancellation_is_exact_and_overflow_rejected() -> None:
+    assert derived_sum((1e308,), (1e308,), (-1e308,)) == (1e308,)
+    with pytest.raises(ValueError, match="overflow"):
+        derived_sum((1e308,), (1e308,))
+
+
+def test_derived_magnitude_overflow_rejected() -> None:
+    with pytest.raises(ValueError, match="overflow"):
+        derived_magnitude({"x": (1.5e308,), "y": (1.5e308,)})
+    with pytest.raises(ValueError, match="overflow"):
+        derived_vector_magnitude([[1.5e308, 1.5e308]])

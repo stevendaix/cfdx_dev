@@ -7,8 +7,9 @@ or zero-gradient. This module is GUI-independent and can be used from a CLI.
 
 from __future__ import annotations
 
-from collections.abc import Sequence
+from collections.abc import Mapping, Sequence
 from math import isfinite
+from numbers import Real
 
 from .io.schema import BCType, BCValueType, BoundarySpec
 
@@ -42,6 +43,21 @@ UNSUPPORTED_CHOICE_REASONS = {
 }
 
 
+def _finite_real(value: object) -> float | None:
+    """Return ``float(value)`` for a finite real, else ``None``.
+
+    Booleans, text, complex values and integers too large for a float are
+    rejected instead of being coerced or raising a raw ``OverflowError``.
+    """
+    if isinstance(value, bool) or not isinstance(value, Real):
+        return None
+    try:
+        number = float(value)
+    except (OverflowError, ValueError):
+        return None
+    return number if isfinite(number) else None
+
+
 def make_simple_boundary(
     patch_name: str,
     kind: str,
@@ -56,8 +72,18 @@ def make_simple_boundary(
     For SST, CH/T and radiation use advanced native scalar BC contracts; do not
     silently populate their required fields with fictional default values.
     """
-    if not patch_name or not patch_name.strip():
+    if not isinstance(patch_name, str) or not patch_name.strip():
         raise ValueError("un nom de patch non vide est requis")
+    patch_name = patch_name.strip()
+    if any(ord(char) < 0x20 or ord(char) == 0x7F for char in patch_name):
+        raise ValueError("le nom de patch contient des caracteres de controle")
+    try:
+        patch_name.encode("utf-8")
+    except UnicodeEncodeError as exc:
+        raise ValueError("le nom de patch n'est pas encodable en UTF-8") from exc
+    if not isinstance(kind, str):
+        raise ValueError(f"condition limite inconnue : {kind!r}")  # noqa: TRY004
+    kind = kind.strip().lower()
     if kind in UNSUPPORTED_CHOICE_REASONS:
         raise ValueError(f"{kind} non disponible : {UNSUPPORTED_CHOICE_REASONS[kind]}")
     available = {name for name, _, _ in SIMPLE_BOUNDARY_CHOICES}
@@ -67,25 +93,32 @@ def make_simple_boundary(
     if velocity is None:
         vector = None
     else:
-        vector = list(velocity)
-        if len(vector) != 3 or any(
-            isinstance(x, bool) or not isinstance(x, (int, float)) or not isfinite(x)
-            for x in vector
-        ):
+        # Bytes would iterate as integer codes, a mapping as its keys and a
+        # set in arbitrary order: none of them is a velocity vector.
+        if isinstance(velocity, (str, bytes, bytearray, Mapping, set, frozenset)):
             raise ValueError(
                 "la vitesse doit contenir 3 composantes reelles finies (m/s)"
             )
-        vector = [float(x) for x in vector]
+        try:
+            components = list(velocity)
+        except TypeError as exc:
+            raise ValueError(
+                "la vitesse doit contenir 3 composantes reelles finies (m/s)"
+            ) from exc
+        vector = [_finite_real(component) for component in components]
+        if len(vector) != 3 or any(component is None for component in vector):
+            raise ValueError(
+                "la vitesse doit contenir 3 composantes reelles finies (m/s)"
+            )
 
-    if pressure_pa is not None and (
-        isinstance(pressure_pa, bool) or not isfinite(pressure_pa)
-    ):
+    pressure = None if pressure_pa is None else _finite_real(pressure_pa)
+    if pressure_pa is not None and pressure is None:
         raise ValueError("la pression de sortie doit etre finie (Pa)")
+    wall_temperature = (
+        None if wall_temperature_k is None else _finite_real(wall_temperature_k)
+    )
     if wall_temperature_k is not None and (
-        isinstance(wall_temperature_k, bool)
-        or not isinstance(wall_temperature_k, (int, float))
-        or not isfinite(wall_temperature_k)
-        or wall_temperature_k <= 0
+        wall_temperature is None or wall_temperature <= 0
     ):
         raise ValueError(
             "la temperature de paroi doit etre en kelvins et strictement positive"
@@ -106,7 +139,7 @@ def make_simple_boundary(
             "la temperature de paroi ne s'applique qu'a Wall / No Slip dans ce preset"
         )
 
-    spec = BoundarySpec(patch_name=patch_name.strip())
+    spec = BoundarySpec(patch_name=patch_name)
     if kind == "velocity-inlet":
         spec.type = BCType.INLET
         spec.value_type = BCValueType.FIXED
@@ -115,15 +148,15 @@ def make_simple_boundary(
     elif kind == "pressure-outlet":
         spec.type = BCType.PRESSURE_OUTLET
         spec.value_type = BCValueType.OUTLET_PRESSURE
-        spec.pressure = float(pressure_pa)
-        spec.back_pressure = float(pressure_pa)
+        spec.pressure = pressure
+        spec.back_pressure = pressure
         spec.source_type_name = "pressure-outlet"
     elif kind == "no-slip-wall":
         spec.type = BCType.WALL
         spec.value_type = BCValueType.WALL_NO_SLIP
         if wall_temperature_k is not None:
             spec.value_type = BCValueType.WALL_THERMAL
-            spec.wall_temperature = float(wall_temperature_k)
+            spec.wall_temperature = wall_temperature
         spec.source_type_name = "wall"
     elif kind == "moving-wall":
         spec.type = BCType.WALL

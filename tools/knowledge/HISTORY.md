@@ -16,7 +16,8 @@ flag is not a confidentiality filter. Each ingestion appends a run, including
 failed searches; repeat runs are intentionally preserved as observations.
 Schema version must be the integer 1; identifiers and source locators over
 2,000 characters are rejected rather than truncated, and blank provenance
-identifiers are rejected before any append. Descriptive title text remains
+identifiers are rejected before any append. Optional identity fields may be
+null, but identity values cannot be numeric or Boolean. Descriptive title text remains
 bounded to 2,000 characters.
 Successful-provider counts must match retained candidate records independently
 for each provider; failed providers cannot claim a positive candidate count.

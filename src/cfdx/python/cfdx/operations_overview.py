@@ -8,7 +8,30 @@ It never promotes console messages or a successful process exit to evidence.
 from __future__ import annotations
 
 from dataclasses import dataclass
+from math import isfinite
 from typing import TYPE_CHECKING
+
+_LEVELS = frozenset(("information", "action", "warning", "error"))
+_WORKSPACES = frozenset(("setup", "mesh", "run"))
+_CHECK_STATES = frozenset(("not_checked", "stale", "errors", "warnings", "passed"))
+_EVIDENCE_STATES = frozenset(("converged", "not_converged", "missing_or_unverified"))
+
+
+def _clean_text(value: object) -> bool:
+    return (
+        isinstance(value, str)
+        and all(ord(char) >= 0x20 or char in "\n\t" for char in value)
+        and not any(0xD800 <= ord(char) <= 0xDFFF for char in value)
+    )
+
+
+def _exact_bool(value: object) -> bool:
+    return isinstance(value, bool)
+
+
+def _non_negative_int(value: object) -> bool:
+    return isinstance(value, int) and not isinstance(value, bool) and value >= 0
+
 
 if TYPE_CHECKING:
     from .application.run_center import RunCenterState
@@ -22,6 +45,17 @@ class OverviewFinding:
     detail: str
     level: str  # information, action, warning, error
     workspace: str  # one of the Workbench's stable workspace keys
+
+    def __post_init__(self) -> None:
+        if not all(
+            _clean_text(value) and value.strip()
+            for value in (self.key, self.title, self.detail)
+        ):
+            raise ValueError("finding text must be non-empty clean strings")
+        if self.level not in _LEVELS:
+            raise ValueError(f"unsupported finding level: {self.level!r}")
+        if self.workspace not in _WORKSPACES:
+            raise ValueError(f"unsupported finding workspace: {self.workspace!r}")
 
     def to_dict(self) -> dict[str, str]:
         return {
@@ -50,6 +84,58 @@ class OperationsOverview:
     mesh_catalog_loaded: bool
     results_frames: int
     findings: tuple[OverviewFinding, ...]
+
+    def __post_init__(self) -> None:
+        if not _clean_text(self.project) or not self.project.strip():
+            raise ValueError("project must be a non-empty clean string")
+        if self.project_path is not None and (
+            not _clean_text(self.project_path) or not self.project_path.strip()
+        ):
+            raise ValueError("project_path must be None or a non-empty clean string")
+        if not all(
+            _exact_bool(value)
+            for value in (self.unsaved_changes, self.mesh_catalog_loaded)
+        ):
+            raise ValueError("overview flags must be booleans")
+        if not _clean_text(self.execution_state) or not self.execution_state.strip():
+            raise ValueError("execution_state must be a non-empty clean string")
+        if not _non_negative_int(self.iteration):
+            raise ValueError("iteration must be a non-negative integer")
+        if (
+            isinstance(self.physical_time, bool)
+            or not isinstance(self.physical_time, (int, float))
+            or not isfinite(float(self.physical_time))
+            or float(self.physical_time) < 0
+        ):
+            raise ValueError("physical_time must be finite and non-negative")
+        object.__setattr__(self, "physical_time", float(self.physical_time))
+        if (
+            not _non_negative_int(self.configured_sections)
+            or not _non_negative_int(self.section_count)
+            or self.configured_sections > self.section_count
+        ):
+            raise ValueError("section counts are inconsistent")
+        if self.check_state not in _CHECK_STATES:
+            raise ValueError(f"unsupported check state: {self.check_state!r}")
+        if self.check_scope not in ("case_only", "case+mesh"):
+            raise ValueError(f"unsupported check scope: {self.check_scope!r}")
+        if self.solver_evidence not in _EVIDENCE_STATES:
+            raise ValueError(f"unsupported solver evidence: {self.solver_evidence!r}")
+        signatures = self.solver_evidence_sha256
+        if signatures is not None and (
+            not isinstance(signatures, tuple)
+            or len(signatures) != 2
+            or any(not _clean_text(item) or not item.strip() for item in signatures)
+        ):
+            raise ValueError("solver evidence signatures must be two clean strings")
+        if self.solver_evidence == "missing_or_unverified" and signatures is not None:
+            raise ValueError("unverified evidence must not carry signatures")
+        if not _non_negative_int(self.results_frames):
+            raise ValueError("results_frames must be a non-negative integer")
+        if not isinstance(self.findings, tuple) or any(
+            not isinstance(finding, OverviewFinding) for finding in self.findings
+        ):
+            raise ValueError("findings must be OverviewFinding values")
 
     def to_dict(self) -> dict[str, object]:
         return {
@@ -80,6 +166,28 @@ class OperationsOverview:
         }
 
 
+def _physical_time(value: object) -> float:
+    if isinstance(value, bool) or not isinstance(value, (int, float)):
+        raise ValueError("physical time must be finite and non-negative")  # noqa: TRY004
+    try:
+        number = float(value)
+    except OverflowError as exc:
+        raise ValueError("physical time must be finite and non-negative") from exc
+    if not isfinite(number) or number < 0:
+        raise ValueError("physical time must be finite and non-negative")
+    return number
+
+
+class _RunWithoutEvidenceError:
+    """View of a run whose malformed evidence was already reported."""
+
+    def __init__(self, run: object) -> None:
+        self._run = run
+        self.convergence_evidence = None
+        self.convergence_evidence_error = None
+        self.convergence_verdict = getattr(run, "convergence_verdict", None)
+
+
 def build_operations_overview(
     state: ApplicationState,
     *,
@@ -92,6 +200,8 @@ def build_operations_overview(
     NOT scientific qualification. Only a run-scoped ConvergenceEvidence may
     yield a `converged` solver-evidence state; that still cannot certify V&V.
     """
+    if not isinstance(mesh_catalog_loaded, bool):
+        raise ValueError("mesh_catalog_loaded must be a boolean")  # noqa: TRY004
     findings: list[OverviewFinding] = []
     workflow = {step.id: step for step in state.workflow if step.parent is not None}
     tracked = ("physics", "materials", "boundaries", "numerics", "solver")
@@ -158,9 +268,10 @@ def build_operations_overview(
             findings.append(
                 OverviewFinding(
                     f"workflow.{name}",
-                    f"{step.label}: {status.replace('_', ' ')}",
+                    f"{step.label if _clean_text(step.label) and step.label.strip() else name}: {status.replace('_', ' ')}",
                     step.message
-                    or "Review this section; a recorded value is not a physics check.",
+                    if _clean_text(step.message) and step.message.strip()
+                    else "Review this section; a recorded value is not a physics check.",
                     severity,
                     destinations[name],
                 )
@@ -222,6 +333,26 @@ def build_operations_overview(
 
     evidence = None if run is None else run.convergence_evidence
     signatures = None
+    if evidence is not None and not (
+        isinstance(getattr(evidence, "overall_converged", None), bool)
+        and _clean_text(getattr(evidence, "reason", None))
+        and _clean_text(getattr(evidence, "execution_sha256", None))
+        and bool(evidence.execution_sha256.strip())
+        and _clean_text(getattr(evidence, "convergence_sha256", None))
+        and bool(evidence.convergence_sha256.strip())
+    ):
+        findings.append(
+            OverviewFinding(
+                "solver.evidence",
+                "Unverified solver evidence",
+                "The recorded solver evidence is malformed; no convergence is certified.",
+                "warning",
+                "run",
+            )
+        )
+        evidence = None
+        # Suppress the duplicate generic finding below.
+        run = _RunWithoutEvidenceError(run)
     if evidence is not None and getattr(run, "convergence_verdict", None) not in (
         None,
         evidence.overall_converged,
@@ -277,7 +408,13 @@ def build_operations_overview(
     # Keep a stable, bounded list: warnings/errors first, action items next.
     rank = {"error": 0, "warning": 1, "action": 2, "information": 3}
     findings.sort(key=lambda item: (rank[item.level], item.key))
-    frames = len(getattr(state.results, "frames", ()))
+    raw_frames = getattr(state.results, "frames", ())
+    if isinstance(raw_frames, (str, bytes, dict)) or raw_frames is None:
+        raise ValueError("results frames must be a sequence")
+    try:
+        frames = len(raw_frames)
+    except TypeError as exc:
+        raise ValueError("results frames must be a sequence") from exc
     return OperationsOverview(
         project=state.project.name,
         project_path=state.project.path,
@@ -286,14 +423,14 @@ def build_operations_overview(
             getattr(state.simulation_state, "value", state.simulation_state)
         ),
         iteration=state.execution.iteration,
-        physical_time=float(state.execution.time),
+        physical_time=_physical_time(state.execution.time),
         configured_sections=configured,
         section_count=len(tracked),
         check_state=check_state,
         check_scope=check_scope,
         solver_evidence=verdict,
         solver_evidence_sha256=signatures,
-        mesh_catalog_loaded=bool(mesh_catalog_loaded),
+        mesh_catalog_loaded=mesh_catalog_loaded,
         results_frames=frames,
         findings=tuple(findings[:32]),
     )

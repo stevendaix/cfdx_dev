@@ -67,3 +67,187 @@ def test_malformed_argument_types(tmp_path):
         read_volume_partition(path, 0, count=1, field=123)
     with pytest.raises(ValueError, match="budget"):
         read_volume_partition(path, 0, count=True)
+
+
+@pytest.mark.parametrize("scale", [np.nextafter(0.0, 1.0), 1e308, np.finfo(float).max])
+def test_volume_partition_finite_extreme_scale(tmp_path, scale):
+    base = [(0, 0, 0), (1, 0, 0), (0, 1, 0), (0, 0, 1)]
+    path = _write(
+        tmp_path / "finite.h5", [(x * scale, y * scale, z * scale) for x, y, z in base]
+    )
+    tile = read_volume_partition(path, 0, count=1)
+    assert tile.total_cells == 1
+    assert np.array_equal(tile.points, np.array(base) * scale)
+
+
+@pytest.mark.parametrize("valid", [True, False])
+def test_volume_partition_finite_coordinates_overflowing_difference(tmp_path, valid):
+    points = [
+        (-1e308, 0.0, 0.0),
+        (1e308, 0.0, 0.0),
+        (-1e308, 1e308, 0.0),
+        (-1e308, 0.0, 1e308),
+    ]
+    faces = _TETRA if valid else [tuple(reversed(face)) for face in _TETRA]
+    path = _write(tmp_path / "wide.h5", points, faces)
+    if valid:
+        tile = read_volume_partition(path, 0, count=1)
+        assert tile.total_cells == 1
+        assert np.array_equal(tile.points, np.array(points))
+    else:
+        with pytest.raises(ValueError, match="degenerate|inverted"):
+            read_volume_partition(path, 0, count=1)
+
+
+def _native_two_cells(path):
+    from cfdx.io.hdf5_writer import _meshio_to_cfdx, _write_mesh_topology
+
+    mesh = {
+        "points": [
+            (0.0, 0.0, 0.0),
+            (1.0, 0.0, 0.0),
+            (0.0, 1.0, 0.0),
+            (0.0, 0.0, 1.0),
+            (0.0, 0.0, -1.0),
+        ],
+        "cells": {"tetra": [[0, 1, 2, 3], [0, 2, 1, 4]]},
+    }
+    csr = _meshio_to_cfdx(mesh)
+    assert csr["n_faces"] == 7
+    assert np.count_nonzero(csr["neighbour"] >= 0) == 1
+    with h5py.File(path, "w") as h5:
+        _write_mesh_topology(h5, csr)
+        h5["fields/scalar/T"] = np.asarray([10.0, 20.0])
+    return path
+
+
+def _global_face_rings(tile):
+    stream = tile.polyhedron_stream.tolist()
+    pos = 0
+    cells = []
+    for _ in tile.original_cell_ids:
+        rings = []
+        n_faces = stream[pos]
+        pos += 1
+        for _ in range(n_faces):
+            n_vertices = stream[pos]
+            pos += 1
+            rings.append(
+                tuple(
+                    int(tile.original_point_ids[v])
+                    for v in stream[pos : pos + n_vertices]
+                )
+            )
+            pos += n_vertices
+        cells.append(rings)
+    assert pos == len(stream)
+    return cells
+
+
+def _signed_volume(points, rings):
+    # Independent orientation check using origin-based triangle summation.
+    return (
+        sum(
+            float(np.dot(points[a], np.cross(points[b], points[c])))
+            for ring in rings
+            for a, b, c in [
+                (ring[0], ring[i], ring[i + 1]) for i in range(1, len(ring) - 1)
+            ]
+        )
+        / 6.0
+    )
+
+
+def test_shared_native_face_is_oriented_outward_per_cell(tmp_path):
+    path = _native_two_cells(tmp_path / "native.h5")
+    for start, count in [(0, 1), (1, 1), (0, 2)]:
+        tile = read_volume_partition(path, start, count=count, field="/fields/scalar/T")
+        assert tile.original_cell_ids.tolist() == list(range(start, start + count))
+        assert tile.field_values.tolist() == [10.0, 20.0][start : start + count]
+        with h5py.File(path, "r") as h5:
+            points = h5["points"][:]
+        rings = _global_face_rings(tile)
+        for cell in rings:
+            assert _signed_volume(points, cell) == pytest.approx(1 / 6)
+        if count == 2:
+            shared = [next(r for r in cell if set(r) == {0, 1, 2}) for cell in rings]
+            assert shared[0] == tuple(reversed(shared[1]))
+
+
+@pytest.mark.parametrize(
+    "malformed",
+    [
+        "missing",
+        "both_missing",
+        "same_cell",
+        "not_incident",
+        "bad_owner",
+        "bad_neighbour",
+        "wrong_size",
+    ],
+)
+def test_shared_native_tile_ownership_contract(tmp_path, malformed):
+    path = _native_two_cells(tmp_path / "invalid.h5")
+    with h5py.File(path, "r+") as h5:
+        shared = int(np.flatnonzero(h5["neighbour"][:] >= 0)[0])
+        if malformed == "missing":
+            del h5["owner"]
+        elif malformed == "both_missing":
+            del h5["owner"]
+            del h5["neighbour"]
+        elif malformed == "same_cell":
+            h5["neighbour"][shared] = 0
+        elif malformed == "not_incident":
+            h5["neighbour"][shared] = -1
+        elif malformed == "bad_owner":
+            h5["owner"][shared] = 2
+        elif malformed == "bad_neighbour":
+            h5["neighbour"][shared] = -2
+        elif malformed == "wrong_size":
+            data = h5["owner"][:-1]
+            del h5["owner"]
+            h5["owner"] = data
+    with pytest.raises(ValueError, match="ownership|incident"):
+        read_volume_partition(path, 1, count=1)
+
+
+def test_shared_native_hexahedra_tile_preserves_both_positive_volumes(tmp_path):
+    from cfdx.io.hdf5_writer import _meshio_to_cfdx, _write_mesh_topology
+
+    points = np.array(
+        [(x, y, z) for x in range(3) for y in range(2) for z in range(2)], dtype=float
+    )
+    index = {tuple(p): i for i, p in enumerate(points)}
+    cells = []
+    for x in (0, 1):
+        cells.append(
+            [
+                index[p]
+                for p in [
+                    (x, 0, 0),
+                    (x + 1, 0, 0),
+                    (x + 1, 1, 0),
+                    (x, 1, 0),
+                    (x, 0, 1),
+                    (x + 1, 0, 1),
+                    (x + 1, 1, 1),
+                    (x, 1, 1),
+                ]
+            ]
+        )
+    csr = _meshio_to_cfdx({"points": points, "cells": {"hexahedron": cells}})
+    assert csr["n_faces"] == 11
+    path = tmp_path / "hexa.h5"
+    with h5py.File(path, "w") as h5:
+        _write_mesh_topology(h5, csr)
+    for start, count in [(0, 2), (1, 1), (0, 1)]:
+        tile = read_volume_partition(path, start, count=count)
+        for rings in _global_face_rings(tile):
+            assert _signed_volume(points, rings) == pytest.approx(1.0)
+    # Check that a wrong owner-oriented shared ring is still rejected.
+    with h5py.File(path, "r+") as h5:
+        fid = int(np.flatnonzero(h5["neighbour"][:] >= 0)[0])
+        a, b = map(int, h5["face_offsets"][fid : fid + 2])
+        h5["face_vertices"][a:b] = h5["face_vertices"][a:b][::-1]
+    with pytest.raises(ValueError, match="nonmanifold|inverted"):
+        read_volume_partition(path, 0, count=2)

@@ -31,6 +31,27 @@ def fixture():
 
 
 class HistoryTests(unittest.TestCase):
+    def test_optional_identity_types_are_not_coerced(self):
+        for field in ("doi", "url"):
+            for value in (True, False, 0, 123, -1):
+                with (
+                    self.subTest(field=field, value=value),
+                    closing(sqlite3.connect(":memory:")) as db,
+                ):
+                    ingest(db, fixture())
+                    report = fixture()
+                    report["records"][0][field] = value
+                    with self.assertRaises(ValueError):
+                        ingest(db, report)
+                    self.assertEqual(len(history(db)), 1)
+                    self.assertEqual(len(lookup(db)), 1)
+        for value in (None, "https://example.test/record"):
+            with closing(sqlite3.connect(":memory:")) as db:
+                report = fixture()
+                report["records"][0]["url"] = value
+                self.assertEqual(ingest(db, report)["candidates"], 1)
+                self.assertEqual(lookup(db)[0]["metadata"]["url"], value)
+
     def test_metadata_and_provenance(self):
         with closing(sqlite3.connect(":memory:")) as db:
             report = fixture()
