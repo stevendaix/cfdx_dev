@@ -154,3 +154,17 @@ def test_result_watcher_restart_after_timed_out_stop(tmp_path: Path) -> None:
     finally:
         release.set()
         watcher.stop()
+
+
+def test_result_watcher_rejects_overlong_directory(tmp_path: Path) -> None:
+    import pytest
+
+    # A component beyond NAME_MAX made Path.exists() leak a raw
+    # ENAMETOOLONG OSError at construction (uncaught in the GUI window
+    # constructor) instead of the watcher's ValueError directory contract.
+    with pytest.raises(ValueError, match="directory"):
+        ResultWatcher(tmp_path / ("x" * 300), lambda: None)
+    with pytest.raises(ValueError, match="directory"):
+        ResultWatcher("/tmp/" + "x" * 5000, lambda: None)
+    # A merely missing directory stays accepted: it may appear later.
+    ResultWatcher(tmp_path / "missing", lambda: None)

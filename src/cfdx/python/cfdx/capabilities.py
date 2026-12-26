@@ -16,13 +16,17 @@ from types import MappingProxyType
 
 
 def _text(value: object, name: str, limit: int) -> str:
+    # Exact str only: a subclass can carry a hostile __hash__/__eq__ that
+    # crashes registry/status consumers later. Zl/Zp (U+2028/U+2029) spoof
+    # multiline labels and tips like the control/format characters.
     if (
-        not isinstance(value, str)
+        type(value) is not str
         or not value.strip()
         or value != value.strip()
         or len(value) > limit
         or any(
-            unicodedata.category(character) in {"Cc", "Cf", "Cs"} for character in value
+            unicodedata.category(character) in {"Cc", "Cf", "Cs", "Zl", "Zp"}
+            for character in value
         )
     ):
         raise ValueError(
@@ -94,10 +98,12 @@ class Capability:
         if any(character.isspace() for character in self.id):
             raise ValueError("capability id must not contain whitespace")
         _text(self.label, "capability label", 256)
-        if isinstance(self.lot, bool) or not isinstance(self.lot, int) or self.lot < 1:
-            raise ValueError("capability lot must be a positive integer")
-        if not isinstance(self.prerequisites, tuple) or any(
-            not isinstance(item, Prerequisite) for item in self.prerequisites
+        # Exact bounded int: a subclass __lt__ must not crash validation,
+        # and an unbounded lot makes reprs/logs unbounded.
+        if type(self.lot) is not int or not 1 <= self.lot <= 10_000:
+            raise ValueError("capability lot must be a bounded positive integer")
+        if type(self.prerequisites) is not tuple or any(
+            type(item) is not Prerequisite for item in self.prerequisites
         ):
             raise ValueError("capability prerequisites must be Prerequisite values")
         keys = [item.key for item in self.prerequisites]
@@ -130,12 +136,12 @@ class CapabilityStatus:
     missing: tuple[Prerequisite, ...]
 
     def __post_init__(self) -> None:
-        if not isinstance(self.capability, Capability):
-            raise ValueError("status capability must be a Capability")  # noqa: TRY004
+        if type(self.capability) is not Capability:
+            raise ValueError("status capability must be a Capability")
         if not isinstance(self.available, bool):
             raise ValueError("status availability must be a boolean")  # noqa: TRY004
-        if not isinstance(self.missing, tuple) or any(
-            not isinstance(item, Prerequisite) for item in self.missing
+        if type(self.missing) is not tuple or any(
+            type(item) is not Prerequisite for item in self.missing
         ):
             raise ValueError("status missing prerequisites must be Prerequisite values")
         missing_keys = [item.key for item in self.missing]
@@ -145,6 +151,9 @@ class CapabilityStatus:
             raise ValueError(
                 "status missing prerequisites must belong to the capability"
             )
+        positions = [self.capability.prerequisites.index(item) for item in self.missing]
+        if positions != sorted(positions):
+            raise ValueError("status missing prerequisites must be in canonical order")
         if self.available != (not self.missing):
             raise ValueError("status availability must match its missing prerequisites")
 
@@ -240,8 +249,8 @@ def get_capability(capability_id: str) -> Capability | None:
 def evaluate_capability(
     capability_id: str, context: CapabilityContext
 ) -> CapabilityStatus:
-    if not isinstance(context, CapabilityContext):
-        raise ValueError("capability context must be a CapabilityContext")  # noqa: TRY004
+    if type(context) is not CapabilityContext:
+        raise ValueError("capability context must be a CapabilityContext")
     capability = get_capability(capability_id)
     if capability is None:
         if type(capability_id) is str:
@@ -249,7 +258,7 @@ def evaluate_capability(
             if len(capability_id) > 64:
                 shown += "…"
         else:
-            shown = f"<{type(capability_id).__name__}>"
+            shown = f"<{type(capability_id).__name__[:64]}>"
         raise KeyError(f"unknown capability: {shown}")
     missing = tuple(
         prerequisite

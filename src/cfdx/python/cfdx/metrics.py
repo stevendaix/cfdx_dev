@@ -5,35 +5,38 @@ from __future__ import annotations
 import math
 import operator
 import re
+import unicodedata
 from dataclasses import dataclass
+
+_MAX_NAME = 1024
+_MAX_ITERATION = 2**64 - 1  # native size_t iteration counter
 
 
 def _valid_name(value: object) -> bool:
+    # Exact str only: a hostile subclass could raise from strip() instead
+    # of validating. Control/format characters, line/paragraph separators
+    # and lone surrogates would corrupt the monitor/session artifacts the
+    # name is written to, and a format-character variant (ZWSP, bidi)
+    # would alias a distinct residual. Bound the length so the name also
+    # stays safe to quote in messages (the parser caps names at 128).
     return (
-        isinstance(value, str)
+        type(value) is str
         and bool(value)
+        and len(value) <= _MAX_NAME
         and value == value.strip()
         and not any(
             character.isspace()
-            or ord(character) < 0x20
-            or 0x7F <= ord(character) <= 0x9F
+            or unicodedata.category(character) in {"Cc", "Cf", "Cs", "Zl", "Zp"}
             for character in value
         )
-        and _is_utf8_text(value)
     )
 
 
-def _is_utf8_text(value: str) -> bool:
-    try:
-        value.encode("utf-8")
-    except UnicodeEncodeError:
-        return False
-    return True
-
-
 def _finite_number(value: object, label: str, *, non_negative: bool) -> float:
-    if isinstance(value, bool) or not isinstance(value, (int, float)):
-        raise ValueError(f"{label} must be a finite number")  # noqa: TRY004
+    # Exact int/float only (bool excluded): a hostile subclass could
+    # raise from __float__ instead of converting.
+    if type(value) not in (int, float):
+        raise ValueError(f"{label} must be a finite number")
     try:
         number = float(value)
     except OverflowError:
@@ -59,9 +62,12 @@ class SolverMetrics:
                 raise ValueError("iteration must be a non-negative integer")
             try:
                 iteration = operator.index(self.iteration)
-            except TypeError:
+            except Exception:  # noqa: BLE001 - a hostile __index__ is invalid input
+                # A hostile __index__ must not escape as a raw error;
+                # legitimate integer-like values (numpy scalars) still
+                # normalize through __index__.
                 raise ValueError("iteration must be a non-negative integer") from None
-            if iteration < 0:
+            if not 0 <= iteration <= _MAX_ITERATION:
                 raise ValueError("iteration must be a non-negative integer")
             object.__setattr__(self, "iteration", iteration)
         for label in ("time", "cfl"):
@@ -70,13 +76,15 @@ class SolverMetrics:
                 object.__setattr__(
                     self, label, _finite_number(value, label, non_negative=True)
                 )
-        if not isinstance(self.residuals, (tuple, list)):
-            raise ValueError("residuals must be a sequence of name/value pairs")  # noqa: TRY004
+        # Exact tuple/list only: a hostile subclass could raise from
+        # __iter__/__len__ instead of validating.
+        if type(self.residuals) not in (tuple, list):
+            raise ValueError("residuals must be a sequence of name/value pairs")
         # Last value wins for a repeated name, matching the parser, so
         # residual() never returns a stale first occurrence.
         residuals: dict[str, float] = {}
         for pair in self.residuals:
-            if not isinstance(pair, (tuple, list)) or len(pair) != 2:
+            if type(pair) not in (tuple, list) or len(pair) != 2:
                 raise ValueError("residuals must be name/value pairs")
             name, value = pair
             if not _valid_name(name):
@@ -88,6 +96,9 @@ class SolverMetrics:
 
     def residual(self, name: str) -> float | None:
         """Return a named residual, or None when it was not reported."""
+        if type(name) is not str:
+            # Also keeps a hostile str subclass __eq__ from raising here.
+            return None
         for key, value in self.residuals:
             if key == name:
                 return value
@@ -109,7 +120,7 @@ class SolverMetricsParser:
     # ASCII digits only: solver output is plain decimal text, while \d
     # would also accept non-ASCII digits int()/float() happen to parse.
     _NUMBER = r"[-+]?(?:[0-9]+(?:\.[0-9]*)?|\.[0-9]+)(?:[eEdD][-+]?[0-9]+)?"
-    _NUMBER_END = r"(?![0-9A-Za-z]|\.[0-9])"
+    _NUMBER_END = r"(?![0-9A-Za-z_]|\.[0-9])"
     # Bounded so an absurd digit run cannot crash int() conversion
     # (Python's 4300-digit limit) inside the runner's output loop.
     _ITERATION_VALUE = r"([0-9]{1,18})" + _NUMBER_END
@@ -152,7 +163,7 @@ class SolverMetricsParser:
 
     def parse(self, line: str) -> SolverMetrics | None:
         """Parse one line and return metrics when at least one is present."""
-        if not isinstance(line, str):
+        if type(line) is not str:
             raise TypeError("line must be a string")
         iteration = self._match_int(self._ITERATION, line)
         time = self._match_time(line)

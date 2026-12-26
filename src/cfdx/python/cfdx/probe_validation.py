@@ -4,7 +4,10 @@ from __future__ import annotations
 
 import json
 import math
+import operator
+import os
 import re
+import unicodedata
 from collections.abc import Iterable, Mapping, Sequence
 from dataclasses import dataclass
 from numbers import Integral, Real
@@ -16,6 +19,60 @@ from pathlib import Path
 PROBE_CSV_MAGIC = "cfdx-probe-csv"
 PROBE_CSV_VERSION = 1
 _PROBE_CSV_COLUMNS = ("probe", "iteration", "time", "value")
+_MAX_ITERATION = 2**64 - 1  # native size_t iteration counter
+
+
+def _checked_probe_path(value: object, label: str) -> Path:
+    """Validate a probe file path under the Project ValueError contract.
+
+    The application facade already checks these paths, but direct access
+    wrapped them in a bare ``Path()``: ``""`` became ``"."``
+    (IsADirectoryError for the cwd), a blank path silently created a file
+    named ``"   "``, control/format-character names were written and read
+    back, and int/bytes/exotic PathLike results, lone surrogates and
+    over-long paths leaked a raw TypeError/UnicodeEncodeError/OSError.
+    Resolve ``os.fspath`` exactly once; exact ``str`` only, so a hostile
+    subclass cannot crash validation itself. The clean-text rules mirror
+    ``Project._checked_path``.
+    """
+    if isinstance(value, (str, os.PathLike)):
+        try:
+            raw = os.fspath(value)
+        except TypeError:
+            raise ValueError(f"{label} must be a string or path") from None
+    else:
+        raise ValueError(f"{label} must be a string or path")  # noqa: TRY004
+    if type(raw) is not str:
+        raise ValueError(f"{label} must be a string or path")
+    if not raw.strip():
+        raise ValueError(f"{label} must be a non-empty string path")
+    if len(raw) > 4096:
+        raise ValueError(f"{label} is too long")
+    if any(unicodedata.category(char) in {"Cc", "Cf", "Cs"} for char in raw):
+        raise ValueError(f"{label} must be clean text")
+    return Path(raw)
+
+
+def _checked_label(value: object, label: str) -> str:
+    """Return a probe name/field/unit as clean exact text.
+
+    Only comma/CR/LF were rejected before, so a name or field containing
+    a vertical tab, NEL or line separator was written to CSV but split
+    into two lines by the reader (unreadable round-trip), a lone
+    surrogate raised a raw UnicodeEncodeError on CSV write and produced
+    a lone-surrogate JSON escape, and other control/format characters
+    built series the probe definition, live stream and plot layers all
+    reject. Exact ``str`` only, so a hostile subclass cannot crash
+    validation itself.
+    """
+    if type(value) is not str:
+        raise TypeError(f"probe {label} must be a string")
+    if any(
+        unicodedata.category(char) in {"Cc", "Cf", "Cs"} or char in "\u2028\u2029"
+        for char in value
+    ):
+        raise ValueError(f"probe {label} must be clean text: {value!r}")
+    return value
 
 
 def _finite_float(value: object, label: str) -> float:
@@ -25,23 +82,35 @@ def _finite_float(value: object, label: str) -> float:
     through (or raised a raw ``OverflowError``/``TypeError`` from ``math``),
     so every numeric entry point funnels through here.
     """
+    # No ``{value!r}`` in these messages: a hostile __repr__ must not
+    # crash validation itself, and a hostile __float__ must surface as
+    # the documented TypeError/ValueError, not a raw RuntimeError.
     if isinstance(value, bool) or not isinstance(value, Real):
-        raise TypeError(f"{label} must be a finite number, got {value!r}")
+        raise TypeError(f"{label} must be a finite number")
     try:
         result = float(value)
-    except (OverflowError, ValueError) as exc:
-        raise ValueError(f"{label} must be a finite number, got {value!r}") from exc
+    except Exception as exc:  # hostile __float__ is invalid input
+        raise ValueError(f"{label} must be a finite number") from exc
     if not math.isfinite(result):
-        raise ValueError(f"{label} must be finite, got {value!r}")
+        raise ValueError(f"{label} must be finite")
     return result
 
 
 def _iteration(value: object, label: str = "probe iteration") -> int:
     if isinstance(value, bool) or not isinstance(value, Integral):
-        raise TypeError(f"{label} must be a non-negative integer, got {value!r}")
-    result = int(value)
+        raise TypeError(f"{label} must be a non-negative integer")
+    try:
+        result = operator.index(value)
+    except Exception as exc:  # hostile __index__ is invalid input
+        raise TypeError(f"{label} must be a non-negative integer") from exc
     if result < 0:
-        raise ValueError(f"{label} must be non-negative, got {value!r}")
+        raise ValueError(f"{label} must be non-negative")
+    if result > _MAX_ITERATION:
+        # The native counter is a size_t (the live stream and plot layers
+        # already bound it); a larger iteration cannot round-trip through
+        # the native schema and crashes CSV/JSON serialization once it
+        # exceeds the integer string-conversion limit.
+        raise ValueError(f"{label} exceeds the native size_t range")
     return result
 
 
@@ -74,21 +143,26 @@ class ProbeSeries:
     unit: str | None = None
 
     def __post_init__(self) -> None:
-        if not isinstance(self.name, str):
-            raise TypeError(f"probe name must be a string, got {self.name!r}")
+        if type(self.name) is not str:
+            raise TypeError("probe name must be a string")
         if not self.name:
             raise ValueError("probe name must not be empty")
         if any(character in self.name for character in ",\r\n"):
             raise ValueError(
                 f"probe name must not contain a comma or newline: {self.name!r}"
             )
+        _checked_label(self.name, "name")
         for label, text in (("field", self.field), ("unit", self.unit)):
-            if text is not None and not isinstance(text, str):
-                raise TypeError(f"probe {label} must be a string, got {text!r}")
-        if isinstance(self.point, (str, bytes)) or not isinstance(self.point, Iterable):
-            raise TypeError(
-                f"probe point must be a sequence of coordinates, got {self.point!r}"
-            )
+            if text is not None:
+                _checked_label(text, label)
+        # A Mapping iterates its keys, so {0: x, 1: y, 2: z} silently
+        # became the coordinates (0, 1, 2); bytearray iterates byte
+        # values. Both are rejected like str/bytes (the reference check
+        # already rejected Mapping).
+        if isinstance(self.point, (str, bytes, bytearray, Mapping)) or not isinstance(
+            self.point, Iterable
+        ):
+            raise TypeError("probe point must be a sequence of coordinates")
         # Copy into an immutable tuple of floats: a caller-owned list must
         # not alias into the frozen series, and bool/huge coordinates must
         # not reach the CSV/JSON writers.
@@ -100,12 +174,10 @@ class ProbeSeries:
                 for coordinate in self.point
             ),
         )
-        if isinstance(self.samples, (str, bytes)) or not isinstance(
+        if isinstance(self.samples, (str, bytes, bytearray, Mapping)) or not isinstance(
             self.samples, Iterable
         ):
-            raise TypeError(
-                f"probe samples must be a sequence of ProbeSample, got {self.samples!r}"
-            )
+            raise TypeError("probe samples must be a sequence of ProbeSample")
         samples = tuple(self.samples)
         if any(not isinstance(sample, ProbeSample) for sample in samples):
             raise TypeError("probe samples must be ProbeSample instances")
@@ -135,12 +207,10 @@ class ProbeSeries:
                 raise ValueError("probe samples must be monotonic in time")
 
     def _reference_values(self, reference: Sequence[float]) -> tuple[float, ...]:
-        if isinstance(reference, (str, bytes, Mapping)) or not isinstance(
+        if isinstance(reference, (str, bytes, bytearray, Mapping)) or not isinstance(
             reference, Iterable
         ):
-            raise TypeError(
-                f"reference must be a sequence of finite numbers, got {reference!r}"
-            )
+            raise TypeError("reference must be a sequence of finite numbers")
         values = tuple(
             _finite_float(expected, "reference value (non-finite)")
             for expected in reference
@@ -248,10 +318,10 @@ def _materialize_series(
     series: Sequence[ProbeSeries], kind: str
 ) -> tuple[ProbeSeries, ...]:
     """Copy ``series`` once so generators cannot lose metadata on a second pass."""
-    if isinstance(series, (str, bytes)) or not isinstance(series, Iterable):
-        raise TypeError(
-            f"probe {kind} export requires a sequence of probe series, got {series!r}"
-        )
+    if isinstance(series, (str, bytes, bytearray, Mapping)) or not isinstance(
+        series, Iterable
+    ):
+        raise TypeError(f"probe {kind} export requires a sequence of probe series")
     materialized = tuple(series)
     if any(not isinstance(probe, ProbeSeries) for probe in materialized):
         raise TypeError(f"probe {kind} export requires ProbeSeries instances")
@@ -267,8 +337,8 @@ def write_probe_csv(path: str | Path, series: Sequence[ProbeSeries]) -> Path:
     ``cfdx::io::write_probe_csv``, so the same run produces the same bytes from
     either language.
     """
+    destination = _checked_probe_path(path, "probe export path")
     materialized = _materialize_series(series, "CSV")
-    destination = Path(path)
 
     rows: list[tuple[str, int, float, float]] = []
     seen_names: set[str] = set()
@@ -360,16 +430,25 @@ def write_probe_json(
     max_samples_per_probe: int | None = None,
 ) -> Path:
     """Write a versioned JSON snapshot of probe series and their metadata."""
+    destination = _checked_probe_path(path, "probe export path")
     materialized = _materialize_series(series, "JSON")
-    if max_samples_per_probe is not None and (
-        isinstance(max_samples_per_probe, bool)
-        or not isinstance(max_samples_per_probe, Integral)
-        or max_samples_per_probe <= 0
-    ):
-        raise ValueError("max_samples_per_probe must be a positive integer")
-    max_samples = (
-        int(max_samples_per_probe) if max_samples_per_probe is not None else None
-    )
+    # Convert through __index__ exactly once: comparing/int()-ing the raw
+    # value let a hostile Integral subclass crash validation with a raw
+    # RuntimeError/TypeError instead of the documented ValueError.
+    max_samples: int | None = None
+    if max_samples_per_probe is not None:
+        if isinstance(max_samples_per_probe, bool) or not isinstance(
+            max_samples_per_probe, Integral
+        ):
+            raise ValueError("max_samples_per_probe must be a positive integer")
+        try:
+            max_samples = operator.index(max_samples_per_probe)
+        except Exception as exc:  # hostile __index__ is invalid input
+            raise ValueError(
+                "max_samples_per_probe must be a positive integer"
+            ) from exc
+        if max_samples <= 0:
+            raise ValueError("max_samples_per_probe must be a positive integer")
 
     probes: list[dict[str, object]] = []
     seen_names: set[str] = set()
@@ -414,12 +493,11 @@ def write_probe_json(
     if max_samples is not None:
         document["source"] = "live-stream-buffer"
         document["max_samples_per_probe"] = max_samples
-    destination = Path(path)
+    # Serialize before creating the parent directory, so a serialization
+    # failure leaves no directory behind (as in write_probe_csv).
+    text = json.dumps(document, indent=2, sort_keys=True, allow_nan=False) + "\n"
     destination.parent.mkdir(parents=True, exist_ok=True)
-    destination.write_text(
-        json.dumps(document, indent=2, sort_keys=True, allow_nan=False) + "\n",
-        encoding="utf-8",
-    )
+    destination.write_text(text, encoding="utf-8")
     return destination
 
 
@@ -431,7 +509,7 @@ def read_probe_csv(path: str | Path) -> tuple[ProbeSeries, ...]:
     the file carries them (a legacy file without metadata yields empty values).
     Series are returned in probe-name order.
     """
-    source = Path(path)
+    source = _checked_probe_path(path, "probe results path")
     text = source.read_text(encoding="utf-8")
 
     magic: str | None = None

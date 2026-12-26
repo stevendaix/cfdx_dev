@@ -210,7 +210,42 @@ def test_catalog_indices_must_be_exact(tmp_path):
             mesh.patch(bad)
         with pytest.raises(IndexError):
             mesh.cell(bad)
-    with pytest.raises(TypeError):
+    with pytest.raises(ValueError, match="mesh path"):
         read_mesh_catalog(123)
     with pytest.raises(ValueError):
         read_mesh_catalog("")
+
+
+def test_catalog_rejects_malformed_path_at_the_boundary(tmp_path):
+    class _PathLike:
+        def __init__(self, value):
+            self.value = value
+
+        def __fspath__(self):
+            return self.value
+
+    class _HostileStr(str):
+        def strip(self, *args):
+            raise RuntimeError("hostile strip")
+
+    for bad in (
+        "   ",
+        None,
+        b"/tmp/mesh.h5",
+        _PathLike(b"/tmp/mesh.h5"),
+        _PathLike(123),
+        _PathLike(""),
+        "a\x00b",
+        "a\nb",
+        "a\u202eb",
+        "a\ud800b",
+        "a" * 5000,
+        _HostileStr(str(tmp_path / "mesh.h5")),
+    ):
+        with pytest.raises(ValueError, match="mesh path"):
+            read_mesh_catalog(bad)
+    # Well-formed but missing/wrong-kind keeps the OSError contract.
+    with pytest.raises(FileNotFoundError):
+        read_mesh_catalog(tmp_path / "missing.h5")
+    with pytest.raises(IsADirectoryError):
+        read_mesh_catalog(tmp_path)

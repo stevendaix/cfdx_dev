@@ -45,3 +45,41 @@ def test_material_spec_rejects_padded_name() -> None:
         MaterialSpec(" air ", 1.2, 1.0).validate()
     # Inner spaces stay valid: only padding aliases another material.
     MaterialSpec("dry air", 1.2, 1.0).validate()
+
+
+def test_material_spec_rejects_unclean_or_unbounded_name() -> None:
+    for name in (
+        "a\u2028b",  # line separator
+        "a\u2029b",  # paragraph separator
+        "a\u200bb",  # zero-width space (format character)
+        "a\u202eb",  # bidi override (format character)
+        "a\x85b",  # C1 control
+        "a" * 1025,
+    ):
+        with pytest.raises(ValueError, match="clean bounded"):
+            MaterialSpec(name, 1.0, 1.0).validate()
+
+
+def test_material_spec_rejects_hostile_subclasses_with_value_error() -> None:
+    class HostileStr(str):
+        def strip(self, *args):
+            raise RuntimeError("boom")
+
+    class HostileFloat(float):
+        def __le__(self, other):
+            raise RuntimeError("boom")
+
+        __lt__ = __le__
+
+    class HostileInt(int):
+        def __le__(self, other):
+            raise RuntimeError("boom")
+
+    for spec in (
+        MaterialSpec(HostileStr("air"), 1.0, 1.0),
+        MaterialSpec("air", HostileFloat(1.0), 1.0),
+        MaterialSpec("air", HostileInt(1), 1.0),
+        MaterialSpec("air", 1.0, HostileFloat(1.0)),
+    ):
+        with pytest.raises(ValueError):
+            spec.validate()

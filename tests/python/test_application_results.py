@@ -1,4 +1,5 @@
 import json
+import os
 from pathlib import Path
 
 import pytest
@@ -175,14 +176,15 @@ def test_display_object_from_dict_rejects_coerced_or_unknown_values() -> None:
 
 
 def test_build_results_state_rejects_duplicate_frame_sequences(tmp_path: Path) -> None:
-    series = ResultSeries(
-        (
-            ResultFrame(tmp_path / "a.vtu", 0, 0.0, True, ("p",), 0, "m"),
-            ResultFrame(tmp_path / "b.vtu", 0, 1.0, True, ("p",), 1, "m"),
+    # Duplicate sequences are now rejected at ResultSeries construction
+    # (sequence must match position), before build_results_state sees them.
+    with pytest.raises(ValueError, match="sequence"):
+        ResultSeries(
+            (
+                ResultFrame(tmp_path / "a.vtu", 0, 0.0, True, ("p",), 0, "metadata"),
+                ResultFrame(tmp_path / "b.vtu", 0, 1.0, True, ("p",), 1, "metadata"),
+            )
         )
-    )
-    with pytest.raises(ValueError, match="duplicate"):
-        build_results_state(series)
 
 
 def test_result_contracts_reject_invalid_values(tmp_path: Path) -> None:
@@ -202,3 +204,187 @@ def test_result_contracts_reject_invalid_values(tmp_path: Path) -> None:
         ResultsState(selected_frame_id="result:9")
     with pytest.raises(ValueError, match="selected_field"):
         ResultsState(selected_field="pressure")
+
+
+class _BytesPath(os.PathLike):
+    def __fspath__(self) -> bytes:
+        return b"/tmp/probes.csv"
+
+
+class _IntPath(os.PathLike):
+    def __fspath__(self) -> int:
+        return 123
+
+
+_UNCLEAN_PATHS = (
+    123,
+    b"/tmp/probes.csv",
+    None,
+    "",
+    "   ",
+    "a\x00b",
+    "a\nb",
+    "a\ud800b",
+    "x" * 4097,
+    _BytesPath(),
+    _IntPath(),
+)
+
+
+def _probe_series() -> tuple[ProbeSeries, ...]:
+    return (
+        ProbeSeries(
+            "pressure",
+            (0.5, 0.5, 0.5),
+            (ProbeSample(1, 0.1, 101325.0),),
+            field="p",
+            unit="Pa",
+        ),
+    )
+
+
+def test_application_path_methods_reject_unclean_paths(tmp_path: Path) -> None:
+    # Pre-wrapping in Path() turned "" into "." (open_results silently
+    # opened the cwd) and leaked raw TypeError/UnicodeEncodeError/OSError
+    # for non-text, surrogate and over-long paths, unlike the ValueError
+    # boundary Project/DAT paths already enforce.
+    application = Application(CFDXSession())
+    application.set_results(None, directory=tmp_path)
+    application.select("stable", "kind", "label")
+    for bad in _UNCLEAN_PATHS:
+        with pytest.raises(ValueError):
+            application.read_probe_results(bad)  # type: ignore[arg-type]
+        with pytest.raises(ValueError):
+            application.export_probe_results(bad, _probe_series())  # type: ignore[arg-type]
+        with pytest.raises(ValueError):
+            application.export_probe_results_json(bad, _probe_series())  # type: ignore[arg-type]
+        with pytest.raises(ValueError):
+            application.open_results(bad)  # type: ignore[arg-type]
+        with pytest.raises(ValueError):
+            application.inspect_case_file(bad)  # type: ignore[arg-type]
+        with pytest.raises(ValueError):
+            application.load_mesh(bad)  # type: ignore[arg-type]
+        if bad is not None:
+            with pytest.raises(ValueError):
+                application.set_results(None, directory=bad)  # type: ignore[arg-type]
+    # Rejections must not mutate the application state.
+    assert application.results.directory == str(tmp_path)
+    assert application.selection.stable_id == "stable"
+    assert application.mesh_catalog is None
+
+
+def test_application_export_validates_path_before_consuming_series(
+    tmp_path: Path,
+) -> None:
+    application = Application(CFDXSession())
+    consumed: list[ProbeSeries] = []
+
+    def series():
+        consumed.extend(_probe_series())
+        yield from _probe_series()
+
+    with pytest.raises(ValueError):
+        application.export_probe_results("", series())
+    assert consumed == []
+    assert not list(tmp_path.iterdir())
+
+
+def test_application_inspect_case_file_directory_is_not_file_not_found(
+    tmp_path: Path,
+) -> None:
+    application = Application(CFDXSession())
+    with pytest.raises(IsADirectoryError):
+        application.inspect_case_file(tmp_path)
+    with pytest.raises(FileNotFoundError):
+        application.inspect_case_file(tmp_path / "missing.h5")
+
+
+def test_application_open_results_still_opens_a_real_directory(
+    tmp_path: Path,
+) -> None:
+    application = Application(CFDXSession())
+    state = application.open_results(str(tmp_path))
+    assert state.results.directory == str(tmp_path)
+    assert state.results.frames == ()
+
+
+class _EvilStr(str):
+    def strip(self) -> str:  # type: ignore[override]
+        raise RuntimeError("evil strip")
+
+    def __hash__(self) -> int:
+        raise RuntimeError("evil hash")
+
+
+def test_results_contracts_reject_unclean_paths_directly(tmp_path: Path) -> None:
+    # The facade validates paths, but the exported contracts are also built
+    # directly: build_results_state stringified any object as the directory
+    # (123 -> "123", bytes -> "b'/tmp/x'", an exotic PathLike -> its repr)
+    # and a NUL/newline/surrogate/over-long path was stored verbatim in
+    # ResultsState/ResultFrameState/ResultDataset, only failing far later.
+    from cfdx.application import ResultFrameState, ResultsState
+
+    for bad in _UNCLEAN_PATHS:
+        if bad is not None:
+            with pytest.raises(ValueError):
+                build_results_state(None, directory=bad)  # type: ignore[arg-type]
+        with pytest.raises(ValueError):
+            build_results_state(
+                ResultSeries((ResultFrame(bad, 0),))  # type: ignore[arg-type]
+            )
+    for bad_text in ("", "   ", "a\x00b", "a\nb", "a\ud800b", "a\u202eb", "x" * 4097):
+        with pytest.raises(ValueError):
+            ResultsState(directory=bad_text)
+        with pytest.raises(ValueError):
+            ResultFrameState("result:0", bad_text, 0, None, None, True, ())
+        with pytest.raises(ValueError):
+            ResultDataset("d", "result:0", bad_text, ("p",))
+    with pytest.raises(ValueError):
+        ResultsState(directory=_EvilStr("ok"))  # type: ignore[arg-type]
+    # Valid forms keep working and are stored as plain path text.
+    state = build_results_state(sample_series(tmp_path), directory=tmp_path)
+    assert state.directory == str(tmp_path)
+    assert ResultsState(directory=str(tmp_path)).directory == str(tmp_path)
+
+
+def test_build_results_state_rejects_non_series_and_non_text_selection(
+    tmp_path: Path,
+) -> None:
+    # A non-series leaked a raw AttributeError and a non-text selection was
+    # silently dropped (123) or crashed on hashing (list/dict/hostile str),
+    # instead of the ValueError contract every other field here enforces.
+    for bad_series in (123, "series"):
+        with pytest.raises(ValueError):
+            build_results_state(bad_series)  # type: ignore[arg-type]
+    # Malformed frames are now rejected at ResultSeries construction.
+    for bad_frames in ("frames", (object(),)):
+        with pytest.raises(ValueError):
+            ResultSeries(bad_frames)  # type: ignore[arg-type]
+    series = sample_series(tmp_path)
+    for bad_selection in (123, ["result:0"], {"x": 1}, _EvilStr("result:0")):
+        with pytest.raises(ValueError):
+            build_results_state(series, selected_frame_id=bad_selection)  # type: ignore[arg-type]
+        with pytest.raises(ValueError):
+            build_results_state(series, selected_field=bad_selection)  # type: ignore[arg-type]
+    # An unknown but well-formed selection still falls back (stale UI state).
+    state = build_results_state(
+        series, selected_frame_id="result:99", selected_field="gone"
+    )
+    assert state.selected_frame_id is None
+    assert state.selected_field == "pressure"
+
+
+def test_results_contracts_reject_hostile_str_subclasses() -> None:
+    from cfdx.application import ResultFrameState, ResultsState
+
+    with pytest.raises(ValueError):
+        ResultFrameState("result:0", "a.vtu", 0, None, None, True, (_EvilStr("p"),))  # type: ignore[arg-type]
+    with pytest.raises(ValueError):
+        ResultsState(
+            frames=(
+                ResultFrameState("result:0", "a.vtu", 0, None, None, True, ("p",)),
+            ),
+            selected_field=_EvilStr("p"),  # type: ignore[arg-type]
+        )
+    with pytest.raises(ValueError):
+        DisplayObject("s", _EvilStr("surface"), "d")  # type: ignore[arg-type]

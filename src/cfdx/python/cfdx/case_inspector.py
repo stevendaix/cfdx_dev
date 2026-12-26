@@ -19,6 +19,15 @@ import h5py
 
 _FORMATS = {"CFDX", "CFDX-HDF5-mesh-v1"}
 
+# Summary consumers validate counts and byte sizes against the signed
+# 64-bit contract; shape-derived values above it are reported as unknown
+# instead of producing a summary those consumers reject wholesale.
+_MAX_COUNT = 2**63 - 1
+
+
+def _bounded_count(value: int) -> int | None:
+    return value if 0 <= value <= _MAX_COUNT else None
+
 
 def _int_parameter(
     value: Any, name: str, *, minimum: int, maximum: int | None = None
@@ -222,11 +231,53 @@ def _internal_object(h5: h5py.Group, path: str):
     return current
 
 
-def _first_dataset(h5: h5py.File, candidates: tuple[str, ...]):
+def _points_count(dataset: Any) -> int | None:
+    """Point count only from a plausible (n_points, dim) numeric dataset.
+
+    Any non-scalar dataset used to count: a 1-D string array named
+    ``points`` reported a mesh with ``n_points`` set to its length.
+    """
+    if (
+        isinstance(dataset, h5py.Dataset)
+        and dataset.ndim == 2
+        and dataset.shape[1] > 0
+        and dataset.dtype.kind in "fiu"
+    ):
+        return _bounded_count(int(dataset.shape[0]))
+    return None
+
+
+def _face_count(dataset: Any) -> int | None:
+    if (
+        isinstance(dataset, h5py.Dataset)
+        and dataset.ndim == 1
+        and dataset.dtype.kind in "iu"
+    ):
+        return _bounded_count(int(dataset.shape[0]))
+    return None
+
+
+def _offsets_cell_count(dataset: Any) -> int | None:
+    if (
+        isinstance(dataset, h5py.Dataset)
+        and dataset.ndim == 1
+        and dataset.shape[0] > 0
+        and dataset.dtype.kind in "iu"
+    ):
+        return _bounded_count(int(dataset.shape[0]) - 1)
+    return None
+
+
+def _first_count(h5: h5py.File, candidates: tuple[str, ...], counter) -> int | None:
+    """First plausible count among alternative layouts.
+
+    An invalid first candidate (scalar ``points`` beside a valid
+    ``mesh/points``) must not mask the valid alternative layout.
+    """
     for candidate in candidates:
-        dataset = _internal_object(h5, candidate)
-        if isinstance(dataset, h5py.Dataset):
-            return dataset
+        count = counter(_internal_object(h5, candidate))
+        if count is not None:
+            return count
     return None
 
 
@@ -299,46 +350,36 @@ def _mesh_counts(h5: h5py.File, regions: tuple[str, ...]):
             group = _internal_object(h5, f"regions/{name}")
             if not isinstance(group, h5py.Group):
                 return None, None, None
-            points = _internal_object(group, "points")
-            owner = _internal_object(group, "owner")
-            offsets = _internal_object(group, "cell_offsets")
-            if (
-                not isinstance(points, h5py.Dataset)
-                or not isinstance(owner, h5py.Dataset)
-                or points.ndim == 0
-                or owner.ndim == 0
-            ):
+            n_points = _points_count(_internal_object(group, "points"))
+            n_faces = _face_count(_internal_object(group, "owner"))
+            if n_points is None or n_faces is None:
                 return None, None, None
             raw_cells = _nonnegative_count(_safe_attribute(group, "n_cells"))
-            if (
-                raw_cells is None
-                and isinstance(offsets, h5py.Dataset)
-                and offsets.ndim == 1
-                and offsets.shape[0]
-            ):
-                raw_cells = max(0, int(offsets.shape[0]) - 1)
+            if raw_cells is None:
+                raw_cells = _offsets_cell_count(_internal_object(group, "cell_offsets"))
             if raw_cells is None:
                 return None, None, None
-            counts.append((int(points.shape[0]), int(owner.shape[0]), raw_cells))
-        return tuple(sum(item[i] for item in counts) for i in range(3))
+            counts.append((n_points, n_faces, raw_cells))
+        totals = tuple(
+            _bounded_count(sum(item[i] for item in counts)) for i in range(3)
+        )
+        if any(total is None for total in totals):
+            return None, None, None
+        return totals
 
-    points = _first_dataset(h5, ("points", "mesh/points", "mesh/topology/points"))
-    owner = _first_dataset(h5, ("owner", "mesh/owner", "mesh/topology/owner"))
-    offsets = _first_dataset(
-        h5,
-        ("cell_offsets", "mesh/cell_offsets", "mesh/topology/cell_offsets"),
+    n_points = _first_count(
+        h5, ("points", "mesh/points", "mesh/topology/points"), _points_count
     )
-    n_points = int(points.shape[0]) if points is not None and points.ndim else None
-    n_faces = int(owner.shape[0]) if owner is not None and owner.ndim else None
-    raw_cells = _nonnegative_count(_safe_attribute(h5, "n_cells"))
-    if (
-        raw_cells is None
-        and offsets is not None
-        and offsets.ndim == 1
-        and offsets.shape[0]
-    ):
-        raw_cells = max(0, int(offsets.shape[0]) - 1)
-    n_cells = raw_cells
+    n_faces = _first_count(
+        h5, ("owner", "mesh/owner", "mesh/topology/owner"), _face_count
+    )
+    n_cells = _nonnegative_count(_safe_attribute(h5, "n_cells"))
+    if n_cells is None:
+        n_cells = _first_count(
+            h5,
+            ("cell_offsets", "mesh/cell_offsets", "mesh/topology/cell_offsets"),
+            _offsets_cell_count,
+        )
     return n_points, n_faces, n_cells
 
 
@@ -377,9 +418,12 @@ def _case_config(h5: h5py.File) -> dict[str, Any] | None:
     project_config = _internal_object(h5, "case/config")
     if project_config is not None:
         dataset = project_config
-        if not isinstance(dataset, h5py.Dataset) or dataset.size != 1:
+        if not isinstance(dataset, h5py.Dataset) or dataset.shape != ():
+            # A size-1 array was rejected only after materializing it; a
+            # chunked, compressed fixed-string element then decompressed
+            # far beyond the 1 MiB budget its allocated storage suggested.
             return None
-        if dataset.dtype.kind not in "SUO":
+        if dataset.dtype.kind not in "SUO" or dataset.dtype.itemsize > 1_048_576:
             return None
         if dataset.id.get_storage_size() > 1_048_576:
             return None
@@ -624,6 +668,10 @@ def inspect_cfdx_file(path: str | Path, *, max_datasets: int = 300) -> CaseFileS
     """
     max_datasets = _int_parameter(max_datasets, "max_datasets", minimum=1, maximum=5000)
     source = Path(path)
+    if source.is_dir():
+        # An existing directory is not a missing file; reporting
+        # FileNotFoundError sent callers hunting for a path that exists.
+        raise IsADirectoryError(source)
     if not source.is_file():
         raise FileNotFoundError(source)
 
@@ -669,7 +717,9 @@ def inspect_cfdx_file(path: str | Path, *, max_datasets: int = 300) -> CaseFileS
                 return 1
             shape = tuple(int(size) for size in obj.shape)
             size_bytes = (
-                None if obj.dtype.kind == "O" else int(prod(shape) * obj.dtype.itemsize)
+                None
+                if obj.dtype.kind == "O"
+                else _bounded_count(int(prod(shape) * obj.dtype.itemsize))
             )
             datasets.append(
                 Hdf5DatasetInfo(
@@ -678,7 +728,7 @@ def inspect_cfdx_file(path: str | Path, *, max_datasets: int = 300) -> CaseFileS
                     dtype=str(obj.dtype),
                     size_bytes=size_bytes,
                     storage_bytes=(
-                        int(obj.id.get_storage_size())
+                        _bounded_count(int(obj.id.get_storage_size()))
                         if obj.dtype.kind != "O"
                         else None
                     ),
@@ -703,9 +753,7 @@ def inspect_cfdx_file(path: str | Path, *, max_datasets: int = 300) -> CaseFileS
         preview_block_reason = None
         region_link = h5.get("regions", getlink=True)
         region_object = _internal_object(h5, "regions")
-        if not has_mesh:
-            preview_block_reason = "mesh topology metadata is incomplete"
-        elif region_link is not None and not isinstance(region_object, h5py.Group):
+        if region_link is not None and not isinstance(region_object, h5py.Group):
             preview_block_reason = "region catalog must be an internal HDF5 group"
         elif regions_truncated:
             preview_block_reason = (
@@ -715,15 +763,24 @@ def inspect_cfdx_file(path: str | Path, *, max_datasets: int = 300) -> CaseFileS
             preview_block_reason = (
                 "region-grouped meshes require the streaming renderer"
             )
-        elif n_points is None or n_faces is None or n_cells is None:
-            preview_block_reason = "point, face and cell counts must all be declared"
-        elif max(n_points, n_faces, n_cells) > 100_000:
+        elif (
+            n_points is not None
+            and n_faces is not None
+            and n_cells is not None
+            and max(n_points, n_faces, n_cells) > 100_000
+        ):
             preview_block_reason = "mesh exceeds the 100k entity safety limit"
         elif not all(
             isinstance(_internal_object(h5, name), h5py.Dataset)
             for name in preview_datasets
         ):
-            preview_block_reason = "required surface topology datasets are missing"
+            # Keep the generic reason when there is no mesh at all; the
+            # specific missing-dataset reason only helps once counts exist.
+            preview_block_reason = (
+                "required surface topology datasets are missing"
+                if has_mesh
+                else "mesh topology metadata is incomplete"
+            )
         else:
             points_dataset = _internal_object(h5, "points")
             face_vertices_dataset = _internal_object(h5, "face_vertices")
@@ -764,6 +821,13 @@ def inspect_cfdx_file(path: str | Path, *, max_datasets: int = 300) -> CaseFileS
             elif face_vertices_dataset.ndim != 1:
                 preview_block_reason = (
                     "face connectivity must be a one-dimensional array"
+                )
+            elif n_points is None or n_faces is None or n_cells is None:
+                # After the dtype checks above, so an implausible topology
+                # dataset still reports its specific defect instead of the
+                # missing count it caused.
+                preview_block_reason = (
+                    "point, face and cell counts must all be declared"
                 )
             elif face_offsets_dataset.shape != (n_faces + 1,):
                 preview_block_reason = "face offsets do not match the face count"

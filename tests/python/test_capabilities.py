@@ -352,3 +352,79 @@ def test_capability_lookup_survives_hostile_str_subclass() -> None:
         evaluate_capability("x\x1b[31m" + "y" * 100_000, CapabilityContext())
     assert "\x1b" not in str(excinfo.value)
     assert len(str(excinfo.value)) < 200
+
+
+def test_capability_boundary_rejects_hostile_subclasses_and_separators() -> None:
+    from cfdx.capabilities import Prerequisite
+
+    class EvilStr(str):
+        def __hash__(self) -> int:
+            raise RuntimeError("hash boom")
+
+        def __eq__(self, other: object) -> bool:
+            raise RuntimeError("eq boom")
+
+    class EvilInt(int):
+        def __lt__(self, other: int) -> bool:
+            raise RuntimeError("lt boom")
+
+    class EvilPrerequisite(Prerequisite):
+        def __eq__(self, other: object) -> bool:
+            raise RuntimeError("prerequisite eq boom")
+
+        __hash__ = object.__hash__  # type: ignore[assignment]
+
+    class EvilContext(CapabilityContext):
+        armed = False
+
+        def __getattribute__(self, name: str) -> object:
+            if name == "simulation_active" and type(self).armed:
+                raise RuntimeError("context boom")
+            return super().__getattribute__(name)
+
+    # Line/paragraph separators spoof multiline labels/tips like the
+    # control/format characters already rejected.
+    for separator in ("\u2028", "\u2029"):
+        with pytest.raises(ValueError):
+            Capability("workbench.action.fake", f"Run{separator}now", 1, ())
+        with pytest.raises(ValueError):
+            Prerequisite("renderer", f"a renderer{separator}trust me")
+    # Exact str/int only: subclasses with hostile __hash__/__eq__/__lt__
+    # must fail as ValueError at construction, not crash later consumers.
+    with pytest.raises(ValueError):
+        Capability(EvilStr("workbench.action.fake"), "Fake", 1, ())  # type: ignore[arg-type]
+    with pytest.raises(ValueError):
+        Capability("workbench.action.fake", EvilStr("Fake"), 1, ())  # type: ignore[arg-type]
+    with pytest.raises(ValueError):
+        Capability("workbench.action.fake", "Fake", EvilInt(1), ())  # type: ignore[arg-type]
+    with pytest.raises(ValueError):
+        Capability("workbench.action.fake", "Fake", 10**100000, ())
+    idle = PREREQUISITES["idle"]
+    with pytest.raises(ValueError):
+        Capability(
+            "workbench.action.fake",
+            "Fake",
+            1,
+            (EvilPrerequisite(idle.key, idle.description),),
+        )
+    run = CAPABILITIES["workbench.action.run"]
+    with pytest.raises(ValueError):
+        CapabilityStatus(run, False, (EvilPrerequisite(idle.key, idle.description),))
+    evil_context = EvilContext()
+    EvilContext.armed = True
+    with pytest.raises(ValueError):
+        evaluate_capability("workbench.action.run", evil_context)
+    # Missing prerequisites keep the capability's canonical order, as
+    # evaluate_capability produces them.
+    contour = CAPABILITIES["workbench.action.contour"]
+    with pytest.raises(ValueError, match="canonical order"):
+        CapabilityStatus(
+            contour,
+            False,
+            (PREREQUISITES["dataset"], PREREQUISITES["renderer"]),
+        )
+    # The unknown-capability error stays bounded for hostile type names too.
+    huge_type = type("A" * 100_000, (), {})
+    with pytest.raises(KeyError) as excinfo:
+        evaluate_capability(huge_type(), CapabilityContext())  # type: ignore[arg-type]
+    assert len(str(excinfo.value)) < 200

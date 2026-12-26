@@ -3,16 +3,54 @@
 from __future__ import annotations
 
 import math
+import os
+import unicodedata
 from dataclasses import dataclass
 from pathlib import Path
 
-from ..results_series import ResultSeries
+from ..results_series import ResultFrame, ResultSeries
 
 
 def _require_text(value: object, label: str) -> str:
-    if not isinstance(value, str) or not value.strip():
+    # Exact str: a hostile subclass overriding strip/hash crashed
+    # validation and the set lookups below with a raw RuntimeError.
+    if type(value) is not str or not value.strip():
         raise ValueError(f"{label} must be a non-empty string")
     return value
+
+
+def _require_path_text(value: object, label: str) -> str:
+    """Stored path text under the same clean-text rules as Project paths.
+
+    The facade validates before delegating, but these contracts are also
+    built directly: a NUL/newline/surrogate/over-long path stored verbatim
+    only failed when something later tried to open or display it. Exact
+    ``str`` only, so a hostile subclass cannot crash validation itself.
+    """
+    if type(value) is not str or not value.strip():
+        raise ValueError(f"{label} must be a non-empty string")
+    if len(value) > 4096:
+        raise ValueError(f"{label} is too long")
+    if any(unicodedata.category(char) in {"Cc", "Cf", "Cs"} for char in value):
+        raise ValueError(f"{label} must be clean text")
+    return value
+
+
+def _checked_path_text(value: object, label: str) -> str:
+    """Path argument (``str``/``PathLike``) as stored path text.
+
+    ``str(directory)`` stored ``"123"`` for an int, ``"b'/tmp/x'"`` for
+    bytes and the repr of an exotic PathLike; resolve ``os.fspath``
+    exactly once and validate what will actually be stored instead.
+    """
+    if isinstance(value, (str, os.PathLike)):
+        try:
+            raw = os.fspath(value)
+        except TypeError:
+            raise ValueError(f"{label} must be a string or path") from None
+    else:
+        raise ValueError(f"{label} must be a string or path")  # noqa: TRY004
+    return str(Path(_require_path_text(raw, label)))
 
 
 def _require_fields(value: object, label: str) -> tuple[str, ...]:
@@ -52,7 +90,7 @@ class ResultFrameState:
 
     def __post_init__(self) -> None:
         _require_text(self.stable_id, "result frame stable_id")
-        _require_text(self.path, "result frame path")
+        _require_path_text(self.path, "result frame path")
         _require_count(self.sequence, "result frame sequence")
         object.__setattr__(self, "time", _require_time(self.time, "result frame time"))
         if self.iteration is not None:
@@ -73,7 +111,7 @@ class ResultsState:
 
     def __post_init__(self) -> None:
         if self.directory is not None:
-            _require_text(self.directory, "results directory")
+            _require_path_text(self.directory, "results directory")
         if isinstance(self.frames, (str, bytes)) or not isinstance(
             self.frames, (tuple, list)
         ):
@@ -129,7 +167,7 @@ class ResultDataset:
     def __post_init__(self) -> None:
         _require_text(self.stable_id, "result dataset stable_id")
         _require_text(self.frame_id, "result dataset frame_id")
-        _require_text(self.path, "result dataset path")
+        _require_path_text(self.path, "result dataset path")
         object.__setattr__(
             self, "fields", _require_fields(self.fields, "result dataset fields")
         )
@@ -155,7 +193,7 @@ class DisplayObject:
 
     def __post_init__(self) -> None:
         _require_text(self.stable_id, "display object stable_id")
-        if self.kind not in _DISPLAY_KINDS:
+        if type(self.kind) is not str or self.kind not in _DISPLAY_KINDS:
             raise ValueError(f"unsupported display object kind: {self.kind!r}")
         _require_text(self.dataset_id, "display object dataset_id")
         if self.field is not None:
@@ -170,8 +208,8 @@ class DisplayObject:
                 raise ValueError("display object parameters must be key/value pairs")
             key, value = entry
             _require_text(key, "display object parameter name")
-            if not isinstance(value, str):
-                raise ValueError("display object parameter values must be strings")  # noqa: TRY004 - ValueError contract
+            if type(value) is not str:
+                raise ValueError("display object parameter values must be strings")
             parameters.append((key, value))
         if len({key for key, _ in parameters}) != len(parameters):
             raise ValueError("display object parameters must not contain duplicates")
@@ -225,17 +263,43 @@ def build_results_state(
     selected_frame_id: str | None = None,
     selected_field: str | None = None,
 ) -> ResultsState:
+    # Validate the boundary arguments before converting any frame: a
+    # non-series leaked a raw AttributeError, ``str()`` stored any object
+    # as the directory/frame path, and a non-text selection was silently
+    # dropped or crashed on hashing, unlike every other field here.
+    checked_directory = (
+        None
+        if directory is None
+        else _checked_path_text(directory, "results directory")
+    )
+    for selection, label in (
+        (selected_frame_id, "selected_frame_id"),
+        (selected_field, "selected_field"),
+    ):
+        if selection is not None and type(selection) is not str:
+            raise ValueError(f"{label} must be a string or None")
+    raw_frames: tuple[ResultFrame, ...] = ()
+    if series is not None:
+        if not isinstance(series, ResultSeries):
+            raise ValueError("result series must be a ResultSeries or None")
+        if isinstance(series.frames, (str, bytes)) or not isinstance(
+            series.frames, (tuple, list)
+        ):
+            raise ValueError("result series frames must be a tuple of ResultFrame")
+        if any(not isinstance(frame, ResultFrame) for frame in series.frames):
+            raise ValueError("result series frames must be a tuple of ResultFrame")
+        raw_frames = tuple(series.frames)
     frames = tuple(
         ResultFrameState(
             stable_id=f"result:{frame.sequence}",
-            path=str(frame.path),
+            path=_checked_path_text(frame.path, "result frame path"),
             sequence=frame.sequence,
             time=frame.time,
             iteration=frame.iteration,
             complete=frame.complete,
             fields=frame.fields,
         )
-        for frame in (series.frames if series is not None else ())
+        for frame in raw_frames
     )
     if len({frame.stable_id for frame in frames}) != len(frames):
         raise ValueError("result series contains duplicate frame sequences")
@@ -247,7 +311,7 @@ def build_results_state(
     if selected_field not in field_names:
         selected_field = next(iter(sorted(field_names)), None)
     return ResultsState(
-        directory=str(directory) if directory is not None else None,
+        directory=checked_directory,
         frames=frames,
         selected_frame_id=selected_frame_id,
         selected_field=selected_field,

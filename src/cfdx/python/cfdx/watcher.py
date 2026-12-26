@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import errno
 import math
 import os
 import threading
@@ -59,7 +60,16 @@ class ResultWatcher:
         except UnicodeEncodeError:
             raise ValueError("directory must be encodable text") from None
         directory = Path(raw)
-        if directory.exists() and not directory.is_dir():
+        try:
+            exists = directory.exists()
+            is_directory = directory.is_dir() if exists else False
+        except OSError as exc:
+            # A component beyond NAME_MAX leaks ENAMETOOLONG from
+            # exists(); it can never name a directory to watch.
+            if exc.errno != errno.ENAMETOOLONG:
+                raise
+            raise ValueError("directory must be a directory") from None
+        if exists and not is_directory:
             raise ValueError("directory must be a directory")
         if not callable(callback):
             raise TypeError("callback must be callable")

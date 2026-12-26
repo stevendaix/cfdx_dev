@@ -753,3 +753,102 @@ def test_inspector_rejects_non_integer_budgets_and_dataset_paths(tmp_path):
         read_hdf5_dataset_statistics(path, "/values", block_bytes=True)
     # Numpy integers remain valid budgets.
     assert inspect_cfdx_file(path, max_datasets=np.int64(3)).datasets
+
+
+def test_inspect_does_not_materialize_compressed_oversized_config(tmp_path):
+    # A size-1 fixed-string config array can be chunked and gzip-compressed:
+    # its allocated storage passed the 1 MiB check while inspection still
+    # materialized the full 20 MB logical string before rejecting it.
+    import tracemalloc
+
+    path = tmp_path / "compressed-config.h5"
+    payload = (
+        b'{"name":"x","physics":{},"numerics":{},"boundaries":{}}' + b" " * 20_000_000
+    )
+    with h5py.File(path, "w") as h5:
+        h5.create_dataset(
+            "case/config",
+            data=np.array([payload], dtype=f"S{len(payload)}"),
+            chunks=(1,),
+            compression="gzip",
+            compression_opts=9,
+        )
+    assert path.stat().st_size < 1_048_576
+
+    tracemalloc.start()
+    try:
+        summary = inspect_cfdx_file(path)
+        _current, peak = tracemalloc.get_traced_memory()
+    finally:
+        tracemalloc.stop()
+    assert not summary.has_case_config
+    assert peak < 4_000_000
+
+
+def test_inspect_bounds_shape_derived_counts_and_sizes(tmp_path):
+    # Sparse chunked shapes can declare counts and logical sizes above the
+    # int64 contract every summary consumer validates; the inspector used
+    # to emit them verbatim, so its own panel rejected the whole summary.
+    path = tmp_path / "huge-sparse.h5"
+    with h5py.File(path, "w") as h5:
+        h5.attrs["format"] = "CFDX"
+        h5.create_dataset("points", shape=(2**62, 3), dtype="f8", chunks=(1024, 3))
+        h5.create_dataset("owner", shape=(2**62,), dtype="u8", chunks=(4096,))
+        h5.create_dataset("cell_offsets", shape=(2**62,), dtype="u8", chunks=(4096,))
+
+    summary = inspect_cfdx_file(path)
+
+    # Single-axis counts stay within the int64 contract (HDF5 dimensions
+    # cap at 2**63 - 1); the logical byte sizes do not.
+    assert summary.n_points == 2**62
+    assert summary.n_faces == 2**62
+    assert summary.n_cells == 2**62 - 1
+    assert summary.has_mesh
+    assert not summary.preview_supported
+    assert all(item.size_bytes is None for item in summary.datasets)
+
+    region_path = tmp_path / "region-sum-overflow.h5"
+    with h5py.File(region_path, "w") as h5:
+        for name in ("a", "b"):
+            group = h5.create_group(f"regions/{name}")
+            group.attrs["n_cells"] = 2**63 - 1
+            group.create_dataset("points", shape=(4, 3), dtype="f8")
+            group.create_dataset("owner", shape=(4,), dtype="u8")
+    region_summary = inspect_cfdx_file(region_path)
+    assert region_summary.n_cells is None
+    assert not region_summary.has_mesh
+
+
+def test_inspect_mesh_counts_require_plausible_topology_datasets(tmp_path):
+    # Counts used to come from any non-scalar points/owner dataset: a 1-D
+    # string array reported has_mesh with n_points=len, a 2-D owner
+    # reported n_faces from its first axis, and string cell_offsets
+    # invented a cell count.
+    path = tmp_path / "implausible-topology.h5"
+    with h5py.File(path, "w") as h5:
+        h5.attrs["format"] = "CFDX"
+        h5.create_dataset("points", data=np.array([b"a", b"b", b"c", b"d"]))
+        h5.create_dataset("owner", data=np.zeros((4, 3)))
+        h5.create_dataset("cell_offsets", data=np.array(["a", "b", "c"], dtype=object))
+
+    summary = inspect_cfdx_file(path)
+
+    assert not summary.has_mesh
+    assert summary.n_points is None
+    assert summary.n_faces is None
+    assert summary.n_cells is None
+
+    # An invalid first candidate must not mask a valid alternative layout.
+    fallback_path = tmp_path / "fallback-layout.h5"
+    with h5py.File(fallback_path, "w") as h5:
+        h5.attrs["format"] = "CFDX"
+        h5.create_dataset("points", data=np.array(1.0))
+        h5.create_dataset("mesh/points", data=np.zeros((4, 3)))
+        h5.create_dataset("owner", data=np.zeros((4, 3)))
+        h5.create_dataset("mesh/owner", data=[0, 0, 0, 0])
+        h5.attrs["n_cells"] = 1
+
+    fallback = inspect_cfdx_file(fallback_path)
+    assert fallback.has_mesh
+    assert fallback.n_points == 4
+    assert fallback.n_faces == 4

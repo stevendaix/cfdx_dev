@@ -146,3 +146,49 @@ def test_parser_rejects_non_string_line():
 
     with pytest.raises(TypeError):
         SolverMetricsParser().parse(None)  # type: ignore[arg-type]
+
+
+def test_solver_metrics_rejects_hostile_and_unclean_forms() -> None:
+    import pytest
+    from cfdx.metrics import SolverMetrics
+
+    class BadStr(str):
+        def strip(self, *args):  # type: ignore[override]
+            raise RuntimeError("boom")
+
+    class BadFloat(float):
+        def __float__(self):  # type: ignore[override]
+            raise RuntimeError("boom")
+
+    class BadIndex:
+        def __index__(self):
+            raise RuntimeError("boom")
+
+    class BadTuple(tuple):
+        def __iter__(self):  # type: ignore[override]
+            raise RuntimeError("boom")
+
+    for kwargs in (
+        {"residuals": (("p\u200b", 1.0),)},  # ZWSP format character
+        {"residuals": (("p\u202e", 1.0),)},  # bidi control
+        {"residuals": (("p" * 1025, 1.0),)},
+        {"residuals": ((BadStr("p"), 1.0),)},
+        {"time": BadFloat(1.0)},
+        {"residuals": (("p", BadFloat(1.0)),)},
+        {"iteration": BadIndex()},
+        {"iteration": 2**64},
+        {"residuals": BadTuple((("p", 1.0),))},
+        {"residuals": (BadTuple(("p", 1.0)),)},
+    ):
+        with pytest.raises(ValueError):
+            SolverMetrics(**kwargs)
+    metrics = SolverMetrics(iteration=3, residuals=(("p", 1.0),))
+    assert metrics.residual(BadStr("p")) is None  # type: ignore[arg-type]
+    assert metrics.residual("p") == 1.0
+
+
+def test_parser_underscore_suffix_is_not_truncated() -> None:
+    parser = SolverMetricsParser()
+    assert parser.parse("CFL=0.5_foo") is None
+    assert parser.parse("time=1_000") is None
+    assert parser.parse("CFL=0.5") is not None

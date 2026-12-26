@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import math
 import re
+import unicodedata
 from collections import deque
 from pathlib import Path
 from weakref import ref
@@ -464,8 +465,17 @@ class ProbesPanel(QWidget):
         comparison: list[ProbeSeries] = []
         for source, series in runs:
             base_label = source.stem or source.name
-            base_label = (
-                base_label.replace(",", " ").replace("\r", " ").replace("\n", " ")
+            # ProbeSeries names must be clean text (no comma or control/
+            # format/surrogate characters, which would break the CSV
+            # round-trip); a file name may carry any of those, so map
+            # them to spaces instead of failing the comparison load.
+            base_label = "".join(
+                " "
+                if char == ","
+                or char in "\u2028\u2029"
+                or unicodedata.category(char) in {"Cc", "Cf", "Cs"}
+                else char
+                for char in base_label
             )
             label_counts[base_label] = label_counts.get(base_label, 0) + 1
             run_label = (
