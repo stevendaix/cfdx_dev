@@ -436,3 +436,19 @@ def test_read_case_rejects_non_integer_identity_attributes(
 
     with pytest.raises(ValueError):
         read_case(path)
+
+
+def test_case_pathlike_returning_non_text_uses_value_error_contract(
+    tmp_path: Path,
+) -> None:
+    # Same leak as dat_io: _validate_path/_validate_dat_path accepted any
+    # PathLike, then Path() raised a raw TypeError when __fspath__ returned
+    # bytes instead of the documented ValueError.
+    class BadPath:
+        def __fspath__(self) -> bytes:
+            return b"channel.cfdx.h5"
+
+    with pytest.raises(ValueError, match="must be a path"):
+        read_case(BadPath())
+    with pytest.raises(ValueError, match="must be a path"):
+        save_case_with_dat(make_session(), tmp_path / "channel.cfdx.h5", BadPath())

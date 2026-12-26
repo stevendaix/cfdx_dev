@@ -92,3 +92,50 @@ def test_project_rejects_existing_directory(tmp_path: Path) -> None:
     link.symlink_to(directory, target_is_directory=True)
     with pytest.raises(ValueError, match="must be a file"):
         Project(link)
+
+
+@pytest.mark.parametrize(
+    "bad",
+    [
+        # case_io rejects Cc/Cf path text on every save/load/validate, so a
+        # Project built around one was a dead artifact that only failed
+        # deep inside persistence instead of at this boundary.
+        "a\x01b.cfdx.h5",
+        "a\nb.cfdx.h5",
+        "a\tb.cfdx.h5",
+        "a\x7fb.cfdx.h5",
+        "a\u202eb.cfdx.h5",
+        "a\u200db.cfdx.h5",
+        "dir\x01/channel.cfdx.h5",
+        # Beyond the 4096-char path bound case_io enforces, and a single
+        # over-long component: both used to escape construction as a raw
+        # OSError from the exists() stat instead of the ValueError contract.
+        "/".join(["d"] * 2100) + "/channel.cfdx.h5",
+        "a" * 300 + ".cfdx.h5",
+    ],
+)
+def test_project_rejects_unclean_or_unusable_paths(bad) -> None:
+    with pytest.raises(ValueError):
+        Project(bad)
+
+
+def test_project_rejects_pathlike_returning_non_text() -> None:
+    class BadPath:
+        def __fspath__(self):
+            return 123
+
+    with pytest.raises(ValueError, match="string or path"):
+        Project(BadPath())
+
+
+def test_project_rejects_dangling_or_looping_symlink(tmp_path: Path) -> None:
+    # exists() is False for both, so they slipped past the directory/FIFO
+    # check and save() only failed deep inside HDF5 with FileExistsError.
+    dangling = tmp_path / "dangling.cfdx.h5"
+    dangling.symlink_to(tmp_path / "target.cfdx.h5")
+    with pytest.raises(ValueError, match="must be a file"):
+        Project(dangling)
+    loop = tmp_path / "loop.cfdx.h5"
+    loop.symlink_to(loop)
+    with pytest.raises(ValueError, match="must be a file"):
+        Project(loop)

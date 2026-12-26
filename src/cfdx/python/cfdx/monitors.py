@@ -7,6 +7,7 @@ import math
 import operator
 import os
 import tempfile
+import unicodedata
 from bisect import bisect_left
 from collections.abc import Mapping
 from dataclasses import dataclass
@@ -22,12 +23,13 @@ class MonitorSample:
 
 
 def _valid_name(value: object, *, allow_spaces: bool = False) -> bool:
-    if not isinstance(value, str) or not value or value != value.strip():
+    if type(value) is not str or not value or len(value) > 1024:
+        return False
+    if value != value.strip():
         return False
     if any(
         (character.isspace() and not (allow_spaces and character == " "))
-        or ord(character) < 0x20
-        or 0x7F <= ord(character) <= 0x9F
+        or unicodedata.category(character) in {"Cc", "Cf", "Cs", "Zl", "Zp"}
         for character in value
     ):
         return False
@@ -38,40 +40,45 @@ def _valid_name(value: object, *, allow_spaces: bool = False) -> bool:
     return True
 
 
+def _validated_iteration(value: object) -> int:
+    if isinstance(value, bool):
+        raise ValueError("invalid monitor iteration")  # noqa: TRY004
+    try:
+        iteration = operator.index(value)  # type: ignore[arg-type]
+    except Exception:  # noqa: BLE001 - a hostile __index__ is invalid input
+        raise ValueError("invalid monitor iteration") from None
+    if type(iteration) is not int or not 0 <= iteration <= 2**64 - 1:
+        raise ValueError("invalid monitor iteration")
+    return iteration
+
+
+def _validated_number(value: object, label: str) -> float:
+    if type(value) not in (int, float):
+        raise ValueError(f"invalid monitor {label}")
+    try:
+        number = float(value)
+    except OverflowError:
+        raise ValueError(f"invalid monitor {label}") from None
+    if not math.isfinite(number):
+        raise ValueError(f"invalid monitor {label}")
+    return number
+
+
 def _validated_sample(sample: MonitorSample) -> MonitorSample:
     if not isinstance(sample, MonitorSample):
         raise TypeError("sample must be a MonitorSample")
-    if isinstance(sample.iteration, bool):
-        raise ValueError("invalid monitor iteration")  # noqa: TRY004
-    try:
-        iteration = operator.index(sample.iteration)
-    except TypeError:
-        raise ValueError("invalid monitor iteration") from None
-    if iteration < 0:
-        raise ValueError("invalid monitor iteration")
-    if isinstance(sample.time, bool) or not isinstance(sample.time, (int, float)):
-        raise ValueError("invalid monitor time")  # noqa: TRY004
-    try:
-        time_value = float(sample.time)
-    except OverflowError:
-        raise ValueError("invalid monitor time") from None
-    if not math.isfinite(time_value) or time_value < 0:
+    iteration = _validated_iteration(sample.iteration)
+    time_value = _validated_number(sample.time, "time")
+    if time_value < 0:
         raise ValueError("invalid monitor time")
-    if not isinstance(sample.values, Mapping):
-        raise ValueError("invalid monitor values")  # noqa: TRY004
+    if type(sample.values) is not dict:
+        raise ValueError("invalid monitor values")
+    raw_values = sample.values
     values: dict[str, float] = {}
-    for key, value in sample.values.items():
+    for key, value in raw_values.items():
         if not _valid_name(key):
             raise ValueError("invalid monitor value name")
-        if isinstance(value, bool) or not isinstance(value, (int, float)):
-            raise ValueError("invalid monitor value")  # noqa: TRY004
-        try:
-            value_float = float(value)
-        except OverflowError:
-            raise ValueError("invalid monitor value") from None
-        if not math.isfinite(value_float):
-            raise ValueError("invalid monitor value")
-        values[key] = value_float
+        values[key] = _validated_number(value, "value")
     return MonitorSample(iteration, time_value, values)
 
 
@@ -85,8 +92,8 @@ def _validated_series(name: object, samples: object) -> list[MonitorSample]:
     """
     if not _valid_name(name, allow_spaces=True):
         raise ValueError("invalid monitor series name")
-    if not isinstance(samples, (list, tuple)):
-        raise ValueError("invalid monitor series samples")  # noqa: TRY004
+    if type(samples) not in (list, tuple):
+        raise ValueError("invalid monitor series samples")
     validated = [_validated_sample(sample) for sample in samples]
     for previous, current in pairwise(validated):
         if current.iteration < previous.iteration or current.time < previous.time:
@@ -95,9 +102,18 @@ def _validated_series(name: object, samples: object) -> list[MonitorSample]:
 
 
 def _validated_path(path: str | Path) -> Path:
-    if not isinstance(path, (str, os.PathLike)):
+    if type(path) is str:
+        raw_path: object = path
+    elif isinstance(path, os.PathLike):
+        try:
+            raw_path = os.fspath(path)
+        except Exception:  # noqa: BLE001 - a hostile __fspath__ is invalid input
+            raise TypeError("monitor series path must be a string or path") from None
+    else:
         raise TypeError("monitor series path must be a string or path")
-    destination = Path(path)
+    if type(raw_path) is not str:
+        raise TypeError("monitor series path must be a string or path")
+    destination = Path(raw_path)
     if not str(destination) or "\x00" in str(destination):
         raise ValueError("monitor series path must not be empty")
     return destination
@@ -197,23 +213,21 @@ class MonitorSeries:
     @classmethod
     def from_dict(cls, payload: Mapping[str, object]) -> MonitorSeries:
         """Reconstruct a monitor series while applying the normal monotonic contract."""
-        if not isinstance(payload, Mapping):
-            raise ValueError("invalid monitor series payload")  # noqa: TRY004
+        if type(payload) is not dict:
+            raise ValueError("invalid monitor series payload")
         if set(payload) != {"name", "samples"}:
             raise ValueError("invalid monitor series payload")
         name = payload.get("name")
         raw_samples = payload.get("samples")
         if not _valid_name(name, allow_spaces=True):
             raise ValueError("invalid monitor series name")
-        if not isinstance(raw_samples, list):
-            raise ValueError("invalid monitor series samples")  # noqa: TRY004
+        if type(raw_samples) is not list:
+            raise ValueError("invalid monitor series samples")
         samples: list[MonitorSample] = []
         for raw in raw_samples:
-            if not isinstance(raw, Mapping) or set(raw) != {
-                "iteration",
-                "time",
-                "values",
-            }:
+            if type(raw) is not dict:
+                raise ValueError("invalid monitor sample payload")
+            if set(raw) != {"iteration", "time", "values"}:
                 raise ValueError("invalid monitor sample payload")
             samples.append(
                 MonitorSample(
@@ -251,14 +265,7 @@ class MonitorSeries:
         return cls.from_dict(payload)
 
     def at(self, iteration: int) -> MonitorSample:
-        if isinstance(iteration, bool):
-            raise ValueError("invalid monitor iteration")  # noqa: TRY004
-        try:
-            wanted = operator.index(iteration)
-        except TypeError:
-            raise ValueError("invalid monitor iteration") from None
-        if wanted < 0:
-            raise ValueError("invalid monitor iteration")
+        wanted = _validated_iteration(iteration)
         for sample in reversed(_validated_series(self.name, self.samples)):
             if sample.iteration == wanted:
                 return sample

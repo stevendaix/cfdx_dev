@@ -105,10 +105,24 @@ def _clean_text(
     return value
 
 
+def _resolved_path(value: object, message: str) -> Path:
+    # A PathLike whose __fspath__ returns bytes/int passes isinstance, so
+    # Path(value) leaked a raw TypeError where a direct int/bytes argument
+    # gets the documented ValueError.
+    if isinstance(value, (str, os.PathLike)):
+        try:
+            raw = os.fspath(value)
+        except TypeError:
+            raise ValueError(message) from None
+    else:
+        raise ValueError(message)  # noqa: TRY004
+    if not isinstance(raw, str):
+        raise ValueError(message)  # noqa: TRY004
+    return Path(raw)
+
+
 def _validate_path(path: Path) -> Path:
-    if not isinstance(path, (str, os.PathLike)):
-        raise ValueError("CFDX case path must be a path")  # noqa: TRY004
-    path = Path(path)
+    path = _resolved_path(path, "CFDX case path must be a path")
     _clean_text(str(path), "path")
     if not path.name.lower().endswith(".cfdx.h5") or not path.name[: -len(".cfdx.h5")]:
         raise ValueError("CFDX case must use the canonical .cfdx.h5 extension")
@@ -116,9 +130,7 @@ def _validate_path(path: Path) -> Path:
 
 
 def _validate_dat_path(path: Path) -> Path:
-    if not isinstance(path, (str, os.PathLike)):
-        raise ValueError("DAT checkpoint path must be a path")  # noqa: TRY004
-    path = Path(path)
+    path = _resolved_path(path, "DAT checkpoint path must be a path")
     _clean_text(str(path), "path")
     if not path.name:
         raise ValueError("DAT checkpoint path must name a file")

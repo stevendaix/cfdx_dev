@@ -2,9 +2,12 @@
 
 from __future__ import annotations
 
+import unicodedata
 from dataclasses import dataclass
 
 from .setup_model import Parameter, ParameterType
+
+_MAX_NAME = 1024
 
 
 @dataclass(frozen=True)
@@ -26,23 +29,31 @@ class MaterialSpec:
         )
 
     def validate(self) -> None:
-        if not isinstance(self.name, str) or not self.name.strip():
+        # Exact str only: a hostile subclass could raise from strip()
+        # instead of validating, and a padded name is a distinct material
+        # from its stripped form in case/HDF5 artifacts, so " air " would
+        # silently not be "air".
+        if type(self.name) is not str or not self.name.strip():
             raise ValueError("material name must not be empty")
-        # A padded name is a distinct material from its stripped form in
-        # case/HDF5 artifacts, so " air " would silently not be "air".
         if self.name != self.name.strip():
             raise ValueError("material name must not have surrounding whitespace")
-        # The name is written to case/HDF5 artifacts: control characters and
-        # lone surrogates would corrupt or crash that serialization later.
-        if any(ord(char) < 0x20 or ord(char) == 0x7F for char in self.name):
-            raise ValueError("material name must not contain control characters")
-        try:
-            self.name.encode("utf-8")
-        except UnicodeEncodeError:
-            raise ValueError("material name must be encodable text") from None
+        # The name is written to case/HDF5 artifacts: control/format
+        # characters, line/paragraph separators and lone surrogates would
+        # corrupt or crash that serialization later, and a format-character
+        # variant (ZWSP, bidi) would alias a distinct material. Bound the
+        # length so the name also stays safe to quote in messages.
+        if len(self.name) > _MAX_NAME or any(
+            unicodedata.category(char) in {"Cc", "Cf", "Cs", "Zl", "Zp"}
+            for char in self.name
+        ):
+            raise ValueError("material name must be clean bounded text")
         # Type/finiteness first: range comparisons on str/None crash with
-        # TypeError instead of the documented ValueError.
+        # TypeError instead of the documented ValueError. Exact int/float
+        # only: a hostile subclass could raise from its comparison
+        # operators instead of comparing (bool is already excluded).
         for parameter in self.parameters():
+            if type(parameter.value) not in (int, float):
+                raise ValueError(f"{parameter.name}: expected finite real")
             try:
                 parameter.validate()
             except OverflowError:
