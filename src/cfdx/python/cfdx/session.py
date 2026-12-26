@@ -11,7 +11,7 @@ from dataclasses import dataclass, field
 from enum import Enum
 from typing import Any
 
-from .case import Case
+from .case import Case, validated_mpi_ranks
 from .dat_io import DatField
 
 
@@ -86,8 +86,8 @@ def _non_negative_finite(value: Any, name: str) -> float:
         raise ValueError(f"{name} must be a non-negative finite number")  # noqa: TRY004
     try:
         number = float(value)
-    except OverflowError:
-        raise ValueError(f"{name} must be a non-negative finite number")
+    except Exception:  # noqa: BLE001 - a hostile __float__ is invalid input
+        raise ValueError(f"{name} must be a non-negative finite number") from None
     if not math.isfinite(number) or number < 0:
         raise ValueError(f"{name} must be a non-negative finite number")
     return number
@@ -182,12 +182,13 @@ class CFDXSession:
         try:
             if not isinstance(self.case, Case):
                 raise ValueError("case must be a Case")  # noqa: TRY004
-            ranks = _non_negative_int(self.case.execution.mpi_ranks, "mpi_ranks")
-        except (AttributeError, ValueError):
-            ranks = 0
-        if ranks < 1:
+            # Same exact-int contract as every launch path. A mutated
+            # execution object may raise anything from mpi_ranks access;
+            # fail closed instead of leaving the session stuck VALIDATING.
+            validated_mpi_ranks(self.case.execution)
+        except Exception:  # noqa: BLE001 - invalid configuration, see above
             self.state = SimulationState.FAILED
-            raise ValueError("mpi_ranks must be a positive integer")
+            raise ValueError("mpi_ranks must be a positive integer") from None
         self.state = SimulationState.READY
 
     def run(self) -> None:

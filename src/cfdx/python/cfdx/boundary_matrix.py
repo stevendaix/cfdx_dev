@@ -66,6 +66,12 @@ def _valid_fields(fields: object) -> bool:
     )
 
 
+def _condition_keys(field: str) -> set[str]:
+    if field == "velocity":
+        return {"velocity_type", "velocity_value"}
+    return {"scalar_type", "value", "gradient"}
+
+
 def _allowed_modes(field: str) -> frozenset[str]:
     if field == "velocity":
         return _VELOCITY_MODES
@@ -177,6 +183,27 @@ def remove_field_condition(
     fields = boundary.get("fields", [])
     if not _valid_fields(fields) or type(field) is not str or field not in fields:
         raise ValueError("field is not configured on this patch")
+    # Condition-bearing data that is neither the removed field nor a
+    # remaining declared field must not vanish in the collapse. The
+    # matrix only displays declared fields, so an orphan staged entry
+    # or stray legacy keys are invisible to whoever confirms removing
+    # one field; dropping them would also launder a boundary that
+    # validate/runtime reject into an apparently valid one. Legacy
+    # keys are only the removed field's own condition in the canonical
+    # single-field shape with no staged entry duplicating it.
+    staged = boundary.get("field_conditions", {})
+    if not isinstance(staged, Mapping):
+        raise ValueError("staged field conditions must be a mapping")  # noqa: TRY004
+    for name in staged:
+        if type(name) is not str or name not in fields:
+            raise ValueError(f"staged condition for undeclared field: {name!r}")
+    legacy = {key for key in _LEGACY if key in boundary}
+    if legacy and not (
+        len(fields) == 1 and not staged and legacy <= _condition_keys(fields[0])
+    ):
+        raise ValueError(
+            "legacy boundary condition keys are inconsistent with the declared fields"
+        )
     remaining = [name for name in fields if name != field]
     values = {name: condition_for_field(boundary, name) for name in remaining}
     if any(not values[name] for name in remaining):
@@ -196,12 +223,7 @@ def remove_field_condition(
     # incomplete or garbage remaining condition (or stray keys smuggled
     # into the legacy wire shape) must not be certified by the removal.
     for name in remaining:
-        allowed_keys = (
-            {"velocity_type", "velocity_value"}
-            if name == "velocity"
-            else {"scalar_type", "value", "gradient"}
-        )
-        if not set(values[name]) <= allowed_keys:
+        if not set(values[name]) <= _condition_keys(name):
             raise ValueError(f"invalid {name} boundary condition keys")
     if remaining:
         field_rows("patch", result)

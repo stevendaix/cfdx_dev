@@ -63,7 +63,7 @@ def validate_timeout(timeout: float) -> float:
     return value
 
 
-def _validate_path(value: Path | str | os.PathLike[str], name: str) -> Path:
+def validate_path(value: Path | str | os.PathLike[str], name: str) -> Path:
     if isinstance(value, (bytes, bytearray)) or not isinstance(
         value, (str, os.PathLike)
     ):
@@ -82,6 +82,31 @@ def _validate_path(value: Path | str | os.PathLike[str], name: str) -> Path:
     return path
 
 
+# Backwards-compatible private alias.
+_validate_path = validate_path
+
+
+def validate_restart_option(restart_option: str | None) -> str | None:
+    """Return *restart_option* if it is a single option token, or raise.
+
+    ``"foo"`` would become a positional argument and ``"--x=y"`` would
+    leave the restart path as a stray positional; the path is always
+    appended as the following argument.
+    """
+    if restart_option is not None and (
+        not isinstance(restart_option, str)
+        or len(restart_option) < 2
+        or not restart_option.startswith("-")
+        or "=" in restart_option
+        or any(
+            char.isspace() or char == "\x00" or ord(char) < 0x20
+            for char in restart_option
+        )
+    ):
+        raise ValueError("restart_option must be a single option token")
+    return restart_option
+
+
 @dataclass(frozen=True)
 class ProcessResult:
     returncode: int
@@ -94,7 +119,7 @@ class ProcessResult:
         object.__setattr__(self, "command", validate_command(self.command))
         if self.output_dir is not None:
             object.__setattr__(
-                self, "output_dir", _validate_path(self.output_dir, "output_dir")
+                self, "output_dir", validate_path(self.output_dir, "output_dir")
             )
 
 
@@ -113,7 +138,7 @@ class SolverRunner:
 
     def __init__(self, command: Sequence[str], cwd: Path | None = None) -> None:
         self.command = validate_command(command)
-        self.cwd = None if cwd is None else _validate_path(cwd, "cwd")
+        self.cwd = None if cwd is None else validate_path(cwd, "cwd")
         self._process: subprocess.Popen[str] | None = None
         self._thread: threading.Thread | None = None
         self._readers: list[threading.Thread] = []
@@ -151,32 +176,19 @@ class SolverRunner:
                 raise TypeError(f"{name} must be callable or None")
         if restart_path is not None and restart_option is None:
             raise ValueError("restart_option must be configured for a restart")
-        if restart_option is not None and (
-            not isinstance(restart_option, str)
-            or len(restart_option) < 2
-            or not restart_option.startswith("-")
-            or "=" in restart_option
-            or any(
-                char.isspace() or char == "\x00" or ord(char) < 0x20
-                for char in restart_option
-            )
-        ):
-            # "foo" would become a positional argument and "--x=y" would
-            # leave the restart path as a stray positional; the path is
-            # always appended as the following argument.
-            raise ValueError("restart_option must be a single option token")
+        validate_restart_option(restart_option)
         checked_output_dir = (
-            None if output_dir is None else _validate_path(output_dir, "output_dir")
+            None if output_dir is None else validate_path(output_dir, "output_dir")
         )
         # Revalidate in case the public attributes were mutated after
         # construction (a bare string command would otherwise be exec'd
         # as a program name).
         self.command = validate_command(self.command)
-        self.cwd = None if self.cwd is None else _validate_path(self.cwd, "cwd")
+        self.cwd = None if self.cwd is None else validate_path(self.cwd, "cwd")
         command = self.command
         if restart_path is not None:
             assert restart_option is not None
-            checked_restart = _validate_path(restart_path, "restart_path")
+            checked_restart = validate_path(restart_path, "restart_path")
             if not checked_restart.is_file():
                 raise FileNotFoundError(checked_restart)
             command = command + (restart_option, str(checked_restart))

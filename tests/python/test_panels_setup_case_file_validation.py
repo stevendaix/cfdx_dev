@@ -1065,6 +1065,62 @@ def test_remove_boundary_field_uses_matrix_patch_not_edited_name():
     assert field not in remaining or "temperature" in remaining
 
 
+def test_apply_boundary_preserves_name_and_non_text_metadata_keys():
+    # Stored patch metadata is preserved losslessly by the boundary
+    # editors; committing it via set_boundary(name, **values) crashed
+    # with TypeError ("multiple values for 'name'" / "keywords must be
+    # strings") before anything was written.
+    case = Case()
+    case.boundaries["inlet"] = {
+        "type": "inlet",
+        "name": "vendor-name",
+        7: "meta",
+        "fields": ["pressure"],
+        "scalar_type": "FIXED_VALUE",
+        "value": 1.0,
+        "gradient": 0.0,
+    }
+    panel = _setup_panel(case)
+    panel._load_boundary("inlet")
+    panel._apply_boundary()
+    stored = case.boundaries["inlet"]
+    assert stored["name"] == "vendor-name"
+    assert stored[7] == "meta"
+    assert stored["value"] == 1.0
+    assert not _MessageBox.warnings
+
+
+def test_remove_boundary_field_preserves_name_and_non_text_metadata_keys():
+    case = Case()
+    case.boundaries["inlet"] = {
+        "type": "inlet",
+        "name": "vendor-name",
+        7: "meta",
+        "fields": ["pressure", "temperature"],
+        "field_conditions": {
+            "pressure": {"scalar_type": "FIXED_VALUE", "value": 1.0, "gradient": 0.0},
+            "temperature": {
+                "scalar_type": "FIXED_VALUE",
+                "value": 300.0,
+                "gradient": 0.0,
+            },
+        },
+    }
+    panel = _setup_panel(case)
+    panel._load_boundary("inlet")
+    assert panel.boundary_matrix.rowCount() == 2
+    panel.boundary_matrix.setCurrentCell(1, 0)
+    assert panel.boundary_matrix.item(1, 0).text() == "temperature"
+    _MessageBox.answer = _MessageBox.StandardButton.Yes
+    panel._remove_boundary_field()
+    stored = case.boundaries["inlet"]
+    assert stored["name"] == "vendor-name"
+    assert stored[7] == "meta"
+    assert stored["fields"] == ["pressure"]
+    assert stored["value"] == 1.0
+    assert not _MessageBox.warnings
+
+
 def test_boundary_preset_index_guard_and_signal_blocking_restored():
     panel = _setup_panel()
     panel.boundary_preset.addItem("bogus", 999)

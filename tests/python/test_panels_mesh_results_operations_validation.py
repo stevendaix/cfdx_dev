@@ -556,6 +556,25 @@ def test_results_invalid_series_and_checkpoint_preserve_state(panels):
     assert panel.field.currentText() == "p"
 
 
+def test_results_single_frame_series_stops_playback(panels):
+    panel = panels["results_series_panel"].ResultsSeriesPanel()
+    panel.set_series(_series())
+    panel._toggle()
+    assert panel.timer.isActive() and panel.play.text() == "Pause"
+    # A single frame is not playable (same invariant as a checkpoint):
+    # loading one must stop playback instead of leaving a live timer
+    # behind a disabled Pause button.
+    single = ResultSeries((_series().frames[0],))
+    panel.set_series(single)
+    assert not panel.timer.isActive()
+    assert panel.play.text() == "Play"
+    assert not panel.play.isEnabled()
+    # Toggling directly must not start playback on a single frame either.
+    panel._toggle()
+    assert not panel.timer.isActive()
+    assert panel.play.text() == "Play"
+
+
 def test_results_speed_change_restarts_playback_timer(panels):
     panel = panels["results_series_panel"].ResultsSeriesPanel()
     panel.set_series(_series())

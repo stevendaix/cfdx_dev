@@ -603,3 +603,33 @@ def test_component_rejects_coerced_index() -> None:
     for index in (True, 0.5, "1"):
         with pytest.raises(ValueError):
             field.component(index)
+
+
+def test_dat_rejects_numpy_bool_and_complex64_scalars(tmp_path: Path) -> None:
+    import numpy as np
+
+    # np.bool_ is not a Python bool and np.complex64 is not a Python complex,
+    # so both used to slip past _finite_real: booleans became 1.0/0.0 and the
+    # imaginary part of a complex64 value/time was silently discarded.
+    for restart in (
+        _restart(time=np.bool_(True)),
+        _restart(time=np.complex64(0.5 + 9.0j)),
+        _restart(fields={"p": DatField("p", 1, [np.bool_(True)])}),
+        _restart(fields={"p": DatField("p", 1, np.array([True]))}),
+        _restart(fields={"p": DatField("p", 1, [np.complex64(1.0 + 2.0j)])}),
+        _restart(
+            fields={"p": DatField("p", 1, np.array([1.0 + 2.0j], dtype="complex64"))}
+        ),
+    ):
+        with pytest.raises(ValueError, match="finite"):
+            write_dat_hdf5(tmp_path / "bad.h5", restart)
+
+    # The same applies to a boolean time attribute read back from HDF5.
+    path = tmp_path / "bool-time.h5"
+    with h5py.File(path, "w") as h5:
+        h5.attrs.update(
+            format="CFDX-DAT", version=2, cells=1, iteration=0, time=np.bool_(True)
+        )
+        h5.create_group("fields")["p"] = [1.0]
+    with pytest.raises(ValueError, match="finite"):
+        read_dat_restart(path)

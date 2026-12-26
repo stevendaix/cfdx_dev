@@ -62,6 +62,31 @@ def test_switching_fields_stages_without_losing_the_old_scalar_condition():
     )
 
 
+def test_set_boundary_mapping_form_preserves_unpackable_metadata():
+    # A definition carrying "name" metadata or a non-text key cannot be
+    # committed as set_boundary(name, **definition); the positional
+    # mapping form stores it losslessly, kwargs still override, and the
+    # stored dict is a copy. The plain kwargs form is unchanged.
+    case = Case(name="test")
+    definition = {"type": "inlet", "name": "vendor-name", 7: "meta", "value": 1.0}
+    assert case.set_boundary("inlet", definition, value=2.0) is case
+    assert case.boundaries["inlet"] == {
+        "type": "inlet",
+        "name": "vendor-name",
+        7: "meta",
+        "value": 2.0,
+    }
+    definition["value"] = 99.0
+    assert case.boundaries["inlet"]["value"] == 2.0
+    case.set_boundary("outlet", type="outlet", value=0.0)
+    assert case.boundaries["outlet"] == {"type": "outlet", "value": 0.0}
+    with pytest.raises(TypeError, match="at most one"):
+        case.set_boundary("inlet", {}, {})
+    with pytest.raises(TypeError, match="must be a mapping"):
+        case.set_boundary("inlet", [("type", "inlet")])  # type: ignore[arg-type]
+    assert case.boundaries["inlet"]["value"] == 2.0
+
+
 def test_editing_staged_field_updates_only_that_field():
     old = apply_boundary_condition(
         {}, patch_type="outlet", field="pressure", mode="FIXED_VALUE", value=0.0

@@ -410,6 +410,20 @@ def save_case_with_dat(
         raise ValueError("DAT checkpoint must not be the case artifact itself")
     if not dat_path.is_file():
         raise FileNotFoundError(dat_path)
+    # Settle the paired target before saving the case: a directory or
+    # dangling symlink at the canonical .dat.h5 path otherwise surfaced
+    # only after the case was persisted, leaving a half-paired artifact,
+    # and a symlink/hard link from that path back to the case itself let
+    # the DAT write truncate and replace the case just saved.
+    target_dat = _paired_dat_path(case_path)
+    if target_dat.resolve() == case_path.resolve() or (
+        case_path.exists()
+        and target_dat.exists()
+        and os.path.samefile(target_dat, case_path)
+    ):
+        raise ValueError("paired DAT checkpoint must not be the case artifact itself")
+    if (target_dat.exists() or target_dat.is_symlink()) and not target_dat.is_file():
+        raise ValueError("paired DAT checkpoint path is not a file")
     # Read and validate the DAT (and the session identity) before saving
     # the case, so an unreadable checkpoint leaves no half-paired case.
     restart = read_dat_restart(dat_path)
@@ -417,7 +431,6 @@ def save_case_with_dat(
     _session_revisions(session)
 
     case_path = save_case(session, case_path)
-    target_dat = _paired_dat_path(case_path)
     write_dat_hdf5(target_dat, restart, attributes=attributes)
 
     return case_path, target_dat
