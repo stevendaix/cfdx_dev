@@ -116,6 +116,22 @@ def test_nearest_probe_rejects_non_finite_and_survives_extremes() -> None:
     assert nearest_probe([(1e308,), (0.0,)], [1.0, 2.0], (-1e308,)) == 2.0
 
 
+def test_probe_name_matches_csv_and_stream_contracts() -> None:
+    # A leading '#' would turn the CSV data row into a comment (the CSV
+    # writer already rejects it), C1/line-separator characters split the
+    # CSV rows and are rejected by the live-stream sample contract, and a
+    # name over 4096 UTF-8 bytes is rejected by the stream name encoding:
+    # the definition must reject all of these up front instead of letting
+    # a run silently lose every sample of such a probe.
+    for bad_name in ("#wall", "a\x85b", "a\u2028b", "a\u2029b", "a" * 4097, "α" * 2049):
+        with pytest.raises(ValueError):
+            Probe(bad_name, 0.0, 0.0, 0.0)
+    # Boundaries and interior characters stay accepted.
+    assert Probe("a" * 4096, 0.0, 0.0, 0.0).name == "a" * 4096
+    assert Probe("α" * 2048, 0.0, 0.0, 0.0).name == "α" * 2048
+    assert Probe("wall #1", 0.0, 0.0, 0.0).name == "wall #1"
+
+
 def test_probe_catalog_validates_on_construction_without_aliasing() -> None:
     with pytest.raises(ValueError):
         ProbeCatalog([Probe("a", 0, 0, 0), Probe("a", 1, 1, 1)])

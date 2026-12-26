@@ -53,11 +53,24 @@ def _valid_time_limit(value: str) -> bool:
 
 
 def _validate_count(value: int, name: str) -> int:
-    if isinstance(value, bool) or not isinstance(value, int):
+    """Exact positive count; hostile subclasses must not reach the argv.
+
+    ``str()`` on an int subclass with a hostile ``__str__`` would inject
+    an extra sbatch option as the ``--nodes``/``--ntasks`` value, so the
+    ``__index__`` result itself must be an exact int (same contract as
+    ``validated_mpi_ranks``).
+    """
+    if isinstance(value, bool):
         raise TypeError(f"{name} must be an integer")
-    if value < 1 or value > 2**31 - 1:
+    try:
+        number = value.__index__()
+    except Exception:  # noqa: BLE001 - a hostile __index__ is invalid input
+        raise TypeError(f"{name} must be an integer") from None
+    if type(number) is not int:
+        raise TypeError(f"{name} must be an integer")
+    if number < 1 or number > 2**31 - 1:
         raise ValueError(f"{name} must be a positive count")
-    return value
+    return number
 
 
 @dataclass(frozen=True)
@@ -68,8 +81,10 @@ class SlurmConfig:
     time_limit: str | None = None
 
     def __post_init__(self) -> None:
-        _validate_count(self.nodes, "nodes")
-        _validate_count(self.tasks, "tasks")
+        # Normalize to exact int/str so a hostile subclass cannot change
+        # its rendering between validation and the sbatch argv.
+        object.__setattr__(self, "nodes", _validate_count(self.nodes, "nodes"))
+        object.__setattr__(self, "tasks", _validate_count(self.tasks, "tasks"))
         if self.partition is not None and (
             not isinstance(self.partition, str)
             or len(self.partition) > 255
@@ -85,14 +100,19 @@ class SlurmConfig:
                 "time_limit must be a Slurm duration "
                 "(minutes, HH:MM:SS, D-HH:MM:SS, or UNLIMITED)"
             )
+        if self.partition is not None:
+            object.__setattr__(self, "partition", str.__str__(self.partition))
+        if self.time_limit is not None:
+            object.__setattr__(self, "time_limit", str.__str__(self.time_limit))
 
 
 def slurm_command(command: Sequence[str], config: SlurmConfig) -> tuple[str, ...]:
     """Build an sbatch command without submitting it."""
     if not isinstance(config, SlurmConfig):
         raise TypeError("config must be a SlurmConfig")
-    # Revalidate in case a frozen instance was mutated behind the dataclass.
-    SlurmConfig(
+    # Revalidate in case a frozen instance was mutated behind the dataclass,
+    # and build the argv from the normalized copy, not the raw fields.
+    checked_config = SlurmConfig(
         partition=config.partition,
         nodes=config.nodes,
         tasks=config.tasks,
@@ -103,16 +123,18 @@ def slurm_command(command: Sequence[str], config: SlurmConfig) -> tuple[str, ...
         "sbatch",
         "--wait",
         "--nodes",
-        str(config.nodes),
+        str(checked_config.nodes),
         "--ntasks",
-        str(config.tasks),
+        str(checked_config.tasks),
     ]
-    if config.partition:
-        result += ["--partition", config.partition]
-    if config.time_limit:
-        result += ["--time", config.time_limit]
+    if checked_config.partition:
+        result += ["--partition", checked_config.partition]
+    if checked_config.time_limit:
+        result += ["--time", checked_config.time_limit]
     # --wrap takes a shell command line: quote each argument so spaces or
     # shell metacharacters in an argument stay part of that argument
-    # instead of splitting it or injecting extra shell commands.
-    result += ["--wrap", shlex.join(checked)]
+    # instead of splitting it or injecting extra shell commands. Plain
+    # str copies first: shlex.quote calls replace(), which a hostile str
+    # subclass could override to break out of the quoting.
+    result += ["--wrap", shlex.join(str.__str__(item) for item in checked)]
     return tuple(result)

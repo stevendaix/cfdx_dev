@@ -21,6 +21,11 @@ from enum import Enum
 from pathlib import Path
 from typing import Any
 
+# Mirrors the live-stream name bound in cfdx.probe_stream: a longer name
+# would be rejected when its first sample arrives, losing the whole run's
+# live history for that probe.
+_MAX_NAME_BYTES = 4096
+
 
 def _finite_number(value: object, name: str) -> float:
     if isinstance(value, bool) or not isinstance(value, (int, float)):
@@ -137,23 +142,34 @@ class Probe:
             not isinstance(self.name, str)
             or not self.name.strip()
             or self.name != self.name.strip()
+            or self.name.startswith("#")
             or any(
-                character in ",:" or ord(character) < 32 or ord(character) == 127
+                character in ",:\u2028\u2029"
+                or ord(character) < 32
+                or 127 <= ord(character) <= 159
                 for character in self.name
             )
         ):
-            # ':' and ',' are the --probe spec separators, control
-            # characters would break the CSV/stream framing.
+            # ':' and ',' are the --probe spec separators, a leading '#'
+            # would turn the CSV data row into a comment, and control or
+            # line-separator characters would break the CSV/stream
+            # framing (the stream contract rejects the C1 range too).
             raise ValueError(
-                "probe name must be non-blank, unpadded and free of commas, "
-                f"colons and control characters: {self.name!r}"
+                "probe name must be non-blank, unpadded, not start with "
+                "'#', and be free of commas, colons and control "
+                f"characters: {self.name!r}"
             )
         try:
-            self.name.encode("utf-8")
+            encoded_name = self.name.encode("utf-8")
         except UnicodeEncodeError as exc:
             raise ValueError(
                 f"probe name must be UTF-8 encodable: {self.name!r}"
             ) from exc
+        if len(encoded_name) > _MAX_NAME_BYTES:
+            raise ValueError(
+                f"probe name must be at most {_MAX_NAME_BYTES} UTF-8 bytes: "
+                f"{self.name!r}"
+            )
         if not isinstance(self.field, ProbeField):
             raise ValueError(f"probe {self.name!r} field must be a ProbeField")  # noqa: TRY004
         for axis_name, coordinate in (("x", self.x), ("y", self.y), ("z", self.z)):

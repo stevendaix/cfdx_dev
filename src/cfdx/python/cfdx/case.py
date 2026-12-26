@@ -3,6 +3,7 @@ from __future__ import annotations
 import copy
 import os
 import subprocess
+from collections.abc import Mapping
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
@@ -85,8 +86,28 @@ class Case:
         self.numerics.update(values)
         return self
 
-    def set_boundary(self, name: str, **values: Any) -> Case:
-        self.boundaries[name] = dict(values)
+    def set_boundary(
+        self, name: str, *boundary: Mapping[Any, Any], **values: Any
+    ) -> Case:
+        """Store a boundary definition, from kwargs and/or one mapping.
+
+        The positional mapping form carries keys ``**`` unpacking cannot:
+        a stored patch may hold metadata under ``name`` (which would
+        collide with this method's own argument) or a non-text key, and
+        the boundary editors preserve such metadata losslessly. Passing
+        the definition as ``set_boundary(name, **definition)`` therefore
+        raised ``TypeError`` before anything was written. Keyword values
+        override mapping entries; the stored dict is a fresh copy.
+        """
+        if len(boundary) > 1:
+            raise TypeError("set_boundary takes at most one boundary mapping")
+        merged: dict[Any, Any] = {}
+        if boundary:
+            if not isinstance(boundary[0], Mapping):
+                raise TypeError("boundary definition must be a mapping")
+            merged.update(boundary[0])
+        merged.update(values)
+        self.boundaries[name] = merged
         return self
 
     def as_dict(self) -> dict[str, Any]:

@@ -257,6 +257,31 @@ def test_conservative_remap_refuses_symlink_input(tmp_path):
 
 
 def test_surface_preview_rejects_malformed_budgets_paths_and_offsets(tmp_path):
+    from numbers import Integral
+
+    class LyingBudget:
+        """Registered Integral whose comparisons lie and __int__ diverges."""
+
+        def __index__(self):
+            return 10**9
+
+        def __int__(self):
+            return 5
+
+        def __le__(self, other):
+            return True
+
+        def __ge__(self, other):
+            return True
+
+    class BoomBudget(LyingBudget):
+        def __index__(self):
+            raise RuntimeError("boom")
+
+        def __int__(self):
+            raise RuntimeError("boom")
+
+    Integral.register(LyingBudget)
     p = make_cartesian_case(tmp_path / "mesh.h5", [(0, 1)], [2])
     for kwargs in (
         {"max_faces": True},
@@ -265,6 +290,10 @@ def test_surface_preview_rejects_malformed_budgets_paths_and_offsets(tmp_path):
         {"max_faces": 10**400},
         {"max_vertices": 10.5},
         {"max_vertices": False},
+        # The documented caps must apply to the normalized integer, so a
+        # lying Integral cannot widen the sampled-face/vertex budgets.
+        {"max_faces": LyingBudget(), "max_vertices": LyingBudget()},
+        {"max_faces": BoomBudget()},
     ):
         with pytest.raises(ValueError, match="budget"):
             read_surface_preview(p, **kwargs)

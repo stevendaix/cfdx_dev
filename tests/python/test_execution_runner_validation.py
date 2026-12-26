@@ -137,6 +137,49 @@ def test_bad_callback_rejected_before_launch() -> None:
     assert not controller.runner.running
 
 
+def test_controller_rejects_mutated_runner_config_before_launch(
+    tmp_path: Path,
+) -> None:
+    # Launch configuration is validated before the session moves or any
+    # previous run state is cleared: a mutated cwd/command must not leave
+    # the session RUNNING (or FAILED) with no process behind it.
+    for mutate, error in [
+        (lambda runner: setattr(runner, "cwd", 42), TypeError),
+        (lambda runner: setattr(runner, "cwd", "   "), ValueError),
+        (lambda runner: setattr(runner, "command", (123,)), TypeError),
+    ]:
+        controller = ExecutionController(
+            CFDXSession(), SolverRunner([sys.executable, "-c", "pass"])
+        )
+        # A configured output_dir skips the command scan in evidence
+        # preparation, so the mutated command reaches the runner.
+        controller.session.case.execution.output_dir = str(tmp_path)
+        controller.probe_stream_error = "previous"
+        mutate(controller.runner)
+        with pytest.raises(error):
+            controller.start()
+        assert controller.session.state.value == "CREATED"
+        assert controller.probe_stream_error == "previous"
+        assert not controller.runner.running
+
+
+def test_controller_rejects_bad_restart_option_before_launch(
+    tmp_path: Path,
+) -> None:
+    dat = tmp_path / "checkpoint.dat"
+    dat.write_text("dat\n", encoding="utf-8")
+    controller = ExecutionController(
+        CFDXSession(), SolverRunner([sys.executable, "-c", "pass"])
+    )
+    controller.session.case.execution.restart_option = "foo"
+    controller.probe_stream_error = "previous"
+    with pytest.raises(ValueError):
+        controller.restart(dat)
+    assert controller.session.state.value == "CREATED"
+    assert controller.probe_stream_error == "previous"
+    assert not controller.runner.running
+
+
 def test_complete_with_mutated_result_fails_closed() -> None:
     controller = ExecutionController(CFDXSession(), SolverRunner(["echo"]))
     result = ProcessResult(0, ("echo",))

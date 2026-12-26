@@ -41,15 +41,19 @@ def _strict_int(value: object, label: str) -> int:
 
 
 def _finite_real(value: object, label: str) -> float:
-    if isinstance(value, (bool, str, bytes, np.ndarray)):
+    # Reject non-real scalars up front: float() would turn a boolean into
+    # 1.0/0.0, and for np.complex64 (not a Python complex) it silently
+    # discards the imaginary part instead of raising. np.bool_ likewise is
+    # not a Python bool.
+    if isinstance(
+        value, (bool, np.bool_, complex, np.complexfloating, str, bytes, np.ndarray)
+    ):
         raise ValueError(f"{label} must be a finite number")  # noqa: TRY004
     try:
         result = float(value)  # type: ignore[arg-type]
     except (TypeError, ValueError, OverflowError):
         raise ValueError(f"{label} must be a finite number") from None
-    # float() of a complex discards nothing silently only because it raises;
-    # reject anything that is not a real scalar up front instead.
-    if isinstance(value, complex) or not math.isfinite(result):
+    if not math.isfinite(result):
         raise ValueError(f"{label} must be a finite number")
     return result
 

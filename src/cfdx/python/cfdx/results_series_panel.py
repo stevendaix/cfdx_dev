@@ -153,7 +153,10 @@ class ResultsSeriesPanel(QWidget):
             self.slider.setValue(0)
         finally:
             self.slider.blockSignals(blocked)
-        if not series.frames:
+        if len(series.frames) <= 1:
+            # Empty and single-frame series are not playable: playback of
+            # the previous series must not keep running over them (same
+            # invariant as a standalone checkpoint).
             self._stop_playback()
         self._sync_controls()
         self._update_status()
@@ -241,7 +244,7 @@ class ResultsSeriesPanel(QWidget):
         if self.timer.isActive():
             self._stop_playback()
         else:
-            if self.series is None or not self.series.frames:
+            if self.series is None or len(self.series.frames) <= 1:
                 return
             self.timer.start(self._interval())
             self.play.setText("Pause")

@@ -22,6 +22,8 @@ from .runner import (
     ProcessResult,
     SolverRunner,
     validate_command,
+    validate_path,
+    validate_restart_option,
     validate_timeout,
 )
 from .session import CFDXSession, SimulationState
@@ -119,11 +121,19 @@ class ExecutionController:
                     f"boundary {name!r} cannot be sent to the native solver: {exc}"
                 ) from exc
 
-    def _assert_launchable(self) -> None:
+    def _assert_launchable(self, restart_option: str | None = None) -> None:
         for name in ("on_output", "on_metrics", "on_probe_sample", "on_complete"):
             callback = getattr(self, name)
             if callback is not None and not callable(callback):
                 raise TypeError(f"{name} must be callable or None")
+        # Validate the launch configuration before the session moves or
+        # any previous run state is cleared: the runner's public command
+        # and cwd may have been mutated after construction, and a bad
+        # restart option is a configuration error, not a failed run.
+        validate_command(self.runner.command)
+        if self.runner.cwd is not None:
+            validate_path(self.runner.cwd, "cwd")
+        validate_restart_option(restart_option)
         if self.runner.running:
             # Do not move the session to FAILED for a process that is
             # still running under this runner.
@@ -143,7 +153,7 @@ class ExecutionController:
             raise ValueError(
                 "A DAT restart is loaded but no solver restart option is configured"
             )
-        self._assert_launchable()
+        self._assert_launchable(restart_option)
         self._assert_native_boundary_ready()
         output_dir = self._prepare_run_evidence()
         self.session.run()
@@ -163,7 +173,7 @@ class ExecutionController:
                 restart_option=restart_option,
                 output_dir=output_dir,
             )
-        except (OSError, RuntimeError, ValueError):
+        except (OSError, RuntimeError, TypeError, ValueError):
             self.session.state = SimulationState.FAILED
             raise
 
@@ -186,7 +196,7 @@ class ExecutionController:
                 self._complete,
                 output_dir=output_dir,
             )
-        except (OSError, RuntimeError, ValueError):
+        except (OSError, RuntimeError, TypeError, ValueError):
             self.session.state = SimulationState.FAILED
             raise
 

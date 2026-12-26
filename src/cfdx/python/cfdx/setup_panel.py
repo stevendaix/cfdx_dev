@@ -945,7 +945,9 @@ class CaseSetupPanel(QWidget):
         except (KeyError, ValueError) as exc:
             QMessageBox.warning(self, "Boundary validation", str(exc))
             return
-        self.case.set_boundary(name, **new_boundary)
+        # Positional mapping: ** would crash on metadata keys such as
+        # "name" or a non-text key preserved in the stored patch.
+        self.case.set_boundary(name, new_boundary)
         self._load_boundary(name)
         self._refresh_boundary_matrix()
         self.changed.emit()
@@ -1025,7 +1027,8 @@ class CaseSetupPanel(QWidget):
             QMessageBox.warning(self, "Boundary validation", str(exc))
             return
         # No partial update: the validated copy is committed only once.
-        self.case.set_boundary(name, **values)
+        # Positional mapping: see _remove_boundary_field.
+        self.case.set_boundary(name, values)
         self._refresh_boundaries(select=name)
         self._update_boundary_guidance()
         self._refresh_boundary_matrix()

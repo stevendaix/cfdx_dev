@@ -153,6 +153,58 @@ def test_save_and_read_case_with_dat(tmp_path: Path) -> None:
         assert int(h5.attrs["numerics_revision"]) == 6
 
 
+def test_save_case_with_dat_rejects_unusable_paired_target_before_saving(
+    tmp_path: Path,
+) -> None:
+    """The paired DAT target is settled before the case is written.
+
+    A directory or dangling symlink at the canonical ``.dat.h5`` path used
+    to surface only after ``save_case`` had already persisted the case,
+    leaving a half-paired artifact behind a raw ``OSError``; a symlink (or
+    hard link) from the paired path back to the case itself was worse: the
+    DAT write truncated the case just saved and replaced it with numerical
+    state, destroying the setup artifact.
+    """
+    source = tmp_path / "solver.dat"
+    write_solver_dat(source, DatRestart(2, 1, 12, 0.5, {"p": DatField("p", 1, [1.0])}))
+
+    directory_target = tmp_path / "directory"
+    directory_target.mkdir()
+    (directory_target / "channel.dat.h5").mkdir()
+    with pytest.raises(ValueError, match="paired DAT"):
+        save_case_with_dat(make_session(), directory_target / "channel.cfdx.h5", source)
+    assert not (directory_target / "channel.cfdx.h5").exists()
+
+    dangling_target = tmp_path / "dangling"
+    dangling_target.mkdir()
+    (dangling_target / "channel.dat.h5").symlink_to(
+        dangling_target / "missing" / "channel.dat.h5"
+    )
+    with pytest.raises(ValueError, match="paired DAT"):
+        save_case_with_dat(make_session(), dangling_target / "channel.cfdx.h5", source)
+    assert not (dangling_target / "channel.cfdx.h5").exists()
+
+    future_case = tmp_path / "future-case"
+    future_case.mkdir()
+    (future_case / "channel.dat.h5").symlink_to(future_case / "channel.cfdx.h5")
+    with pytest.raises(ValueError, match="paired DAT"):
+        save_case_with_dat(make_session(), future_case / "channel.cfdx.h5", source)
+    assert not (future_case / "channel.cfdx.h5").exists()
+
+    for link_name, link in (
+        ("symlink", Path.symlink_to),
+        ("hardlink", lambda target, case: target.hardlink_to(case)),
+    ):
+        aliased = tmp_path / link_name
+        aliased.mkdir()
+        case_path = save_case(make_session(), aliased / "channel.cfdx.h5")
+        link(aliased / "channel.dat.h5", case_path)
+        with pytest.raises(ValueError, match="paired DAT"):
+            save_case_with_dat(make_session(), case_path, source)
+        # The pre-existing case must survive untouched and readable.
+        assert read_case(case_path).case.name == "channel"
+
+
 def test_read_case_with_dat_is_independent_of_case_state(tmp_path: Path) -> None:
     source = tmp_path / "solver.dat"
     write_solver_dat(source, DatRestart(2, 1, 120, 2.5, {"p": DatField("p", 1, [1.0])}))
