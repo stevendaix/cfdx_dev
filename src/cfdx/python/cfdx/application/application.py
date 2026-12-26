@@ -6,6 +6,7 @@ from collections.abc import Iterable
 from pathlib import Path
 from typing import Any
 
+from ..case import validated_mpi_ranks
 from ..case_inspector import CaseFileSummary, inspect_cfdx_file
 from ..dat_io import DatRestart, read_dat_restart
 from ..execution import ExecutionController
@@ -401,13 +402,9 @@ class Application:
                 str(probe_catalog.csv_path(self.project_path or self._restart_dat)),
                 "--probe-stream",
             ]
-        if self.session.case.execution.mpi_ranks > 1:
-            command = [
-                "mpiexec",
-                "-n",
-                str(self.session.case.execution.mpi_ranks),
-                *command,
-            ]
+        mpi_ranks = validated_mpi_ranks(self.session.case.execution)
+        if mpi_ranks > 1:
+            command = ["mpiexec", "-n", str(mpi_ranks), *command]
         controller = ExecutionController(
             self.session,
             SolverRunner(command, cwd=cwd),
@@ -424,7 +421,7 @@ class Application:
             execution.restart_option,
             execution.mesh,
             execution.output_dir,
-            execution.mpi_ranks,
+            validated_mpi_ranks(execution),
             str(self.project_path) if self.project_path is not None else None,
             str(self._restart_dat) if self._restart_dat is not None else None,
             tuple(probe_catalog.specs()) if probe_catalog.probes else (),

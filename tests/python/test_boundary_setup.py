@@ -83,6 +83,47 @@ def test_undeclared_or_geometric_legacy_conditions_are_rejected(boundary):
         validate_boundary_definition(boundary)
 
 
+@pytest.mark.parametrize(
+    "boundary",
+    [
+        # Stale per-component keys must not shadow velocity_value.
+        {
+            "type": "inlet",
+            "fields": ["velocity"],
+            "velocity_type": "FIXED_VALUE",
+            "velocity_value": [10.0, 0.0, 0.0],
+            "value_x": float("nan"),
+        },
+        {
+            "type": "inlet",
+            "fields": ["velocity"],
+            "velocity_type": "FIXED_VALUE",
+            "velocity_value": [10.0, 0.0, 0.0],
+            "value_x": 999.0,
+        },
+        {"type": "symmetry", "value_x": 1.0},
+        {"type": "inlet", "value_y": "hot"},
+    ],
+)
+def test_stale_velocity_components_are_rejected(boundary):
+    with pytest.raises(ValueError):
+        validate_boundary_definition(boundary)
+
+
+def test_consistent_velocity_components_stay_accepted():
+    validate_boundary_definition(
+        {
+            "type": "inlet",
+            "fields": ["velocity"],
+            "velocity_type": "FIXED_VALUE",
+            "velocity_value": [10.0, -2.0, 0.5],
+            "value_x": 10.0,
+            "value_y": -2.0,
+            "value_z": 0.5,
+        }
+    )
+
+
 def test_legacy_value_without_field_list_stays_accepted():
     # Historical single-value shape: contents are validated, presence
     # alone is not an error on a field-bearing patch type.

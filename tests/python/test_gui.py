@@ -384,3 +384,29 @@ def test_gui_refuses_to_ignore_dat_when_restart_disabled(tmp_path: Path) -> None
     window._dirty = False
     window.close()
     app.quit()
+
+
+@pytest.mark.skipif(
+    importlib.util.find_spec("PySide6") is None, reason="PySide6 optional"
+)
+def test_gui_solver_command_rejects_invalid_mpi_ranks(tmp_path: Path) -> None:
+    from cfdx.gui import create_application
+
+    app = create_application(["cfdx-mpi-ranks-test"])
+    session = CFDXSession()
+    session.case.execution.solver = sys.executable
+    window = CFDXMainWindow(session)
+    window._case_path = tmp_path / "case.cfdx.h5"
+
+    # Raw consumption previously put "-n 3.5" in the mpiexec argv and
+    # ran serial silently for 0/negative.
+    for invalid in (3.5, True, "4", None, 0, -2):
+        session.case.execution.mpi_ranks = invalid
+        with pytest.raises(ValueError, match="mpi_ranks must be a positive integer"):
+            window._solver_command()
+
+    session.case.execution.mpi_ranks = 4
+    assert window._solver_command()[:3] == ["mpiexec", "-n", "4"]
+    window._dirty = False
+    window.close()
+    app.quit()

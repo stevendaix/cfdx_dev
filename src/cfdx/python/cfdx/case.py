@@ -32,6 +32,27 @@ def _is_argv_text(value: object) -> bool:
     return True
 
 
+def validated_mpi_ranks(execution: object) -> int:
+    """Exact positive rank count for the mpiexec argv, or ValueError.
+
+    Every command builder (Case.run, Application, GUI) must go through
+    this: consuming ``execution.mpi_ranks`` raw let a float/hostile
+    ``__index__`` reach ``mpiexec -n 3.5``/``-n True``, silently ran
+    serial for 0/negative/bool, and crashed on str/None.
+    """
+    ranks = getattr(execution, "mpi_ranks", None)
+    value: int | None = None
+    if not isinstance(ranks, bool):
+        try:
+            value = ranks.__index__()
+        except Exception:  # noqa: BLE001 - a hostile __index__ is invalid input
+            value = None
+    # The __index__ result itself must be an exact int.
+    if type(value) is not int or value < 1:
+        raise ValueError("execution.mpi_ranks must be a positive integer")
+    return value
+
+
 @dataclass
 class Case:
     """Python-side case orchestration; numerical kernels remain in C++."""
@@ -113,18 +134,7 @@ class Case:
             extra = list(extra_args)
         else:
             raise ValueError("extra_args must be a list of strings")
-        ranks = getattr(execution, "mpi_ranks", None)
-        mpi_ranks: int | None = None
-        if not isinstance(ranks, bool):
-            try:
-                mpi_ranks = ranks.__index__()
-            except Exception:  # noqa: BLE001 - a hostile __index__ is invalid input
-                mpi_ranks = None
-        # The __index__ result itself must be an exact int: a hostile
-        # __index__ returning True/3.5/"3" previously reached the
-        # mpiexec argv ("-n 3.5") or crashed the comparison below.
-        if type(mpi_ranks) is not int or mpi_ranks < 1:
-            raise ValueError("execution.mpi_ranks must be a positive integer")
+        mpi_ranks = validated_mpi_ranks(execution)
 
         from .native_solver_preflight import (
             is_native_production_solver,

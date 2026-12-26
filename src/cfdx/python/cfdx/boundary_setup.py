@@ -104,7 +104,9 @@ def validate_boundary_definition(
     ):
         raise ValueError("known boundary fields must be a list of names")
     if kind in _GEOMETRIC_TYPES and (
-        fields or any(key in boundary for key in _LEGACY_KEYS)
+        fields
+        or any(key in boundary for key in _LEGACY_KEYS)
+        or any(key in boundary for key in ("value_x", "value_y", "value_z"))
     ):
         raise ValueError(f"{kind} must not declare scalar/velocity field values")
     declared = tuple(dict.fromkeys((*fields, *known_fields)))
@@ -167,6 +169,20 @@ def validate_boundary_definition(
         for item in vector:
             if not _is_finite_number(item):
                 raise ValueError("velocity_value must contain finite numbers")
+    # value_x/value_y/value_z are the per-component names exposed by the
+    # setup schema for velocity_value. When present in a stored boundary
+    # they must be finite and agree with the canonical vector; a stale
+    # component must not silently shadow (or contradict) velocity_value.
+    for index, key in enumerate(("value_x", "value_y", "value_z")):
+        if key not in boundary:
+            continue
+        if not _is_finite_number(boundary[key]):
+            raise ValueError(f"boundary {key} must be a finite number")
+        if (
+            "velocity_value" in boundary
+            and boundary[key] != boundary["velocity_value"][index]
+        ):
+            raise ValueError(f"boundary {key} disagrees with velocity_value")
     runtime_ok, explanation = boundary_runtime_support(boundary)
     if not runtime_ok:
         raise ValueError(explanation)
