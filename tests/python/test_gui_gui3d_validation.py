@@ -259,6 +259,35 @@ def test_load_progressive_volume_validates_before_scheduling(tmp_path) -> None:
 
 
 # --------------------------------------------------------------------------
+# gui CFL display value (no Qt required)
+# --------------------------------------------------------------------------
+
+
+def test_cfl_display_value_tolerates_invalid_case_cfl() -> None:
+    from cfdx.gui import _cfl_display_value
+
+    assert _cfl_display_value({}) == 1.0
+    assert _cfl_display_value({"cfl": 2.5}) == 2.5
+    assert _cfl_display_value({"cfl": 3}) == 3.0
+    assert _cfl_display_value({"cfl": np.float64(0.5)}) == 0.5
+    # Finite values clamp to the spin-box range, as Qt setValue did.
+    assert _cfl_display_value({"cfl": -2.0}) == 0.0
+    assert _cfl_display_value({"cfl": 2.0e6}) == 1.0e6
+    # Invalid values display as the default; the case itself is untouched
+    # and validate_case remains the place that reports the error.
+    for invalid in (None, "fast", True, float("nan"), float("inf"), [1.0]):
+        assert _cfl_display_value({"cfl": invalid}) == 1.0
+    assert _cfl_display_value(None) == 1.0
+    assert _cfl_display_value([("cfl", 2.0)]) == 1.0
+
+    class HostileFloat(float):
+        def __float__(self):
+            raise RuntimeError("hostile")
+
+    assert _cfl_display_value({"cfl": HostileFloat(2.0)}) == 1.0
+
+
+# --------------------------------------------------------------------------
 # gui main window (real Qt, CI)
 # --------------------------------------------------------------------------
 
@@ -541,4 +570,325 @@ def test_native_check_and_command_run_once(
     assert window._check_case() is True
     window._solver_command()
     assert calls == {"check": 1, "command": 1}
+    _close(app, window)
+
+
+@requires_qt
+def test_window_opens_and_replaces_session_with_invalid_cfl() -> None:
+    from cfdx import CFDXSession
+
+    session = CFDXSession()
+    session.case.numerics["cfl"] = None
+    app, window = _window(session)
+    assert window.cfl.value() == pytest.approx(1.0)
+    assert session.case.numerics["cfl"] is None
+    loaded = CFDXSession()
+    loaded.case.numerics["cfl"] = "fast"
+    window._replace_session(loaded)
+    assert window.session is loaded
+    assert window.cfl.value() == pytest.approx(1.0)
+    # A failed CFL edit reverts the spin box and reports instead of
+    # propagating out of the slot with the new value still displayed.
+    errors = []
+    window._show_error = lambda title, message: errors.append((title, message))
+    loaded.case.numerics = []  # type: ignore[assignment]
+    window._set_cfl(2.5)
+    assert errors and errors[0][0] == "CFL edit failed"
+    assert window.cfl.value() == pytest.approx(1.0)
+    loaded.case.numerics = {"cfl": 1.0}
+    _close(app, window)
+
+
+@requires_qt
+def test_refresh_results_loads_restored_frame_once(tmp_path: Path, monkeypatch) -> None:
+    # set_series resets the slider to 0 with signals blocked, so restoring
+    # a non-zero index with an unblocked setValue emitted frame_changed
+    # (loading the frame, modal error included) and _refresh_results then
+    # loaded it again explicitly: two loads, two error modals per watcher
+    # refresh.  The restored frame must load exactly once.
+    import cfdx.gui as gui_module
+    from cfdx.results_series import ResultFrame, ResultSeries
+
+    app, window = _window()
+    frames = tuple(
+        ResultFrame(path=tmp_path / f"result_{index}.vtu", sequence=index)
+        for index in range(2)
+    )
+    series = ResultSeries(frames=frames)
+    monkeypatch.setattr(gui_module, "discover_result_series", lambda *a, **k: series)
+    window._result_watcher = SimpleNamespace(directory=tmp_path)
+    window.results_series.set_series(series)
+    blocked = window.results_series.slider.blockSignals(True)
+    try:
+        window.results_series.slider.setValue(1)
+    finally:
+        window.results_series.slider.blockSignals(blocked)
+    loads = []
+    errors = []
+
+    def fail_load(path):
+        loads.append(path)
+        raise RuntimeError("bad vtu")
+
+    window.view3d = SimpleNamespace(load=fail_load)
+    window._show_error = lambda title, message: errors.append((title, message))
+    window._refresh_results()
+    assert loads == [str(frames[1].path)]
+    assert len(errors) == 1
+    assert window.results_series.slider.value() == 1
+    assert window.results_series.status.text().startswith("2/2")
+    _close(app, window)
+
+
+@requires_qt
+def test_refresh_results_does_not_repeat_modal_for_same_frame_error(
+    tmp_path: Path, monkeypatch
+) -> None:
+    # The watcher fires on any file change in the results directory, so a
+    # frame whose load keeps failing re-opened the error modal on every
+    # refresh (e.g. each solver log append), while the status and source
+    # kept claiming the previous frame.  Refresh retries the load so a
+    # repaired frame recovers, but the same error is modal only once per
+    # episode; an explicit selection still reports it.
+    import cfdx.gui as gui_module
+    from cfdx.results_series import ResultFrame, ResultSeries
+
+    app, window = _window()
+    frame = ResultFrame(path=tmp_path / "result_0.vtu", sequence=0)
+    series = ResultSeries(frames=(frame,))
+    monkeypatch.setattr(gui_module, "discover_result_series", lambda *a, **k: series)
+    window._result_watcher = SimpleNamespace(directory=tmp_path)
+    window._result_source = tmp_path / "previous.vtu"
+    loads = []
+    errors = []
+    failing = {"value": True}
+
+    def load(path):
+        loads.append(path)
+        if failing["value"]:
+            raise RuntimeError("bad vtu")
+
+    window.view3d = SimpleNamespace(load=load)
+    window._show_error = lambda title, message: errors.append((title, message))
+
+    window._refresh_results()
+    window._refresh_results()
+    window._refresh_results()
+    assert len(loads) == 3
+    assert errors == [("Open 3D result failed", "bad vtu")]
+    assert window._result_source is None
+    assert "result_0.vtu" in window.result_status.text()
+    assert "bad vtu" in window.result_status.text()
+
+    # Recovery ends the episode: a later failure is reported again, once.
+    failing["value"] = False
+    window._refresh_results()
+    assert window._result_source == frame.path
+    assert window.result_status.text() == str(frame.path)
+    failing["value"] = True
+    window._refresh_results()
+    window._refresh_results()
+    assert len(errors) == 2
+
+    # An explicit selection is not deduplicated, and it re-arms the
+    # refresh deduplication for the same error.
+    window._result_frame_changed(frame)
+    assert len(errors) == 3
+    window._refresh_results()
+    assert len(errors) == 3
+    _close(app, window)
+
+
+@requires_qt
+def test_open_result_failure_clears_stale_source_and_status(
+    tmp_path: Path, monkeypatch
+) -> None:
+    # An explicit Open VTU/VTK that fails showed the error modal but kept
+    # the previous _result_source and status, so the window (and a later
+    # field change) kept claiming the previous file, unlike a failed
+    # series-frame load.  TypeError/KeyError from the 3D loader also
+    # propagated uncaught here and in _result_frame_changed, while the
+    # sibling open handlers already report them.
+    import cfdx.gui as gui_module
+    from cfdx.results_series import ResultFrame
+
+    app, window = _window()
+    target = tmp_path / "broken.vtu"
+    chosen = {"path": str(target)}
+    monkeypatch.setattr(
+        gui_module,
+        "QFileDialog",
+        SimpleNamespace(getOpenFileName=lambda *args, **kwargs: (chosen["path"], "")),
+    )
+    errors = []
+    window._show_error = lambda title, message: errors.append((title, message))
+    failure = {"exc": RuntimeError("bad vtu")}
+
+    def load(path):
+        if failure["exc"] is not None:
+            raise failure["exc"]
+
+    window.view3d = SimpleNamespace(load=load)
+
+    for exc in (
+        RuntimeError("bad vtu"),
+        TypeError("unsupported dataset type"),
+        KeyError("missing array"),
+    ):
+        failure["exc"] = exc
+        window._result_source = tmp_path / "previous.vtu"
+        window.result_status.setText(str(tmp_path / "previous.vtu"))
+        assert window._open_result() is False
+        assert window._result_source is None
+        assert "broken.vtu" in window.result_status.text()
+        assert str(exc).strip("'") in window.result_status.text()
+        assert window._reported_result_error == (target, str(exc))
+    assert len(errors) == 3
+    assert all(title == "Open 3D result failed" for title, _ in errors)
+
+    # Cancelling the dialog keeps the previous result untouched.
+    chosen["path"] = ""
+    window._result_source = tmp_path / "previous.vtu"
+    window.result_status.setText(str(tmp_path / "previous.vtu"))
+    assert window._open_result() is False
+    assert window._result_source == tmp_path / "previous.vtu"
+    assert window.result_status.text() == str(tmp_path / "previous.vtu")
+    assert len(errors) == 3
+
+    # A successful explicit open ends any reported-error episode, so a
+    # later watcher failure of the same file is reported again.
+    chosen["path"] = str(target)
+    failure["exc"] = None
+    assert window._open_result() is True
+    assert window._result_source == target
+    assert window.result_status.text() == str(target)
+    assert window._reported_result_error is None
+
+    # The series-frame path reports the same loader errors instead of
+    # propagating them out of the slot.
+    frame = ResultFrame(path=target, sequence=0)
+    for exc in (TypeError("unsupported dataset type"), KeyError("missing array")):
+        failure["exc"] = exc
+        window._result_source = tmp_path / "previous.vtu"
+        window._result_frame_changed(frame)
+        assert window._result_source is None
+        assert "broken.vtu" in window.result_status.text()
+        assert window._reported_result_error == (target, str(exc))
+    assert len(errors) == 5
+    _close(app, window)
+
+
+@requires_qt
+def test_open_empty_results_directory_clears_stale_source(
+    tmp_path: Path, monkeypatch
+) -> None:
+    # Opening a directory with no VTK files replaced the series and set
+    # the "No VTK result files found" status, but kept the previous
+    # _result_source and reported-error episode, so a later field change
+    # resurrected the previous file in the status.  The empty branch of
+    # _refresh_results already clears both; this path must match it.
+    # Cancelling the dialog or a discovery failure keeps the previous
+    # result untouched, since the series was never replaced.
+    import cfdx.gui as gui_module
+    from cfdx.results_series import ResultSeries
+
+    app, window = _window()
+    chosen = {"directory": str(tmp_path)}
+    monkeypatch.setattr(
+        gui_module,
+        "QFileDialog",
+        SimpleNamespace(
+            getExistingDirectory=lambda *args, **kwargs: chosen["directory"]
+        ),
+    )
+    errors = []
+    window._show_error = lambda title, message: errors.append((title, message))
+    window.view3d = SimpleNamespace(load=lambda path: None, set_field=lambda f: None)
+    previous = tmp_path / "previous.vtu"
+
+    def reset_previous() -> None:
+        window._result_source = previous
+        window._reported_result_error = (previous, "bad vtu")
+        window.result_status.setText(str(previous))
+
+    monkeypatch.setattr(
+        gui_module,
+        "discover_result_series",
+        lambda *args, **kwargs: ResultSeries(frames=()),
+    )
+    reset_previous()
+    assert window._open_results_directory() is True
+    assert window._result_source is None
+    assert window._reported_result_error is None
+    assert window.result_status.text() == "No VTK result files found"
+    # A field change must not resurrect the previous file in the status.
+    window._result_field_changed("p")
+    assert window.result_status.text() == "No VTK result files found"
+    assert errors == []
+
+    # Cancelling the dialog keeps the previous result untouched.
+    chosen["directory"] = ""
+    reset_previous()
+    assert window._open_results_directory() is False
+    assert window._result_source == previous
+    assert window.result_status.text() == str(previous)
+
+    # A discovery failure reports and keeps the previous result, since
+    # the series was never replaced.
+    chosen["directory"] = str(tmp_path)
+
+    def fail_discovery(*args, **kwargs):
+        raise ValueError("unreadable directory")
+
+    monkeypatch.setattr(gui_module, "discover_result_series", fail_discovery)
+    reset_previous()
+    assert window._open_results_directory() is False
+    assert errors == [("Open Results failed", "unreadable directory")]
+    assert window._result_source == previous
+    assert window.result_status.text() == str(previous)
+    _close(app, window)
+
+
+@requires_qt
+def test_result_frame_changed_without_3d_view_keeps_unavailable_reason(
+    tmp_path: Path,
+) -> None:
+    # When PyVistaQtView construction fails, view3d stays None but the
+    # results panel remains usable.  Selecting a frame set the status to
+    # the bare frame path -- indistinguishable from a successful load,
+    # although nothing was rendered -- and overwrote the unavailable
+    # reason that _open_result read back from the status label, so its
+    # modal showed the frame path instead of the reason.  The branch also
+    # left any previous _result_source in place, unlike the incomplete
+    # branch.  (In production the source is always None here: every
+    # setter is gated on a present view, which is assigned once.)
+    from cfdx.results_series import ResultFrame
+
+    app, window = _window()
+    reason = "PyVista and pyvistaqt are required for the 3D GUI"
+    window.view3d = None
+    window._view3d_unavailable_reason = reason
+    previous = tmp_path / "previous.vtu"
+    window._result_source = previous
+    window._reported_result_error = (previous, "bad vtu")
+    window.result_status.setText(reason)
+    errors = []
+    window._show_error = lambda title, message: errors.append((title, message))
+
+    frame = ResultFrame(path=tmp_path / "result_1.vtu", sequence=1)
+    window._result_frame_changed(frame)
+    assert window._result_source is None
+    assert window._reported_result_error is None
+    assert window.result_status.text() == f"{frame.path} (3D view unavailable)"
+    assert errors == []
+
+    # A field change is a no-op without a view and must not resurrect
+    # the previous file in the status.
+    window._result_field_changed("p")
+    assert window.result_status.text() == f"{frame.path} (3D view unavailable)"
+
+    # The explicit open still reports the original reason, not the
+    # frame path now shown in the status.
+    assert window._open_result() is False
+    assert errors == [("3D view unavailable", reason)]
     _close(app, window)

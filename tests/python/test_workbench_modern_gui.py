@@ -115,3 +115,132 @@ def test_methods_search_and_comparison_never_write_case():
     assert repr(case) == before
     panel.close()
     app.processEvents()
+
+
+@pytest.mark.skipif(importlib.util.find_spec("PySide6") is None, reason="Qt optional")
+def test_corrupt_saved_layout_types_do_not_block_startup(tmp_path, monkeypatch):
+    from cfdx.session import CFDXSession
+    from cfdx.workbench import CFDXWorkbenchWindow
+    from PySide6.QtCore import QSettings
+    from PySide6.QtWidgets import QApplication
+
+    monkeypatch.setenv("XDG_CONFIG_HOME", str(tmp_path))
+    app = QApplication.instance() or QApplication(["cfdx-corrupt-layout-smoke"])
+    settings = QSettings("CFDX", "Workbench")
+    settings.clear()
+    # Hand-edited/corrupted preferences: restoreGeometry/restoreState take
+    # QByteArray, so these types used to raise TypeError in the constructor.
+    settings.setValue("geometry", "corrupt")
+    settings.setValue("dock_state", 42)
+    settings.sync()
+    window = CFDXWorkbenchWindow(CFDXSession())
+    assert window._workspace == "setup"
+    assert settings.value("geometry") is None
+    assert settings.value("dock_state") is None
+    window.close()
+    app.processEvents()
+    settings.clear()
+
+
+@pytest.mark.skipif(importlib.util.find_spec("PySide6") is None, reason="Qt optional")
+def test_theme_panel_failure_does_not_block_switch(tmp_path, monkeypatch):
+    from cfdx.session import CFDXSession
+    from cfdx.workbench import CFDXWorkbenchWindow
+    from PySide6.QtCore import QSettings
+    from PySide6.QtWidgets import QApplication
+
+    monkeypatch.setenv("XDG_CONFIG_HOME", str(tmp_path))
+    app = QApplication.instance() or QApplication(["cfdx-theme-panel-smoke"])
+    settings = QSettings("CFDX", "Workbench")
+    settings.clear()
+    window = CFDXWorkbenchWindow(CFDXSession())
+
+    def explode(_theme):
+        raise RuntimeError("probe plot styling exploded")
+
+    monkeypatch.setattr(window.probes_panel, "apply_theme", explode)
+    window.theme_actions["light"].trigger()  # must not raise out of the slot
+    assert window._theme == "light"
+    assert settings.value("appearance/theme") == "light"
+    # Panels after the failing one still received the new theme.
+    assert window.overview_panel._theme == "light"
+    assert "probes panel" in window.statusBar().currentMessage()
+    window.close()
+    app.processEvents()
+    settings.clear()
+
+
+@pytest.mark.skipif(importlib.util.find_spec("PySide6") is None, reason="Qt optional")
+def test_panel_rejected_diagnostics_do_not_crash_state_refresh(tmp_path, monkeypatch):
+    from cfdx.session import CFDXSession
+    from cfdx.workbench import CFDXWorkbenchWindow
+    from PySide6.QtCore import QSettings
+    from PySide6.QtWidgets import QApplication
+
+    monkeypatch.setenv("XDG_CONFIG_HOME", str(tmp_path))
+    app = QApplication.instance() or QApplication(["cfdx-diagnostics-smoke"])
+    settings = QSettings("CFDX", "Workbench")
+    settings.clear()
+    window = CFDXWorkbenchWindow(CFDXSession())
+    # Mapping diagnostics are accepted by the application/workflow layer
+    # but rejected by the setup panel; publishing must not raise out of
+    # the state slot, and later refreshes must still run.
+    window.application.set_diagnostics(
+        [{"path": "mesh.x", "severity": "error", "message": "e"}]
+    )
+    app.processEvents()
+    assert "diagnostic" in window.statusBar().currentMessage().lower()
+    window.application.set_diagnostics([])
+    app.processEvents()
+    assert window.statusBar().currentMessage().startswith("State: ")
+    window.close()
+    app.processEvents()
+    settings.clear()
+
+
+@pytest.mark.skipif(importlib.util.find_spec("PySide6") is None, reason="Qt optional")
+def test_close_while_running_asks_to_stop_solver(tmp_path, monkeypatch):
+    import types
+
+    from cfdx.session import CFDXSession
+    from cfdx.workbench import CFDXWorkbenchWindow
+    from PySide6.QtCore import QSettings
+    from PySide6.QtWidgets import QApplication, QMessageBox
+
+    monkeypatch.setenv("XDG_CONFIG_HOME", str(tmp_path))
+    app = QApplication.instance() or QApplication(["cfdx-close-running-smoke"])
+    settings = QSettings("CFDX", "Workbench")
+    settings.clear()
+    window = CFDXWorkbenchWindow(CFDXSession())
+    # The solver subprocess lives in its own session; closing without
+    # stopping it would orphan it, so close must ask first (legacy GUI
+    # behaviour) and stay open on No.
+    window._application_state = types.SimpleNamespace(
+        simulation_state=types.SimpleNamespace(value="RUNNING")
+    )
+    answers = [QMessageBox.StandardButton.No]
+    monkeypatch.setattr(
+        QMessageBox,
+        "question",
+        staticmethod(lambda *args, **kwargs: answers.pop(0)),
+    )
+    window.show()
+    app.processEvents()
+    assert window.close() is False
+    assert window.isVisible()
+
+    stopped = []
+
+    def stop():
+        stopped.append(True)
+        window._application_state = types.SimpleNamespace(
+            simulation_state=types.SimpleNamespace(value="STOPPED")
+        )
+
+    monkeypatch.setattr(window.application, "stop", stop)
+    answers.append(QMessageBox.StandardButton.Yes)
+    assert window.close() is True
+    assert stopped == [True]
+    assert not window.isVisible()
+    app.processEvents()
+    settings.clear()

@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+from math import isfinite
+from numbers import Real
 from pathlib import Path
 
 from .case import validated_mpi_ranks
@@ -21,6 +23,41 @@ from .session import CFDXSession, ChangeImpact, SimulationState
 from .tui import TuiRenderer
 from .validation import validate_case
 from .watcher import ResultWatcher
+
+_CFL_DISPLAY_MIN = 0.0
+_CFL_DISPLAY_MAX = 1.0e6
+_CFL_DEFAULT = 1.0
+
+
+def _cfl_display_value(numerics: object) -> float:
+    """Return a spin-box-safe CFL display value without touching the case.
+
+    A loaded case may carry an invalid ``numerics.cfl`` (None, text, a
+    boolean, a non-finite or hostile number): ``validate_case`` reports it,
+    but the window must still open so the user can see and fix it.  The
+    previous ``float(numerics.get("cfl", 1.0))`` raised in the constructor,
+    and in ``_replace_session`` it raised after the session had already
+    been swapped, so a failed open left the new case in place behind a
+    stale case path.  Invalid values display as the default, finite values
+    are clamped to the spin-box range, and the case value itself is never
+    rewritten here.
+    """
+    if not isinstance(numerics, dict):
+        return _CFL_DEFAULT
+    try:
+        value = numerics.get("cfl", _CFL_DEFAULT)
+    except Exception:  # noqa: BLE001 - a hostile mapping is invalid input
+        return _CFL_DEFAULT
+    if isinstance(value, bool) or not isinstance(value, Real):
+        return _CFL_DEFAULT
+    try:
+        number = float(value)
+    except (OverflowError, RuntimeError, TypeError, ValueError):
+        return _CFL_DEFAULT
+    if not isfinite(number):
+        return _CFL_DEFAULT
+    return min(max(number, _CFL_DISPLAY_MIN), _CFL_DISPLAY_MAX)
+
 
 try:
     from PySide6.QtCore import QObject, Qt, QTimer, Signal
@@ -77,6 +114,14 @@ if QApplication is not None:
             self._case_path: Path | None = None
             self._restart_dat: Path | None = None
             self._result_source: Path | None = None
+            # Why the 3D view could not be built, kept aside because the
+            # status label is overwritten by later result selections and
+            # must not become the body of the "3D view unavailable" modal.
+            self._view3d_unavailable_reason: str | None = None
+            # (frame path, message) of the load error last shown modally,
+            # so a watcher refresh does not re-open the same modal for a
+            # frame that keeps failing while other files change.
+            self._reported_result_error: tuple[Path, str] | None = None
             self._dirty = False
             self.signals = SessionSignals()
 
@@ -173,9 +218,9 @@ if QApplication is not None:
 
             self.parameters = QFormLayout()
             self.cfl = QDoubleSpinBox()
-            self.cfl.setRange(0.0, 1.0e6)
+            self.cfl.setRange(_CFL_DISPLAY_MIN, _CFL_DISPLAY_MAX)
             self.cfl.setDecimals(6)
-            self.cfl.setValue(float(self.session.case.numerics.get("cfl", 1.0)))
+            self.cfl.setValue(_cfl_display_value(self.session.case.numerics))
             self.cfl.valueChanged.connect(self._set_cfl)
             self.parameters.addRow("CFL", self.cfl)
 
@@ -215,6 +260,7 @@ if QApplication is not None:
                 visualization_layout.addWidget(self.view3d, 1)
             except RuntimeError as exc:
                 self.view3d = None
+                self._view3d_unavailable_reason = str(exc)
                 self.result_status.setText(str(exc))
 
             tabs = QTabWidget()
@@ -270,10 +316,24 @@ if QApplication is not None:
                 self.results_series.set_series(series)
                 if series.frames:
                     index = min(current_index, len(series.frames) - 1)
-                    self.results_series.slider.setValue(index)
-                    self._result_frame_changed(series.frames[index])
+                    # set_series reset the slider to 0 with signals
+                    # blocked; restoring a non-zero index unblocked would
+                    # emit frame_changed and load the frame (error modal
+                    # included) before the explicit load below does it a
+                    # second time on every watcher refresh.
+                    slider = self.results_series.slider
+                    blocked = slider.blockSignals(True)
+                    try:
+                        slider.setValue(index)
+                    finally:
+                        slider.blockSignals(blocked)
+                    self.results_series._update_status()
+                    self._result_frame_changed(
+                        series.frames[index], deduplicate_error=True
+                    )
                 else:
                     self._result_source = None
+                    self._reported_result_error = None
                     self.result_status.setText("No VTK result files found")
             except (OSError, ValueError) as exc:
                 self.result_status.setText(f"Results refresh failed: {exc}")
@@ -292,26 +352,55 @@ if QApplication is not None:
                 if series.frames:
                     self._result_frame_changed(series.frames[0])
                 else:
+                    # The empty series replaced the previous one, so the
+                    # source must not keep claiming the previous file
+                    # (a field change would resurrect it in the status),
+                    # mirroring the empty branch of _refresh_results.
+                    self._result_source = None
+                    self._reported_result_error = None
                     self.result_status.setText("No VTK result files found")
                 return True
             except (OSError, ValueError) as exc:
                 self._show_error("Open Results failed", str(exc))
                 return False
 
-        def _result_frame_changed(self, frame) -> None:
+        def _result_frame_changed(
+            self, frame, *, deduplicate_error: bool = False
+        ) -> None:
             if not frame.complete:
                 self._result_source = None
+                self._reported_result_error = None
                 self.result_status.setText(f"Incomplete result: {frame.path.name}")
                 return
             if self.view3d is None:
-                self.result_status.setText(str(frame.path))
+                # Nothing was rendered, so the status must not read like
+                # a successful load (the bare frame path) and no source
+                # may be claimed, mirroring the incomplete branch above.
+                self._result_source = None
+                self._reported_result_error = None
+                self.result_status.setText(f"{frame.path} (3D view unavailable)")
                 return
             try:
                 self.view3d.load(str(frame.path))
-                self._result_source = frame.path
-                self.result_status.setText(str(frame.path))
-            except (OSError, RuntimeError, ValueError) as exc:
-                self._show_error("Open 3D result failed", str(exc))
+            except (OSError, RuntimeError, TypeError, ValueError, KeyError) as exc:
+                # The selected frame did not load: the status and source
+                # must not keep claiming the previous frame.  A watcher
+                # refresh retries the load (so a repaired frame recovers)
+                # but must not re-open the modal for the same error on
+                # every unrelated file change; the status line keeps
+                # showing it.  Explicit selections always report.
+                self._result_source = None
+                self.result_status.setText(
+                    f"Result load failed: {frame.path.name}: {exc}"
+                )
+                error = (frame.path, str(exc))
+                if not deduplicate_error or error != self._reported_result_error:
+                    self._show_error("Open 3D result failed", str(exc))
+                self._reported_result_error = error
+                return
+            self._result_source = frame.path
+            self._reported_result_error = None
+            self.result_status.setText(str(frame.path))
 
         def _result_field_changed(self, field: str) -> None:
             if self.view3d is None or self._result_source is None:
@@ -339,7 +428,11 @@ if QApplication is not None:
 
         def _open_result(self) -> bool:
             if self.view3d is None:
-                self._show_error("3D view unavailable", self.result_status.text())
+                reason = self._view3d_unavailable_reason
+                self._show_error(
+                    "3D view unavailable",
+                    reason if reason is not None else self.result_status.text(),
+                )
                 return False
             path, _ = QFileDialog.getOpenFileName(
                 self,
@@ -352,10 +445,21 @@ if QApplication is not None:
             try:
                 self.view3d.load(path)
                 self._result_source = Path(path)
+                self._reported_result_error = None
                 self.result_status.setText(str(self._result_source))
                 return True
-            except (OSError, RuntimeError, ValueError) as exc:
+            except (OSError, RuntimeError, TypeError, ValueError, KeyError) as exc:
+                # Same contract as a failed series-frame load: the file
+                # the user just picked did not load, so the source and
+                # status must not keep claiming the previous result.
+                # This explicit selection always reports, and re-arms
+                # the watcher-refresh deduplication for the same error.
+                self._result_source = None
+                self.result_status.setText(
+                    f"Result load failed: {Path(path).name}: {exc}"
+                )
                 self._show_error("Open 3D result failed", str(exc))
+                self._reported_result_error = (Path(path), str(exc))
                 return False
 
         def _connect_controller(self) -> None:
@@ -653,8 +757,12 @@ if QApplication is not None:
         def _replace_session(self, session: CFDXSession) -> None:
             if self.controller is not None and self.controller.runner.running:
                 raise RuntimeError("Cannot replace an active session")
+            # Resolve display values before swapping: a failure here must
+            # leave the current session (and its case path) untouched.
+            title = f"CFDX — {session.case.name}"
+            cfl_value = _cfl_display_value(session.case.numerics)
             self.session = session
-            self.setWindowTitle(f"CFDX — {self.session.case.name}")
+            self.setWindowTitle(title)
             self.setup_panel.set_case(self.session.case)
             try:
                 self.setup_panel.changed.disconnect(self._mark_dirty)
@@ -662,8 +770,10 @@ if QApplication is not None:
                 pass
             self.setup_panel.changed.connect(self._mark_dirty)
             self.cfl.blockSignals(True)
-            self.cfl.setValue(float(self.session.case.numerics.get("cfl", 1.0)))
-            self.cfl.blockSignals(False)
+            try:
+                self.cfl.setValue(cfl_value)
+            finally:
+                self.cfl.blockSignals(False)
             if self.controller is not None:
                 # The dropped controller must not keep emitting into this
                 # window on behalf of the previous session.
@@ -753,6 +863,13 @@ if QApplication is not None:
                 and state not in {SimulationState.RUNNING, SimulationState.VALIDATING}
             )
 
+        def _reset_cfl_display(self) -> None:
+            self.cfl.blockSignals(True)
+            try:
+                self.cfl.setValue(_cfl_display_value(self.session.case.numerics))
+            finally:
+                self.cfl.blockSignals(False)
+
         def _set_cfl(self, value: float) -> None:
             if self.session.state in {
                 SimulationState.RUNNING,
@@ -760,11 +877,14 @@ if QApplication is not None:
             }:
                 # Reject the edit visibly: leaving the spin box on the new
                 # value would claim a CFL the case does not contain.
-                self.cfl.blockSignals(True)
-                self.cfl.setValue(float(self.session.case.numerics.get("cfl", 1.0)))
-                self.cfl.blockSignals(False)
+                self._reset_cfl_display()
                 return
-            self.session.edit("cfl", value, ChangeImpact.HOT)
+            try:
+                self.session.edit("cfl", value, ChangeImpact.HOT)
+            except (RuntimeError, ValueError) as exc:
+                self._reset_cfl_display()
+                self._show_error("CFL edit failed", str(exc))
+                return
             self._mark_dirty()
 
         def _check_case(self) -> bool:

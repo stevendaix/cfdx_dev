@@ -35,7 +35,7 @@ from .theme import (
 from .visualization_pipeline import VisualizationOperation
 
 try:
-    from PySide6.QtCore import QSettings, Qt, Signal
+    from PySide6.QtCore import QByteArray, QSettings, Qt, Signal
     from PySide6.QtGui import QAction, QActionGroup, QBrush, QColor
     from PySide6.QtWidgets import (
         QCheckBox,
@@ -102,6 +102,26 @@ if QMainWindow is not object:
         if normal is None:
             raise ValueError(f"unsupported slice axis: {axis!r}")
         return normal
+
+    def _layout_blob(value: object) -> QByteArray | None:
+        """Return a saved layout blob only in the form Qt wrote it.
+
+        ``closeEvent`` stores the ``QByteArray`` returned by
+        ``saveGeometry``/``saveState``, and that is what ``QSettings``
+        hands back.  A corrupted or hand-edited settings file can instead
+        yield a string, number, list or mapping, and passing that to
+        ``restoreGeometry``/``restoreState`` raises ``TypeError`` inside
+        the window constructor, so the workbench never opens.  Exact
+        ``bytes``/``bytearray`` are converted (a settings backend may
+        surface the blob that way); every other type, subclasses
+        included, is not a layout blob.  Content validity stays Qt's
+        call: a well-typed but corrupt blob makes restore return False.
+        """
+        if type(value) is QByteArray:
+            return value if len(value) else None
+        if type(value) in (bytes, bytearray):
+            return QByteArray(bytes(value)) if value else None
+        return None
 
     class VisualizationOperationDialog(QDialog):
         """Modeless editor building one visualization operation at a time.
@@ -622,15 +642,45 @@ if QMainWindow is not object:
                 action.setChecked(key == theme)
             if persist:
                 self._settings.setValue("appearance/theme", theme)
-            if getattr(self, "view3d", None) is not None:
-                self.view3d.set_workbench_background(tokens["surface.canvas"])
-            for panel_name in ("run_panel", "probes_panel", "overview_panel"):
+            # Secondary surfaces are isolated from each other: the shell
+            # theme above is already applied (and persisted), so a panel
+            # whose plot styling raises must neither propagate out of the
+            # theme slot -- in the constructor that would stop the window
+            # opening at all -- nor leave the later panels and the
+            # workflow refresh on the old theme.  Failures are collected
+            # and reported once, after every surface was attempted.
+            failures: list[str] = []
+            view3d = getattr(self, "view3d", None)
+            if view3d is not None:
+                try:
+                    view3d.set_workbench_background(tokens["surface.canvas"])
+                except Exception as exc:  # noqa: BLE001 - isolate the surface
+                    failures.append(f"3D view ({exc})")
+            for panel_name, label in (
+                ("run_panel", "run panel"),
+                ("probes_panel", "probes panel"),
+                ("overview_panel", "overview panel"),
+            ):
                 panel = getattr(self, panel_name, None)
-                if panel is not None:
+                if panel is None:
+                    continue
+                try:
                     panel.apply_theme(theme)
+                except Exception as exc:  # noqa: BLE001 - isolate the panel
+                    failures.append(f"{label} ({exc})")
             if hasattr(self, "workflow_tree") and hasattr(self, "_application_state"):
                 self._refresh_workflow(self._application_state)
                 self._refresh_operations_overview(self._application_state)
+            if failures:
+                # Reporting a failed panel must never become the failure:
+                # stay defensive about the status bar, as in
+                # _restore_layout.
+                status_bar = self.statusBar()
+                if status_bar is not None:
+                    status_bar.showMessage(
+                        "Theme applied, but some panels could not be "
+                        f"updated: {'; '.join(failures)}"
+                    )
 
         def _reset_layout(self) -> None:
             """Restore initial dock geometry without discarding the case or theme."""
@@ -703,6 +753,8 @@ if QMainWindow is not object:
                     results.addItem(item)
                 # Recent projects are loaded through the same guarded HDF5
                 # lifecycle as File/Open; never execute arbitrary files.
+                # Open requires an idle simulation, so these rebuilt
+                # actions must not bypass that prerequisite either.
                 for file_path in self._recent_project_paths():
                     label = f"Recent project: {Path(file_path).name}"
                     if (
@@ -719,6 +771,11 @@ if QMainWindow is not object:
                             path
                         )
                     )
+                    if context.simulation_active:
+                        reason = "Requires: no simulation currently running or paused"
+                        action.setEnabled(False)
+                        action.setStatusTip(reason)
+                        label = f"{label} — {reason}"
                     item = QListWidgetItem(label)
                     item.setToolTip(file_path)
                     item.setData(Qt.ItemDataRole.UserRole, action)
@@ -872,13 +929,30 @@ if QMainWindow is not object:
             )
             self._settings.setValue("recent/projects", list(recent))
 
+        def _simulation_active(self) -> bool:
+            """True while a solver run is running or paused."""
+            state = getattr(self, "_application_state", None)
+            value = getattr(getattr(state, "simulation_state", None), "value", None)
+            return value in ("RUNNING", "PAUSED")
+
         def _refresh_recent_menu(self) -> None:
             """Recheck entries on opening the menu; never create fake projects."""
             self.recent_menu.clear()
+            # Open requires an idle simulation; the rebuilt Recent actions
+            # must not bypass that prerequisite.
+            active = self._simulation_active()
             for project_path in self._recent_project_paths():
-                action = self.recent_menu.addAction(Path(project_path).name)
+                # QAction text treats "&" as a mnemonic marker; double it
+                # so names like "R&D.cfdx.h5" display literally.
+                label = Path(project_path).name.replace("&", "&&")
+                action = self.recent_menu.addAction(label)
                 action.setToolTip(project_path)
                 action.setData(project_path)
+                if active:
+                    action.setEnabled(False)
+                    action.setStatusTip(
+                        "Requires: no simulation currently running or paused"
+                    )
                 action.triggered.connect(
                     lambda _checked=False, path=project_path: self._open_case_path(path)
                 )
@@ -959,7 +1033,7 @@ if QMainWindow is not object:
                         f"CFDX project opened: {summary.path.name} · "
                         "no embedded mesh topology"
                     )
-            except (OSError, RuntimeError, ValueError) as exc:
+            except (KeyError, OSError, RuntimeError, TypeError, ValueError) as exc:
                 if project_opened:
                     # The project switch already happened; saying "Open
                     # failed" while the new case is active (and the old mesh
@@ -1039,6 +1113,14 @@ if QMainWindow is not object:
 
         def _save_case(self) -> bool:
             """Save the case; return True only when it is actually saved."""
+            if self._simulation_active():
+                # The Save capability is idle-only, but the
+                # unsaved-changes prompt and closeEvent call this
+                # directly; never write the case under a running solver.
+                self.statusBar().showMessage(
+                    "Save failed: cannot save while a simulation is running"
+                )
+                return False
             path = (
                 Path(self.application.project_path)
                 if self.application.project_path
@@ -1512,6 +1594,7 @@ if QMainWindow is not object:
             )
             if not path:
                 return
+            preview_attempted = False
             try:
                 summary = self.application.inspect_case_file(path)
                 if not summary.is_cfdx or not summary.has_mesh:
@@ -1536,13 +1619,23 @@ if QMainWindow is not object:
                 catalog = self.application.load_mesh(path)
                 self.mesh_browser.set_catalog(catalog)
                 if self.view3d is not None:
+                    preview_attempted = True
                     self.view3d.load_cfdx_mesh(path)
                     self._show_viewport()
                 self._refresh_action_availability()
                 self._refresh_operations_overview(self.application.state)
                 self.statusBar().showMessage(f"Mesh loaded: {path}")
-            except (OSError, RuntimeError, ValueError) as exc:
-                self.statusBar().showMessage(f"Mesh error: {exc}")
+            except (KeyError, OSError, RuntimeError, TypeError, ValueError) as exc:
+                if preview_attempted and self.view3d is not None:
+                    # The catalog and browser already describe the new mesh;
+                    # the previous scene must not remain as if it were it.
+                    self.view3d.clear()
+                    self.viewport_stack.setCurrentWidget(self.viewport_placeholder)
+                    self.statusBar().showMessage(
+                        f"Mesh catalog loaded, but 3D preview failed: {exc}"
+                    )
+                else:
+                    self.statusBar().showMessage(f"Mesh error: {exc}")
             finally:
                 # Loading or clearing the mesh resets the renderer pipeline;
                 # the operation list must not keep showing the old one.
@@ -1564,6 +1657,7 @@ if QMainWindow is not object:
             if not path:
                 return
             dat_loaded = False
+            viewport_attempted = False
             try:
                 case_path = Path(self.application.project_path)
                 summary = self.application.inspect_case_file(case_path)
@@ -1575,6 +1669,7 @@ if QMainWindow is not object:
                 viewport_note = ""
                 if self.view3d is not None:
                     if summary.preview_supported:
+                        viewport_attempted = True
                         fields = self.view3d.load_cfdx_dat(
                             str(case_path), path, summary=summary
                         )
@@ -1596,11 +1691,19 @@ if QMainWindow is not object:
                     + (" | restart enabled" if use_for_restart else "")
                     + viewport_note
                 )
-            except (OSError, RuntimeError, ValueError) as exc:
+            except (KeyError, OSError, RuntimeError, TypeError, ValueError) as exc:
                 if dat_loaded:
                     # The DAT is loaded (and armed as restart when asked);
                     # only the viewport failed. Reporting a plain DAT error
-                    # would hide that the restart state already changed.
+                    # would hide that the restart state already changed. The
+                    # renderer raises TypeError for non-internal cell_faces /
+                    # cell_offsets datasets, which preview_supported does not
+                    # require, so that failure must be reported here too.
+                    if viewport_attempted and self.view3d is not None:
+                        # Do not leave the previous dataset on screen as if
+                        # it were the DAT that just loaded.
+                        self.view3d.clear()
+                        self.viewport_stack.setCurrentWidget(self.viewport_placeholder)
                     restart_note = " (restart enabled)" if use_for_restart else ""
                     self.statusBar().showMessage(
                         f"DAT loaded{restart_note}, but viewport failed: {exc}"
@@ -1650,7 +1753,7 @@ if QMainWindow is not object:
                     view3d._dat_dataset is not None
                     or view3d._current_result is not None
                 )
-            simulation_active = state.simulation_state.value in ("RUNNING", "PAUSED")
+            simulation_active = self._simulation_active()
             return CapabilityContext(
                 renderer_ready=has_renderer,
                 dataset_loaded=has_frame or has_dataset,
@@ -2181,7 +2284,21 @@ if QMainWindow is not object:
             )
             self._refresh_properties()
             if hasattr(self, "setup_panel"):
-                self.setup_panel.set_diagnostics(state.diagnostics)
+                try:
+                    self.setup_panel.set_diagnostics(state.diagnostics)
+                except (TypeError, ValueError) as exc:
+                    # The application/workflow layer accepts diagnostics in
+                    # looser forms than the setup panel (mapping entries,
+                    # unknown-path entries kept in state, "critical"
+                    # severity) and commits them before publishing.  The
+                    # panel requires severity/code/message/path attributes
+                    # and validates before mutating, so its previous
+                    # feedback stays on screen; report the rejection here
+                    # instead of escaping the slot on every publish and
+                    # skipping the action-availability refresh below.
+                    self.statusBar().showMessage(
+                        f"Diagnostics not displayed in setup panel: {exc}"
+                    )
             self._refresh_action_availability()
 
         def _selection_changed(self) -> None:
@@ -2199,14 +2316,76 @@ if QMainWindow is not object:
             self._refresh_properties()
 
         def _restore_layout(self) -> None:
-            geometry = self._settings.value("geometry")
-            state = self._settings.value("dock_state")
-            if geometry is not None:
-                self.restoreGeometry(geometry)
-            if state is not None:
-                self.restoreState(state)
+            """Restore saved geometry/dock state, ignoring corrupt prefs.
+
+            Each key is restored independently: a corrupted ``geometry``
+            must neither block a valid ``dock_state`` nor abort the
+            constructor (workspace selection and event subscriptions run
+            after this).  A value that is not a layout blob is removed so
+            it is not retried on every start; the default size/layout
+            already in place is kept for that key.
+            """
+            ignored = False
+            for key, restore in (
+                ("geometry", self.restoreGeometry),
+                ("dock_state", self.restoreState),
+            ):
+                value = self._settings.value(key)
+                if value is None:
+                    continue
+                blob = _layout_blob(value)
+                if blob is None:
+                    # An empty blob is just "nothing saved"; anything
+                    # else non-blob is corruption worth clearing.  Avoid
+                    # truthiness on arbitrary stored types.
+                    if not (
+                        type(value) in (QByteArray, bytes, bytearray)
+                        and len(value) == 0
+                    ):
+                        self._settings.remove(key)
+                        ignored = True
+                    continue
+                try:
+                    restore(blob)
+                except (RuntimeError, TypeError, ValueError):
+                    self._settings.remove(key)
+                    ignored = True
+            if ignored:
+                # The status bar is built before this runs in the
+                # constructor; stay defensive so reporting a corrupt
+                # preference can never become the startup failure.
+                status_bar = self.statusBar()
+                if status_bar is not None:
+                    status_bar.showMessage(
+                        "Ignored invalid saved panel layout; using defaults"
+                    )
 
         def closeEvent(self, event) -> None:
+            if self._simulation_active():
+                # The solver runs in its own process group/session with
+                # daemon monitor threads and no exit hook, so closing
+                # without stopping it would orphan it (paused: stopped
+                # forever). Ask first, like the legacy GUI, and before
+                # the unsaved-changes prompt: Save is refused while a
+                # simulation runs, so prompting first would trap the
+                # close on Save and orphan the solver on Discard.
+                choice = QMessageBox.question(
+                    self,
+                    "Solver still running",
+                    "The solver is still running. Stop it before closing?",
+                    QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No,
+                    QMessageBox.StandardButton.Yes,
+                )
+                if choice != QMessageBox.StandardButton.Yes:
+                    event.ignore()
+                    return
+                self._stop()
+                if self._simulation_active():
+                    # The stop failed (reported by _stop) or did not
+                    # take effect; keep the window open rather than
+                    # orphan a solver nobody can stop from the GUI.
+                    event.ignore()
+                    return
             if not self._confirm_discard_changes():
                 event.ignore()
                 return

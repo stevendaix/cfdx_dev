@@ -8,8 +8,8 @@ Cells without an internal face are unassessed rather than silently scored 0.
 from __future__ import annotations
 
 import math
-import operator
 import os
+import unicodedata
 from dataclasses import dataclass
 from itertools import pairwise
 from pathlib import Path
@@ -87,37 +87,54 @@ def _exact_int(value: object) -> int | None:
     if isinstance(value, bool):
         return None
     try:
-        return operator.index(value)  # type: ignore[arg-type]
-    except TypeError:
+        # Direct call: operator.index would launder a bool result to 1.
+        result = value.__index__()  # type: ignore[union-attr]
+    except Exception:  # noqa: BLE001 - a hostile __index__ is invalid input
         return None
+    # The __index__ result itself must be an exact int (not a bool).
+    return result if type(result) is int else None
 
 
 def _validated_signature(
     file_signature: tuple[int, int, int, int],
 ) -> tuple[int, int, int, int]:
-    if not isinstance(file_signature, (tuple, list)) or len(file_signature) != 4:
+    # Exact container only: a subclass may lie about its length or
+    # raise from iteration instead of yielding the four components.
+    if type(file_signature) not in (tuple, list) or len(file_signature) != 4:
         raise ValueError("invalid source signature")
     values = tuple(_exact_int(v) for v in file_signature)
     # st_dev/st_ino/st_size are non-negative, but st_mtime_ns is negative
-    # for a file timestamped before the epoch.
-    if any(v is None for v in values) or any(v < 0 for v in values[:3]):  # type: ignore[operator]
+    # for a file timestamped before the epoch. All four are int64 stat
+    # fields (same bounds as the case-file panel signature contract).
+    limit = 2**63 - 1
+    if (
+        any(v is None for v in values)
+        or any(not 0 <= v <= limit for v in values[:3])  # type: ignore[operator]
+        or not -(2**63) <= values[3] <= limit  # type: ignore[operator]
+    ):
         raise ValueError("invalid source signature")
     return values  # type: ignore[return-value]
 
 
 def _validated_source(value: object) -> str:
     """Text path identity that survives JSON/text rendering unchanged."""
-    text = os.fspath(value) if isinstance(value, (str, os.PathLike)) else None
-    if (
-        not isinstance(text, str)
-        or not text.strip()
-        or any(ord(char) < 32 or ord(char) == 127 for char in text)
-    ):
-        raise ValueError("source_file must be a non-empty path")
     try:
-        text.encode("utf-8")
+        raw = os.fspath(value) if isinstance(value, (str, os.PathLike)) else None
+    except Exception:  # noqa: BLE001 - a hostile __fspath__ is invalid input
+        raise ValueError("source_file must be a non-empty path") from None
+    if not isinstance(raw, str):
+        raise ValueError("source_file must be a non-empty path")  # noqa: TRY004
+    try:
+        # Normalize to an exact str through the C encoder so a hostile
+        # str subclass cannot override strip/encode/iteration below.
+        text = str.encode(raw, "utf-8").decode("utf-8")
     except UnicodeEncodeError:
         raise ValueError("source_file must be a non-empty path") from None
+    if not text.strip() or any(
+        unicodedata.category(char) in {"Cc", "Cf", "Cs"} or char in "\u2028\u2029"
+        for char in text
+    ):
+        raise ValueError("source_file must be a non-empty path")
     return text
 
 
@@ -129,8 +146,15 @@ def _validated_limit(limit: object, name: str) -> float:
             f"{name} alert threshold must be a positive finite number"
         )
     try:
-        value = float(limit)
-    except OverflowError:
+        # Bypass a hostile __float__/__int__ override on a subclass;
+        # NumPy scalars keep their own exact conversion.
+        if isinstance(limit, (np.integer, np.floating)):
+            value = float(limit)
+        elif isinstance(limit, float):
+            value = float.__float__(limit)
+        else:
+            value = float(int.__int__(limit))  # type: ignore[arg-type]
+    except Exception:  # noqa: BLE001 - hostile/overflowing limit is invalid
         raise ValueError(
             f"{name} alert threshold must be a positive finite number"
         ) from None
@@ -153,7 +177,14 @@ def _reject_coerced_values(values: object, *, name: str, depth: int = 0) -> None
     if depth > 8:
         raise ValueError(f"{name} must contain real numbers")
     if isinstance(values, (list, tuple)):
-        for item in values:
+        # Iterate the underlying storage so a subclass cannot hide a
+        # coerced entry behind a hostile __iter__.
+        items = (
+            list.__iter__(values)
+            if isinstance(values, list)
+            else tuple.__iter__(values)
+        )  # type: ignore[arg-type]
+        for item in items:
             _reject_coerced_values(item, name=name, depth=depth + 1)
     elif isinstance(values, np.ndarray) and values.dtype.kind in "bO":
         for item in values.flat:
@@ -162,7 +193,10 @@ def _reject_coerced_values(values: object, *, name: str, depth: int = 0) -> None
 
 def _metric_array(values: object, *, name: str) -> np.ndarray:
     _reject_coerced_values(values, name=name)
-    data = np.asarray(values)
+    try:
+        data = np.asarray(values)
+    except Exception:  # noqa: BLE001 - hostile __array__/ragged is invalid
+        raise ValueError(f"{name} must contain real numbers") from None
     # Bool/complex/string arrays would silently coerce to plausible floats
     # (True -> 1.0, 0.5+2j -> 0.5); only real numeric measurements count.
     if data.dtype.kind not in "fiu":
@@ -180,7 +214,14 @@ def _metric_array(values: object, *, name: str) -> np.ndarray:
         if np.any(unrepresentable):
             raise ValueError(f"{name} must be representable in float64")
         return converted
-    return data.astype(float)
+    if data.dtype.kind in "iu" and np.any((data > 2**53) | (data < -(2**53))):
+        # An integer metric beyond float64's exact range would be
+        # summarized as a different, rounded measurement.
+        raise ValueError(f"{name} must be representable in float64")
+    try:
+        return data.astype(float)
+    except Exception:  # noqa: BLE001 - hostile array subclass is invalid
+        raise ValueError(f"{name} must contain real numbers") from None
 
 
 def _distribution(
@@ -243,9 +284,9 @@ def summarize_mesh_health(
         face_count = _exact_int(report.internal_face_count)
         raw_scores = report.cell_skewness
         raw_angles = report.cell_non_orthogonality_deg
-    except AttributeError:
+    except Exception:  # noqa: BLE001 - hostile report attribute is invalid
         raise ValueError("report must be a VolumeSkewnessReport") from None
-    if face_count is None or face_count < 0:
+    if face_count is None or not 0 <= face_count <= 2**63 - 1:
         raise ValueError("internal_face_count must be a non-negative integer")
     scores = _metric_array(raw_scores, name="cell maximum internal-face skewness")
     angles = _metric_array(
