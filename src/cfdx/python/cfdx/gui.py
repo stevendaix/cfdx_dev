@@ -247,7 +247,7 @@ if QApplication is not None:
             if not path:
                 return False
             try:
-                catalog = read_mesh_catalog(Path(path))
+                catalog = read_mesh_catalog(path)
                 # Load the 3D view before publishing the catalog: a failed
                 # preview must not leave the browser describing a mesh the
                 # view never loaded.
@@ -287,7 +287,7 @@ if QApplication is not None:
             if not directory:
                 return False
             try:
-                series = discover_result_series(Path(directory), inspect_fields=True)
+                series = discover_result_series(directory, inspect_fields=True)
                 self.results_series.set_series(series)
                 if series.frames:
                     self._result_frame_changed(series.frames[0])

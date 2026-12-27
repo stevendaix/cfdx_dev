@@ -2,13 +2,15 @@
 
 from __future__ import annotations
 
+import os
+import unicodedata
 from collections.abc import Iterable
 from pathlib import Path
 from typing import Any
 
 from ..case import validated_mpi_ranks
 from ..case_inspector import CaseFileSummary, inspect_cfdx_file
-from ..dat_io import DatRestart, read_dat_restart
+from ..dat_io import DatRestart, _checked_dat_path, read_dat_restart
 from ..execution import ExecutionController
 from ..mesh_model import MeshCatalog, read_mesh_catalog
 from ..probe import ProbeCatalog
@@ -49,6 +51,71 @@ from .run_center import RunCenterModel
 from .state import ApplicationState, SelectionState, build_application_state
 
 
+def _checked_project_path(value: str | Path | None) -> Path | None:
+    """Validate a project identity through the canonical Project boundary.
+
+    Storing the raw argument let construction succeed with an int/bytes/
+    non-canonical path that only failed later in ``state`` (TypeError), and
+    ``set_project_path``/``replace_session`` mutated the application before
+    that failure surfaced. Project already owns the ValueError contract.
+    """
+    return None if value is None else Project(value).path
+
+
+def _checked_path(value: str | Path, label: str) -> Path:
+    """Validate a facade path argument under the Project ValueError contract.
+
+    Pre-wrapping in ``Path()`` turned ``""`` into ``"."`` (``open_results``
+    silently opened the current directory, the file methods reported a
+    directory/missing ``"."``), leaked a raw TypeError for int/bytes and
+    exotic PathLike results, a UnicodeEncodeError for lone surrogates and
+    an OSError for over-long paths, and ``set_results`` stored ``str()``
+    of any object as the results directory. Resolve ``os.fspath`` exactly
+    once so the path validated is the path used/stored. The clean-text
+    rules mirror ``Project._checked_path``.
+    """
+    if isinstance(value, (str, os.PathLike)):
+        try:
+            raw = os.fspath(value)
+        except TypeError:
+            raise ValueError(f"{label} must be a string or path") from None
+    else:
+        raise ValueError(f"{label} must be a string or path")  # noqa: TRY004
+    if not isinstance(raw, str) or not raw.strip():
+        raise ValueError(f"{label} must be a non-empty string path")
+    if len(raw) > 4096:
+        raise ValueError(f"{label} is too long")
+    if any(unicodedata.category(char) in {"Cc", "Cf", "Cs"} for char in raw):
+        raise ValueError(f"{label} must be clean text")
+    return Path(raw)
+
+
+def _clean_execution_text(value: object, label: str) -> str:
+    """Solver text as stored on the execution config (stripped, clean)."""
+    if not isinstance(value, str) or not value.strip():
+        raise ValueError(f"a bare DAT restart requires a non-empty {label}")
+    text = value.strip()
+    if any(unicodedata.category(char) in {"Cc", "Cf", "Cs"} for char in text):
+        raise ValueError(f"a bare DAT restart requires a clean-text {label}")
+    return text
+
+
+def _checked_execution_path(value: str | Path, label: str) -> str:
+    """Mesh/output-dir text as stored on the execution config."""
+    if isinstance(value, (str, os.PathLike)):
+        try:
+            raw = os.fspath(value)
+        except TypeError:
+            raw = None
+    else:
+        raw = None
+    if not isinstance(raw, str) or not raw.strip():
+        raise ValueError(f"a bare DAT restart requires a non-empty {label}")
+    if any(unicodedata.category(char) in {"Cc", "Cf", "Cs"} for char in raw):
+        raise ValueError(f"a bare DAT restart requires a clean-text {label}")
+    return str(Path(raw))
+
+
 class Application:
     """Application API boundary between frontends and CFDX orchestration."""
 
@@ -67,10 +134,11 @@ class Application:
             not isinstance(name, str) or not name.strip() for name in self.capabilities
         ):
             raise ValueError("capabilities must be non-empty strings")
+        checked_project_path = _checked_project_path(project_path)
         self.session = session or CFDXSession()
         self.controller = controller
         self._controller_signature: tuple | None = None
-        self.project_path = project_path
+        self.project_path: Path | None = checked_project_path
         self.selection = SelectionState()
         self.diagnostics: tuple[Any, ...] = ()
         self.dirty = False
@@ -156,6 +224,9 @@ class Application:
     def replace_session(
         self, session: CFDXSession, *, project_path: str | Path | None = None
     ) -> ApplicationState:
+        # Validate before touching the current session/controller/history:
+        # a rejected path must leave the application exactly as it was.
+        checked_project_path = _checked_project_path(project_path)
         runner = (
             getattr(self.controller, "runner", None)
             if self.controller is not None
@@ -169,7 +240,7 @@ class Application:
         self.controller = None
         self._controller_signature = None
         self.run_center = None
-        self.project_path = project_path
+        self.project_path = checked_project_path
         self.selection = SelectionState()
         self.diagnostics = ()
         self.results = ResultsState()
@@ -199,12 +270,10 @@ class Application:
         """Open a canonical CFDX project through the shared case lifecycle."""
         if dat_path is not None and not with_dat:
             raise ValueError("dat_path requires with_dat=True")
-        project = Project(Path(path))
+        project = Project(path)
         restart_path: Path | None = None
         if with_dat:
-            session, restart_path = project.load_with_dat(
-                Path(dat_path) if dat_path is not None else None
-            )
+            session, restart_path = project.load_with_dat(dat_path)
         else:
             session = project.load()
         state = self.replace_session(session, project_path=project.path)
@@ -224,10 +293,10 @@ class Application:
 
     def save_project(self, path: str | Path | None = None) -> ApplicationState:
         """Save the current setup/mesh state without consuming DAT state."""
-        target = Path(path) if path is not None else self.project_path
+        target = path if path is not None else self.project_path
         if target is None:
             raise ValueError("a .cfdx.h5 project path is required")
-        project = Project(Path(target))
+        project = Project(target)
         if self._restart_dat is not None:
             _, canonical_dat = project.save_with_dat(self.session, self._restart_dat)
             self._restart_dat = canonical_dat
@@ -239,11 +308,11 @@ class Application:
         self, source_dat: str | Path, path: str | Path | None = None
     ) -> ApplicationState:
         """Save setup plus an explicit numerical checkpoint as a paired DAT."""
-        target = Path(path) if path is not None else self.project_path
+        target = path if path is not None else self.project_path
         if target is None:
             raise ValueError("a .cfdx.h5 project path is required")
-        project = Project(Path(target))
-        _, canonical_dat = project.save_with_dat(self.session, Path(source_dat))
+        project = Project(target)
+        _, canonical_dat = project.save_with_dat(self.session, source_dat)
         self._restart_dat = canonical_dat
         return self.set_project_path(project.path, dirty=False)
 
@@ -253,9 +322,13 @@ class Application:
         """Read a numerical DAT artifact without involving a frontend renderer."""
         if self.project_path is None:
             raise ValueError("load a CFDX case before loading a DAT file")
-        restart = read_dat_restart(Path(path))
+        # Resolve once under the dat_io ValueError contract: pre-wrapping in
+        # Path() leaked a raw TypeError for int/bytes, and converting twice
+        # could store a different file than the one read.
+        checked_path = _checked_dat_path(path)
+        restart = read_dat_restart(checked_path)
         if use_for_restart:
-            self._restart_dat = Path(path)
+            self._restart_dat = checked_path
             self._publish_state()
         return restart
 
@@ -287,31 +360,31 @@ class Application:
         session's execution config rather than on the DAT itself, because the
         DAT carries numerical state only.
         """
-        path = Path(dat_path)
-        if not path.is_file():
-            raise FileNotFoundError(path)
-        for label, value in (
-            ("solver", solver),
-            ("mesh", mesh),
-            ("output_dir", output_dir),
-        ):
-            if value is not None and not str(value).strip():
-                raise ValueError(f"a bare DAT restart requires a non-empty {label}")
-        restart = read_dat_restart(path)
+        # Validate every argument under its boundary contract before reading
+        # or mutating anything: Path()/str() coercion leaked raw TypeErrors
+        # for int/bytes paths and stored a non-text solver on the execution
+        # config, which only failed when state was published afterwards.
+        path = _checked_dat_path(dat_path)
         execution = self.session.case.execution
-        if solver is None and not execution.solver:
-            raise ValueError(
-                "a bare DAT restart requires a configured execution.solver"
-            )
-        # Writing execution config is a case edit: it must dirty the project
-        # and invalidate any validation performed on the previous setup.
         updates = {}
         if solver is not None:
-            updates["solver"] = solver
+            updates["solver"] = _clean_execution_text(solver, "solver")
+        else:
+            try:
+                _clean_execution_text(execution.solver, "solver")
+            except ValueError:
+                raise ValueError(
+                    "a bare DAT restart requires a configured execution.solver"
+                ) from None
         if mesh is not None:
-            updates["mesh"] = str(Path(mesh))
+            updates["mesh"] = _checked_execution_path(mesh, "mesh")
         if output_dir is not None:
-            updates["output_dir"] = str(Path(output_dir))
+            updates["output_dir"] = _checked_execution_path(output_dir, "output_dir")
+        # Existence/file checks belong to read_dat_restart: a directory is
+        # its ValueError, not a FileNotFoundError for a path that exists.
+        restart = read_dat_restart(path)
+        # Writing execution config is a case edit: it must dirty the project
+        # and invalidate any validation performed on the previous setup.
         changed = any(
             getattr(execution, key) != value for key, value in updates.items()
         )
@@ -434,6 +507,12 @@ class Application:
     def set_project_path(
         self, path: str | Path | None, *, dirty: bool | None = None
     ) -> ApplicationState:
+        # Re-setting the current path object is how frontends signal a setup
+        # edit (dirty=True); it must not re-stat an artifact that may have
+        # vanished since it was validated. Any new identity is validated
+        # before assignment, so a rejection changes nothing.
+        if path is not self.project_path:
+            path = _checked_project_path(path)
         self.project_path = path
         if dirty is not None:
             self.dirty = dirty
@@ -521,13 +600,14 @@ class Application:
 
     def read_probe_results(self, path: str | Path) -> tuple[ProbeSeries, ...]:
         """Read native solver probe history through the shared application API."""
-        return read_probe_csv(Path(path))
+        return read_probe_csv(_checked_path(path, "probe results path"))
 
     def export_probe_results(
         self, path: str | Path, series: Iterable[ProbeSeries]
     ) -> Path:
         """Export probe history using the canonical native CSV schema."""
-        return write_probe_csv(Path(path), tuple(series))
+        destination = _checked_path(path, "probe export path")
+        return write_probe_csv(destination, tuple(series))
 
     def export_probe_results_json(
         self,
@@ -537,19 +617,23 @@ class Application:
         max_samples_per_probe: int | None = None,
     ) -> Path:
         """Export probe histories as versioned JSON, optionally identifying a live buffer."""
+        destination = _checked_path(path, "probe export path")
         return write_probe_json(
-            Path(path), tuple(series), max_samples_per_probe=max_samples_per_probe
+            destination, tuple(series), max_samples_per_probe=max_samples_per_probe
         )
 
     def set_results(
         self, series: ResultSeries | None, *, directory: str | Path | None = None
     ) -> ApplicationState:
-        self.results = build_results_state(series, directory=directory)
+        checked = (
+            None if directory is None else _checked_path(directory, "results directory")
+        )
+        self.results = build_results_state(series, directory=checked)
         self.events.publish(ResultsChanged(self.state))
         return self.state
 
     def open_results(self, directory: str | Path) -> ApplicationState:
-        path = Path(directory)
+        path = _checked_path(directory, "results directory")
         return self.set_results(
             discover_result_series(path, inspect_fields=True), directory=path
         )
@@ -558,11 +642,13 @@ class Application:
         self, path: str | Path, *, max_datasets: int = 300
     ) -> CaseFileSummary:
         """Inspect CFDX HDF5 metadata without materializing scientific arrays."""
-        return inspect_cfdx_file(Path(path), max_datasets=max_datasets)
+        return inspect_cfdx_file(
+            _checked_path(path, "case file path"), max_datasets=max_datasets
+        )
 
     def load_mesh(self, path: str | Path) -> MeshCatalog:
         """Load a CFDX mesh and reset selection tied to the previous catalog."""
-        self.mesh_catalog = read_mesh_catalog(Path(path))
+        self.mesh_catalog = read_mesh_catalog(_checked_path(path, "mesh path"))
         self.selection = SelectionState()
         self.events.publish(SelectionChanged(self.state))
         return self.mesh_catalog
@@ -577,7 +663,7 @@ class Application:
 
     def read_dat_restart(self, path: str | Path) -> DatRestart:
         """Read a numerical DAT artifact via the application facade."""
-        return read_dat_restart(Path(path))
+        return read_dat_restart(path)
 
     def select_result_frame(self, stable_id: str) -> ApplicationState:
         if stable_id not in {frame.stable_id for frame in self.results.frames}:

@@ -107,3 +107,71 @@ def test_derived_magnitude_overflow_rejected() -> None:
         derived_magnitude({"x": (1.5e308,), "y": (1.5e308,)})
     with pytest.raises(ValueError, match="overflow"):
         derived_vector_magnitude([[1.5e308, 1.5e308]])
+
+
+def test_derived_rejects_unclean_or_unbounded_component_names() -> None:
+    for name in (
+        "x\u2028y",
+        "x\u2029y",
+        "x\u200by",
+        "x\u202ey",
+        "x\x85y",
+        "x\ud800y",
+        "x" * 1025,
+    ):
+        with pytest.raises(ValueError, match="component names"):
+            derived_magnitude({name: (3.0,)})
+
+
+def test_derived_rejects_hostile_subclasses_and_iterators() -> None:
+    class EvilStr(str):
+        def strip(self, *args):  # type: ignore[override]
+            raise RuntimeError("evil strip")
+
+    class EvilFloat(float):
+        def __float__(self) -> float:
+            raise RuntimeError("evil float")
+
+    class EvilList(list):
+        def __iter__(self):  # type: ignore[override]
+            raise RuntimeError("evil iter")
+
+    class EvilDict(dict):
+        def items(self):  # type: ignore[override]
+            raise RuntimeError("evil items")
+
+    def evil_generator():
+        yield 1.0
+        raise RuntimeError("evil generator")
+
+    for call in (
+        lambda: derived_magnitude({EvilStr("x"): (3.0,)}),
+        lambda: derived_sum((EvilFloat(1.0),)),
+        lambda: derived_sum(EvilList([1.0])),
+        lambda: derived_vector_magnitude(EvilList([[3.0]])),
+        lambda: derived_magnitude(EvilDict(x=(3.0,))),
+        lambda: derived_sum(evil_generator()),
+        lambda: derived_vector_magnitude(evil_generator()),
+    ):
+        with pytest.raises(ValueError):
+            call()
+
+
+def test_derived_magnitude_rejects_duplicate_component_names() -> None:
+    from collections.abc import Mapping
+
+    class DuplicateMapping(Mapping):
+        def __getitem__(self, key):
+            return (3.0,)
+
+        def __iter__(self):
+            return iter(("x", "x"))
+
+        def __len__(self) -> int:
+            return 2
+
+        def items(self):  # type: ignore[override]
+            return [("x", (3.0,)), ("x", (4.0,))]
+
+    with pytest.raises(ValueError, match="duplicates"):
+        derived_magnitude(DuplicateMapping())

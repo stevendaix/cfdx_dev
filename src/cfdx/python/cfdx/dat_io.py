@@ -468,11 +468,29 @@ def _read_hdf5_fields(group: h5py.Group, count: int) -> dict[str, DatField]:
     return fields
 
 
+def _checked_dat_path(value: str | Path) -> Path:
+    """Return ``value`` as a Path under the DAT ValueError contract.
+
+    A PathLike whose ``__fspath__`` returns bytes/int passes the isinstance
+    check, so converting with ``Path(value)`` leaked a raw TypeError where a
+    direct int/bytes argument gets ValueError. Resolve ``os.fspath`` exactly
+    once, so callers that also store the path store the file they read.
+    """
+    if isinstance(value, (str, os.PathLike)):
+        try:
+            raw = os.fspath(value)
+        except TypeError:
+            raise ValueError("DAT checkpoint path must be a string or path") from None
+    else:
+        raise ValueError("DAT checkpoint path must be a string or path")  # noqa: TRY004
+    if not isinstance(raw, str):
+        raise ValueError("DAT checkpoint path must be a string or path")  # noqa: TRY004
+    return Path(raw)
+
+
 def read_dat_restart(path: str | Path) -> DatRestart:
     """Read a CFDX DAT checkpoint, detecting text or HDF5 representation."""
-    if not isinstance(path, (str, os.PathLike)):
-        raise ValueError("DAT checkpoint path must be a string or path")  # noqa: TRY004
-    path = Path(path)
+    path = _checked_dat_path(path)
     if not path.exists():
         raise FileNotFoundError(path)
     if not path.is_file():
@@ -494,9 +512,7 @@ def write_dat_hdf5(
     checkpoint data so a published checkpoint is never observed without the
     metadata that qualifies it.
     """
-    if not isinstance(path, (str, os.PathLike)):
-        raise ValueError("DAT checkpoint path must be a string or path")  # noqa: TRY004
-    path = Path(path)
+    path = _checked_dat_path(path)
     _validate(restart)
     # Validate caller attributes before opening the file: opening with "w"
     # truncates an existing checkpoint, and an attribute that then fails

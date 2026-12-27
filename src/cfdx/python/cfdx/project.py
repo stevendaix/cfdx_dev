@@ -8,6 +8,7 @@ restart artifact. It deliberately does not introduce a project manifest:
 from __future__ import annotations
 
 import os
+import unicodedata
 from dataclasses import dataclass
 from pathlib import Path
 
@@ -40,10 +41,19 @@ class Project:
             )
         if not path.name[: -len(".cfdx.h5")].strip():
             raise ValueError("CFDX project case must have a name before .cfdx.h5")
-        if path.exists() and not path.is_file():
+        try:
+            unusable = (path.exists() or path.is_symlink()) and not path.is_file()
+        except OSError:
+            # An over-long component (or an unsearchable parent) makes the
+            # stat itself fail; that is an unusable project path, not a
+            # raw OSError escaping the boundary contract.
+            raise ValueError("CFDX project case path is not usable") from None
+        if unusable:
             # A directory/FIFO wearing the canonical suffix is not a case
             # artifact; exists() would report False for it and save()
-            # would only fail deep inside HDF5.
+            # would only fail deep inside HDF5. A dangling or looping
+            # symlink reports exists() False too and save() died the same
+            # way with a raw FileExistsError from HDF5.
             raise ValueError("CFDX project case must be a file")
         object.__setattr__(self, "path", path)
 
@@ -93,18 +103,23 @@ def _checked_path(value: Path | str) -> Path:
 
     ``Path(123)``/``Path(b"...")`` raise a raw TypeError and a NUL or lone
     surrogate is only discovered when the artifact is opened; both must
-    surface as the documented ValueError at the boundary instead.
+    surface as the documented ValueError at the boundary instead. The
+    clean-text rules mirror case_io, which rejects control/format
+    characters and paths over 4096 characters on every save, load and
+    validate: accepting them here built a dead artifact that could never
+    be persisted or read back.
     """
     if isinstance(value, (str, os.PathLike)):
-        raw = os.fspath(value)
+        try:
+            raw = os.fspath(value)
+        except TypeError:
+            raise ValueError("project path must be a string or path") from None
     else:
         raise ValueError("project path must be a string or path")  # noqa: TRY004
     if not isinstance(raw, str) or not raw.strip():
         raise ValueError("project path must be a non-empty string path")
-    if "\x00" in raw:
-        raise ValueError("project path must not contain NUL")
-    try:
-        raw.encode("utf-8")
-    except UnicodeEncodeError:
-        raise ValueError("project path must be encodable text") from None
+    if len(raw) > 4096:
+        raise ValueError("project path is too long")
+    if any(unicodedata.category(char) in {"Cc", "Cf", "Cs"} for char in raw):
+        raise ValueError("project path must be clean text")
     return Path(raw)

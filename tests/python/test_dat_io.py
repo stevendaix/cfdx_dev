@@ -633,3 +633,23 @@ def test_dat_rejects_numpy_bool_and_complex64_scalars(tmp_path: Path) -> None:
         h5.create_group("fields")["p"] = [1.0]
     with pytest.raises(ValueError, match="finite"):
         read_dat_restart(path)
+
+
+def test_dat_pathlike_returning_non_text_uses_value_error_contract(
+    tmp_path: Path,
+) -> None:
+    # isinstance(..., os.PathLike) passes, then Path() leaked a raw TypeError
+    # for a __fspath__ returning bytes/int, unlike the ValueError a direct
+    # int/bytes argument gets from the same boundary.
+    class BadPath:
+        def __init__(self, value: object) -> None:
+            self.value = value
+
+        def __fspath__(self) -> object:
+            return self.value
+
+    for bad in (BadPath(b"state.dat"), BadPath(123)):
+        with pytest.raises(ValueError, match="string or path"):
+            read_dat_restart(bad)
+        with pytest.raises(ValueError, match="string or path"):
+            write_dat_hdf5(bad, _restart())

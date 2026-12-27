@@ -536,9 +536,11 @@ def test_results_invalid_series_and_checkpoint_preserve_state(panels):
     panel = panels["results_series_panel"].ResultsSeriesPanel()
     panel.set_series(_series())
     status = panel.status.text()
-    bad = ResultSeries(
-        (ResultFrame(Path("x.vtu"), 0, float("inf"), True, ("U",), None, "metadata"),)
-    )
+    # An infinite time is rejected at ResultFrame construction, so tamper
+    # past the frozen contract to keep exercising the panel's own guard.
+    bad_frame = ResultFrame(Path("x.vtu"), 0, 1.0, True, ("U",), None, "metadata")
+    object.__setattr__(bad_frame, "time", float("inf"))
+    bad = ResultSeries((bad_frame,))
     for invalid in (None, bad):
         with pytest.raises((TypeError, ValueError)):
             panel.set_series(invalid)
