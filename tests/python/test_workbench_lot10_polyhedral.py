@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import importlib.util
 import json
 
 import h5py
@@ -11,6 +12,13 @@ from cfdx.convex_polyhedral_remap import conservative_convex_remap
 from cfdx.simulation_compare import IncompatibleSimulations
 from cfdx.volume_partitions import read_volume_partition
 from test_workbench_lot9_industrial import make_cartesian_case
+
+# SciPy is the optional cfdx[remap] extra (pyproject.toml), not a core
+# dependency: without it the convex remap refuses explicitly, so its tests
+# skip like the PyVista/PySide6/VTK ones below instead of failing.
+requires_scipy = pytest.mark.skipif(
+    importlib.util.find_spec("scipy") is None, reason="SciPy optional (cfdx[remap])"
+)
 
 
 def _sheared(path):
@@ -56,6 +64,7 @@ def _tetra_case(path, vertices, cells, values):
     return path
 
 
+@requires_scipy
 def test_convex_remap_affine_sheared_hexahedra(tmp_path):
     a = _sheared(
         make_cartesian_case(
@@ -76,6 +85,7 @@ def test_convex_remap_affine_sheared_hexahedra(tmp_path):
         conservative_box_remap(a, b, "/fields/scalar/T")
 
 
+@requires_scipy
 def test_skewed_tetrahedron_to_four_tetrahedra_conserves_mass(tmp_path):
     verts = [[0.0, 0.0, 0.0], [2.0, 0.0, 0.2], [0.0, 1.0, 0.1], [0.1, 0.1, 1.5]]
     inner = np.mean(verts, axis=0).tolist()
@@ -94,6 +104,7 @@ def test_skewed_tetrahedron_to_four_tetrahedra_conserves_mass(tmp_path):
     assert backwards.relative_conservation_error < 1e-8
 
 
+@requires_scipy
 def test_rejects_incomplete_convex_domain(tmp_path):
     a = make_cartesian_case(tmp_path / "a.h5", [(0, 0.5), (0.5, 1)], [1.0, 2.0])
     b = make_cartesian_case(tmp_path / "b.h5", [(0, 0.5), (0.6, 1)], [1.0, 2.0])
@@ -103,6 +114,7 @@ def test_rejects_incomplete_convex_domain(tmp_path):
         conservative_convex_remap(a, b, "/fields/scalar/T")
 
 
+@requires_scipy
 def test_rejects_invalid_open_polyhedral_cell(tmp_path):
     path = make_cartesian_case(tmp_path / "bad.h5", [(0, 1)], [1.0])
     other = make_cartesian_case(tmp_path / "good.h5", [(0, 1)], [1.0])
@@ -113,6 +125,7 @@ def test_rejects_invalid_open_polyhedral_cell(tmp_path):
         conservative_convex_remap(path, other, "/fields/scalar/T")
 
 
+@requires_scipy
 def test_convex_rejects_nonplanar_and_symlink(tmp_path):
     a = make_cartesian_case(tmp_path / "a.h5", [(0, 1)], [1.0])
     b = make_cartesian_case(tmp_path / "b.h5", [(0, 1)], [1.0])
@@ -268,6 +281,7 @@ def _scaled(path, scale):
     return path
 
 
+@requires_scipy
 @pytest.mark.parametrize("scale", [1e-30, 1e-9, 1e30, 1e100])
 def test_convex_remap_is_coordinate_scale_invariant(tmp_path, scale):
     """The same mesh in nanometres or gigametres must remap identically.
@@ -287,6 +301,7 @@ def test_convex_remap_is_coordinate_scale_invariant(tmp_path, scale):
     assert report.relative_conservation_error < 1e-9
 
 
+@requires_scipy
 def test_convex_remap_rejects_unrepresentable_domain_volume(tmp_path):
     a = _scaled(
         make_cartesian_case(tmp_path / "a.h5", [(0, 0.5), (0.5, 1)], [1.0, 3.0]),
@@ -297,8 +312,18 @@ def test_convex_remap_rejects_unrepresentable_domain_volume(tmp_path):
         conservative_convex_remap(a, b, "/fields/scalar/T")
 
 
+@requires_scipy
 def test_convex_remap_rejects_shifted_domain_at_small_scale(tmp_path):
     a = _scaled(make_cartesian_case(tmp_path / "a.h5", [(0, 1)], [1.0]), 1e-9)
     b = _scaled(make_cartesian_case(tmp_path / "b.h5", [(0.5, 1.5)], [1.0]), 1e-9)
     with pytest.raises(IncompatibleSimulations, match="not fully covered"):
         conservative_convex_remap(a, b, "/fields/scalar/T")
+
+
+def test_convex_remap_rejects_non_string_paths(tmp_path):
+    good = make_cartesian_case(tmp_path / "good.h5", [(0, 1)], [1.0])
+    for bad in (123, None, str(good).encode(), "\ud800bad.h5"):
+        with pytest.raises(IncompatibleSimulations, match="string path|UTF-8"):
+            conservative_convex_remap(bad, good, "/fields/scalar/T")
+        with pytest.raises(IncompatibleSimulations, match="string path|UTF-8"):
+            conservative_convex_remap(good, bad, "/fields/scalar/T")

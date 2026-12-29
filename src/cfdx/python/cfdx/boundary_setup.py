@@ -25,6 +25,9 @@ class BoundaryTypeSpec:
 
 SCALAR_TYPES = ("FIXED_VALUE", "ZERO_GRADIENT", "FIXED_GRADIENT")
 VELOCITY_TYPES = ("FIXED_VALUE", "ZERO_GRADIENT")
+# Legacy single-field wire keys; mirrors boundary_editor._LEGACY_KEYS.
+_LEGACY_KEYS = ("scalar_type", "value", "gradient", "velocity_type", "velocity_value")
+_GEOMETRIC_TYPES = frozenset(("symmetry", "periodic", "interface", "empty"))
 
 VECTOR_FIELDS = (
     BoundaryFieldSpec("type", ParameterType.CHOICE, None, "ZERO_GRADIENT"),
@@ -61,17 +64,24 @@ FIELD_SPECS = {
 
 
 def fields_for_boundary_type(boundary_type: str):
-    try:
-        return BOUNDARY_FIELD_SPECS[boundary_type]
-    except KeyError as exc:
-        raise KeyError(f"unsupported boundary type: {boundary_type}") from exc
+    if not isinstance(boundary_type, str) or boundary_type not in BOUNDARY_FIELD_SPECS:
+        raise KeyError(f"unsupported boundary type: {boundary_type}")
+    return BOUNDARY_FIELD_SPECS[boundary_type]
 
 
 def fields_for_field(field: str):
+    if not isinstance(field, str) or field not in FIELD_SPECS:
+        raise KeyError(f"unsupported boundary field: {field}")
+    return FIELD_SPECS[field]
+
+
+def _is_finite_number(value: object) -> bool:
+    if isinstance(value, bool) or not isinstance(value, (int, float)):
+        return False
     try:
-        return FIELD_SPECS[field]
-    except KeyError as exc:
-        raise KeyError(f"unsupported boundary field: {field}") from exc
+        return isfinite(value)
+    except OverflowError:
+        return False
 
 
 def validate_boundary_definition(
@@ -89,7 +99,15 @@ def validate_boundary_definition(
         raise ValueError("boundary fields must be a list of names")
     if len(set(fields)) != len(fields):
         raise ValueError("duplicate boundary fields")
-    if kind in {"symmetry", "periodic", "interface", "empty"} and fields:
+    if not isinstance(known_fields, (list, tuple)) or any(
+        not isinstance(field, str) for field in known_fields
+    ):
+        raise ValueError("known boundary fields must be a list of names")
+    if kind in _GEOMETRIC_TYPES and (
+        fields
+        or any(key in boundary for key in _LEGACY_KEYS)
+        or any(key in boundary for key in ("value_x", "value_y", "value_z"))
+    ):
         raise ValueError(f"{kind} must not declare scalar/velocity field values")
     declared = tuple(dict.fromkeys((*fields, *known_fields)))
     for field in declared:
@@ -121,28 +139,50 @@ def validate_boundary_definition(
             if not isinstance(vector, (list, tuple)) or len(vector) != 3:
                 raise ValueError("velocity_value must contain three components")
             for item in vector:
-                if (
-                    isinstance(item, bool)
-                    or not isinstance(item, (int, float))
-                    or not isfinite(item)
-                ):
+                if not _is_finite_number(item):
                     raise ValueError("velocity_value must contain finite numbers")
         else:
             for key in ("value", "gradient"):
-                value = condition.get(key, 0.0)
-                if (
-                    isinstance(value, bool)
-                    or not isinstance(value, (int, float))
-                    or not isfinite(value)
-                ):
+                if not _is_finite_number(condition.get(key, 0.0)):
                     raise ValueError(f"{field}.{key} must be a finite number")
-    if (
-        kind in {"inlet", "outlet", "wall"}
-        and "velocity" in declared
-        and boundary.get("velocity_type", "ZERO_GRADIENT") not in VELOCITY_TYPES
-        and len(fields) <= 1
+    # Legacy condition data that is present but not declared in fields
+    # (historical shape, or a stale second condition) is still sent
+    # natively, so its contents are validated instead of ignored. The
+    # field-specific mode restriction above applies when it is declared.
+    if "scalar_type" in boundary and boundary["scalar_type"] not in (
+        *SCALAR_TYPES,
+        "WALL_K_ZERO",
+        "WALL_OMEGA_SST",
     ):
+        raise ValueError(
+            f"unsupported scalar boundary type: {boundary['scalar_type']!r}"
+        )
+    for key in ("value", "gradient"):
+        if key in boundary and not _is_finite_number(boundary[key]):
+            raise ValueError(f"boundary {key} must be a finite number")
+    if "velocity_type" in boundary and boundary["velocity_type"] not in VELOCITY_TYPES:
         raise ValueError("unsupported velocity boundary type")
+    if "velocity_value" in boundary:
+        vector = boundary["velocity_value"]
+        if not isinstance(vector, (list, tuple)) or len(vector) != 3:
+            raise ValueError("velocity_value must contain three components")
+        for item in vector:
+            if not _is_finite_number(item):
+                raise ValueError("velocity_value must contain finite numbers")
+    # value_x/value_y/value_z are the per-component names exposed by the
+    # setup schema for velocity_value. When present in a stored boundary
+    # they must be finite and agree with the canonical vector; a stale
+    # component must not silently shadow (or contradict) velocity_value.
+    for index, key in enumerate(("value_x", "value_y", "value_z")):
+        if key not in boundary:
+            continue
+        if not _is_finite_number(boundary[key]):
+            raise ValueError(f"boundary {key} must be a finite number")
+        if (
+            "velocity_value" in boundary
+            and boundary[key] != boundary["velocity_value"][index]
+        ):
+            raise ValueError(f"boundary {key} disagrees with velocity_value")
     runtime_ok, explanation = boundary_runtime_support(boundary)
     if not runtime_ok:
         raise ValueError(explanation)

@@ -190,6 +190,35 @@ def test_new_filters_fail_closed_on_invalid_physics(operation):
         operation()
 
 
+def test_contour_accepts_integer_like_isosurfaces_and_normalises_them():
+    class IntegerLike:
+        def __index__(self):
+            return 5
+
+    operation = VisualizationOperation.contour("p", IntegerLike())
+
+    assert operation.isosurfaces == 5
+    assert type(operation.isosurfaces) is int
+    assert operation == VisualizationOperation.contour("p", 5)
+    with pytest.raises(ValueError, match="isosurfaces"):
+        VisualizationOperation.contour("p", 5.0)
+    with pytest.raises(ValueError, match="isosurfaces"):
+        VisualizationOperation.contour("p", True)
+
+
+@pytest.mark.parametrize(
+    "operation",
+    [
+        lambda: VisualizationOperation.contour(" p "),
+        lambda: VisualizationOperation.glyph("U "),
+        lambda: VisualizationOperation.threshold(" p", 0, 1),
+    ],
+)
+def test_field_names_must_be_unpadded(operation):
+    with pytest.raises(ValueError, match="field name"):
+        operation()
+
+
 def test_visualization_pipeline_does_not_accept_unknown_operation_types():
     with pytest.raises(TypeError, match="VisualizationOperation"):
         VisualizationPipeline().append("nonexistent")

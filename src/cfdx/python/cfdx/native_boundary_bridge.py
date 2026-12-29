@@ -28,21 +28,40 @@ class NativeBoundaryError(ValueError):
 
 
 def _finite(value, name):
-    if (
-        isinstance(value, bool)
-        or not isinstance(value, (int, float))
-        or not math.isfinite(value)
-    ):
+    if isinstance(value, bool) or not isinstance(value, (int, float)):
         raise NativeBoundaryError(f"{name} must be finite")
-    return float(value)
+    try:
+        number = float(value)
+    except OverflowError:
+        raise NativeBoundaryError(f"{name} must be finite") from None
+    if not math.isfinite(number):
+        raise NativeBoundaryError(f"{name} must be finite")
+    return number
+
+
+def _valid_patch_name(name) -> bool:
+    return (
+        isinstance(name, str)
+        and bool(name)
+        and all(ord(char) >= 32 and ord(char) != 127 for char in name)
+        and not any(0xD800 <= ord(char) <= 0xDFFF for char in name)
+    )
+
+
+def _is_member(value, allowed) -> bool:
+    return isinstance(value, str) and value in allowed
 
 
 def translate_patch(
     name: str, editor: Mapping[str, object], original: Mapping[str, object]
 ) -> dict:
     """Translate all declared fields; preserve unrelated native BC metadata."""
+    if not _valid_patch_name(name):
+        raise NativeBoundaryError(f"invalid native patch name: {name!r}")
+    if not isinstance(editor, Mapping) or not isinstance(original, Mapping):
+        raise NativeBoundaryError(f"{name}: editor and native patch must be mappings")
     kind = editor.get("type")
-    if kind not in _KIND:
+    if not _is_member(kind, _KIND):
         raise NativeBoundaryError(f"unsupported native patch kind for {name}: {kind}")
     if kind != original.get("type") and not (
         kind == "outlet" and original.get("type") == "pressure_outlet"
@@ -53,8 +72,8 @@ def translate_patch(
     fields = editor.get("fields", [])
     if (
         not isinstance(fields, list)
+        or any(not _is_member(field, _ALLOWED) for field in fields)
         or len(fields) != len(set(fields))
-        or any(field not in _ALLOWED for field in fields)
     ):
         raise NativeBoundaryError(
             f"{name}: duplicate, unsupported or malformed field list"
@@ -66,15 +85,26 @@ def translate_patch(
     result = dict(original)
     # Preserve unmodified SST conditions and case provenance. Do not project a
     # velocity condition onto pressure or temperature via the legacy value_type.
-    native_fields = dict(result.get("field_conditions", {}))
-    sst_conditions = {
-        item["field"]: dict(item) for item in result.get("sst_scalar_conditions", [])
-    }
+    raw_native_fields = result.get("field_conditions", {})
+    if not isinstance(raw_native_fields, Mapping) or any(
+        not isinstance(key, str) or not key for key in raw_native_fields
+    ):
+        raise NativeBoundaryError(f"{name}: malformed native field_conditions")
+    native_fields = dict(raw_native_fields)
+    raw_sst = result.get("sst_scalar_conditions", [])
+    if not isinstance(raw_sst, list) or any(
+        not isinstance(item, Mapping) or not _valid_patch_name(item.get("field"))
+        for item in raw_sst
+    ):
+        raise NativeBoundaryError(f"{name}: malformed native sst_scalar_conditions")
+    if len({item["field"] for item in raw_sst}) != len(raw_sst):
+        raise NativeBoundaryError(f"{name}: duplicated native SST condition field")
+    sst_conditions = {item["field"]: dict(item) for item in raw_sst}
     for field in fields:
         info = condition_for_field(editor, field)
         mode = info.get("velocity_type" if field == "velocity" else "scalar_type")
         if field == "velocity":
-            if mode not in {"FIXED_VALUE", "ZERO_GRADIENT"}:
+            if not _is_member(mode, {"FIXED_VALUE", "ZERO_GRADIENT"}):
                 raise NativeBoundaryError(f"{name}: velocity mode is not supported")
             velocity = info.get("velocity_value")
             if not isinstance(velocity, (tuple, list)) or len(velocity) != 3:
@@ -82,8 +112,12 @@ def translate_patch(
             values = [_finite(v, f"{name}.velocity") for v in velocity]
             native_fields[field] = {"type": mode, "value": values, "gradient": 0.0}
         elif field in ("pressure", "temperature"):
-            if mode not in {"FIXED_VALUE", "ZERO_GRADIENT", "FIXED_GRADIENT"}:
+            if not _is_member(mode, {"FIXED_VALUE", "ZERO_GRADIENT", "FIXED_GRADIENT"}):
                 raise NativeBoundaryError(f"{name}: {field} mode unsupported")
+            if mode == "FIXED_VALUE" and "value" not in info:
+                raise NativeBoundaryError(f"{name}: {field} value is required")
+            if mode == "FIXED_GRADIENT" and "gradient" not in info:
+                raise NativeBoundaryError(f"{name}: {field} gradient is required")
             value = _finite(info.get("value", 0), f"{name}.{field}.value")
             gradient = _finite(info.get("gradient", 0), f"{name}.{field}.gradient")
             if field == "temperature" and mode == "FIXED_VALUE" and value <= 0:
@@ -96,6 +130,8 @@ def translate_patch(
                 "gradient": gradient,
             }
         elif field in ("k", "omega"):
+            if mode != "ZERO_GRADIENT" and "value" not in info:
+                raise NativeBoundaryError(f"{name}: {field} value is required")
             value = _finite(info.get("value", 0), f"{name}.{field}.value")
             if kind == "wall":
                 if (
@@ -110,7 +146,7 @@ def translate_patch(
                     raise NativeBoundaryError(
                         f"{name}: wall {field} requires a certified wall condition"
                     )
-            elif mode in {"FIXED_VALUE", "ZERO_GRADIENT"}:
+            elif _is_member(mode, {"FIXED_VALUE", "ZERO_GRADIENT"}):
                 if mode == "FIXED_VALUE" and value <= 0:
                     raise NativeBoundaryError(
                         f"{field} fixed boundary must be positive"
@@ -138,10 +174,14 @@ def build_native_boundary_payload(
         existing.get("boundary_conditions"), list
     ):
         raise NativeBoundaryError("native CaseSetup boundary_conditions missing")
+    if not isinstance(editor_boundaries, Mapping):
+        raise NativeBoundaryError("editor boundaries must be a mapping")
     original = existing["boundary_conditions"]
-    names = [entry.get("patch_name") for entry in original if isinstance(entry, dict)]
-    if len(names) != len(set(names)) or any(
-        not isinstance(name, str) or not name for name in names
+    if not original or any(not isinstance(entry, dict) for entry in original):
+        raise NativeBoundaryError("native CaseSetup boundary_conditions malformed")
+    names = [entry.get("patch_name") for entry in original]
+    if any(not _valid_patch_name(name) for name in names) or len(names) != len(
+        set(names)
     ):
         raise NativeBoundaryError("invalid or duplicated native patch names")
     if set(editor_boundaries) != set(names):
@@ -164,6 +204,13 @@ def write_native_boundary_case(
     This writes the native C++ root attribute, not /case/config. A caller must
     clearly label the result an exported *solver case*, not an editor save.
     """
+    if any(
+        not isinstance(path, (str, os.PathLike))
+        or not isinstance(os.fspath(path), str)
+        or not os.fspath(path)
+        for path in (source, destination)
+    ):
+        raise NativeBoundaryError("source and destination must be non-empty paths")
     source, destination = Path(source).resolve(), Path(destination).absolute()
     if not source.is_file() or source == destination or destination.is_symlink():
         raise NativeBoundaryError(
@@ -182,11 +229,53 @@ def write_native_boundary_case(
                 "source has no native C++ case_setup_json; cannot synthesize physics"
             )
         if isinstance(raw, bytes):
-            raw = raw.decode("utf-8")
-        original = json.loads(raw)
+            try:
+                raw = raw.decode("utf-8")
+            except UnicodeDecodeError as exc:
+                raise NativeBoundaryError(
+                    "native C++ case_setup_json is not valid UTF-8"
+                ) from exc
+
+        def _strict_object(pairs):
+            obj = {}
+            for key, value in pairs:
+                if key in obj:
+                    raise NativeBoundaryError(
+                        f"duplicated key in native case_setup_json: {key!r}"
+                    )
+                obj[key] = value
+            return obj
+
+        def _reject_constant(constant):
+            raise NativeBoundaryError(
+                f"non-finite constant in native case_setup_json: {constant}"
+            )
+
+        try:
+            original = json.loads(
+                raw, object_pairs_hook=_strict_object, parse_constant=_reject_constant
+            )
+        except NativeBoundaryError:
+            raise
+        except (ValueError, RecursionError) as exc:
+            raise NativeBoundaryError(
+                "native C++ case_setup_json is not valid JSON"
+            ) from exc
     payload = build_native_boundary_payload(original, editor_boundaries)
-    data = json.dumps(payload, separators=(",", ":"), sort_keys=True, allow_nan=False)
-    destination.parent.mkdir(parents=True, exist_ok=True)
+    try:
+        data = json.dumps(
+            payload, separators=(",", ":"), sort_keys=True, allow_nan=False
+        )
+    except (ValueError, RecursionError) as exc:
+        raise NativeBoundaryError(
+            "native CaseSetup payload is not strict JSON"
+        ) from exc
+    try:
+        destination.parent.mkdir(parents=True, exist_ok=True)
+    except OSError as exc:
+        raise NativeBoundaryError(
+            "native solver case destination directory is not usable"
+        ) from exc
     handle, temp = tempfile.mkstemp(
         prefix=".cfdx-native-bcs-", suffix=".cfdx.h5", dir=destination.parent
     )

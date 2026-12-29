@@ -217,3 +217,82 @@ def test_cell_rejects_non_integer_faces_and_budget():
                 n_faces=4,
                 max_vtk_entries=bad_budget,
             )
+
+
+def test_coerced_connectivity_and_points_are_rejected():
+    # bytearray/memoryview octets and bools mixed into numeric lists used
+    # to bypass the dtype checks before VTK construction.
+    points, vertices, face_offsets, patch_ids, patch_offsets = _valid_surface()
+    for bad_vertices in (bytearray(b"\x00\x01\x02"), [False, 1, 2]):
+        with pytest.raises(ValueError, match="integer indices"):
+            validate_surface_topology(
+                points,
+                bad_vertices,
+                face_offsets,
+                patch_ids,
+                patch_offsets,
+                n_faces=1,
+                n_patches=1,
+            )
+    with pytest.raises(ValueError, match="integer indices"):
+        validate_surface_topology(
+            points,
+            vertices,
+            face_offsets,
+            bytearray(b"\x00"),
+            patch_offsets,
+            n_faces=1,
+            n_patches=1,
+        )
+    with pytest.raises(ValueError, match="integer indices"):
+        validate_cell_topology(
+            [False, 1],
+            [0, 2],
+            [0, 3, 6],
+            n_cells=1,
+            n_faces=2,
+        )
+    byte_rows = [
+        bytearray(row) for row in (b"\x00\x00\x00", b"\x01\x00\x00", b"\x00\x01\x00")
+    ]
+    with pytest.raises(ValueError, match="real numbers"):
+        validate_surface_topology(
+            byte_rows,
+            vertices,
+            face_offsets,
+            patch_ids,
+            patch_offsets,
+            n_faces=1,
+            n_patches=1,
+        )
+    with pytest.raises(ValueError, match="real numbers"):
+        validate_surface_topology(
+            [[True, 0, 0], [1, 0, 0], [0, 1, 0]],
+            vertices,
+            face_offsets,
+            patch_ids,
+            patch_offsets,
+            n_faces=1,
+            n_patches=1,
+        )
+
+
+@pytest.mark.skipif(
+    np.dtype(np.longdouble).itemsize <= 8, reason="longdouble is float64 here"
+)
+def test_unrepresentable_longdouble_points_are_rejected():
+    # Finite longdouble coordinates outside the float64 range would reach
+    # VTK as inf/zero despite passing the finiteness check.
+    _, vertices, face_offsets, patch_ids, patch_offsets = _valid_surface()
+    extent = np.longdouble("1e4000")
+    points = np.array([[0, 0, 0], [extent, 0, 0], [0, extent, 0]], dtype=np.longdouble)
+    with pytest.raises(ValueError, match="representable in float64"):
+        validate_surface_topology(
+            points,
+            vertices,
+            face_offsets,
+            patch_ids,
+            patch_offsets,
+            n_faces=1,
+            n_patches=1,
+        )

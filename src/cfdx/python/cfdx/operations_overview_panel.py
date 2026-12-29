@@ -106,6 +106,7 @@ class OperationsOverviewPanel(QWidget):
             lambda _checked=False: self.open_mesh_requested.emit()
         )
         self.navigate_button = QPushButton("Open selected", self)
+        self.navigate_button.setEnabled(False)
         self.navigate_button.setObjectName("workbench.overview.navigate")
         self.navigate_button.clicked.connect(self._navigate_selected)
         self.export_button = QPushButton("Export snapshot", self)
@@ -154,6 +155,9 @@ class OperationsOverviewPanel(QWidget):
 
     def apply_theme(self, theme: str) -> None:
         """Refresh diagnostic text highlights for a theme switch."""
+        # Validate before storing: a bogus theme kept here would only
+        # crash later, mid-update, after labels were already mutated.
+        theme_tokens(theme)
         self._theme = theme
         if self.snapshot is not None:
             self._fill_findings(self.snapshot)
@@ -164,6 +168,9 @@ class OperationsOverviewPanel(QWidget):
         snapshot = build_operations_overview(
             state, run=run, mesh_catalog_loaded=mesh_catalog_loaded
         )
+        # Resolve the palette before mutating any widget, so a theme
+        # problem cannot leave a half-updated panel behind.
+        theme_tokens(self._theme)
         self.snapshot = snapshot
         self.project_label.setText(
             snapshot.project + ("  •  modified" if snapshot.unsaved_changes else "")
@@ -190,16 +197,13 @@ class OperationsOverviewPanel(QWidget):
         )
         self.detail.setText(
             f"{snapshot.execution_state}  •  iteration {snapshot.iteration:,}  •  "
-            f"time {snapshot.physical_time:g}  •  {snapshot.results_frames} result frame(s)  •  "
+            f"time {snapshot.physical_time!r}  •  {snapshot.results_frames} result frame(s)  •  "
             f"check scope: {snapshot.check_scope.replace('_', ' ')}"
         )
         self._fill_findings(snapshot)
         self.export_button.setEnabled(True)
 
     def _fill_findings(self, snapshot: OperationsOverview) -> None:
-        previous = self.findings.currentItem()
-        previous_key = previous.data(Qt.ItemDataRole.UserRole + 1) if previous else None
-        self.findings.clear()
         tokens = theme_tokens(self._theme)
         palette = {
             "error": tokens["status.error"],
@@ -207,6 +211,20 @@ class OperationsOverviewPanel(QWidget):
             "action": tokens["accent.primary"],
             "information": tokens["text.secondary"],
         }
+        # Validate every row before clearing the list, so a malformed
+        # finding cannot blank the panel and then crash.
+        for finding in snapshot.findings:
+            if finding.level not in palette or finding.workspace not in {
+                "setup",
+                "mesh",
+                "run",
+                "analyze",
+                "validate",
+            }:
+                raise ValueError(f"unsupported overview finding: {finding!r}")
+        previous = self.findings.currentItem()
+        previous_key = previous.data(Qt.ItemDataRole.UserRole + 1) if previous else None
+        self.findings.clear()
         for finding in snapshot.findings:
             item = QListWidgetItem(f"{finding.title}  •  {finding.workspace.title()}")
             item.setToolTip(finding.detail)
@@ -244,6 +262,16 @@ class OperationsOverviewPanel(QWidget):
         if not filename:
             return
         dest = Path(filename)
+        if dest.is_dir():
+            self.info_label.setText(
+                f"Could not export snapshot: {dest.name} is a directory"
+            )
+            return
+        if not dest.parent.is_dir():
+            self.info_label.setText(
+                f"Could not export snapshot: folder does not exist: {dest.parent}"
+            )
+            return
         temporary: Path | None = None
         try:
             payload = (

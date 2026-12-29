@@ -12,6 +12,8 @@ import hashlib
 import json
 import math
 import operator
+import os
+import stat
 from collections.abc import Mapping
 from dataclasses import dataclass
 from pathlib import Path
@@ -25,22 +27,33 @@ class EvidenceError(ValueError):
     """The emitted evidence is absent, stale, malformed or contradictory."""
 
 
+def _validated_path(value: object, name: str) -> Path:
+    if not isinstance(value, (str, os.PathLike)):
+        raise EvidenceError(f"{name} must be a string or path")
+    path = Path(value)
+    if not str(path) or "\x00" in str(path):
+        raise EvidenceError(f"{name} must be a non-empty path")
+    return path
+
+
 def file_signature(path: Path | str) -> Signature | None:
     """Read file identity without following symlinks or opening its contents."""
-    path = Path(path)
-    if path.is_symlink():
-        raise EvidenceError(f"symbolic-link evidence is not supported: {path.name}")
+    path = _validated_path(path, "evidence path")
     try:
-        stat = path.stat()
+        info = os.lstat(path)
     except FileNotFoundError:
         return None
-    if not path.is_file():
+    except OSError as exc:
+        raise EvidenceError(f"cannot inspect evidence path {path.name}: {exc}") from exc
+    if stat.S_ISLNK(info.st_mode):
+        raise EvidenceError(f"symbolic-link evidence is not supported: {path.name}")
+    if not stat.S_ISREG(info.st_mode):
         raise EvidenceError(f"evidence path is not a regular file: {path.name}")
     return (
-        int(stat.st_dev),
-        int(stat.st_ino),
-        int(stat.st_size),
-        int(stat.st_mtime_ns),
+        int(info.st_dev),
+        int(info.st_ino),
+        int(info.st_size),
+        int(info.st_mtime_ns),
     )
 
 
@@ -48,7 +61,15 @@ def baseline_signatures(directory: Path | None) -> dict[str, Signature | None]:
     """Snapshot pre-run artifacts. A subsequent artifact must differ."""
     if directory is None:
         return {}
-    root = Path(directory)
+    root = _validated_path(directory, "output directory")
+    try:
+        info = os.stat(root)
+    except FileNotFoundError:
+        info = None
+    except OSError as exc:
+        raise EvidenceError(f"cannot inspect output directory: {exc}") from exc
+    if info is not None and not stat.S_ISDIR(info.st_mode):
+        raise EvidenceError("output directory is not a directory")
     return {
         name: file_signature(root / name)
         for name in ("execution.json", "convergence.json")
@@ -80,8 +101,42 @@ def _read_json(
         raise EvidenceError(
             f"{path.name} exceeds the bounded evidence read ({max_bytes} bytes)"
         )
-    raw = path.read_bytes()
-    if len(raw) != before[2] or file_signature(path) != before:
+    # Bounded, no-follow read: read_bytes() would follow a symlink swapped
+    # in after the signature check and would load a file that grew past
+    # max_bytes entirely into memory before any length check could run.
+    flags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_NONBLOCK", 0)
+    try:
+        fd = os.open(path, flags)
+    except OSError as exc:
+        raise EvidenceError(f"cannot open {path.name} safely: {exc}") from exc
+    try:
+        opened = os.fstat(fd)
+        opened_signature = (
+            int(opened.st_dev),
+            int(opened.st_ino),
+            int(opened.st_size),
+            int(opened.st_mtime_ns),
+        )
+        if not stat.S_ISREG(opened.st_mode) or opened_signature != before:
+            raise EvidenceError(f"{path.name} changed while it was inspected")
+        with os.fdopen(fd, "rb", closefd=False) as stream:
+            raw = stream.read(max_bytes + 1)
+        after = os.fstat(fd)
+        after_signature = (
+            int(after.st_dev),
+            int(after.st_ino),
+            int(after.st_size),
+            int(after.st_mtime_ns),
+        )
+    except OSError as exc:
+        raise EvidenceError(f"cannot read {path.name} safely: {exc}") from exc
+    finally:
+        os.close(fd)
+    if (
+        len(raw) != before[2]
+        or after_signature != before
+        or file_signature(path) != before
+    ):
         raise EvidenceError(f"{path.name} changed while it was inspected")
     try:
         payload = json.loads(
@@ -144,6 +199,9 @@ def _validated_baseline(
             not isinstance(signature, (tuple, list))
             or len(signature) != 4
             or any(_exact_int(part) is None for part in signature)
+            # Device/inode/size can never be negative; mtime_ns can (a
+            # pre-1970 timestamp), so only the first three are bounded.
+            or any(part < 0 for part in signature[:3])
         ):
             raise EvidenceError(f"pre-run baseline signature for {name} is invalid")
         validated[name] = tuple(signature)  # type: ignore[assignment]
@@ -156,6 +214,22 @@ def _format_check(data: dict, fmt: str, filename: str) -> None:
     if not isinstance(data.get("converged"), bool):
         raise EvidenceError(f"{filename} must have a boolean converged field")
     _nonnegative_int(data.get("iterations"), f"{filename}.iterations")
+
+
+def _clean_text(
+    value: object, name: str, *, max_length: int, allow_empty: bool = False
+) -> str:
+    if (
+        not isinstance(value, str)
+        or (not value and not allow_empty)
+        or len(value) > max_length
+        or any(
+            (ord(char) < 0x20 and char not in "\n\r\t") or 0xD800 <= ord(char) <= 0xDFFF
+            for char in value
+        )
+    ):
+        raise EvidenceError(f"{name} must be clean text")
+    return value
 
 
 @dataclass(frozen=True, slots=True)
@@ -173,6 +247,52 @@ class ConvergenceEvidence:
     convergence_sha256: str
     output_directory: str
     source: str = "CFDX-EXECUTION v1 + CFDX-CONVERGENCE v1"
+
+    def __post_init__(self) -> None:
+        # Direct construction obeys the loader contract: a hand-built
+        # "converged" record with NaN metrics or duplicate metric names
+        # (silently last-wins in to_dict) is not solver evidence.
+        if not isinstance(self.overall_converged, bool) or not isinstance(
+            self.flow_converged, bool
+        ):
+            raise EvidenceError("convergence flags must be boolean")
+        if self.overall_converged and not self.flow_converged:
+            raise EvidenceError(
+                "overall solver cannot converge if flow did not converge"
+            )
+        _nonnegative_int(self.iterations, "iterations")
+        _clean_text(self.reason, "reason", max_length=4096, allow_empty=True)
+        if _exact_int(self.convergence_status) is None:
+            raise EvidenceError("invalid convergence status")
+        if not isinstance(self.final_metrics, (list, tuple)):
+            raise EvidenceError("final_metrics must be a sequence of pairs")
+        metrics: list[MetricValue] = []
+        seen: set[str] = set()
+        for entry in self.final_metrics:
+            if not isinstance(entry, (list, tuple)) or len(entry) != 2:
+                raise EvidenceError("final_metrics entries must be name/value pairs")
+            name, value = entry
+            _clean_text(name, "final metric name", max_length=256)
+            if name in seen:
+                raise EvidenceError(f"duplicate final metric {name}")
+            seen.add(name)
+            metrics.append((name, _finite_float(value, f"final flow metric {name}")))
+        if self.overall_converged and not metrics:
+            raise EvidenceError("converged result has no final flow metrics")
+        object.__setattr__(self, "final_metrics", tuple(sorted(metrics)))
+        _nonnegative_int(self.flow_history_count, "flow_history_count")
+        if self.flow_converged and self.flow_history_count == 0:
+            raise EvidenceError("flow convergence has no history evidence")
+        for name in ("execution_sha256", "convergence_sha256"):
+            digest = getattr(self, name)
+            if (
+                not isinstance(digest, str)
+                or len(digest) != 64
+                or any(char not in "0123456789abcdef" for char in digest)
+            ):
+                raise EvidenceError(f"{name} must be a lowercase hex digest")
+        _clean_text(self.output_directory, "output_directory", max_length=4096)
+        _clean_text(self.source, "source", max_length=256)
 
     def to_dict(self) -> dict[str, object]:
         return {
@@ -263,6 +383,7 @@ def _validate_global_nonlinear_v8(value: object, history_index: int) -> None:
     if algorithm == "coupled":
         if not isinstance(schur, str) or not schur.strip():
             raise EvidenceError(f"{key}.schur must name the resolved coupled method")
+        _clean_text(schur, f"{key}.schur", max_length=256)
     elif schur is not None:
         raise EvidenceError(f"{key}.schur must be null for a non-coupled algorithm")
     for name in _V8_NUMERIC_KEYS:
@@ -313,7 +434,7 @@ def load_run_evidence(
         ) from exc
     if process_exit_code not in (0, 1, 2):
         raise EvidenceError("not a recognized CFDX production-solver exit code")
-    root = Path(output_dir)
+    root = _validated_path(output_dir, "output directory")
     execution, execution_hash = _read_json(root / "execution.json", baseline, max_bytes)
     convergence, convergence_hash = _read_json(
         root / "convergence.json", baseline, max_bytes
@@ -336,10 +457,13 @@ def load_run_evidence(
         raise EvidenceError(
             "overall convergence flag disagrees with production exit semantics"
         )
-    reason = execution.get("convergence_reason")
+    reason = _clean_text(
+        execution.get("convergence_reason"),
+        "invalid convergence reason",
+        max_length=4096,
+        allow_empty=True,
+    )
     status = _exact_int(execution.get("convergence_status"))
-    if not isinstance(reason, str) or len(reason) > 4096:
-        raise EvidenceError("invalid convergence reason")
     # The status value itself stays opaque (native enum or stage sentinel);
     # only its exact integer type is part of the v1 contract.
     if status is None:
@@ -353,9 +477,12 @@ def load_run_evidence(
     ):
         raise EvidenceError("invalid convergence.json convergence status")
     if "convergence_reason" in convergence:
-        flow_reason = convergence["convergence_reason"]
-        if not isinstance(flow_reason, str) or len(flow_reason) > 4096:
-            raise EvidenceError("invalid convergence.json convergence reason")
+        _clean_text(
+            convergence["convergence_reason"],
+            "invalid convergence.json convergence reason",
+            max_length=4096,
+            allow_empty=True,
+        )
     if "reference_momentum_residual" in convergence:
         reference = _finite_float(
             convergence["reference_momentum_residual"],
@@ -368,7 +495,7 @@ def load_run_evidence(
     rows = convergence.get("history")
     if not isinstance(rows, list):
         raise EvidenceError("flow history is missing")
-    if overall and not rows:
+    if (overall or flow) and not rows:
         raise EvidenceError("converged result has no final flow metrics")
     last_iteration = -1
     for index, row in enumerate(rows):
@@ -382,12 +509,21 @@ def load_run_evidence(
                 "history iterations are not strictly increasing or exceed run count"
             )
         for metric, value in row.items():
+            _clean_text(metric, f"history[{index}] metric name", max_length=256)
             if metric == "iteration":
                 continue
             if metric == "global_nonlinear_v8":
                 _validate_global_nonlinear_v8(value, index)
                 continue
-            if value is None or isinstance(value, (bool, str)):
+            if value is None or isinstance(value, bool):
+                continue
+            if isinstance(value, str):
+                _clean_text(
+                    value,
+                    f"history[{index}].{metric}",
+                    max_length=4096,
+                    allow_empty=True,
+                )
                 continue
             if isinstance(value, (int, float)):
                 _finite_float(value, f"history[{index}].{metric}")
@@ -398,7 +534,7 @@ def load_run_evidence(
             else:
                 raise EvidenceError(f"unsupported history[{index}].{metric} value")
         last_iteration = iteration
-    if overall and last_iteration != convergence["iterations"]:
+    if (overall or flow) and last_iteration != convergence["iterations"]:
         raise EvidenceError(
             "converged history does not reach its declared final iteration"
         )

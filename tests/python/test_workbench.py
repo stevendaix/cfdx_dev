@@ -225,7 +225,8 @@ def test_workbench_has_stable_docks() -> None:
     assert window._status_marker(WorkflowStatus.NOT_CONFIGURED) == "[ ]"
     assert window.objectName() == ""
     assert window.workflow_tree.objectName() == "workbench.workflow_tree"
-    assert window.workflow_tree.topLevelItem(1).child(2).text(0).endswith("[OK]")
+    # READY means the solver has not run yet: Run is not complete.
+    assert window.workflow_tree.topLevelItem(1).child(2).text(0).endswith("[ ]")
     assert window.workflow_tree.topLevelItem(0).child(4).text(0).endswith("[ ]")
     assert window.findChild(QDockWidget, "workbench.dock.workflow") is not None
     assert window.findChild(QDockWidget, "workbench.dock.case_file") is not None

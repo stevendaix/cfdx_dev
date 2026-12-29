@@ -12,6 +12,7 @@ from __future__ import annotations
 
 import itertools
 import math
+import os
 from dataclasses import dataclass
 from pathlib import Path
 
@@ -310,6 +311,17 @@ def conservative_convex_remap(
     matching time and units, positive cell volumes and conservative integrals.
     It does not certify the CFD solutions or handle concave general polyhedra.
     """
+    for label, value in (("source", source), ("target", target)):
+        if not isinstance(value, (str, os.PathLike)) or not isinstance(
+            os.fspath(value), str
+        ):
+            raise IncompatibleSimulations(f"convex remap {label} must be a string path")
+        try:
+            os.fspath(value).encode("utf-8")
+        except UnicodeEncodeError:
+            raise IncompatibleSimulations(
+                f"convex remap {label} must be valid UTF-8 text"
+            ) from None
     source, target = Path(source), Path(target)
     if source.is_symlink() or target.is_symlink():
         raise IncompatibleSimulations("convex remap refuses symbolic link files")

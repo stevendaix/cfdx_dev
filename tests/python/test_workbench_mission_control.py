@@ -6,6 +6,7 @@ import json
 from pathlib import Path
 from types import SimpleNamespace
 
+import pytest
 from cfdx.convergence_evidence import ConvergenceEvidence
 from cfdx.operations_overview import build_operations_overview
 from cfdx.recent_projects import normalize_recent_projects, remember_recent_project
@@ -164,6 +165,33 @@ def test_recent_project_limit_and_suffix_filter(tmp_path: Path):
     assert normalize_recent_projects([str(other)]) == ()
 
 
+def test_recent_cases_survive_malformed_settings_entries(tmp_path: Path):
+    case_a = tmp_path / "a.cfdx.h5"
+    case_a.write_bytes(b"x")
+    # An unknown ~user makes Path.expanduser() raise RuntimeError; a stale
+    # settings entry must be skipped, never crash the recent menu.
+    assert normalize_recent_projects(["~cfdx_no_such_user/case.h5", str(case_a)]) == (
+        str(case_a),
+    )
+    # QSettings may collapse a one-element list to a plain string.
+    assert normalize_recent_projects(str(case_a)) == (str(case_a),)
+    # Lone surrogates cannot round-trip through settings storage.
+    assert normalize_recent_projects(["/tmp/\udcff.h5"], require_existing=False) == ()
+    # require_existing=False tolerates a missing file, never an existing
+    # directory wearing a project suffix.
+    directory = tmp_path / "folder.cfdx.h5"
+    directory.mkdir()
+    assert normalize_recent_projects([str(directory)], require_existing=False) == ()
+    missing = tmp_path / "missing.cfdx.h5"
+    assert normalize_recent_projects([str(missing)], require_existing=False) == (
+        str(missing),
+    )
+    # Invalid remember targets preserve the previous list instead of raising.
+    previous = (str(case_a),)
+    for invalid in (None, 17, b"/tmp/a.h5", "/tmp/a\x00.h5"):
+        assert remember_recent_project(invalid, previous) == previous
+
+
 def test_new_project_emits_result_and_selection_reset_events():
     from cfdx.application import ResultsChanged, SelectionChanged
 
@@ -189,7 +217,7 @@ def test_contradictory_run_verdict_is_fail_closed():
         iterations=10,
         reason="converged",
         convergence_status=0,
-        final_metrics=(),
+        final_metrics=(("mass", 0.0),),
         flow_history_count=10,
         execution_sha256="a" * 64,
         convergence_sha256="b" * 64,
@@ -207,3 +235,21 @@ def test_contradictory_run_verdict_is_fail_closed():
         row.key == "solver.contradiction" and row.level == "error"
         for row in board.findings
     )
+
+
+def test_overview_never_promotes_malformed_evidence_or_flags():
+    app = Application(CFDXSession())
+    malformed = SimpleNamespace(
+        convergence_evidence=SimpleNamespace(
+            overall_converged="false",
+            reason="stalled",
+            execution_sha256="a" * 64,
+            convergence_sha256="b" * 64,
+        ),
+        convergence_evidence_error=None,
+    )
+    board = build_operations_overview(app.state, run=malformed)
+    assert board.solver_evidence == "missing_or_unverified"
+    assert board.solver_evidence_sha256 is None
+    with pytest.raises(ValueError, match="mesh_catalog_loaded"):
+        build_operations_overview(app.state, mesh_catalog_loaded="false")

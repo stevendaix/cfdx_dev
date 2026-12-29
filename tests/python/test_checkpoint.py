@@ -148,3 +148,19 @@ def test_checkpoint_rejects_deeply_nested_json(tmp_path: Path) -> None:
     path.write_text("[" * 10000 + "]" * 10000)
     with pytest.raises(ValueError, match="nested"):
         load_checkpoint(path)
+
+
+def test_save_checkpoint_rejects_non_checkpoint_without_creating_dirs(
+    tmp_path: Path,
+) -> None:
+    path = tmp_path / "a" / "b" / "checkpoint.json"
+    with pytest.raises(TypeError, match="Checkpoint"):
+        save_checkpoint({"time": 0.0}, path)  # type: ignore[arg-type]
+    assert not (tmp_path / "a").exists()
+
+
+def test_save_checkpoint_validates_before_creating_dirs(tmp_path: Path) -> None:
+    path = tmp_path / "a" / "b" / "checkpoint.json"
+    with pytest.raises(ValueError, match="time"):
+        save_checkpoint(Checkpoint(0, 0, 0, 0, 0, -1.0), path)
+    assert not (tmp_path / "a").exists()

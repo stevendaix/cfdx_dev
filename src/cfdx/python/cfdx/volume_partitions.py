@@ -263,12 +263,12 @@ def read_volume_partition(
                 raise ValueError("volume tile contains duplicate cell face IDs")
             # Avoid handing VTK a surface with missing/duplicated edges: a
             # polyhedron must have two incident faces per undirected edge.
-            edges: dict[tuple[int, int], int] = {}
+            edges: dict[tuple[int, int], list[int]] = {}
             directed: dict[tuple[int, int], int] = {}
             vertices_in_cell: set[int] = set()
             stream.append(len(face_ids))
             oriented_rings = []
-            for fid in face_ids:
+            for face_index, fid in enumerate(face_ids):
                 vertices = local_faces[int(fid)]
                 if ownership is not None:
                     owner, neighbour = ownership[int(fid)]
@@ -285,7 +285,7 @@ def read_volume_partition(
                 for k in range(len(vertices)):
                     a, b = int(vertices[k]), int(vertices[(k + 1) % len(vertices)])
                     key = (min(a, b), max(a, b))
-                    edges[key] = edges.get(key, 0) + 1
+                    edges.setdefault(key, []).append(face_index)
                     directed[(a, b)] = directed.get((a, b), 0) + 1
                     vertices_in_cell.add(a)
                 stream.append(len(vertices))
@@ -293,10 +293,27 @@ def read_volume_partition(
             if (
                 len(vertices_in_cell) < 4
                 or not edges
-                or any(v != 2 for v in edges.values())
+                or any(len(v) != 2 for v in edges.values())
                 or any(v != 1 for v in directed.values())
             ):
                 raise ValueError("volume tile has open/nonmanifold polyhedral cell")
+            # Edge pairing alone also accepts several closed shells (or
+            # shells pinched at one vertex) claimed as a single cell.
+            # The faces of one polyhedron form a single component when
+            # joined across shared edges.
+            adjacency: list[set[int]] = [set() for _ in face_ids]
+            for first, second in edges.values():
+                adjacency[first].add(second)
+                adjacency[second].add(first)
+            reached = {0}
+            frontier = [0]
+            while frontier:
+                for neighbour in adjacency[frontier.pop()]:
+                    if neighbour not in reached:
+                        reached.add(neighbour)
+                        frontier.append(neighbour)
+            if len(reached) != len(face_ids):
+                raise ValueError("volume tile has disconnected polyhedral cell shells")
             # A closed oriented surface can still be geometrically flat or
             # inverted (all faces flipped); VTK would receive a degenerate
             # polyhedron.  Signed volume in units of the largest coordinate
