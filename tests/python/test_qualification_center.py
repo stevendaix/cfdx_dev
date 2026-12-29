@@ -148,11 +148,20 @@ def test_qualification_panel_parallel_case_filters_and_failed_reload(
     assert "not certify" in panel.caution.text()
     panel.search.setText("naca")
     assert panel.table.rowCount() == 1
+    assert panel.selected_case_id() == "EXT-NACA0012"
     assert "EXT-NACA0012" in panel.details.toPlainText()
     assert "NOT CURRENT-HEAD CERTIFIED" in panel.details.toPlainText()
+    panel.search.setText("no such case")
+    assert panel.table.rowCount() == 0
+    assert panel.selected_case_id() is None
+    assert panel.details.toPlainText() == ""
+    panel.search.setText("naca")
+    assert panel.selected_case_id() == "EXT-NACA0012"
+    assert "EXT-NACA0012" in panel.details.toPlainText()
     panel.search.clear()
     panel.status_filter.setCurrentText("BLOCKED")
     assert panel.table.rowCount() == 1
+    assert panel.selected_case_id() == "TUR-CHANNEL"
     assert "TUR-CHANNEL" in panel.details.toPlainText()
     old_registry = panel.registry
     path.write_text("{not-json", encoding="utf-8")

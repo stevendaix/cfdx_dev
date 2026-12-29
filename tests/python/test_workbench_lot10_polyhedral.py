@@ -208,7 +208,7 @@ def test_volume_partition_reconstructs_native_vtk_polyhedron(tmp_path):
 @pytest.mark.skipif(
     __import__("importlib").util.find_spec("PySide6") is None, reason="Qt optional"
 )
-def test_volume_tile_editor_emits_real_request_without_starting_solver():
+def test_volume_tile_editor_emits_real_request_without_starting_solver(tmp_path):
     from cfdx.industrial_tools_panel import IndustrialToolsPanel
     from PySide6.QtWidgets import QApplication
 
@@ -216,12 +216,22 @@ def test_volume_tile_editor_emits_real_request_without_starting_solver():
     panel = IndustrialToolsPanel()
     sent = []
     panel.volume_partition_requested.connect(lambda *args: sent.append(args))
-    panel.volume_file.setText("/tmp/test.cfdx.h5")
+    panel.volume_file.setText(str(tmp_path / "missing.cfdx.h5"))
     panel.volume_start.setValue(12)
     panel.volume_count.setValue(48)
     panel.volume_scalar.setText("/fields/scalar/T")
     panel.request_volume_partition()
-    assert sent == [("/tmp/test.cfdx.h5", 12, 48, "/fields/scalar/T")]
+    assert sent == []
+    assert "existing regular HDF5 file" in panel.volume_note.text()
+    source = make_cartesian_case(
+        tmp_path / "volume.cfdx.h5",
+        [(i, i + 1) for i in range(60)],
+        list(range(60)),
+    )
+    panel.volume_file.setText(str(source))
+    panel.request_volume_partition()
+    assert sent == [(str(source), 12, 48, "/fields/scalar/T")]
+    assert "Requested volume tile 12-59" in panel.volume_note.text()
     panel.close()
     app.processEvents()
 

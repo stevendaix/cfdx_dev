@@ -383,3 +383,110 @@ def test_direct_frame_rejects_nonfinite_metrics(tmp_path) -> None:
         frame.ranked()
     with pytest.raises(ValueError, match="finite"):
         sampled_cell_scalar_map(trace, frame)
+
+
+def test_hostile_subclasses_and_format_text_fail_closed(tmp_path) -> None:
+    import os
+
+    from cfdx.cell_convergence import CellFrame, CellSample, CellTrace
+
+    class BoomInt(int):
+        def __lt__(self, other):
+            raise RuntimeError("boom")
+
+        __gt__ = __lt__
+
+    class LyingInt(int):
+        def __lt__(self, other):
+            return False
+
+        __gt__ = __lt__
+
+    class BoomFloat(float):
+        def __float__(self):
+            raise RuntimeError("boom")
+
+    class BoomStr(str):
+        def __hash__(self):
+            raise RuntimeError("boom")
+
+        __eq__ = __hash__
+
+        def __iter__(self):
+            raise RuntimeError("boom")
+
+    class BoomList(list):
+        def __iter__(self):
+            raise RuntimeError("boom")
+
+        __len__ = __iter__
+
+    class BoomIndex:
+        def __index__(self):
+            raise RuntimeError("boom")
+
+    class BoomPath(os.PathLike):
+        def __fspath__(self):
+            raise RuntimeError("boom")
+
+    # Hostile subclasses are normalised to exact values, never stored and
+    # never escaping as raw RuntimeError; a lying bound is really checked.
+    sample = CellSample(
+        BoomInt(2), BoomList([0, 0, 0]), (0, 0, 0), BoomFloat(0.5), 0, BoomInt(3)
+    )
+    assert type(sample.cell_id) is int and sample.cell_id == 2
+    assert type(sample.momentum_scaled) is float
+    assert type(sample.nondecrease_streak) is int
+    with pytest.raises(CellConvergenceError, match="cell_id"):
+        CellSample(LyingInt(10**30), (0, 0, 0), (0, 0, 0), 0.5, 0, 0)
+    frame = CellFrame(BoomInt(4), 6, 0, 5, 1, True, (2.0, 1.0, 1.0), BoomList([sample]))
+    assert type(frame.iteration) is int and type(frame.cells) is tuple
+    trace = CellTrace(
+        BoomStr("/work/mesh.h5"),
+        BoomInt(6),
+        20,
+        1,
+        3,
+        BoomList([frame]),
+        True,
+        BoomInt(4),
+        BoomStr("a" * 64),
+        "/work/cell_convergence.jsonl",
+    )
+    assert type(trace.mesh_source) is str and type(trace.sha256) is str
+    assert type(trace.n_cells) is int and type(trace.accepted_iterations) is int
+    assert cell_trace_metric_name(BoomStr("mass")) == "|mass defect|"
+    assert frame.ranked(BoomStr("momentum"), BoomInt(5)) == (sample,)
+    with pytest.raises(ValueError, match="limit"):
+        frame.ranked(limit=BoomIndex())  # type: ignore[arg-type]
+    with pytest.raises(ValueError, match="cell ID"):
+        trace.observed_history(BoomIndex())  # type: ignore[arg-type]
+    # Format/bidi/separator/blank text is refused, direct and via reader.
+    for bad in ("/work/\u202eevil.h5", "/work/a\u2028b.h5", "/work/a\x85b.h5", "  "):
+        with pytest.raises(CellConvergenceError, match="mesh_source"):
+            CellTrace(bad, 6, 20, 1, 3, (frame,), True, 4, "a" * 64, "/work/t.jsonl")
+    header = {
+        "kind": "header",
+        "format": "CFDX-CELL-CONVERGENCE",
+        "schema_version": 1,
+        "mesh_source": "/work/\u202eevil.h5",
+        "n_cells": 6,
+        "n_faces": 20,
+        "every": 1,
+        "top_k": 3,
+        "reference_relative_tolerance": 1e-6,
+    }
+    source = tmp_path / "trace.jsonl"
+    source.write_text(json.dumps(header) + "\n", encoding="utf-8")
+    with pytest.raises(CellConvergenceError, match="mesh source"):
+        read_cell_trace(source)
+    # Path and budget boundaries fail with the labelled error, not raw
+    # RuntimeError/TypeError/OSError.
+    for bad_path in (BoomPath(), "/tmp/a\x00b", "   ", "/tmp/\u202eevil.jsonl"):
+        with pytest.raises(CellConvergenceError, match="path"):
+            read_cell_trace(bad_path)  # type: ignore[arg-type]
+    with pytest.raises(CellConvergenceError, match="path"):
+        read_cell_trace("/tmp/" + "a" * 5000)
+    assert read_cell_trace(
+        fixture_trace(tmp_path), max_bytes=BoomInt(1024 * 1024)
+    ).complete

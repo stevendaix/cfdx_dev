@@ -3,7 +3,7 @@
 import h5py
 import numpy as np
 import pytest
-from cfdx.volume_partitions import read_volume_partition
+from cfdx.volume_partitions import VolumePartition, read_volume_partition
 
 _TETRA = [(0, 2, 1), (0, 1, 3), (1, 2, 3), (2, 0, 3)]
 
@@ -306,3 +306,73 @@ def test_shared_native_hexahedra_tile_preserves_both_positive_volumes(tmp_path):
         h5["face_vertices"][a:b] = h5["face_vertices"][a:b][::-1]
     with pytest.raises(ValueError, match="nonmanifold|inverted"):
         read_volume_partition(path, 0, count=2)
+
+
+def test_hostile_arguments_and_direct_construction(tmp_path):
+    import os
+
+    path = _write(tmp_path / "ok.h5", [(0, 0, 0), (1, 0, 0), (0, 1, 0), (0, 0, 1)])
+
+    class HostilePath(os.PathLike):
+        def __fspath__(self):
+            raise RuntimeError("boom")
+
+    class HostileIndex:
+        def __index__(self):
+            raise RuntimeError("boom")
+
+    class HostileStr(str):
+        def __eq__(self, other):
+            raise RuntimeError("boom")
+
+        __hash__ = str.__hash__
+
+    with pytest.raises(TypeError, match="path"):
+        read_volume_partition(HostilePath(), 0, count=1)
+    with pytest.raises(ValueError, match="budget"):
+        read_volume_partition(path, HostileIndex(), count=1)
+    with pytest.raises(ValueError, match="budget"):
+        read_volume_partition(path, 0, count=HostileIndex())
+    for bad_path in ("   ", "/tmp/\u202eevil.h5", "/tmp/" + "a" * 5000):
+        with pytest.raises(ValueError, match="path"):
+            read_volume_partition(bad_path, 0, count=1)
+    tile = read_volume_partition(path, 0, count=1, field=HostileStr("/fields/scalar/T"))
+    assert type(tile.field_name) is str
+    assert tile.field_name == "/fields/scalar/T"
+    with pytest.raises(ValueError, match="field"):
+        read_volume_partition(path, 0, count=1, field="/fields/scalar/T\u202e")
+
+    base = {
+        "source": str(path),
+        "source_identity": (1, 2, 3, 4),
+        "original_cell_ids": np.array([0]),
+        "original_point_ids": np.array([0, 1, 2, 3]),
+        "points": np.array([(0, 0, 0), (1, 0, 0), (0, 1, 0), (0, 0, 1)], float),
+        "polyhedron_stream": np.array(
+            [4, 3, 0, 2, 1, 3, 0, 1, 3, 3, 1, 2, 3, 3, 2, 0, 3]
+        ),
+        "field_name": None,
+        "field_values": None,
+        "total_cells": 1,
+        "max_bytes": 16 * 1024 * 1024,
+    }
+    assert VolumePartition(**base).fraction == 1.0
+    for change in (
+        {"total_cells": 0},
+        {"total_cells": True},
+        {"field_name": "/fields/scalar/T"},
+        {"field_values": np.array([1.0])},
+        {"source": "/tmp/\u202e.h5"},
+        {"points": np.full((4, 3), np.nan)},
+        {"original_cell_ids": np.array([-1])},
+        {"original_point_ids": np.array([0, 0, 1, 2])},
+        {"source_identity": (1, 2)},
+        {"max_bytes": 1},
+        {
+            "polyhedron_stream": np.array(
+                [4, 3, 0, 2, 1, 3, 0, 1, 3, 3, 1, 2, 3, 3, 2, 0, 3, 99]
+            )
+        },
+    ):
+        with pytest.raises(ValueError, match="volume partition"):
+            VolumePartition(**{**base, **change})

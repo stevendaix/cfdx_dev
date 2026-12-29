@@ -244,3 +244,34 @@ def test_close_while_running_asks_to_stop_solver(tmp_path, monkeypatch):
     assert not window.isVisible()
     app.processEvents()
     settings.clear()
+
+
+@pytest.mark.skipif(importlib.util.find_spec("PySide6") is None, reason="Qt optional")
+def test_blank_case_name_opens_and_invalid_workspace_falls_back(tmp_path, monkeypatch):
+    from cfdx.case import Case
+    from cfdx.session import CFDXSession
+    from cfdx.workbench import CFDXWorkbenchWindow
+    from PySide6.QtCore import QSettings
+    from PySide6.QtWidgets import QApplication
+
+    monkeypatch.setenv("XDG_CONFIG_HOME", str(tmp_path))
+    app = QApplication.instance() or QApplication(["cfdx-blank-name-smoke"])
+    settings = QSettings("CFDX", "Workbench")
+    settings.clear()
+    # A loaded case may legally carry a blank name: the application
+    # accepts it, the operations overview model rejects it.  Opening
+    # the window must not raise, and the overview stays empty instead
+    # of certifying a fabricated snapshot.
+    window = CFDXWorkbenchWindow(CFDXSession(case=Case(name="  ")))
+    assert window.overview_panel.snapshot is None
+    assert "overview" in window.statusBar().currentMessage().lower()
+    # Publishing still refreshes the rest of the window.
+    window.application.set_diagnostics([])
+    app.processEvents()
+    assert window.statusBar().currentMessage().startswith("State: ")
+    # An unhashable workspace falls back like an unknown name.
+    window._set_workspace(["run"])
+    assert window._workspace == "setup"
+    window.close()
+    app.processEvents()
+    settings.clear()
