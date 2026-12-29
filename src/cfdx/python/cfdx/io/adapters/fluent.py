@@ -1348,10 +1348,38 @@ class FluentAdapter(SolverAdapter):
             field_data_cells = session._data_file._field_data.get(phase_name, {}).get(
                 "cells", {}
             )
-            if type(field_data_cells) is not dict:
+            import h5py
+
+            if type(field_data_cells) not in (dict, h5py.Group):
                 raise ValueError("invalid Fluent cell field data")
 
             def checked_array(dataset: object, what: str) -> np.ndarray:
+                # Actual Fluent HDF5 fields use a group of cell-ID ranges.
+                # Only one contiguous, explicitly indexed range starting at
+                # ID 1 is supported here; do not guess multi-zone ordering.
+                if type(dataset) is h5py.Group:
+                    if len(dataset) != 1 or "1" not in dataset:
+                        raise ValueError(f"unsupported Fluent {what} cell segments")
+                    dataset = dataset["1"]
+                    if type(dataset) is not h5py.Dataset:
+                        raise ValueError(f"invalid Fluent {what} cell dataset")
+                    start = np.asarray(dataset.attrs.get("minId"))
+                    end = np.asarray(dataset.attrs.get("maxId"))
+                    if (
+                        start.size != 1
+                        or end.size != 1
+                        or start.dtype.kind not in "iu"
+                        or end.dtype.kind not in "iu"
+                        or int(start.item()) != 1
+                        or int(end.item()) != dataset.size
+                    ):
+                        raise ValueError(f"invalid Fluent {what} cell ID range")
+                if type(dataset) is h5py.Dataset and (
+                    dataset.ndim != 1
+                    or dataset.size > _MAX_FIELD_ELEMENTS
+                    or dataset.dtype.kind not in "fiu"
+                ):
+                    raise ValueError(f"invalid Fluent {what} dataset shape or size")
                 data = np.asarray(dataset[:])  # type: ignore[index]
                 if data.dtype.kind not in "fiu" or data.ndim != 1:
                     raise ValueError(f"invalid Fluent {what} data")
@@ -1874,6 +1902,15 @@ def _parse_model_settings(
                 setup.max_time_steps = int(number)
 
 
+def _checked_rp_text(value: object, what: str) -> str:
+    # PyFluent's real Scheme reader returns Symbol(str) objects. Read
+    # their underlying string without calling a subclass's __str__ or
+    # accepting non-text coercions, then apply the same bounded validation.
+    if isinstance(value, str):
+        value = str.__str__(value)
+    return _checked_text(value, what)
+
+
 def _parse_rp_materials(rp_vars: dict, setup: CaseSetup) -> None:
     """Extract materials from Fluent RP variables (materials key)."""
     if type(rp_vars) is not dict:
@@ -1896,8 +1933,8 @@ def _parse_rp_materials(rp_vars: dict, setup: CaseSetup) -> None:
     for entry in materials_raw:
         if type(entry) is not list or len(entry) < 2 or len(entry) > _MAX_ITEMS:
             raise ValueError("invalid Fluent RP material entry")
-        name = _checked_text(entry[0], "RP material name")
-        mat_type = _checked_text(entry[1], "RP material type")
+        name = _checked_rp_text(entry[0], "RP material name")
+        mat_type = _checked_rp_text(entry[1], "RP material type")
         if name in known_names:
             continue
         known_names.add(name)
@@ -1910,7 +1947,7 @@ def _parse_rp_materials(rp_vars: dict, setup: CaseSetup) -> None:
         for prop in entry[2:]:
             if type(prop) not in (list, tuple) or len(prop) < 2:
                 raise ValueError("invalid Fluent RP material property")
-            pname = _checked_text(prop[0], "RP material property name")
+            pname = _checked_rp_text(prop[0], "RP material property name")
             if type(prop[1]) is tuple and len(prop[1]) == 2:
                 model, value = prop[1]
                 if (

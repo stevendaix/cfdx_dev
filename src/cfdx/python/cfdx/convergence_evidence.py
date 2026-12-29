@@ -594,6 +594,32 @@ def _validate_global_nonlinear_v8(value: object, history_index: int) -> None:
     # certified residuals, so it can never understate them.
     if value["evaluated"] != (value["continuity"] is not None or value["sst"]):
         raise EvidenceError(f"{key}.evaluated disagrees with continuity/sst")
+    # The native history serializer also emits a default V8 object for
+    # paths that never evaluate V8. It is not a physical certificate.
+    # Accept only the exact empty sentinel when bounded is false.
+    if not value["evaluated"] and not value["bounded"]:
+        if (
+            value["algorithm"] != "simple"
+            or value["schur"] is not None
+            or value["sst_transport_committed"]
+            or value["all_finite"]
+            or value["converged"]
+            or value["momentum_global_relative"] != 0
+            or value["momentum_max_active_component_relative"] != 0
+            or list(components) != [0, 0, 0]
+            or any(
+                value[field] is not None
+                for field in (
+                    "continuity",
+                    "k",
+                    "omega",
+                    "eddy_viscosity_closure",
+                    "merit",
+                )
+            )
+        ):
+            raise EvidenceError(f"{key} invalid unevaluated V8 sentinel")
+        return
     if not value["sst"] and (
         not value["bounded"]
         or value["k"] is not None

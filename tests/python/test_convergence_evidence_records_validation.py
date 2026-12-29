@@ -196,3 +196,47 @@ def test_to_dict_revalidates_subclass_bypassing_post_init():
     )
     with pytest.raises(EvidenceError):
         forged.to_dict()
+
+
+def _unevaluated_native_v8(**overrides):
+    # Default GlobalNonlinearResidualV8 serialized by convergence_json_v8:
+    # ordinary flow paths do not invoke the V8 certification algorithm.
+    state = _certificate(
+        evaluated=False,
+        momentum_global_relative=0.0,
+        momentum_max_active_component_relative=0.0,
+        momentum_component_relative=[0.0, 0.0, 0.0],
+        continuity=None,
+        merit=None,
+        sst_transport_committed=False,
+        bounded=False,
+        all_finite=False,
+        converged=False,
+    )
+    state.update(overrides)
+    return state
+
+
+def test_native_unevaluated_v8_is_not_a_certificate(tmp_path):
+    evidence = _load(tmp_path, _unevaluated_native_v8())
+    assert evidence.flow_converged is True
+    assert evidence.overall_converged is False
+
+
+@pytest.mark.parametrize(
+    "change",
+    [
+        {"converged": True},
+        {"all_finite": True},
+        {"sst_transport_committed": True},
+        {"momentum_global_relative": 1.0},
+        {"momentum_max_active_component_relative": 1.0},
+        {"momentum_component_relative": [0.0, 1.0, 0.0]},
+        {"k": 0.0},
+        {"merit": 0.0},
+        {"algorithm": "coupled", "schur": "pcd"},
+    ],
+)
+def test_unevaluated_native_v8_cannot_claim_evidence(tmp_path, change):
+    with pytest.raises(EvidenceError):
+        _load(tmp_path, _unevaluated_native_v8(**change))

@@ -2896,7 +2896,6 @@ if QMainWindow is not object:
                             0, QBrush(QColor(self._status_color(child.status)))
                         )
                         root.addChild(item)
-                    root.setExpanded(True)
                     roots.append(root)
             except Exception as exc:  # noqa: BLE001 - isolate the surface
                 self._show_status(f"Workflow unavailable: {_error_text(exc)}")
@@ -2906,11 +2905,17 @@ if QMainWindow is not object:
                 "workflow tree", lambda: self.workflow_tree.clear(), failures
             )
             for root in roots:
-                self._isolated(
+                if self._isolated(
                     "workflow tree",
                     lambda root=root: self.workflow_tree.addTopLevelItem(root),
                     failures,
-                )
+                ):
+                    # Qt applies expansion only after the item belongs to a tree.
+                    self._isolated(
+                        "workflow tree",
+                        lambda root=root: root.setExpanded(True),
+                        failures,
+                    )
 
         def _refresh_operations_overview(self, state) -> None:
             """Project, run and mesh provenance from the shared application."""
@@ -3183,6 +3188,12 @@ if QMainWindow is not object:
                         lambda key=key, value=value: settings.setValue(key, value()),
                         failures,
                     )
+            # Closing the parent does not dispatch closeEvent to a hidden
+            # renderer. Release its Qt/VTK resources before application exit,
+            # even when the viewport is still on the placeholder.
+            renderer = self.findChild(PyVistaQtView, "workbench.renderer")
+            if renderer is not None:
+                self._isolated("3D renderer", renderer.close, failures)
             super().closeEvent(event)
 
 else:

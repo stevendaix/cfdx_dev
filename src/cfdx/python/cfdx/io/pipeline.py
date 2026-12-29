@@ -486,7 +486,19 @@ def _prepare_mesh_vtk(result: ConversionResult):
             ),
         )
         return None
-    cells = mesh.get("cells", {})
+    # A missing connectivity mapping is not the same as an explicitly
+    # empty point-cloud mesh. The result normalizer can safely snapshot
+    # a dict subclass, but it cannot invent the absent topology.
+    if "cells" not in mesh:
+        _record(
+            result,
+            blocking=False,
+            category="output",
+            feature="mesh_vtk",
+            detail="Mesh connectivity is missing; mesh.vtk was not written",
+        )
+        return None
+    cells = mesh.get("cells")
     if type(cells) is not dict:
         _record(
             result,

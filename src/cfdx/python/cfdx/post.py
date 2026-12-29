@@ -160,7 +160,7 @@ def read_monitor_csv(path: Path) -> tuple[MonitorPoint, ...]:
     validated = _validated_csv_path(path)
     # O_NONBLOCK + fstat so a FIFO swapped in after validation cannot
     # block the open; utf-8-sig so a BOM does not hide the time column.
-    fd = os.open(validated, os.O_RDONLY | os.O_NONBLOCK)
+    fd = os.open(validated, os.O_RDONLY | getattr(os, "O_NONBLOCK", 0))
     try:
         if not stat.S_ISREG(os.fstat(fd).st_mode):
             raise ValueError("monitor CSV path is not a regular file")

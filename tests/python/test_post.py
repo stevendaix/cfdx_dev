@@ -154,3 +154,15 @@ def test_post_boundaries_fail_closed(tmp_path: Path, monkeypatch) -> None:
 
     with pytest.raises((TypeError, ValueError)):
         reduce_values(hostile_values())
+
+
+def test_read_monitor_csv_without_posix_nonblock(tmp_path, monkeypatch):
+    import os
+
+    path = _write_csv(tmp_path, "time,drag\n0,3\n")
+    with monkeypatch.context() as patch:
+        patch.delattr(os, "O_NONBLOCK", raising=False)
+        points = read_monitor_csv(path)
+        assert points[0].values["drag"] == 3
+        with pytest.raises(ValueError, match="directory"):
+            read_monitor_csv(tmp_path)
