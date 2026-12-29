@@ -352,6 +352,9 @@ class QualificationCenterPanel(QWidget):
         if target_row >= 0:
             self.table.setCurrentCell(target_row, 0)
             self.table.selectRow(target_row)
+            # Replacing the content of an already selected row need not emit
+            # itemSelectionChanged. Render details from the final case ID.
+            self._show_details()
         else:
             self.details.clear()
 
