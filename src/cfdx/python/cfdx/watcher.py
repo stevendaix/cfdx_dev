@@ -14,13 +14,31 @@ from pathlib import Path
 # kill the polling thread silently at start) and is never a real polling
 # interval or shutdown budget. Same cap as the solver runner.
 _MAX_TIMEOUT_SECONDS = 31_536_000.0
+# Below a millisecond the polling thread rescans the tree in a busy
+# loop (a denormal interval measured over a thousand scans in half a
+# second on a near-empty directory); it is never a real poll cadence.
+_MIN_INTERVAL_SECONDS = 0.001
+# The signature is rebuilt every poll, so materialising an unbounded
+# tree listing each time is a memory/time sink on a huge result tree.
+# Beyond the cap the signature degrades to a constant sentinel (the
+# NUL name can never be a real relative path): changes stop being
+# reported while the tree stays oversized instead of the watcher
+# growing without bound, and dropping back under the cap is itself a
+# signature change. The character cap bounds the stored names too.
+_MAX_SIGNATURE_PATHS = 65_536
+_MAX_SIGNATURE_CHARS = 8_388_608
+_TRUNCATED_SIGNATURE: tuple[tuple[str, int, int], ...] = (
+    ("\x00too-many-entries", -1, -1),
+)
 
 
 def _bounded_seconds(value: float, name: str, *, allow_zero: bool) -> float:
     requirement = "non-negative" if allow_zero else "positive"
     message = f"{name} must be a {requirement} finite number"
-    if isinstance(value, bool) or not isinstance(value, (int, float)):
-        raise ValueError(message)  # noqa: TRY004
+    # Exact types only: a hostile int/float subclass hook (__float__)
+    # used to leak a raw RuntimeError past this boundary.
+    if type(value) not in (int, float):
+        raise ValueError(message)
     try:
         number = float(value)
     except OverflowError:
@@ -30,6 +48,7 @@ def _bounded_seconds(value: float, name: str, *, allow_zero: bool) -> float:
         or number < 0
         or (number == 0 and not allow_zero)
         or number > _MAX_TIMEOUT_SECONDS
+        or (not allow_zero and number < _MIN_INTERVAL_SECONDS)
     ):
         raise ValueError(message)
     return number
@@ -46,9 +65,17 @@ class ResultWatcher:
     ) -> None:
         if not isinstance(directory, (str, os.PathLike)):
             raise TypeError("directory must be a path")
-        raw = os.fspath(directory)
+        try:
+            raw = os.fspath(directory)
+        except Exception:  # noqa: BLE001
+            # A hostile __fspath__ must not leak past the boundary.
+            raise TypeError("directory must be a path") from None
         if not isinstance(raw, str):
             raise TypeError("directory must be a text path")
+        # Judge a str subclass on its stored text, not its hooks.
+        raw = str.__str__(raw)
+        if len(raw) > 4096:
+            raise ValueError("directory must be a directory")
         if not raw:
             raise ValueError("directory must not be empty")
         # A NUL or lone surrogate can never name a directory; accepting it
@@ -76,6 +103,13 @@ class ResultWatcher:
         self.directory = directory
         self.callback = callback
         self.interval = _bounded_seconds(interval, "interval", allow_zero=False)
+        # The thread runs on these validated snapshots: mutating the
+        # public attributes afterwards used to kill the polling thread
+        # (interval replaced by a string) or silently swallow every
+        # change (callback replaced by None).
+        self._directory = directory
+        self._callback = callback
+        self._interval = self.interval
         self._stop = threading.Event()
         self._thread: threading.Thread | None = None
         self._lock = threading.Lock()
@@ -85,21 +119,29 @@ class ResultWatcher:
 
     def _signature_for(self) -> tuple[tuple[str, int, int], ...]:
         entries: list[tuple[str, int, int]] = []
+        visited = 0
+        stored_chars = 0
         try:
-            paths = list(self.directory.rglob("*"))
+            for path in self._directory.rglob("*"):
+                visited += 1
+                if visited > _MAX_SIGNATURE_PATHS:
+                    return _TRUNCATED_SIGNATURE
+                try:
+                    if not path.is_file():
+                        continue
+                    stat = path.stat()
+                    relative = str(path.relative_to(self._directory))
+                except (OSError, ValueError):
+                    # A result file removed or replaced mid-scan is a
+                    # change the next signature reflects; it must not
+                    # kill the thread.
+                    continue
+                stored_chars += len(relative)
+                if stored_chars > _MAX_SIGNATURE_CHARS:
+                    return _TRUNCATED_SIGNATURE
+                entries.append((relative, stat.st_mtime_ns, stat.st_size))
         except OSError:
             return self._signature
-        for path in paths:
-            try:
-                if not path.is_file():
-                    continue
-                stat = path.stat()
-                relative = str(path.relative_to(self.directory))
-            except (OSError, ValueError):
-                # A result file removed or replaced mid-scan is a change
-                # the next signature reflects; it must not kill the thread.
-                continue
-            entries.append((relative, stat.st_mtime_ns, stat.st_size))
         return tuple(sorted(entries))
 
     def _launch_locked(self) -> None:
@@ -125,12 +167,12 @@ class ResultWatcher:
 
     def _watch(self) -> None:
         try:
-            while not self._stop.wait(self.interval):
+            while not self._stop.wait(self._interval):
                 signature = self._signature_for()
                 if signature != self._signature:
                     self._signature = signature
                     try:
-                        self.callback()
+                        self._callback()
                     except Exception:  # noqa: BLE001, S112
                         # A failing consumer must not silently stop
                         # watching; the signature is already updated, so
@@ -139,7 +181,17 @@ class ResultWatcher:
                         continue
         finally:
             with self._lock:
-                if self._restart_pending and self._desired_running:
+                # Relaunch when watching was never stopped: a callback
+                # raising SystemExit/KeyboardInterrupt (not caught by
+                # the Exception guard above) used to kill the thread
+                # silently while _desired_running stayed True. The
+                # relaunched thread waits a full interval before its
+                # first scan, so a persistently dying callback cannot
+                # spin, and the signature is recomputed at launch so
+                # the same change is not reported again.
+                if self._desired_running and (
+                    self._restart_pending or not self._stop.is_set()
+                ):
                     self._restart_pending = False
                     self._launch_locked()
 

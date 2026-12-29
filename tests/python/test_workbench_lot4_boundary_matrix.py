@@ -458,3 +458,68 @@ def test_matrix_boundary_inputs_fail_closed_on_hostile_objects():
             PatchFieldRow(
                 "out", "outlet", "pressure", "FIXED_VALUE", value, units, True, note
             )
+
+
+def test_matrix_bounds_collections_and_does_not_alias_metadata():
+    from collections.abc import Mapping
+
+    # The mesh-name cap must hold for list/tuple too, not only for
+    # generators, and duplicate mesh names are not silently merged.
+    too_many = [f"p{i}" for i in range(100_001)]
+    for names in (too_many, tuple(too_many)):
+        with pytest.raises(ValueError, match="mesh patch names"):
+            setup_advice({}, names)
+    with pytest.raises(ValueError, match="mesh patch names"):
+        setup_advice({}, ["wall", "wall"])
+    # Patch collections are bounded like the mesh catalogue, and a
+    # mapping yielding the same patch twice must not let the second
+    # definition silently win.
+    huge = {f"p{i}": {"type": "symmetry", "fields": []} for i in range(100_001)}
+    with pytest.raises(ValueError, match="patch names"):
+        boundary_matrix(huge)
+    with pytest.raises(ValueError, match="patch names"):
+        setup_advice(huge)
+
+    class DuplicatePatches(Mapping):
+        def __getitem__(self, key):
+            return {"type": "symmetry", "fields": []}
+
+        def __iter__(self):
+            return iter(["wall", "wall"])
+
+        def __len__(self):
+            return 2
+
+    with pytest.raises(ValueError, match="patch names"):
+        boundary_matrix(DuplicatePatches())
+    # Advice stays displayable: name lists and per-patch warnings are
+    # truncated with an explicit remainder count instead of producing
+    # megabyte-sized messages for the panel label.
+    advice = setup_advice({}, [f"patch_{i:05d}" for i in range(5_000)])
+    assert len(advice) == 1
+    assert len(advice[0]) < 2_000
+    assert "more" in advice[0]
+    many = {f"p{i:04d}": {"type": "outlet", "fields": []} for i in range(500)}
+    advice = setup_advice(many)
+    assert len(advice) <= 102
+    assert any("more" in message for message in advice)
+    # Removing a field must not alias nested metadata: mutating the
+    # result may not rewrite the stored boundary it came from.
+    meta = {"nested": {"x": 1}, "lst": [1, 2]}
+    staged = {
+        "type": "outlet",
+        "fields": ["pressure", "temperature"],
+        "field_conditions": {
+            "pressure": {"scalar_type": "FIXED_VALUE", "value": 1, "gradient": 0},
+            "temperature": {
+                "scalar_type": "FIXED_VALUE",
+                "value": 300,
+                "gradient": 0,
+            },
+        },
+        "meta": meta,
+    }
+    result = remove_field_condition(staged, "pressure")
+    result["meta"]["nested"]["x"] = 99
+    result["meta"]["lst"].append(3)
+    assert meta == {"nested": {"x": 1}, "lst": [1, 2]}

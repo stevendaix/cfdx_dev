@@ -446,7 +446,7 @@ class ConvergenceEvidence:
                 raise EvidenceError("duplicate final metric")
             seen.add(name)
             metrics.append((name, _finite_float(pair[1], "final flow metric")))
-        if self.overall_converged and not metrics:
+        if (self.overall_converged or self.flow_converged) and not metrics:
             raise EvidenceError("converged result has no final flow metrics")
         object.__setattr__(self, "final_metrics", tuple(sorted(metrics)))
         object.__setattr__(
@@ -479,6 +479,11 @@ class ConvergenceEvidence:
         )
 
     def to_dict(self) -> dict[str, object]:
+        # Export boundary: revalidate through the base class so a record
+        # mutated past its frozen contract (NaN/duplicate metrics, ESC
+        # reason) or a subclass that bypassed __post_init__ cannot be
+        # exported as solver evidence.
+        ConvergenceEvidence.__post_init__(self)
         return {
             "overall_converged": self.overall_converged,
             "flow_converged": self.flow_converged,
@@ -531,6 +536,8 @@ _V8_BOOLEAN_KEYS = (
     "converged",
 )
 _V8_ALGORITHMS = {"simple", "simplec", "piso", "pimple", "fractional_step", "coupled"}
+# CoupledSchurModel names emitted by the native writer (never "unknown").
+_V8_SCHUR_MODELS = {"block_local", "pcd", "lsc", "bfbt", "simple", "simplec"}
 
 
 def _optional_nonnegative_finite(value: object, key: str) -> None:
@@ -567,11 +574,7 @@ def _validate_global_nonlinear_v8(value: object, history_index: int) -> None:
         raise EvidenceError(f"{key}.algorithm is unsupported")
     schur = value["schur"]
     if algorithm == "coupled":
-        exact_schur = _exact_text(schur)
-        if exact_schur is None or not exact_schur.strip():
-            raise EvidenceError(f"{key}.schur must name the resolved coupled method")
-        cleaned = _clean_text(exact_schur, f"{key}.schur", max_length=256)
-        if cleaned != cleaned.strip():
+        if _exact_text(schur) not in _V8_SCHUR_MODELS:
             raise EvidenceError(f"{key}.schur must name the resolved coupled method")
     elif schur is not None:
         raise EvidenceError(f"{key}.schur must be null for a non-coupled algorithm")
@@ -582,10 +585,59 @@ def _validate_global_nonlinear_v8(value: object, history_index: int) -> None:
         raise EvidenceError(f"{key}.momentum_component_relative must have 3 entries")
     for component in components:
         _optional_nonnegative_finite(component, f"{key}.momentum_component_relative")
-    if value["sst_transport_committed"] and not value["sst"]:
-        raise EvidenceError(f"{key}.sst_transport_committed requires sst")
+    # Producer coherence (certify_global_nonlinear_residual_v8 and its
+    # call site): without SST, sst_transport_committed and bounded are
+    # vacuously true and the SST residuals are null -- rejecting the
+    # committed flag there rejected every legitimate laminar run.
+    # evaluated is exactly "continuity finite or SST on"; merit is
+    # non-null exactly when all_finite and then equals the max of the
+    # certified residuals, so it can never understate them.
+    if value["evaluated"] != (value["continuity"] is not None or value["sst"]):
+        raise EvidenceError(f"{key}.evaluated disagrees with continuity/sst")
+    if not value["sst"] and (
+        not value["bounded"]
+        or value["k"] is not None
+        or value["omega"] is not None
+        or value["eddy_viscosity_closure"] is not None
+    ):
+        raise EvidenceError(f"{key} SST fields disagree with sst=false")
+    if value["all_finite"]:
+        certified = [
+            value["momentum_global_relative"],
+            value["momentum_max_active_component_relative"],
+            value["continuity"],
+            *components,
+        ]
+        if value["sst"]:
+            certified += [
+                value["k"],
+                value["omega"],
+                value["eddy_viscosity_closure"],
+            ]
+        if any(number is None for number in certified) or value["merit"] is None:
+            raise EvidenceError(f"{key}.all_finite requires certified residuals")
+        expected_merit = max(
+            float(number)
+            for number in (
+                value["momentum_global_relative"],
+                value["momentum_max_active_component_relative"],
+                value["continuity"],
+                *(
+                    (value["k"], value["omega"], value["eddy_viscosity_closure"])
+                    if value["sst"]
+                    else ()
+                ),
+            )
+        )
+        if float(value["merit"]) != expected_merit:
+            raise EvidenceError(f"{key}.merit disagrees with certified residuals")
+    elif value["merit"] is not None:
+        raise EvidenceError(f"{key}.merit requires all_finite")
     if value["converged"] and not (
-        value["evaluated"] and value["all_finite"] and value["bounded"]
+        value["evaluated"]
+        and value["all_finite"]
+        and value["bounded"]
+        and (not value["sst"] or value["sst_transport_committed"])
     ):
         raise EvidenceError(
             f"{key}.converged requires evaluated, finite, bounded state"
@@ -739,7 +791,7 @@ def load_run_evidence(
             continue
         if isinstance(value, (float, int)):
             metrics.append((name, _finite_float(value, "final flow metric")))
-    if overall and not metrics:
+    if (overall or flow) and not metrics:
         raise EvidenceError("converged result has no final flow metrics")
     try:
         output_directory = str(root.resolve())

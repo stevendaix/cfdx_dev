@@ -187,3 +187,61 @@ def test_monitor_rejects_hostile_subclasses_and_unbounded_names():
         series.write_json(HostilePath())  # type: ignore[arg-type]
     with pytest.raises(TypeError, match="path"):
         series.write_json(BytesPath())  # type: ignore[arg-type]
+
+
+def test_monitor_normalizes_signed_zero_and_bounds_values():
+    import math
+
+    import pytest
+
+    series = MonitorSeries("solver", [])
+    series.append(MonitorSample(1, -0.0, {"p": -0.0}))
+    assert math.copysign(1.0, series.samples[0].time) == 1.0
+    assert math.copysign(1.0, series.samples[0].values["p"]) == 1.0
+    assert "-0.0" not in str(series.to_dict())
+    # The live producer caps residuals at 4096 names plus CFL.
+    full = {f"v{i}": 1.0 for i in range(4097)}
+    series.upsert(MonitorSample(2, 0.2, full))
+    with pytest.raises(ValueError, match="invalid monitor values"):
+        series.append(MonitorSample(3, 0.3, {**full, "extra": 1.0}))
+    with pytest.raises(ValueError, match="invalid monitor values"):
+        MonitorSeries.from_dict(
+            {
+                "name": "solver",
+                "samples": [
+                    {"iteration": 1, "time": 0.0, "values": {**full, "x": 1.0}}
+                ],
+            }
+        )
+    # Merging two in-bound samples must not exceed the bound either.
+    merged = MonitorSeries("solver", [])
+    merged.upsert(MonitorSample(1, 0.0, {f"a{i}": 1.0 for i in range(3000)}))
+    with pytest.raises(ValueError, match="invalid monitor values"):
+        merged.upsert(MonitorSample(1, 0.0, {f"b{i}": 1.0 for i in range(3000)}))
+    assert len(merged.samples[0].values) == 3000
+
+
+def test_monitor_live_upserts_stay_fast_and_still_reject_malformed_series():
+    import time
+
+    import pytest
+
+    # The execution controller upserts once per solver metrics line; the
+    # whole history must not be revalidated on every callback.
+    series = MonitorSeries("solver", [])
+    started = time.perf_counter()
+    for iteration in range(3000):
+        series.upsert(
+            MonitorSample(iteration, float(iteration), {"p": 1.0, "CFL": 0.5})
+        )
+    assert time.perf_counter() - started < 5.0
+    assert len(series.samples) == 3000
+    assert series.at(2999).values == {"p": 1.0, "CFL": 0.5}
+    # A malformed prebuilt series is still rejected on first mutation,
+    # and replacing the sample list invalidates any validated state.
+    bad = MonitorSeries("solver", [MonitorSample(1, float("nan"), {"p": 1.0})])
+    with pytest.raises(ValueError, match="invalid monitor"):
+        bad.append(MonitorSample(2, 0.2, {"p": 1.0}))
+    series.samples = [MonitorSample(1, float("nan"), {"p": 1.0})]
+    with pytest.raises(ValueError, match="invalid monitor"):
+        series.append(MonitorSample(2, 0.2, {"p": 1.0}))

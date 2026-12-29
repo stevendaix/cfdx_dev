@@ -1,5 +1,12 @@
 import pytest
-from cfdx.boundary_setup import fields_for_field, validate_boundary_definition
+from cfdx.boundary_setup import (
+    BoundaryFieldSpec,
+    BoundaryTypeSpec,
+    fields_for_boundary_type,
+    fields_for_field,
+    validate_boundary_definition,
+)
+from cfdx.setup_model import ParameterType
 
 
 def test_velocity_boundary_has_typed_components():
@@ -129,3 +136,119 @@ def test_legacy_value_without_field_list_stays_accepted():
     # alone is not an error on a field-bearing patch type.
     validate_boundary_definition({"type": "inlet", "value": 1.0})
     validate_boundary_definition({"type": "symmetry"})
+
+
+def test_tuple_field_list_is_accepted_like_a_list():
+    # validate_boundary_definition explicitly accepts a tuple field list;
+    # it must not then fail the runtime-support list check.
+    validate_boundary_definition(
+        {
+            "type": "inlet",
+            "fields": ("velocity",),
+            "velocity_type": "FIXED_VALUE",
+            "velocity_value": (1.0, 0.0, 0.0),
+        }
+    )
+
+
+def test_hostile_boundary_inputs_fail_closed_without_leaking():
+    class EvilEq:
+        def __eq__(self, other):
+            raise RuntimeError("eq boom")
+
+        __hash__ = object.__hash__
+
+    class EvilStr(str):
+        def __hash__(self):
+            raise RuntimeError("hash boom")
+
+    class LyingDict(dict):
+        def get(self, key, default=None):
+            raise RuntimeError("get boom")
+
+    class LyingList(list):
+        def __iter__(self):
+            raise RuntimeError("iter boom")
+
+    # A mode whose __eq__ raises must be a clean ValueError, not a raw
+    # RuntimeError escaping the validation/execution error handling.
+    with pytest.raises(ValueError):
+        validate_boundary_definition(
+            {
+                "type": "wall",
+                "fields": ["pressure"],
+                "scalar_type": EvilEq(),
+                "value": 1.0,
+            }
+        )
+    with pytest.raises(ValueError):
+        validate_boundary_definition({"type": "wall", "scalar_type": EvilEq()})
+    with pytest.raises(ValueError):
+        validate_boundary_definition({"type": "inlet", "velocity_type": EvilEq()})
+    # Exact text only: a str subclass may carry a hostile __hash__ into
+    # the spec-dict and duplicate-field lookups.
+    with pytest.raises(KeyError):
+        fields_for_boundary_type(EvilStr("inlet"))
+    with pytest.raises(KeyError):
+        fields_for_field(EvilStr("velocity"))
+    with pytest.raises(ValueError):
+        validate_boundary_definition({"type": EvilStr("inlet")})
+    with pytest.raises(ValueError):
+        validate_boundary_definition({"type": "inlet", "fields": [EvilStr("velocity")]})
+    with pytest.raises(ValueError):
+        validate_boundary_definition(
+            {"type": "inlet"}, known_fields=(EvilStr("velocity"),)
+        )
+    # Container subclasses are read through their stored contents, so a
+    # lying get/iter cannot hide or invent boundary data.
+    validate_boundary_definition(LyingDict(type="inlet"))
+    with pytest.raises(ValueError):
+        validate_boundary_definition(
+            LyingDict(type="symmetry", scalar_type="FIXED_VALUE", value=5.0)
+        )
+    validate_boundary_definition(
+        {
+            "type": "inlet",
+            "fields": LyingList(["velocity"]),
+            "velocity_type": "FIXED_VALUE",
+            "velocity_value": LyingList([1.0, 0.0, 0.0]),
+        }
+    )
+    with pytest.raises(KeyError):
+        validate_boundary_definition({"type": "inlet", "fields": LyingList(["bogus"])})
+    # A staged condition stored in a dict subclass is validated on its
+    # stored contents.
+    with pytest.raises(ValueError):
+        validate_boundary_definition(
+            {
+                "type": "wall",
+                "fields": ["pressure"],
+                "field_conditions": {
+                    "pressure": LyingDict(scalar_type="FIXED_VALUE", value=float("nan"))
+                },
+            }
+        )
+
+
+def test_boundary_specs_validate_their_contract():
+    spec = BoundaryFieldSpec("value", ParameterType.REAL, "Pa", 0.0)
+    assert BoundaryTypeSpec("outlet", (spec,)).fields == (spec,)
+    for build in (
+        lambda: BoundaryFieldSpec(123, ParameterType.REAL),
+        lambda: BoundaryFieldSpec("", ParameterType.REAL),
+        lambda: BoundaryFieldSpec("has space", ParameterType.REAL),
+        lambda: BoundaryFieldSpec("value", "real"),
+        lambda: BoundaryFieldSpec("value", ParameterType.REAL, unit=object()),
+        lambda: BoundaryFieldSpec("value", ParameterType.REAL, default=float("nan")),
+        lambda: BoundaryFieldSpec("value", ParameterType.REAL, default="hot"),
+        lambda: BoundaryFieldSpec("type", ParameterType.CHOICE, default=123),
+        lambda: BoundaryFieldSpec(
+            "value", ParameterType.REAL, impact="RequiresRestart"
+        ),
+        lambda: BoundaryTypeSpec(123, (spec,)),
+        lambda: BoundaryTypeSpec("outlet", "not-a-tuple"),
+        lambda: BoundaryTypeSpec("outlet", (spec, spec)),
+        lambda: BoundaryTypeSpec("outlet", ("not-a-spec",)),
+    ):
+        with pytest.raises(ValueError):
+            build()

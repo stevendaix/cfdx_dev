@@ -22,8 +22,12 @@ Corresponds to the C++ header:
 from __future__ import annotations
 
 import csv
+import io
 import math
+import os
 import re
+import stat
+import unicodedata
 from pathlib import Path
 
 import numpy as np
@@ -97,23 +101,226 @@ _SU2_FIRST_ORDER_UPWIND_SCHEMES = {"ROE", "HLLC", "HLLEM"}
 
 _TRUE_VALUES = {"yes", "true", "1"}
 
+# Bounds aligned with the neighbouring io modules (schema/converter:
+# path/text 4096, collections 100_000, point/field elements
+# 100_000_000). Mesh and solution files are whole-file ASCII parses,
+# so they get a generous but finite byte cap instead of an unbounded
+# read; the .cfg is small setup text and gets the 16 MiB cap the
+# other adapters use.
+_MAX_PATH_CHARS = 4096
+_MAX_TEXT_CHARS = 4096
+_MAX_ITEMS = 100_000
+_MAX_DIR_ENTRIES = 100_000
+_MAX_MESH_FILE_BYTES = 512 * 1024 * 1024
+_MAX_SOLUTION_FILE_BYTES = 512 * 1024 * 1024
+_MAX_TEXT_FILE_BYTES = 16 * 1024 * 1024
+_MAX_POINT_ELEMENTS = 100_000_000
+_MAX_FIELD_ELEMENTS = 100_000_000
+_MAX_TOKEN_CHARS = 128
+_MAX_INT_DIGITS = 18
+_MAX_GAP_FINDINGS = 99_980
+_UNCLEAN_CATEGORIES = frozenset({"Cc", "Cf", "Cs", "Zl", "Zp"})
+_PATH_TYPES = frozenset({Path, type(Path())})
+
 _INT_TOKEN = re.compile(r"^[+-]?\d+$")
 _FLOAT_TOKEN = re.compile(r"^[+-]?(?:\d+(?:\.\d*)?|\.\d+)(?:[eEdD][+-]?\d+)?$")
 
 
+def _type_name(value: object) -> str:
+    name = type(value).__name__
+    if type(name) is str and len(name) <= 64 and name.isprintable():
+        return name
+    return "object"
+
+
+def _is_clean_text(raw: object, limit: int = _MAX_TEXT_CHARS) -> bool:
+    """Text the setup schema can store and a report can print."""
+    return (
+        type(raw) is str
+        and len(raw) <= limit
+        and not any(unicodedata.category(char) in _UNCLEAN_CATEGORIES for char in raw)
+    )
+
+
+def _checked_path(path: str | Path, name: str = "case_path") -> Path:
+    """Resolve a path argument exactly once, fail closed.
+
+    Exact text only: ``str(123)``/``str(b'x')`` would silently turn a
+    wrong-typed argument into a literal path, and a ``str`` subclass
+    can hook the operations ``Path`` performs on it. ``~`` expansion
+    is re-checked: the expanded path is what gets stored. The value
+    is never echoed: it can be arbitrarily long.
+    """
+    if type(path) is str:
+        raw = path
+    elif isinstance(path, os.PathLike):
+        try:
+            raw = os.fspath(path)
+        except Exception:  # noqa: BLE001 - hostile hook, fail closed
+            raise TypeError(
+                f"{name} must be a string or path, got {_type_name(path)}"
+            ) from None
+        if type(raw) is not str:
+            raise TypeError(f"{name} must be a text path, not bytes")
+    else:
+        raise TypeError(f"{name} must be a string or path, got {_type_name(path)}")
+    if not raw.strip():
+        raise ValueError(f"{name} must not be empty")
+    if len(raw) > _MAX_PATH_CHARS:
+        raise ValueError(f"{name} exceeds {_MAX_PATH_CHARS} characters")
+    if not _is_clean_text(raw, _MAX_PATH_CHARS):
+        raise ValueError(f"{name} contains control or format characters")
+    try:
+        expanded = str(Path(raw).expanduser())
+    except (OSError, RuntimeError):
+        raise ValueError(f"{name} cannot be expanded") from None
+    if len(expanded) > _MAX_PATH_CHARS or not _is_clean_text(expanded, _MAX_PATH_CHARS):
+        raise ValueError(f"{name} is not representable in the case setup")
+    return Path(expanded)
+
+
+def _representable(path: Path) -> bool:
+    """A derived path (suffix swapped, sibling name) that can be stored."""
+    return _is_clean_text(str(path), _MAX_PATH_CHARS)
+
+
+def _safe_name(name: str) -> str:
+    """A path/name that can always enter a gap detail."""
+    return "".join(
+        char
+        if unicodedata.category(char) not in _UNCLEAN_CATEGORIES
+        else f"\\u{ord(char):04x}"
+        for char in name
+    )[:_MAX_TEXT_CHARS]
+
+
+def _bounded_error(exc: BaseException) -> str:
+    """Bounded, sanitised error text for gap details."""
+    try:
+        text = str(exc)
+    except Exception:  # noqa: BLE001 - untrusted __str__
+        text = _type_name(exc)
+    cleaned = "".join(
+        char
+        if unicodedata.category(char) not in _UNCLEAN_CATEGORIES
+        else f"\\u{ord(char):04x}"
+        for char in text[:1024]
+    )
+    return cleaned if len(text) <= 1024 else cleaned[:1023] + "…"
+
+
+def _record(gap: GapAnalysis, method: str, *args: str) -> bool:
+    """Record a finding; recording must never itself crash the adapter.
+
+    A gap report already at the findings cap (reused result, or tens
+    of thousands of unmapped config keys) used to make the recording
+    raise ``ValueError`` and lose the conversion entirely.
+    """
+    try:
+        getattr(gap, method)(*args)
+    except (AttributeError, TypeError, ValueError):
+        return False
+    return True
+
+
+def _probe(path: Path, method: str) -> bool:
+    # A component longer than the filesystem limit raises
+    # ENAMETOOLONG from stat instead of answering False.
+    try:
+        return bool(getattr(path, method)())
+    except OSError:
+        return False
+
+
+def _read_bounded_text(path: Path, max_bytes: int, label: str) -> str:
+    """Bounded regular-file text read, fail closed with ``ValueError``.
+
+    Only regular files are read: opening a FIFO/device would block
+    forever waiting for a writer (a FIFO ``.su2``/``.cfg`` used to
+    hang ``convert()``). The file is never loaded past ``max_bytes``
+    and must be valid UTF-8 (a BOM is tolerated): silently replacing
+    undecodable bytes used to invent marker names and config values.
+    """
+    if type(path) not in _PATH_TYPES:
+        raise TypeError(f"{label} path must be a Path, got {_type_name(path)}")
+    if not _probe(path, "is_file"):
+        raise ValueError(
+            f"Cannot read {label} {_safe_name(str(path))}: "
+            "missing or not a regular file"
+        )
+    try:
+        with path.open("rb") as stream:
+            if not stat.S_ISREG(os.fstat(stream.fileno()).st_mode):
+                raise ValueError(
+                    f"Cannot read {label} {_safe_name(str(path))}: not a regular file"
+                )
+            raw = stream.read(max_bytes + 1)
+    except OSError as exc:
+        raise ValueError(
+            f"Cannot read {label} {_safe_name(str(path))}: {_bounded_error(exc)}"
+        ) from None
+    if len(raw) > max_bytes:
+        raise ValueError(f"{label} {_safe_name(str(path))} exceeds {max_bytes} bytes")
+    try:
+        return raw.decode("utf-8-sig")
+    except UnicodeDecodeError:
+        raise ValueError(
+            f"{label} {_safe_name(str(path))} is not valid UTF-8 text"
+        ) from None
+
+
+def _scan_dir(path: Path, patterns: tuple[str, ...]) -> tuple[list[Path], bool]:
+    """Bounded directory scan for candidate files, in pattern order.
+
+    Returns ``(candidates, truncated)``. Only regular files with
+    representable names are candidates: a FIFO ``*.su2`` used to be
+    picked and then block the read forever, and an unbounded glob
+    over a hostile directory never terminated usefully.
+    """
+    grouped: dict[str, list[Path]] = {pattern: [] for pattern in patterns}
+    truncated = False
+    try:
+        entries = path.iterdir()
+        count = 0
+        for entry in entries:
+            count += 1
+            if count > _MAX_DIR_ENTRIES:
+                truncated = True
+                break
+            name = entry.name
+            if not _is_clean_text(name):
+                continue
+            for pattern in patterns:
+                if name.endswith(pattern[1:]) and len(name) > len(pattern) - 1:
+                    if _representable(entry) and _probe(entry, "is_file"):
+                        grouped[pattern].append(entry)
+                    break
+    except OSError:
+        return [], truncated
+    candidates: list[Path] = []
+    for pattern in patterns:
+        candidates.extend(sorted(grouped[pattern]))
+    return candidates, truncated
+
+
 def _strict_int(token: str, what: str) -> int:
-    if not _INT_TOKEN.match(token.strip()):
-        raise ValueError(f"invalid SU2 {what}: {token!r}")
-    return int(token)
+    # Digit count is capped before int() so a hostile 5 000-digit
+    # count is a clean parse error, not Python's conversion-limit
+    # ValueError; the token is never echoed (it can be unbounded).
+    text = token.strip()
+    digits = text[1:] if text[:1] in ("+", "-") else text
+    if len(digits) > _MAX_INT_DIGITS or not _INT_TOKEN.match(text):
+        raise ValueError(f"invalid SU2 {what}")
+    return int(text)
 
 
 def _strict_float(token: str, what: str) -> float:
     text = token.strip()
-    if not _FLOAT_TOKEN.match(text):
-        raise ValueError(f"invalid SU2 {what}: {token!r}")
+    if len(text) > _MAX_TOKEN_CHARS or not _FLOAT_TOKEN.match(text):
+        raise ValueError(f"invalid SU2 {what}")
     value = float(text.replace("D", "E").replace("d", "e"))
     if not math.isfinite(value):
-        raise ValueError(f"invalid SU2 {what}: {token!r}")
+        raise ValueError(f"invalid SU2 {what}")
     return value
 
 
@@ -179,13 +386,13 @@ def _cfg_number(
     try:
         value = _strict_float(raw, f"config {key}")
     except ValueError:
-        raise ValueError(f"invalid SU2 config {key}: {raw!r}") from None
+        raise ValueError(f"invalid SU2 config {key}") from None
     if minimum is not None and (
         value <= minimum if exclusive_minimum else value < minimum
     ):
-        raise ValueError(f"invalid SU2 config {key}: {raw!r}")
+        raise ValueError(f"invalid SU2 config {key}")
     if maximum is not None and value > maximum:
-        raise ValueError(f"invalid SU2 config {key}: {raw!r}")
+        raise ValueError(f"invalid SU2 config {key}")
     return value
 
 
@@ -194,7 +401,17 @@ class Su2Adapter(SolverAdapter):
     format_name = "su2"
 
     def __init__(self, rules: MappingRules | None = None) -> None:
-        self.rules = rules or MappingRules.load_default()
+        if rules is not None and type(rules) is not MappingRules:
+            # A wrong-typed rules object used to be accepted here (a
+            # falsy one silently replaced by the defaults); exact type
+            # only, like the neighbouring adapters.
+            raise TypeError(
+                f"rules must be a MappingRules or None, got {_type_name(rules)}"
+            )
+        self.rules = rules if rules is not None else MappingRules.load_default()
+        self._reset_state()
+
+    def _reset_state(self) -> None:
         self.setup = CaseSetup(source=SourceInfo(solver="SU2", format="su2"))
         self._points: list[np.ndarray] = []
         self._elements: list[tuple[str, list[int]]] = []
@@ -203,25 +420,45 @@ class Su2Adapter(SolverAdapter):
         self._cfg_material: MaterialSpec | None = None
         self._mesh: dict | None = None
 
-    def detect_source(self, case_path: str, info: SourceInfo) -> bool:
-        p = Path(str(case_path))
+    def _checked_rules(self) -> None:
+        if type(self.rules) is not MappingRules:
+            raise TypeError(
+                f"rules must be a MappingRules, got {_type_name(self.rules)}"
+            )
+
+    @staticmethod
+    def _checked_result(result: ConversionResult) -> None:
+        # Exact type only: a subclass can hook assignment and leak
+        # its own error instead of recording the conversion.
+        if type(result) is not ConversionResult:
+            raise TypeError(
+                f"result must be a ConversionResult, got {_type_name(result)}"
+            )
+
+    def detect_source(self, case_path: str | Path, info: SourceInfo) -> bool:
+        if type(info) is not SourceInfo:
+            raise TypeError(f"info must be a SourceInfo, got {_type_name(info)}")
+        p = _checked_path(case_path)
         candidates: list[Path] = []
-        if p.is_file():
+        if _probe(p, "is_file"):
             candidates.append(p)
-        elif p.is_dir():
-            for pattern in ("*.su2", "*.cfg", "*.SU2", "*.CFG"):
-                candidates.extend(sorted(p.glob(pattern)))
+        elif _probe(p, "is_dir"):
+            candidates, _truncated = _scan_dir(p, ("*.su2", "*.cfg", "*.SU2", "*.CFG"))
         else:
             for f in (p, Path(str(p) + ".su2"), Path(str(p) + ".cfg")):
-                if f.is_file():
+                if _representable(f) and _probe(f, "is_file"):
                     candidates.append(f)
 
         for cand in candidates:
             suffix = cand.suffix.lower()
             if suffix not in (".su2", ".cfg"):
                 continue
+            if not _representable(cand.parent) or not _is_clean_text(cand.stem):
+                continue
             try:
                 with cand.open("rb") as f:
+                    if not stat.S_ISREG(os.fstat(f.fileno()).st_mode):
+                        continue
                     first = f.read(65536).decode(errors="replace")
             except OSError:
                 continue
@@ -249,11 +486,27 @@ class Su2Adapter(SolverAdapter):
         return False
 
     def convert(self, case_path: str | Path, result: ConversionResult) -> bool:
-        base = Path(str(case_path))
+        self._checked_result(result)
+        self._checked_rules()
+        base = _checked_path(case_path)
+        # A conversion never inherits setup/fields/mesh from a
+        # previous conversion on the same adapter or result: stale
+        # config parameters, fields and mesh used to survive a later
+        # conversion (including a failed one) untouched.
+        self._reset_state()
+        result.setup = None
+        result.source = SourceInfo(solver="SU2", format="su2")
+        result.mesh = None
+        result.scalar_fields = []
+        result.vec_fields = []
+        result.available_fields = {}
+        result.field_data_source = ""
+
         su2_file = base
         cfg_file = base
+        scan_truncated = False
 
-        if base.is_file():
+        if _probe(base, "is_file"):
             suffix = base.suffix.lower()
             if suffix == ".su2":
                 su2_file = base
@@ -264,104 +517,151 @@ class Su2Adapter(SolverAdapter):
             else:
                 su2_file = base.with_suffix(".su2")
                 cfg_file = base.with_suffix(".cfg")
-        elif base.is_dir():
-            su2_candidates = sorted(base.glob("*.su2")) + sorted(base.glob("*.SU2"))
-            cfg_candidates = sorted(base.glob("*.cfg")) + sorted(base.glob("*.CFG"))
+        elif _probe(base, "is_dir"):
+            su2_candidates, truncated_su2 = _scan_dir(base, ("*.su2", "*.SU2"))
+            cfg_candidates, truncated_cfg = _scan_dir(base, ("*.cfg", "*.CFG"))
+            scan_truncated = truncated_su2 or truncated_cfg
             su2_file = su2_candidates[0] if su2_candidates else base / "mesh.su2"
             same_stem = [c for c in cfg_candidates if c.stem == su2_file.stem]
             if same_stem:
                 cfg_file = same_stem[0]
-            elif (base / "config.cfg").exists():
+            elif _probe(base / "config.cfg", "is_file"):
                 cfg_file = base / "config.cfg"
             elif cfg_candidates:
                 cfg_file = cfg_candidates[0]
             else:
                 cfg_file = base / "config.cfg"
         else:
-            su2_file = base.with_suffix(".su2")
-            cfg_file = base.with_suffix(".cfg")
+            # Missing, FIFO or other non-regular path: derive the
+            # sibling names and let the regular-file probes below
+            # report the mesh as missing instead of opening it.
+            try:
+                su2_file = base.with_suffix(".su2")
+                cfg_file = base.with_suffix(".cfg")
+            except ValueError:
+                su2_file = base
+                cfg_file = base
 
-        try:
-            mesh_ok = self.parse_mesh(str(su2_file)) if su2_file.exists() else False
-        except (OSError, ValueError) as exc:
-            result.gap_report.unsupported_blocking(
+        if scan_truncated:
+            _record(
+                result.gap_report,
+                "unsupported_blocking",
                 "mesh",
                 "su2_mesh",
-                f"Cannot parse SU2 mesh file: {su2_file}: {exc}",
+                f"SU2 case directory scan truncated at {_MAX_DIR_ENTRIES} "
+                f"entries: {_safe_name(str(base))}",
+                "Point the conversion at the .su2 file directly",
+            )
+            return False
+
+        try:
+            mesh_ok = (
+                self.parse_mesh(su2_file)
+                if _representable(su2_file) and _probe(su2_file, "is_file")
+                else False
+            )
+        except (OSError, ValueError) as exc:
+            _record(
+                result.gap_report,
+                "unsupported_blocking",
+                "mesh",
+                "su2_mesh",
+                f"Cannot parse SU2 mesh file: {_safe_name(str(su2_file))}: "
+                f"{_bounded_error(exc)}",
                 "Ensure the .su2 file uses the standard NDIME/NELEM/NPOIN/NMARK format",
             )
             return False
         try:
-            cfg_ok = self.parse_config(str(cfg_file)) if cfg_file.exists() else False
+            cfg_ok = (
+                self.parse_config(cfg_file)
+                if _representable(cfg_file) and _probe(cfg_file, "is_file")
+                else False
+            )
         except (OSError, ValueError):
             cfg_ok = False
 
         if not mesh_ok:
-            result.gap_report.unsupported_blocking(
+            _record(
+                result.gap_report,
+                "unsupported_blocking",
                 "mesh",
                 "su2_mesh",
-                f"Cannot parse SU2 mesh file: {su2_file}",
+                f"Cannot parse SU2 mesh file: {_safe_name(str(su2_file))}",
                 "Ensure the .su2 file uses the standard NDIME/NELEM/NPOIN/NMARK format",
             )
             return False
 
         if not cfg_ok:
-            result.gap_report.unsupported_nonblocking(
+            _record(
+                result.gap_report,
+                "unsupported_nonblocking",
                 "config",
                 "su2_cfg",
-                f"Cannot parse SU2 config file: {cfg_file}",
+                f"Cannot parse SU2 config file: {_safe_name(str(cfg_file))}",
                 "Config parsing is optional; mesh will still be imported",
             )
 
-        # Try to import solution.csv if it exists (non-blocking)
+        # Try to import solution.csv if it exists (non-blocking).
+        # Only regular files: a FIFO solution.csv used to hang here.
         solution_file = su2_file.with_name(su2_file.stem + "_solution.csv")
-        if not solution_file.exists():
+        if not _probe(solution_file, "is_file"):
             # Try common alternative names
             for alt_name in ["solution.csv", "flow.csv", "surface_flow.csv"]:
                 alt = su2_file.with_name(alt_name)
-                if alt.exists():
+                if _probe(alt, "is_file"):
                     solution_file = alt
                     break
 
-        if solution_file.exists():
-            self.import_results(str(solution_file), result)
+        if _representable(solution_file) and _probe(solution_file, "is_file"):
+            self.import_results(solution_file, result)
         else:
-            result.gap_report.unsupported_nonblocking(
+            _record(
+                result.gap_report,
+                "unsupported_nonblocking",
                 "results",
                 "solution_csv",
-                f"No SU2 solution.csv found alongside mesh (looked for {solution_file.name})",
+                "No SU2 solution.csv found alongside mesh "
+                f"(looked for {_safe_name(solution_file.name)})",
                 "Run SU2 simulation to generate solution.csv, or provide it manually",
             )
 
-        result.source = self.setup.source
+        # Copies, not aliases: result.source/mesh used to be the
+        # adapter's own objects, so mutating the result rewrote the
+        # adapter state (and vice versa).
+        result.source = self.setup.source.model_copy(deep=True)
         result.setup = self.setup.model_copy(deep=True)
-        result.mesh = self._mesh
+        if self._mesh is not None:
+            result.mesh = {
+                "points": self._mesh["points"].copy(),
+                "cells": {
+                    name: arr.copy() for name, arr in self._mesh["cells"].items()
+                },
+                "cell_data": {},
+                "boundary_patch_assignment": [
+                    {"name": bnd["name"], "faces": [list(f) for f in bnd["faces"]]}
+                    for bnd in self._mesh["boundary_patch_assignment"]
+                ],
+            }
         self._populate_gap_report(result.gap_report)
         return not result.gap_report.has_blocking()
 
-    def parse_mesh(self, su2_file: str) -> bool:
-        text = Path(su2_file).read_text(errors="replace")
-        # A fresh parse replaces the previous mesh instead of appending
-        # boundary conditions or keeping stale points/elements when a
-        # section is absent from the new file.
-        self._points = []
-        self._elements = []
-        self._boundaries = []
-        self._mesh = None
-        self.setup.boundary_conditions = []
-        self.setup.mesh_info.n_vertices = 0
-        self.setup.mesh_info.n_cells = 0
-        self.setup.mesh_info.n_patches = 0
-        self.setup.mesh_info.n_boundary_faces = 0
-        self.setup.mesh_info.cell_types = []
-
+    def parse_mesh(self, su2_file: str | Path) -> bool:
+        self._checked_rules()
+        path = _checked_path(su2_file, "su2_file")
+        text = _read_bounded_text(path, _MAX_MESH_FILE_BYTES, "SU2 mesh file")
+        # Parse into locals and commit only on success: a malformed
+        # file must not destroy the previous parse (points, elements,
+        # boundaries, BCs) or leave a half-parsed mesh behind.
         lines = text.splitlines()
         idx = 0
         n_dim: int | None = None
         points: list[list[float]] = []
         elements: list[tuple[str, list[int]]] = []
         boundaries: list[dict] = []
+        boundary_conditions: list[BoundarySpec] = []
         seen_sections: set[str] = set()
+        total_element_nodes = 0
+        total_boundary_faces = 0
 
         def next_record() -> str | None:
             nonlocal idx
@@ -394,11 +694,12 @@ class Su2Adapter(SolverAdapter):
                 n_dim = header_value(line, "NDIME")
                 if n_dim not in (2, 3):
                     raise ValueError(f"invalid SU2 NDIME: {n_dim}")
-                self.setup.mesh_info.dimension = n_dim
             elif key == "NELEM":
                 if n_dim is None:
                     raise ValueError("SU2 NELEM section before NDIME")
                 n_elem = header_value(line, "NELEM")
+                if n_elem > _MAX_POINT_ELEMENTS:
+                    raise ValueError(f"SU2 NELEM exceeds {_MAX_POINT_ELEMENTS}")
                 cell_ids: set[int] = set()
                 for _ in range(n_elem):
                     record = next_record()
@@ -407,6 +708,8 @@ class Su2Adapter(SolverAdapter):
                             f"truncated SU2 element section: {len(elements)} of "
                             f"{n_elem} elements parsed"
                         )
+                    if len(record) > _MAX_TEXT_CHARS:
+                        raise ValueError("malformed SU2 element record")
                     tokens = record.split()
                     elem_type = _strict_int(tokens[0], "element type")
                     if elem_type not in _SU2_ELEM_TYPES:
@@ -416,7 +719,7 @@ class Su2Adapter(SolverAdapter):
                         raise ValueError(f"unsupported SU2 element type: {elem_type}")
                     name, n_nodes = _SU2_ELEM_TYPES[elem_type]
                     if len(tokens) not in (1 + n_nodes, 2 + n_nodes):
-                        raise ValueError(f"malformed SU2 element record: {record!r}")
+                        raise ValueError("malformed SU2 element record")
                     if len(tokens) == 2 + n_nodes:
                         cell_id = _strict_int(tokens[1 + n_nodes], "element cell id")
                         if cell_id < 0 or cell_id in cell_ids:
@@ -430,12 +733,21 @@ class Su2Adapter(SolverAdapter):
                         raise ValueError(f"negative SU2 element node id: {node_ids}")
                     if len(set(node_ids)) != len(node_ids):
                         raise ValueError(f"degenerate SU2 element: {node_ids}")
+                    total_element_nodes += n_nodes
+                    if total_element_nodes > _MAX_POINT_ELEMENTS:
+                        raise ValueError(
+                            f"SU2 element connectivity exceeds "
+                            f"{_MAX_POINT_ELEMENTS} node ids"
+                        )
                     elements.append((name, node_ids))
-                self._elements = elements
             elif key == "NPOIN":
                 if n_dim is None:
                     raise ValueError("SU2 NPOIN section before NDIME")
                 n_points = header_value(line, "NPOIN")
+                if n_points * 3 > _MAX_POINT_ELEMENTS:
+                    raise ValueError(
+                        f"SU2 NPOIN exceeds {_MAX_POINT_ELEMENTS // 3} points"
+                    )
                 indexed: list[tuple[int | None, list[float]]] = []
                 for _ in range(n_points):
                     record = next_record()
@@ -444,9 +756,11 @@ class Su2Adapter(SolverAdapter):
                             f"truncated SU2 point section: {len(indexed)} of "
                             f"{n_points} points parsed"
                         )
+                    if len(record) > _MAX_TEXT_CHARS:
+                        raise ValueError("malformed SU2 point record")
                     tokens = record.split()
                     if len(tokens) not in (n_dim, n_dim + 1):
-                        raise ValueError(f"malformed SU2 point record: {record!r}")
+                        raise ValueError("malformed SU2 point record")
                     point_index = None
                     if len(tokens) == n_dim + 1:
                         point_index = _strict_int(tokens[n_dim], "point index")
@@ -468,27 +782,35 @@ class Su2Adapter(SolverAdapter):
                         range(n_points)
                     ):
                         raise ValueError(
-                            f"SU2 point indices are not a permutation of "
-                            f"0..{n_points - 1}: {indices}"
+                            "SU2 point indices are not a permutation of "
+                            f"0..{n_points - 1}"
                         )
                     indexed.sort(key=lambda item: item[0])  # type: ignore[arg-type]
                 points = [coords for _, coords in indexed]
-                self._points = [np.array(pt) for pt in points]
-                self.setup.mesh_info.n_vertices = len(points)
             elif key == "NMARK":
                 n_mark = header_value(line, "NMARK")
+                if n_mark > _MAX_ITEMS:
+                    raise ValueError(f"SU2 NMARK exceeds {_MAX_ITEMS} markers")
                 marker_names: set[str] = set()
                 for _ in range(n_mark):
                     tag_line = next_record()
                     if tag_line is None or not tag_line.upper().startswith(
                         "MARKER_TAG"
                     ):
-                        raise ValueError(f"malformed SU2 marker tag: {tag_line!r}")
+                        raise ValueError("malformed SU2 marker tag")
                     if "=" not in tag_line:
-                        raise ValueError(f"malformed SU2 marker tag: {tag_line!r}")
+                        raise ValueError("malformed SU2 marker tag")
                     marker_name = tag_line.split("=", 1)[1].strip()
                     if not marker_name:
-                        raise ValueError(f"empty SU2 marker tag: {tag_line!r}")
+                        raise ValueError("empty SU2 marker tag")
+                    if not _is_clean_text(marker_name):
+                        # A marker name longer than the schema text
+                        # cap (or carrying control characters) used to
+                        # surface as a raw pydantic ValidationError
+                        # echoing the name.
+                        raise ValueError(
+                            "SU2 marker tag is not representable in the case setup"
+                        )
                     if marker_name in marker_names:
                         raise ValueError(f"duplicate SU2 marker: {marker_name!r}")
                     marker_names.add(marker_name)
@@ -501,12 +823,17 @@ class Su2Adapter(SolverAdapter):
                             f"SU2 marker {marker_name!r} has no MARKER_ELEMS section"
                         )
                     if "=" not in elems_line:
-                        raise ValueError(f"malformed SU2 MARKER_ELEMS: {elems_line!r}")
+                        raise ValueError("malformed SU2 MARKER_ELEMS")
                     n_elems = _strict_int(
                         elems_line.split("=", 1)[1].strip(), "MARKER_ELEMS"
                     )
                     if n_elems <= 0:
                         raise ValueError(f"invalid SU2 MARKER_ELEMS: {n_elems}")
+                    total_boundary_faces += n_elems
+                    if total_boundary_faces > _MAX_POINT_ELEMENTS:
+                        raise ValueError(
+                            f"SU2 marker faces exceed {_MAX_POINT_ELEMENTS}"
+                        )
 
                     face_nodes: list[list[int]] = []
                     face_ids_seen: set[int] = set()
@@ -517,6 +844,8 @@ class Su2Adapter(SolverAdapter):
                                 f"truncated SU2 marker section {marker_name!r}: "
                                 f"{len(face_nodes)} of {n_elems} faces parsed"
                             )
+                        if len(record) > _MAX_TEXT_CHARS:
+                            raise ValueError("malformed SU2 marker record")
                         ftokens = record.split()
                         ftype = _strict_int(ftokens[0], "marker element type")
                         if ftype not in _SU2_ELEM_TYPES:
@@ -525,7 +854,7 @@ class Su2Adapter(SolverAdapter):
                             )
                         _fname, fn_nodes = _SU2_ELEM_TYPES[ftype]
                         if len(ftokens) not in (1 + fn_nodes, 2 + fn_nodes):
-                            raise ValueError(f"malformed SU2 marker record: {record!r}")
+                            raise ValueError("malformed SU2 marker record")
                         if len(ftokens) == 2 + fn_nodes:
                             face_id = _strict_int(
                                 ftokens[1 + fn_nodes], "marker face id"
@@ -553,7 +882,6 @@ class Su2Adapter(SolverAdapter):
                             "face_nodes": face_nodes,
                         }
                     )
-                self._boundaries = boundaries
 
                 # Build boundary BC specs
                 for bnd in boundaries:
@@ -586,7 +914,7 @@ class Su2Adapter(SolverAdapter):
                         # BC matching has a concrete type to validate against.
                         bc.type = BCType.WALL
                         bc.value_type = BCValueType.WALL_NO_SLIP
-                    self.setup.boundary_conditions.append(bc)
+                    boundary_conditions.append(bc)
             elif key in ("MARKER_TAG", "MARKER_ELEMS"):
                 raise ValueError(f"SU2 {key} outside NMARK section")
             # Other top-level lines are ignored, as before.
@@ -594,19 +922,19 @@ class Su2Adapter(SolverAdapter):
         missing = {"NDIME", "NELEM", "NPOIN"} - seen_sections
         if missing:
             raise ValueError(f"missing SU2 mesh section(s): {sorted(missing)}")
-        if not self._points or not self._elements:
+        if not points or not elements:
             raise ValueError("empty SU2 mesh (no points or no elements)")
 
         # Node ids are only meaningful against the parsed point count
         # (NELEM usually precedes NPOIN, so this cannot be checked inline).
-        n_parsed_points = len(self._points)
-        for elem_name, node_ids in self._elements:
+        n_parsed_points = len(points)
+        for elem_name, node_ids in elements:
             if node_ids and max(node_ids) >= n_parsed_points:
                 raise ValueError(
                     f"SU2 {elem_name} node id out of range "
                     f"({max(node_ids)} >= {n_parsed_points} points): {node_ids}"
                 )
-        for bnd in self._boundaries:
+        for bnd in boundaries:
             for face_ids in bnd["face_nodes"]:
                 if face_ids and max(face_ids) >= n_parsed_points:
                     raise ValueError(
@@ -616,14 +944,19 @@ class Su2Adapter(SolverAdapter):
 
         # Build mesh dict (meshio-style)
         cells: dict[str, np.ndarray] = {}
-        for elem_type in {e[0] for e in self._elements}:
-            conn = [e[1] for e in self._elements if e[0] == elem_type]
+        for elem_type in {e[0] for e in elements}:
+            conn = [e[1] for e in elements if e[0] == elem_type]
             arr = np.array(conn, dtype=np.int32)
             meshio_type = _to_meshio_type(elem_type)
             if meshio_type:
                 cells[meshio_type] = arr
 
-        points_arr = np.array(self._points, dtype=np.float64)
+        points_arr = np.array(points, dtype=np.float64)
+
+        # Commit: replace the previous parse in one step.
+        self._points = [np.array(pt) for pt in points]
+        self._elements = elements
+        self._boundaries = boundaries
         self._mesh = {
             "points": points_arr,
             "cells": cells,
@@ -631,24 +964,26 @@ class Su2Adapter(SolverAdapter):
             "boundary_patch_assignment": [
                 {
                     "name": bnd["name"],
-                    "faces": bnd["face_nodes"],
+                    "faces": [list(face) for face in bnd["face_nodes"]],
                 }
-                for bnd in self._boundaries
+                for bnd in boundaries
             ],
         }
-        self.setup.mesh_info.n_vertices = len(self._points)
-        self.setup.mesh_info.cell_types = sorted({e[0] for e in self._elements})
-        self.setup.mesh_info.n_cells = len(self._elements)
-        self.setup.mesh_info.n_patches = len(self._boundaries)
-        self.setup.mesh_info.n_boundary_faces = sum(
-            b["n_elements"] for b in self._boundaries
-        )
-        self.setup.source.case_path = su2_file
-        self.setup.source.case_name = Path(su2_file).stem
+        self.setup.boundary_conditions = boundary_conditions
+        self.setup.mesh_info.dimension = n_dim  # type: ignore[assignment]
+        self.setup.mesh_info.n_vertices = len(points)
+        self.setup.mesh_info.cell_types = sorted({e[0] for e in elements})
+        self.setup.mesh_info.n_cells = len(elements)
+        self.setup.mesh_info.n_patches = len(boundaries)
+        self.setup.mesh_info.n_boundary_faces = sum(b["n_elements"] for b in boundaries)
+        self.setup.source.case_path = str(path)
+        self.setup.source.case_name = path.stem
         return True
 
-    def parse_config(self, cfg_file: str) -> bool:
-        text = Path(cfg_file).read_text(errors="replace")
+    def parse_config(self, cfg_file: str | Path) -> bool:
+        self._checked_rules()
+        path = _checked_path(cfg_file, "cfg_file")
+        text = _read_bounded_text(path, _MAX_TEXT_FILE_BYTES, "SU2 config file")
         # Parse and validate into a local dict first: a malformed or
         # invalid config must not destroy the previous parse's
         # parameters, material or source identity.
@@ -666,6 +1001,14 @@ class Su2Adapter(SolverAdapter):
             key = stripped[:eq].strip().upper()
             val = stripped[eq + 1 :].strip()
             if not re.fullmatch(r"[A-Z0-9_]+", key):
+                return False
+            # Keys/values are stored verbatim in raw_settings, whose
+            # schema text cap is 4096 clean characters: a longer or
+            # control-bearing value used to crash the commit with a
+            # raw ValidationError after _cfg_params was replaced.
+            if not _is_clean_text(key) or not _is_clean_text(val):
+                return False
+            if len(params) >= _MAX_ITEMS:
                 return False
             if key in params:
                 # Duplicate keys used to be last-wins silently.
@@ -698,10 +1041,7 @@ class Su2Adapter(SolverAdapter):
                     raw = raw[1:-1]
                 parts = [v.strip() for v in raw.split(",")]
                 if len(parts) != 3:
-                    raise ValueError(
-                        f"invalid SU2 config INC_VELOCITY_INIT: "
-                        f"{p['INC_VELOCITY_INIT']!r}"
-                    )
+                    raise ValueError("invalid SU2 config INC_VELOCITY_INIT")
                 inc_velocity = [
                     float(_cfg_number({"v": part}, "v"))  # type: ignore[arg-type]
                     for part in parts
@@ -713,7 +1053,7 @@ class Su2Adapter(SolverAdapter):
             mu = _cfg_number(p, "MU_CONSTANT", minimum=0.0)
             iterations = _cfg_number(p, "ITER", minimum=0.0, maximum=1e9)
             if iterations is not None and not float(iterations).is_integer():
-                raise ValueError(f"invalid SU2 config ITER: {p['ITER']!r}")
+                raise ValueError("invalid SU2 config ITER")
             # CFL_NUMBER has no canonical field; it stays in
             # raw_settings.  It used to be turned into a residual
             # target ("1e-<CFL>"), which conflates two unrelated
@@ -736,8 +1076,8 @@ class Su2Adapter(SolverAdapter):
                 self.setup.materials.remove(self._cfg_material)
             self._cfg_material = None
         self._cfg_params = params
-        self.setup.source.case_path = cfg_file
-        self.setup.source.case_name = Path(cfg_file).stem
+        self.setup.source.case_path = str(path)
+        self.setup.source.case_name = path.stem
         self.setup.physics_model = "incompressible_laminar"
         self.setup.energy_model = "isothermal"
         self.setup.transient = False
@@ -802,7 +1142,7 @@ class Su2Adapter(SolverAdapter):
                 self.setup.energy_model = "buoyant"
             elif solver_val:
                 self.setup.numerics.unmapped_settings.append(
-                    f"solver: {p['SOLVER'].strip()!r} "
+                    f"solver: {p['SOLVER'].strip()[:3900]!r} "
                     f"(no faithful CFDX physics model equivalent)"
                 )
 
@@ -833,11 +1173,15 @@ class Su2Adapter(SolverAdapter):
         if "KIND_TURB_MODEL" in p:
             mapped = self.rules.map_turbulence(p["KIND_TURB_MODEL"])
             self.setup.turbulence_model = (
-                mapped if mapped else p["KIND_TURB_MODEL"].lower()
+                mapped
+                if _is_clean_text(mapped) and mapped
+                else p["KIND_TURB_MODEL"].lower()
             )
         elif "TURB_MODEL" in p:
             mapped = self.rules.map_turbulence(p["TURB_MODEL"])
-            self.setup.turbulence_model = mapped if mapped else p["TURB_MODEL"].lower()
+            self.setup.turbulence_model = (
+                mapped if _is_clean_text(mapped) and mapped else p["TURB_MODEL"].lower()
+            )
         else:
             self.setup.turbulence_model = "laminar"
 
@@ -845,13 +1189,13 @@ class Su2Adapter(SolverAdapter):
         if "NUM_METHOD_GRAD" in p:
             mapped = self.rules.map_scheme(p["NUM_METHOD_GRAD"])
             self.setup.numerics.gradient_operator = (
-                mapped if mapped else "green_gauss_cell"
+                mapped if _is_clean_text(mapped) and mapped else "green_gauss_cell"
             )
         if "CONV_NUM_METHOD_FLOW" in p:
             self.setup.numerics.momentum_scheme = _canonical_convection_scheme(p)
             if not self.setup.numerics.momentum_scheme:
                 self.setup.numerics.unmapped_settings.append(
-                    f"convection: {p['CONV_NUM_METHOD_FLOW'].strip()!r} "
+                    f"convection: {p['CONV_NUM_METHOD_FLOW'].strip()[:3900]!r} "
                     f"(no faithful CFDX convection registry equivalent)"
                 )
         if "LINEAR_SOLVER" in p:
@@ -894,158 +1238,184 @@ class Su2Adapter(SolverAdapter):
         return True
 
     def parse_solution_csv(
-        self, csv_file: str
+        self, csv_file: str | Path
     ) -> tuple[dict[str, np.ndarray], dict[str, np.ndarray]]:
         """Parse SU2 solution.csv file and return scalar and vector fields.
 
         Returns:
             tuple of (scalar_fields, vec_fields) where each is a dict mapping
-            field name to numpy array of values per cell.
+            field name to numpy array of values per cell. A missing,
+            non-regular, oversized or malformed file yields two empty
+            dicts (the caller records a non-blocking gap).
         """
         scalar_fields: dict[str, np.ndarray] = {}
         vec_fields: dict[str, np.ndarray] = {}
 
-        path = Path(csv_file)
-        if not path.exists():
+        path = _checked_path(csv_file, "csv_file")
+        if not _probe(path, "is_file"):
+            return scalar_fields, vec_fields
+        try:
+            text = _read_bounded_text(path, _MAX_SOLUTION_FILE_BYTES, "SU2 solution")
+        except ValueError:
             return scalar_fields, vec_fields
 
         try:
-            with open(csv_file, "r", encoding="utf-8-sig", newline="") as f:
-                reader = csv.reader(f)
-                header = next(reader, None)
-                if not header:
+            reader = csv.reader(io.StringIO(text))
+            header = next(reader, None)
+            if not header:
+                return scalar_fields, vec_fields
+
+            # Normalize header names.  Duplicate or empty names make
+            # column mapping ambiguous, so reject the whole file
+            # (the caller records a non-blocking gap) instead of
+            # silently keeping the last duplicate.
+            if len(header) > _MAX_ITEMS:
+                return scalar_fields, vec_fields
+            header = [h.strip().strip('"') for h in header]
+            if not all(_is_clean_text(h) and h for h in header) or len(
+                {h.lower() for h in header}
+            ) != len(header):
+                return scalar_fields, vec_fields
+            col_indices = {col: i for i, col in enumerate(header)}
+
+            # Read all data rows.  A malformed or non-finite row
+            # rejects the whole file: silently dropping it would
+            # shift every later value onto the wrong cell.
+            data_rows: list[list[float]] = []
+            total_values = 0
+            for row in reader:
+                if not row or all(not v.strip() for v in row):
+                    continue
+                if len(row) != len(header):
                     return scalar_fields, vec_fields
-
-                # Normalize header names.  Duplicate or empty names make
-                # column mapping ambiguous, so reject the whole file
-                # (the caller records a non-blocking gap) instead of
-                # silently keeping the last duplicate.
-                header = [h.strip().strip('"') for h in header]
-                if not all(header) or len({h.lower() for h in header}) != len(header):
+                total_values += len(row)
+                if total_values > _MAX_FIELD_ELEMENTS:
                     return scalar_fields, vec_fields
-                col_indices = {col: i for i, col in enumerate(header)}
+                values = [_strict_float(v, "solution value") for v in row]
+                data_rows.append(values)
 
-                # Read all data rows.  A malformed or non-finite row
-                # rejects the whole file: silently dropping it would
-                # shift every later value onto the wrong cell.
-                data_rows: list[list[float]] = []
-                for row in reader:
-                    if not row or all(not v.strip() for v in row):
-                        continue
-                    if len(row) != len(header):
-                        return scalar_fields, vec_fields
-                    values = [_strict_float(v, "solution value") for v in row]
-                    data_rows.append(values)
+            if not data_rows:
+                return scalar_fields, vec_fields
 
-                if not data_rows:
-                    return scalar_fields, vec_fields
+            data = np.array(data_rows, dtype=np.float64)
 
-                data = np.array(data_rows, dtype=np.float64)
+            # Map scalar fields (primitive variables). Copies, not
+            # views: fields used to share the one backing array, so
+            # mutating an imported field rewrote its neighbours.
+            scalar_mapping = {
+                "Density": "Density",
+                "Pressure": "Pressure",
+                "Temperature": "Temperature",
+                "Mach": "Mach",
+                "Pressure_Coeff": "Pressure_Coeff",
+                "Laminar_Viscosity": "Laminar_Viscosity",
+                "Eddy_Viscosity": "Eddy_Viscosity",
+                "Turbulent_Kinetic_Energy": "Turbulent_Kinetic_Energy",
+                "Dissipation_Rate": "Dissipation_Rate",
+            }
 
-                # Map scalar fields (primitive variables)
-                scalar_mapping = {
-                    "Density": "Density",
-                    "Pressure": "Pressure",
-                    "Temperature": "Temperature",
-                    "Mach": "Mach",
-                    "Pressure_Coeff": "Pressure_Coeff",
-                    "Laminar_Viscosity": "Laminar_Viscosity",
-                    "Eddy_Viscosity": "Eddy_Viscosity",
-                    "Turbulent_Kinetic_Energy": "Turbulent_Kinetic_Energy",
-                    "Dissipation_Rate": "Dissipation_Rate",
-                }
+            for su2_name, cfdx_name in scalar_mapping.items():
+                if su2_name in col_indices:
+                    col = col_indices[su2_name]
+                    scalar_fields[cfdx_name] = data[:, col].copy()
 
-                for su2_name, cfdx_name in scalar_mapping.items():
-                    if su2_name in col_indices:
-                        col = col_indices[su2_name]
-                        scalar_fields[cfdx_name] = data[:, col]
+            # Map vector fields (velocity components)
+            vel_components = ["Velocity_x", "Velocity_y", "Velocity_z"]
+            vel_alt = ["Vel_x", "Vel_y", "Vel_z"]
+            vel_su2 = ["VEL_X", "VEL_Y", "VEL_Z"]
 
-                # Map vector fields (velocity components)
-                vel_components = ["Velocity_x", "Velocity_y", "Velocity_z"]
-                vel_alt = ["Vel_x", "Vel_y", "Vel_z"]
-                vel_su2 = ["VEL_X", "VEL_Y", "VEL_Z"]
+            vel_cols = None
+            for comp_set in [vel_components, vel_alt, vel_su2]:
+                if all(c in col_indices for c in comp_set):
+                    vel_cols = [col_indices[c] for c in comp_set]
+                    break
+                # 2-D SU2 solutions carry only x/y components.
+                if all(c in col_indices for c in comp_set[:2]):
+                    vel_cols = [col_indices[c] for c in comp_set[:2]]
+                    break
 
-                vel_cols = None
-                for comp_set in [vel_components, vel_alt, vel_su2]:
+            if vel_cols is not None:
+                vel_data = data[:, vel_cols].copy()
+                if vel_data.shape[1] == 2:
+                    vel_data = np.column_stack([vel_data, np.zeros(len(vel_data))])
+                vec_fields["Velocity"] = vel_data
+
+            # Also check for momentum (rho * velocity) - convert to velocity if density available
+            if "Velocity" not in vec_fields:
+                mom_cols = None
+                for comp_set in [
+                    ["Momentum_x", "Momentum_y", "Momentum_z"],
+                    ["MOMENTUM-X", "MOMENTUM-Y", "MOMENTUM-Z"],
+                ]:
                     if all(c in col_indices for c in comp_set):
-                        vel_cols = [col_indices[c] for c in comp_set]
+                        mom_cols = [col_indices[c] for c in comp_set]
                         break
-                    # 2-D SU2 solutions carry only x/y components.
                     if all(c in col_indices for c in comp_set[:2]):
-                        vel_cols = [col_indices[c] for c in comp_set[:2]]
+                        mom_cols = [col_indices[c] for c in comp_set[:2]]
                         break
+                if mom_cols is not None and "Density" in scalar_fields:
+                    rho = scalar_fields["Density"]
+                    # Momentum is rho * velocity: only a strictly
+                    # positive density yields a velocity.  Masking a
+                    # zero/negative density to 0.0 would fabricate
+                    # a stagnant field, so omit Velocity instead.
+                    if np.all(rho > 0):
+                        with np.errstate(over="ignore", invalid="ignore"):
+                            velocity = data[:, mom_cols] / rho[:, np.newaxis]
+                        if np.all(np.isfinite(velocity)):
+                            if velocity.shape[1] == 2:
+                                velocity = np.column_stack(
+                                    [velocity, np.zeros(len(velocity))]
+                                )
+                            vec_fields["Velocity"] = np.array(
+                                velocity, dtype=np.float64, copy=True
+                            )
 
-                if vel_cols is not None:
-                    vel_data = data[:, vel_cols]
-                    if vel_data.shape[1] == 2:
-                        vel_data = np.column_stack([vel_data, np.zeros(len(vel_data))])
-                    vec_fields["Velocity"] = vel_data
-
-                # Also check for momentum (rho * velocity) - convert to velocity if density available
-                if "Velocity" not in vec_fields:
-                    mom_cols = None
-                    for comp_set in [
-                        ["Momentum_x", "Momentum_y", "Momentum_z"],
-                        ["MOMENTUM-X", "MOMENTUM-Y", "MOMENTUM-Z"],
-                    ]:
-                        if all(c in col_indices for c in comp_set):
-                            mom_cols = [col_indices[c] for c in comp_set]
-                            break
-                        if all(c in col_indices for c in comp_set[:2]):
-                            mom_cols = [col_indices[c] for c in comp_set[:2]]
-                            break
-                    if mom_cols is not None and "Density" in scalar_fields:
-                        rho = scalar_fields["Density"]
-                        # Momentum is rho * velocity: only a strictly
-                        # positive density yields a velocity.  Masking a
-                        # zero/negative density to 0.0 would fabricate
-                        # a stagnant field, so omit Velocity instead.
-                        if np.all(rho > 0):
-                            with np.errstate(over="ignore", invalid="ignore"):
-                                velocity = data[:, mom_cols] / rho[:, np.newaxis]
-                            if np.all(np.isfinite(velocity)):
-                                if velocity.shape[1] == 2:
-                                    velocity = np.column_stack(
-                                        [velocity, np.zeros(len(velocity))]
-                                    )
-                                vec_fields["Velocity"] = velocity
-
-        except (OSError, ValueError):
+        except (OSError, ValueError, csv.Error):
             # A malformed SU2 solution CSV is a non-blocking gap: the caller
-            # records it through the gap report and moves on. The exception is
-            # deliberately narrow (parsing/IO failures) rather than a blanket
-            # ``Exception`` so a programming error in this adapter still raises.
-            pass
+            # records it through the gap report and moves on. csv.Error
+            # (oversized field, NUL byte) used to escape uncaught. The
+            # exception stays narrow so a programming error in this
+            # adapter still raises.
+            return {}, {}
 
         return scalar_fields, vec_fields
 
-    def import_results(self, results_path: str, result: ConversionResult) -> bool:
+    def import_results(
+        self, results_path: str | Path, result: ConversionResult
+    ) -> bool:
         """Import SU2 results (solution.csv) into an existing ConversionResult.
 
         This can be called after convert() to add solution fields.
         """
-        base = Path(results_path)
-        if base.is_dir():
+        self._checked_result(result)
+        base = _checked_path(results_path, "results_path")
+        if _probe(base, "is_dir"):
             solution_file = base / "solution.csv"
         else:
             solution_file = base
 
-        if not solution_file.exists():
-            result.gap_report.unsupported_nonblocking(
+        if not _representable(solution_file) or not _probe(solution_file, "is_file"):
+            _record(
+                result.gap_report,
+                "unsupported_nonblocking",
                 "results",
                 "solution_csv",
-                f"SU2 solution file not found: {solution_file}",
+                f"SU2 solution file not found: {_safe_name(str(solution_file))}",
                 "Provide solution.csv or run SU2 to generate results",
             )
             return False
 
-        scalar_fields, vec_fields = self.parse_solution_csv(str(solution_file))
+        scalar_fields, vec_fields = self.parse_solution_csv(solution_file)
 
         if not scalar_fields and not vec_fields:
-            result.gap_report.unsupported_nonblocking(
+            _record(
+                result.gap_report,
+                "unsupported_nonblocking",
                 "results",
                 "solution_csv",
-                f"No valid fields parsed from SU2 solution.csv: {solution_file}",
+                "No valid fields parsed from SU2 solution.csv: "
+                f"{_safe_name(str(solution_file))}",
                 "Check that the CSV has proper headers and numeric data",
             )
             return False
@@ -1066,7 +1436,9 @@ class Su2Adapter(SolverAdapter):
         if mismatches:
             # Nothing is appended on mismatch: a partial import would
             # leave fields from a rejected file in the result.
-            result.gap_report.unsupported_blocking(
+            _record(
+                result.gap_report,
+                "unsupported_blocking",
                 "results",
                 "field_size_mismatch",
                 "; ".join(mismatches),
@@ -1074,47 +1446,94 @@ class Su2Adapter(SolverAdapter):
             )
             return False
 
-        for name, arr in scalar_fields.items():
-            result.scalar_fields = [
-                (n, a) for n, a in result.scalar_fields if n != name
+        # Build the replacement field lists before mutating: a
+        # corrupted existing list must not leave a half-imported
+        # result behind.
+        try:
+            new_scalars = [
+                (n, a) for n, a in result.scalar_fields if n not in scalar_fields
             ]
-            result.scalar_fields.append((name, arr))
-        for name, arr in vec_fields.items():
-            result.vec_fields = [(n, a) for n, a in result.vec_fields if n != name]
-            result.vec_fields.append((name, arr))
+            new_vectors = [(n, a) for n, a in result.vec_fields if n not in vec_fields]
+        except (TypeError, ValueError):
+            _record(
+                result.gap_report,
+                "unsupported_blocking",
+                "results",
+                "solution_csv",
+                "Existing result fields are not readable",
+                "Provide a fresh ConversionResult",
+            )
+            return False
+        new_scalars.extend(
+            (name, np.array(arr, dtype=np.float64, copy=True))
+            for name, arr in scalar_fields.items()
+        )
+        new_vectors.extend(
+            (name, np.array(arr, dtype=np.float64, copy=True))
+            for name, arr in vec_fields.items()
+        )
+        result.scalar_fields = new_scalars
+        result.vec_fields = new_vectors
 
-        result.gap_report.supported(
+        _record(
+            result.gap_report,
+            "supported",
             "results",
             "solution_csv",
-            f"Imported SU2 solution.csv: {solution_file} ({len(result.scalar_fields)} scalars, {len(result.vec_fields)} vectors)",
+            f"Imported SU2 solution.csv: {_safe_name(str(solution_file))} "
+            f"({len(result.scalar_fields)} scalars, {len(result.vec_fields)} vectors)",
         )
         result.field_data_source = str(solution_file)
         return True
 
     def _populate_gap_report(self, gap: GapAnalysis) -> None:
-        gap.supported(
-            "mesh", "points", f"Parsed {len(self._points)} vertices from .su2"
+        # Supported/unmapped findings are budgeted: up to 100 000
+        # markers or unmapped config keys used to overflow the gap
+        # findings cap and crash convert() while recording success.
+        budget = [_MAX_GAP_FINDINGS]
+        truncated = [0]
+
+        def record(method: str, *args: str) -> None:
+            if budget[0] <= 0:
+                truncated[0] += 1
+                return
+            if _record(gap, method, *args):
+                budget[0] -= 1
+            else:
+                truncated[0] += 1
+
+        record(
+            "supported",
+            "mesh",
+            "points",
+            f"Parsed {len(self._points)} vertices from .su2",
         )
-        gap.supported(
-            "mesh", "elements", f"Parsed {len(self._elements)} elements from .su2"
+        record(
+            "supported",
+            "mesh",
+            "elements",
+            f"Parsed {len(self._elements)} elements from .su2",
         )
 
         for bnd in self._boundaries:
-            gap.supported(
+            record(
+                "supported",
                 "boundary",
                 bnd["name"],
                 f"Detected boundary marker '{bnd['name']}' with {bnd['n_elements']} faces",
             )
 
         for bc in self.setup.boundary_conditions:
-            gap.supported(
+            record(
+                "supported",
                 "boundary_condition",
                 bc.patch_name,
                 f"Mapped SU2 marker '{bc.source_zone_name}' to CFDX BC type '{bc.type.value}'",
             )
 
         if self._cfg_params:
-            gap.supported(
+            record(
+                "supported",
                 "config",
                 "su2_cfg",
                 f"Parsed {len(self._cfg_params)} config parameters from .cfg",
@@ -1144,33 +1563,54 @@ class Su2Adapter(SolverAdapter):
             )
         ]
         for k in unmapped_keys:
-            gap.unsupported_nonblocking(
+            record(
+                "unsupported_nonblocking",
                 "config",
                 k,
                 f"Unmapped SU2 config parameter: {k} = {self._cfg_params[k]}",
                 "Manually verify the parameter is applied in CFDX setup",
             )
 
+        if truncated[0]:
+            _record(
+                gap,
+                "unsupported_nonblocking",
+                "config",
+                "gap_report_truncated",
+                f"{truncated[0]} further SU2 finding(s) omitted: gap "
+                "report budget reached",
+                "Reduce markers/unmapped config keys, or inspect the "
+                "source files directly",
+            )
+
         if not self._cfg_params:
-            gap.unavailable(
+            _record(
+                gap,
+                "unavailable",
                 "config",
                 "su2_cfg",
                 "No .cfg config file found — physics and BCs not extracted",
             )
 
-        gap.unsupported_nonblocking(
+        _record(
+            gap,
+            "unsupported_nonblocking",
             "features",
             "multiphase",
             "SU2 multiphase (VOF) extensions not supported",
             "Use single-phase SU2 configuration",
         )
-        gap.unsupported_nonblocking(
+        _record(
+            gap,
+            "unsupported_nonblocking",
             "features",
             "turbomachinery",
             "SU2 turbomachinery extensions not supported",
             "Use base SU2 configuration without turbo machinery options",
         )
-        gap.unsupported_nonblocking(
+        _record(
+            gap,
+            "unsupported_nonblocking",
             "features",
             "deforming_mesh",
             "SU2 dynamic mesh options not supported",

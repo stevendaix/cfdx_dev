@@ -10,9 +10,13 @@ import tempfile
 import unicodedata
 from bisect import bisect_left
 from collections.abc import Mapping
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from itertools import pairwise
 from pathlib import Path
+
+# The live producer (execution controller) stores at most the 4096
+# residual names SolverMetrics accepts, plus CFL.
+_MAX_VALUES = 4097
 
 
 @dataclass(frozen=True)
@@ -61,7 +65,8 @@ def _validated_number(value: object, label: str) -> float:
         raise ValueError(f"invalid monitor {label}") from None
     if not math.isfinite(number):
         raise ValueError(f"invalid monitor {label}")
-    return number
+    # Normalize -0.0 so artifacts never carry a signed zero, as in metrics.
+    return 0.0 if number == 0 else number
 
 
 def _validated_sample(sample: MonitorSample) -> MonitorSample:
@@ -71,7 +76,7 @@ def _validated_sample(sample: MonitorSample) -> MonitorSample:
     time_value = _validated_number(sample.time, "time")
     if time_value < 0:
         raise ValueError("invalid monitor time")
-    if type(sample.values) is not dict:
+    if type(sample.values) is not dict or len(sample.values) > _MAX_VALUES:
         raise ValueError("invalid monitor values")
     raw_values = sample.values
     values: dict[str, float] = {}
@@ -123,16 +128,54 @@ def _validated_path(path: str | Path) -> Path:
 class MonitorSeries:
     name: str
     samples: list[MonitorSample]
+    # Identity of the sample list append/upsert last validated in full.
+    # The execution controller upserts once per solver metrics line, so
+    # revalidating the whole archival history on every callback made a
+    # run quadratic (2000 upserts took ~20 s). Only the exact list this
+    # series produced, unchanged in length and endpoints, is trusted;
+    # anything else (prebuilt, replaced, resized) is validated in full,
+    # and to_dict/at always validate in full before emitting or answering.
+    _validated_list: list[MonitorSample] | None = field(
+        default=None, init=False, repr=False, compare=False
+    )
+    _validated_len: int = field(default=-1, init=False, repr=False, compare=False)
+    _validated_first: MonitorSample | None = field(
+        default=None, init=False, repr=False, compare=False
+    )
+    _validated_last: MonitorSample | None = field(
+        default=None, init=False, repr=False, compare=False
+    )
+
+    def _existing_for_mutation(self) -> list[MonitorSample]:
+        if not _valid_name(self.name, allow_spaces=True):
+            raise ValueError("invalid monitor series name")
+        samples = self.samples
+        if (
+            type(samples) is list
+            and samples is self._validated_list
+            and len(samples) == self._validated_len
+            and (not samples or samples[0] is self._validated_first)
+            and (not samples or samples[-1] is self._validated_last)
+        ):
+            return list(samples)
+        return _validated_series(self.name, samples)
+
+    def _store(self, existing: list[MonitorSample]) -> None:
+        self.samples = existing
+        self._validated_list = existing
+        self._validated_len = len(existing)
+        self._validated_first = existing[0] if existing else None
+        self._validated_last = existing[-1] if existing else None
 
     def append(self, sample: MonitorSample) -> None:
         sample = _validated_sample(sample)
-        existing = _validated_series(self.name, self.samples)
+        existing = self._existing_for_mutation()
         if existing and (
             sample.iteration < existing[-1].iteration or sample.time < existing[-1].time
         ):
             raise ValueError("monitor samples must be monotonic")
         existing.append(sample)
-        self.samples = existing
+        self._store(existing)
 
     def upsert(self, sample: MonitorSample) -> None:
         """Insert a sample in chronological order or merge an existing key.
@@ -143,16 +186,35 @@ class MonitorSeries:
         callback arrival order as physical iteration order.
         """
         sample = _validated_sample(sample)
-        existing = _validated_series(self.name, self.samples)
+        existing = self._existing_for_mutation()
         key = (sample.iteration, sample.time)
+        if existing and key >= (existing[-1].iteration, existing[-1].time):
+            # Ordered live callbacks (the common case) merge into or
+            # extend the last sample without scanning the history.
+            if sample.time < existing[-1].time:
+                raise ValueError("monitor samples must be monotonic")
+            if key == (existing[-1].iteration, existing[-1].time):
+                values = dict(existing[-1].values)
+                values.update(sample.values)
+                if len(values) > _MAX_VALUES:
+                    raise ValueError("invalid monitor values")
+                existing[-1] = MonitorSample(
+                    existing[-1].iteration, existing[-1].time, values
+                )
+            else:
+                existing.append(sample)
+            self._store(existing)
+            return
         keys = [(item.iteration, item.time) for item in existing]
         index = bisect_left(keys, key)
         if index < len(existing) and keys[index] == key:
             current = existing[index]
             values = dict(current.values)
             values.update(sample.values)
+            if len(values) > _MAX_VALUES:
+                raise ValueError("invalid monitor values")
             existing[index] = MonitorSample(current.iteration, current.time, values)
-            self.samples = existing
+            self._store(existing)
             return
         # Lexicographic insertion keeps iterations ordered, but a sample
         # whose time disagrees with its neighbours would break the same
@@ -163,7 +225,7 @@ class MonitorSeries:
         if index < len(existing) and sample.time > existing[index].time:
             raise ValueError("monitor samples must be monotonic")
         existing.insert(index, sample)
-        self.samples = existing
+        self._store(existing)
 
     def to_dict(self) -> dict[str, object]:
         """Return a stable, JSON-serializable monitor representation."""

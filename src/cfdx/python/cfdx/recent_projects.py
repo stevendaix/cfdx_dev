@@ -6,10 +6,12 @@ folders. Only successfully loaded/saved project paths are recorded by Qt.
 
 from __future__ import annotations
 
+import unicodedata
 from pathlib import Path
 
 MAX_RECENTS = 8
 _MAX_PATH_LENGTH = 4096
+_UNCLEAN_CATEGORIES = frozenset({"Cc", "Cf", "Cs", "Zl", "Zp"})
 
 
 def normalize_recent_projects(
@@ -35,7 +37,10 @@ def normalize_recent_projects(
         if (
             type(value) is not str
             or not 0 < len(value) <= _MAX_PATH_LENGTH
-            or "\x00" in value
+            # Project paths must be clean text everywhere else in the
+            # application: a bidi/control/format character would spoof
+            # the Recent menu label/tooltip and then fail to open.
+            or any(unicodedata.category(char) in _UNCLEAN_CATEGORIES for char in value)
         ):
             continue
         try:
@@ -64,7 +69,12 @@ def normalize_recent_projects(
             normalized = str(candidate.resolve(strict=require_existing))
         except (OSError, RuntimeError, UnicodeEncodeError, ValueError):
             continue
-        if len(normalized) > _MAX_PATH_LENGTH:
+        # Judge the offered path too: expanduser/resolve can introduce
+        # unclean characters (home directory, parent symlink target)
+        # that the stored entry itself did not contain.
+        if len(normalized) > _MAX_PATH_LENGTH or any(
+            unicodedata.category(char) in _UNCLEAN_CATEGORIES for char in normalized
+        ):
             continue
         if normalized not in seen:
             seen.add(normalized)

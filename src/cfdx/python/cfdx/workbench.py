@@ -6,6 +6,8 @@ contracts to the optional mesh and result renderer adapters.
 
 from __future__ import annotations
 
+import math
+import unicodedata
 from pathlib import Path
 
 from .application import (
@@ -89,6 +91,82 @@ if QMainWindow is not object:
         "Z": (0.0, 0.0, 1.0),
     }
 
+    # Errors a Qt slot reports instead of propagating: a leaked exception
+    # aborts the refresh sequence after it and can leave panels describing
+    # different projects.  AttributeError is included because several
+    # surfaces are reached through attributes a replaced panel/view may not
+    # provide; ImportError covers the optional h5py/PyVista stack.
+    _SLOT_ERRORS = (
+        OSError,
+        RuntimeError,
+        TypeError,
+        ValueError,
+        KeyError,
+        IndexError,
+        ImportError,
+        AttributeError,
+    )
+    _UNCLEAN_CATEGORIES = frozenset({"Cc", "Cf", "Cs", "Zl", "Zp"})
+    _MAX_MESSAGE_CHARS = 2048
+    _MAX_FIELD_CHARS = 4096
+
+    def _exact_text(value: object) -> str | None:
+        """Exact ``str`` copy of a string, read through the C slot."""
+        if not isinstance(value, str):
+            return None
+        return str.__str__(value)
+
+    def _is_clean_text(value: object, *, max_chars: int = _MAX_FIELD_CHARS) -> bool:
+        exact = _exact_text(value)
+        return (
+            exact is not None
+            and 0 < len(exact) <= max_chars
+            and exact == exact.strip()
+            and not any(
+                unicodedata.category(char) in _UNCLEAN_CATEGORIES for char in exact
+            )
+        )
+
+    def _clean_display(value: object, fallback: str = "") -> str:
+        """Bounded, display-safe text; never echoes control/bidi characters."""
+        exact = _exact_text(value)
+        if exact is None:
+            return fallback
+        cleaned = "".join(
+            char
+            for char in exact
+            if unicodedata.category(char) not in _UNCLEAN_CATEGORIES
+        ).strip()
+        return cleaned[:_MAX_MESSAGE_CHARS] or fallback
+
+    def _error_text(exc: BaseException) -> str:
+        """Bounded message from an error whose ``__str__`` may itself fail."""
+        try:
+            message = _clean_display(str(exc))
+        except Exception:  # noqa: BLE001 - a hostile error is invalid input
+            message = ""
+        return message or type(exc).__name__
+
+    def _window_title(session: object) -> str:
+        """Title that still opens when a loaded case name is invalid."""
+        try:
+            name = _clean_display(session.case.name)  # type: ignore[attr-defined]
+        except Exception:  # noqa: BLE001 - a hostile case is invalid input
+            name = ""
+        return f"CFDX Workbench — {(name or 'untitled')[:256]}"
+
+    def _checked_operation(
+        operation: object,
+    ) -> VisualizationOperation | None:
+        """Exact, untampered operation or None (subclasses are rejected)."""
+        if type(operation) is not VisualizationOperation:
+            return None
+        try:
+            operation._revalidate()  # same validation contract as the pipeline
+        except Exception:  # noqa: BLE001 - tampered state is invalid input
+            return None
+        return operation
+
     def _slice_axis(normal: tuple[float, float, float]) -> str | None:
         """Return the canonical axis name matching a slice normal, if any."""
         for axis, candidate in _SLICE_AXES.items():
@@ -145,21 +223,48 @@ if QMainWindow is not object:
             # bare field-name string (which would iterate into characters) or
             # an operation of another kind must fail closed, not silently
             # build an editor that rewrites the operation on Apply.
-            if kind not in {"contour", "glyph", "slice", "clip", "threshold"}:
-                raise ValueError(f"unsupported visualization operation: {kind!r}")
+            # Exact str first: an unhashable kind raised TypeError from the
+            # set lookup instead of the documented ValueError.
+            if type(kind) is not str or kind not in {
+                "contour",
+                "glyph",
+                "slice",
+                "clip",
+                "threshold",
+            }:
+                shown = f": {kind!r}" if type(kind) is str and len(kind) <= 64 else ""
+                raise ValueError(f"unsupported visualization operation{shown}")
             if fields is None:
                 field_names: list[str] = []
             elif isinstance(fields, (str, bytes)):
                 raise ValueError("fields must be a sequence of field names")
             else:
                 field_names = []
-                for field in fields:
-                    if not isinstance(field, str) or not field.strip():
-                        raise ValueError("fields must be non-empty field names")
-                    if field not in field_names:
-                        field_names.append(field)
+                try:
+                    for field in fields:
+                        # Same clean-name contract the operation itself
+                        # enforces: a bidi/control or oversized name could
+                        # only spoof the combo or fail later on Apply.
+                        if not _is_clean_text(field):
+                            raise ValueError(
+                                "fields must be clean non-empty field names"
+                            )
+                        exact = str.__str__(field)
+                        if exact not in field_names:
+                            field_names.append(exact)
+                        if len(field_names) > _MAX_FIELD_CHARS:
+                            raise ValueError("too many field names")
+                except ValueError:
+                    raise
+                except Exception as exc:
+                    raise ValueError(
+                        "fields must be a sequence of field names"
+                    ) from exc
             if operation is not None:
-                if not isinstance(operation, VisualizationOperation):
+                # Exact type, revalidated: a subclass or an operation
+                # tampered after creation must not be mirrored into the
+                # editors and re-emitted as if it were validated state.
+                if _checked_operation(operation) is None:
                     raise ValueError("operation must be a VisualizationOperation")
                 if operation.kind != kind:
                     raise ValueError(
@@ -299,7 +404,21 @@ if QMainWindow is not object:
         def _selected_normal(self) -> tuple[float, float, float]:
             custom = self.normal_combo.currentData()
             if custom is not None:
-                return tuple(custom)
+                # The custom entry is written by _prefill from a validated
+                # operation; anything else in the combo data is corruption
+                # and must fail as ValueError, not leak a TypeError.
+                if type(custom) is not tuple or len(custom) != 3:
+                    raise ValueError("custom slice normal is invalid")
+                values = []
+                for component in custom:
+                    if (
+                        isinstance(component, bool)
+                        or not isinstance(component, (int, float))
+                        or not math.isfinite(float(component))
+                    ):
+                        raise ValueError("custom slice normal is invalid")
+                    values.append(float(component))
+                return (values[0], values[1], values[2])
             return _slice_normal(self.normal_combo.currentText())
 
         def _emit_operation(self) -> None:
@@ -357,11 +476,16 @@ if QMainWindow is not object:
                     raise ValueError(
                         f"unsupported visualization operation: {self._kind}"
                     )
-            except ValueError as exc:
-                self.error_label.setText(str(exc))
+            except _SLOT_ERRORS as exc:
+                self.error_label.setText(_error_text(exc))
                 return
             self.error_label.clear()
-            self.applied.emit(operation)
+            try:
+                self.applied.emit(operation)
+            except _SLOT_ERRORS as exc:
+                # The subscriber (renderer) refused the operation; report
+                # it in the dialog instead of leaking out of the Apply slot.
+                self.error_label.setText(_error_text(exc))
 
     class CFDXWorkbenchWindow(QMainWindow):
         """Initial Workbench composition root with stable dock object names."""
@@ -382,6 +506,14 @@ if QMainWindow is not object:
             *,
             application: Application | None = None,
         ) -> None:
+            # Exact types before any widget exists: ``application or ...``
+            # silently replaced a falsy application/session with a fresh
+            # one, opening a different case than the caller asked for, and
+            # a wrong-typed application died on ``.session`` mid-build.
+            if application is not None and type(application) is not Application:
+                raise TypeError("application must be an Application")
+            if session is not None and type(session) is not CFDXSession:
+                raise TypeError("session must be a CFDXSession")
             if (
                 application is not None
                 and session is not None
@@ -389,7 +521,11 @@ if QMainWindow is not object:
             ):
                 raise ValueError("session does not belong to the supplied application")
             super().__init__()
-            self.application = application or Application(session or CFDXSession())
+            self.application = (
+                application
+                if application is not None
+                else Application(session if session is not None else CFDXSession())
+            )
             self.session = self.application.session
             self._application_state = self.application.state
             self._state_event.connect(self._state_changed)
@@ -402,7 +538,7 @@ if QMainWindow is not object:
                 (ResultsChanged, self._results_event.emit),
                 (SelectionChanged, self._selection_event.emit),
             )
-            self.setWindowTitle(f"CFDX Workbench — {self.session.case.name}")
+            self.setWindowTitle(_window_title(self.session))
             self.resize(1440, 900)
             self.setDockNestingEnabled(True)
             self._settings = QSettings(
@@ -417,12 +553,17 @@ if QMainWindow is not object:
             self._build_status_bar()
             # Snapshot deterministic initial layout before restoring user preferences.
             self._default_dock_state = self.saveState()
-            selected = str(self._settings.value("appearance/theme", DEFAULT_THEME))
+            # No str() coercion: a corrupt settings value must fall back,
+            # not run a hostile __str__ or be persisted as a theme name.
+            selected = self._settings.value("appearance/theme", DEFAULT_THEME)
             self._apply_theme(
-                selected if selected in THEME_LABELS else DEFAULT_THEME, persist=False
+                selected
+                if type(selected) is str and selected in THEME_LABELS
+                else DEFAULT_THEME,
+                persist=False,
             )
             self._restore_layout()
-            self._set_workspace(str(self._settings.value("workspace", "setup")))
+            self._set_workspace(self._settings.value("workspace", "setup"))
             # Subscribe only once every widget the handlers touch exists:
             # an event delivered mid-build would hit half-built panels, and
             # a failed build must not leak subscriptions on the application.
@@ -432,6 +573,24 @@ if QMainWindow is not object:
             self._refresh_operations_overview(self._application_state)
             for event_type, callback in self._event_subscriptions:
                 self.application.events.subscribe(event_type, callback)
+
+        def _show_status(self, message: str) -> None:
+            """Report in the status bar; reporting must never be the failure."""
+            try:
+                status_bar = self.statusBar()
+                if status_bar is not None:
+                    status_bar.showMessage(_clean_display(message, "Error"))
+            except Exception:  # noqa: BLE001, S110 - isolate the reporting surface
+                pass
+
+        def _isolated(self, label: str, action, failures: list[str]) -> bool:
+            """Run one refresh surface, collecting its failure for one report."""
+            try:
+                action()
+            except Exception as exc:  # noqa: BLE001 - isolate the surface
+                failures.append(f"{label} ({_error_text(exc)})")
+                return False
+            return True
 
         def _build_toolbar(self) -> None:
             toolbar = QToolBar("Workbench", self)
@@ -634,28 +793,53 @@ if QMainWindow is not object:
 
         def _apply_theme(self, theme: str, *, persist: bool = True) -> None:
             """Update dock shell and plots, retaining the current data and layout."""
-            tokens = theme_tokens(theme)
-            apply_workbench_theme(self, theme)
+            # Fail closed before any mutation: an unknown theme or a shell
+            # styling failure must leave the previous theme, actions and
+            # persisted preference exactly as they were, reported in the
+            # status bar instead of leaking out of the theme slot (in the
+            # constructor that would stop the window opening at all).
+            if type(theme) is not str or theme not in THEME_LABELS:
+                self._show_status("Theme not applied: unsupported theme")
+                return
+            try:
+                tokens = theme_tokens(theme)
+                apply_workbench_theme(self, theme)
+            except Exception as exc:  # noqa: BLE001 - isolate the shell surface
+                self._show_status(f"Theme not applied: {_error_text(exc)}")
+                return
             self._theme = theme
-            self.theme_switcher.setText(f"Theme: {THEME_LABELS[theme]}")
-            for key, action in self.theme_actions.items():
-                action.setChecked(key == theme)
-            if persist:
-                self._settings.setValue("appearance/theme", theme)
-            # Secondary surfaces are isolated from each other: the shell
-            # theme above is already applied (and persisted), so a panel
-            # whose plot styling raises must neither propagate out of the
-            # theme slot -- in the constructor that would stop the window
-            # opening at all -- nor leave the later panels and the
-            # workflow refresh on the old theme.  Failures are collected
-            # and reported once, after every surface was attempted.
             failures: list[str] = []
+            self._isolated(
+                "theme switcher",
+                lambda: self.theme_switcher.setText(f"Theme: {THEME_LABELS[theme]}"),
+                failures,
+            )
+            for key, action in list(getattr(self, "theme_actions", {}).items()):
+                self._isolated(
+                    "theme actions",
+                    lambda action=action, key=key: action.setChecked(key == theme),
+                    failures,
+                )
+            if persist:
+                # A settings failure must not leave the panels on the old
+                # theme behind a half-applied shell.
+                self._isolated(
+                    "theme preference",
+                    lambda: self._settings.setValue("appearance/theme", theme),
+                    failures,
+                )
+            # Secondary surfaces are isolated from each other: a panel whose
+            # plot styling raises must neither propagate out of the theme
+            # slot nor leave the later panels and the workflow refresh on
+            # the old theme.  Failures are collected and reported once,
+            # after every surface was attempted.
             view3d = getattr(self, "view3d", None)
             if view3d is not None:
-                try:
-                    view3d.set_workbench_background(tokens["surface.canvas"])
-                except Exception as exc:  # noqa: BLE001 - isolate the surface
-                    failures.append(f"3D view ({exc})")
+                self._isolated(
+                    "3D view",
+                    lambda: view3d.set_workbench_background(tokens["surface.canvas"]),
+                    failures,
+                )
             for panel_name, label in (
                 ("run_panel", "run panel"),
                 ("probes_panel", "probes panel"),
@@ -664,32 +848,48 @@ if QMainWindow is not object:
                 panel = getattr(self, panel_name, None)
                 if panel is None:
                     continue
-                try:
-                    panel.apply_theme(theme)
-                except Exception as exc:  # noqa: BLE001 - isolate the panel
-                    failures.append(f"{label} ({exc})")
+                self._isolated(
+                    label, lambda panel=panel: panel.apply_theme(theme), failures
+                )
             if hasattr(self, "workflow_tree") and hasattr(self, "_application_state"):
-                self._refresh_workflow(self._application_state)
-                self._refresh_operations_overview(self._application_state)
+                self._isolated(
+                    "workflow refresh",
+                    lambda: self._refresh_workflow(self._application_state),
+                    failures,
+                )
+                self._isolated(
+                    "overview refresh",
+                    lambda: self._refresh_operations_overview(self._application_state),
+                    failures,
+                )
             if failures:
-                # Reporting a failed panel must never become the failure:
-                # stay defensive about the status bar, as in
-                # _restore_layout.
-                status_bar = self.statusBar()
-                if status_bar is not None:
-                    status_bar.showMessage(
-                        "Theme applied, but some panels could not be "
-                        f"updated: {'; '.join(failures)}"
-                    )
+                self._show_status(
+                    "Theme applied, but some panels could not be "
+                    f"updated: {'; '.join(failures)}"
+                )
 
         def _reset_layout(self) -> None:
             """Restore initial dock geometry without discarding the case or theme."""
-            self.restoreState(self._default_dock_state)
-            self.resize(1440, 900)
-            self._set_workspace("setup")
-            self._settings.remove("geometry")
-            self._settings.remove("dock_state")
-            self.statusBar().showMessage("Panel layout reset to defaults")
+            failures: list[str] = []
+            self._isolated(
+                "dock state",
+                lambda: self.restoreState(self._default_dock_state),
+                failures,
+            )
+            self._isolated("window size", lambda: self.resize(1440, 900), failures)
+            self._isolated("workspace", lambda: self._set_workspace("setup"), failures)
+            for key in ("geometry", "dock_state"):
+                self._isolated(
+                    "saved layout",
+                    lambda key=key: self._settings.remove(key),
+                    failures,
+                )
+            if failures:
+                self._show_status(
+                    f"Panel layout reset incomplete: {'; '.join(failures)}"
+                )
+            else:
+                self._show_status("Panel layout reset to defaults")
 
         def _register_capability_actions(self) -> None:
             """Bind every registered capability id to its Qt action.
@@ -727,8 +927,18 @@ if QMainWindow is not object:
             commands.sort(key=lambda item: item[0].label.casefold())
 
             def refresh_results(text: str = "") -> None:
+                try:
+                    _refresh_results(text)
+                except Exception as exc:  # noqa: BLE001 - isolate the slot
+                    # A capability/context failure must not leak out of the
+                    # textChanged slot on every keystroke.
+                    self._show_status(
+                        f"Command palette unavailable: {_error_text(exc)}"
+                    )
+
+            def _refresh_results(text: str = "") -> None:
                 results.clear()
-                needle = text.casefold().strip()
+                needle = text.casefold().strip() if type(text) is str else ""
                 context = self._capability_context()
                 for capability, action in commands:
                     if needle and needle not in capability.label.casefold():
@@ -798,7 +1008,10 @@ if QMainWindow is not object:
                     # look like the command ran.
                     return
                 dialog.accept()
-                action.trigger()
+                try:
+                    action.trigger()
+                except _SLOT_ERRORS as exc:
+                    self._show_status(f"Command failed: {_error_text(exc)}")
 
             query.textChanged.connect(refresh_results)
             results.itemActivated.connect(lambda _item: activate_current())
@@ -872,7 +1085,14 @@ if QMainWindow is not object:
         def _confirm_discard_changes(self) -> bool:
             """Ask before discarding unsaved case edits; True means proceed."""
             application = getattr(self, "application", None)
-            if application is None or not getattr(application, "dirty", False):
+            if application is None:
+                return True
+            try:
+                dirty = getattr(application, "dirty", False)
+            except Exception:  # noqa: BLE001 - unreadable state fails closed
+                self._show_status("Unsaved-changes state unreadable; keeping case")
+                return False
+            if dirty is False:
                 return True
             choice = QMessageBox.question(
                 self,
@@ -883,42 +1103,77 @@ if QMainWindow is not object:
                 | QMessageBox.StandardButton.Cancel,
                 QMessageBox.StandardButton.Save,
             )
-            if choice == QMessageBox.StandardButton.Cancel:
-                return False
             if choice == QMessageBox.StandardButton.Save:
                 # A cancelled save dialog or a failed save keeps the case
                 # dirty; abort rather than discard the edits anyway.
                 return self._save_case() and not application.dirty
-            return True
+            # Only an explicit Discard proceeds: Cancel, No, or any other
+            # answer must never silently drop the edits.
+            return choice == QMessageBox.StandardButton.Discard
 
         def _new_project(self) -> None:
             if not self._confirm_discard_changes():
                 return
             try:
                 self.application.new_project()
-            except RuntimeError as exc:
+            except _SLOT_ERRORS as exc:
                 # e.g. a simulation is still running: nothing was replaced,
                 # so keep showing the current project.
-                self.statusBar().showMessage(f"New project failed: {exc}")
+                self._show_status(f"New project failed: {_error_text(exc)}")
                 return
             self.session = self.application.session
-            self._refresh_setup_case()
             # Reset all view-specific context, rather than painting the last
-            # project's patches or fields over a newly created case.
-            self.case_file_panel.clear()
-            self.mesh_browser.clear()
+            # project's patches or fields over a newly created case.  Each
+            # surface is isolated: one failing panel must neither leak out
+            # of the slot nor leave the remaining panels describing the
+            # previous project behind the new session.
+            failures: list[str] = []
+            self._isolated("setup panel", self._refresh_setup_case, failures)
+            self._isolated(
+                "case file panel", lambda: self.case_file_panel.clear(), failures
+            )
+            self._isolated("mesh browser", lambda: self.mesh_browser.clear(), failures)
             # The volume-tile source follows the loaded mesh (Open Mesh
             # sets it); a new empty project must not keep pointing at
             # the previous project's mesh file.
-            self.industrial_tools.volume_file.setText("")
-            if self.view3d is not None:
-                self.view3d.clear()
-                self.viewport_stack.setCurrentWidget(self.viewport_placeholder)
-            self._refresh_action_availability()
-            self._refresh_operations_overview(self.application.state)
-            self._refresh_visualization_operations()
-            self._refresh_properties()
-            self.setWindowTitle(f"CFDX Workbench — {self.session.case.name}")
+            self._isolated(
+                "volume source",
+                lambda: self.industrial_tools.volume_file.setText(""),
+                failures,
+            )
+            if getattr(self, "view3d", None) is not None:
+                self._isolated("3D view", lambda: self.view3d.clear(), failures)
+                self._isolated(
+                    "viewport",
+                    lambda: self.viewport_stack.setCurrentWidget(
+                        self.viewport_placeholder
+                    ),
+                    failures,
+                )
+            self._isolated(
+                "action availability", self._refresh_action_availability, failures
+            )
+            self._isolated(
+                "operations overview",
+                lambda: self._refresh_operations_overview(self.application.state),
+                failures,
+            )
+            self._isolated(
+                "visualization operations",
+                self._refresh_visualization_operations,
+                failures,
+            )
+            self._isolated("properties", self._refresh_properties, failures)
+            self._isolated(
+                "window title",
+                lambda: self.setWindowTitle(_window_title(self.session)),
+                failures,
+            )
+            if failures:
+                self._show_status(
+                    "New project opened, but some panels could not be "
+                    f"reset: {'; '.join(failures)}"
+                )
 
         def _open_case(self) -> None:
             path, _ = QFileDialog.getOpenFileName(
@@ -928,21 +1183,32 @@ if QMainWindow is not object:
                 self._open_case_path(path)
 
         def _recent_project_paths(self) -> tuple[str, ...]:
-            return normalize_recent_projects(
-                self._settings.value("recent/projects", [])
-            )
+            try:
+                return normalize_recent_projects(
+                    self._settings.value("recent/projects", [])
+                )
+            except Exception:  # noqa: BLE001 - corrupt settings, no recents
+                return ()
 
         def _remember_project(self, path: str | Path) -> None:
-            recent = remember_recent_project(
-                path, self._settings.value("recent/projects", [])
-            )
-            self._settings.setValue("recent/projects", list(recent))
+            # Best-effort preference only: a settings failure must never
+            # turn a successful save/open into a reported failure.
+            try:
+                recent = remember_recent_project(
+                    path, self._settings.value("recent/projects", [])
+                )
+                self._settings.setValue("recent/projects", list(recent))
+            except Exception:  # noqa: BLE001, S110 - isolate the preference surface
+                pass
 
         def _simulation_active(self) -> bool:
             """True while a solver run is running or paused."""
             state = getattr(self, "_application_state", None)
-            value = getattr(getattr(state, "simulation_state", None), "value", None)
-            return value in ("RUNNING", "PAUSED")
+            try:
+                value = getattr(getattr(state, "simulation_state", None), "value", None)
+            except Exception:  # noqa: BLE001 - unreadable state is not active
+                return False
+            return type(value) is str and value in ("RUNNING", "PAUSED")
 
         def _refresh_recent_menu(self) -> None:
             """Recheck entries on opening the menu; never create fake projects."""
@@ -996,7 +1262,7 @@ if QMainWindow is not object:
                     # Mesh-interchange inspection is non-destructive: it does
                     # not swap the active case or its existing result viewport.
                     self.case_file_panel.set_summary(summary)
-                    self.statusBar().showMessage(
+                    self._show_status(
                         "Mesh interchange file inspected; active project unchanged. "
                         "Viewport remains on the active project; use Open Mesh "
                         "to preview this imported mesh."
@@ -1008,10 +1274,15 @@ if QMainWindow is not object:
                 project_opened = True
                 # Display the metadata only after the project switch succeeds.
                 self.case_file_panel.set_summary(summary)
-                self._remember_project(path)
+                failures: list[str] = []
+                self._isolated(
+                    "recent projects",
+                    lambda: self._remember_project(path),
+                    failures,
+                )
                 self.session = self.application.session
                 self._refresh_setup_case()
-                self.setWindowTitle(f"CFDX Workbench — {self.session.case.name}")
+                self.setWindowTitle(_window_title(self.session))
                 if summary.preview_supported:
                     catalog = self.application.load_mesh(path)
                     self.mesh_browser.set_catalog(catalog)
@@ -1029,7 +1300,7 @@ if QMainWindow is not object:
                         self.view3d.load_cfdx_mesh(path, summary=summary)
                         self._show_viewport()
                     self._refresh_action_availability()
-                    self.statusBar().showMessage(
+                    self._show_status(
                         f"CFDX file inspected: {summary.n_cells:,} cells · "
                         f"{summary.n_faces:,} faces · "
                         f"{summary.total_field_count} fields · "
@@ -1048,7 +1319,7 @@ if QMainWindow is not object:
                     self._refresh_action_availability()
                     if self.view3d is not None:
                         self.view3d.load_progressive_surface(path, summary=summary)
-                    self.statusBar().showMessage(
+                    self._show_status(
                         "CFDX metadata opened; safe bounded surface-only preview queued "
                         f"({summary.n_cells or 'unknown'} cells in source mesh)"
                     )
@@ -1060,98 +1331,134 @@ if QMainWindow is not object:
                         self.view3d.clear()
                         self.viewport_stack.setCurrentWidget(self.viewport_placeholder)
                     self._refresh_action_availability()
-                    self.statusBar().showMessage(
-                        f"CFDX project opened: {summary.path.name} · "
+                    self._show_status(
+                        f"CFDX project opened: {_clean_display(getattr(summary.path, 'name', ''), 'project')} · "
                         "no embedded mesh topology"
                     )
-            except (KeyError, OSError, RuntimeError, TypeError, ValueError) as exc:
+            except _SLOT_ERRORS as exc:
                 if project_opened:
                     # The project switch already happened; saying "Open
                     # failed" while the new case is active (and the old mesh
-                    # still on screen) would misrepresent the state.
+                    # still on screen) would misrepresent the state.  The
+                    # cleanup itself is isolated so reporting the preview
+                    # failure can never become a second failure.
+                    failures: list[str] = []
                     if not catalog_displayed:
-                        self.mesh_browser.clear()
+                        self._isolated(
+                            "mesh browser", self.mesh_browser.clear, failures
+                        )
                         # load_mesh stores the catalog on the application
                         # before the browser displays it; if displaying
                         # (or loading) failed, no panel shows that mesh,
                         # so the application must not keep it either.
                         if getattr(self.application, "mesh_catalog", None) is not None:
-                            self.application.clear_mesh_catalog()
+                            self._isolated(
+                                "mesh catalog",
+                                self.application.clear_mesh_catalog,
+                                failures,
+                            )
                     # Otherwise the catalog is loaded and browsable and
                     # only the 3D preview failed: keep browser, catalog
                     # and volume source, like _open_mesh does.
                     if not volume_source_current:
-                        self.industrial_tools.volume_file.setText("")
-                    if self.view3d is not None:
-                        self.view3d.clear()
-                        self.viewport_stack.setCurrentWidget(self.viewport_placeholder)
-                    self._refresh_action_availability()
-                    self.statusBar().showMessage(
-                        f"Project opened, but mesh preview failed: {exc}"
+                        self._isolated(
+                            "volume source",
+                            lambda: self.industrial_tools.volume_file.setText(""),
+                            failures,
+                        )
+                    if getattr(self, "view3d", None) is not None:
+                        self._isolated("3D view", lambda: self.view3d.clear(), failures)
+                        self._isolated(
+                            "viewport",
+                            lambda: self.viewport_stack.setCurrentWidget(
+                                self.viewport_placeholder
+                            ),
+                            failures,
+                        )
+                    self._isolated(
+                        "action availability",
+                        self._refresh_action_availability,
+                        failures,
+                    )
+                    self._show_status(
+                        f"Project opened, but mesh preview failed: {_error_text(exc)}"
                     )
                 else:
-                    self.statusBar().showMessage(f"Open failed: {exc}")
+                    self._show_status(f"Open failed: {_error_text(exc)}")
             finally:
                 if project_opened:
                     self._refresh_visualization_operations()
 
         def _export_native_boundary_case(self) -> None:
             """Explicit native bridge. Never silently rewrite the editor case."""
-            from .native_boundary_bridge import write_native_boundary_case
-
-            project = self.application.project_path
-            if not project:
-                self.statusBar().showMessage("Save/open a native CFDX case first")
-                return
-            target, _ = QFileDialog.getSaveFileName(
-                self,
-                "Export separate native solver case",
-                "exported.native.cfdx.h5",
-                "Native CFDX Case (*.cfdx.h5)",
-            )
-            if not target:
-                return
             try:
+                from .native_boundary_bridge import write_native_boundary_case
+
+                project = self.application.project_path
+                if not project:
+                    self._show_status("Save/open a native CFDX case first")
+                    return
+                target, _ = QFileDialog.getSaveFileName(
+                    self,
+                    "Export separate native solver case",
+                    "exported.native.cfdx.h5",
+                    "Native CFDX Case (*.cfdx.h5)",
+                )
+                if not target:
+                    return
                 result = write_native_boundary_case(
                     project, target, self.session.case.boundaries
                 )
-            except (ValueError, OSError, KeyError, TypeError) as exc:
-                self.statusBar().showMessage(f"Native BC export rejected: {exc}")
+            except _SLOT_ERRORS as exc:
+                self._show_status(f"Native BC export rejected: {_error_text(exc)}")
             else:
-                self.statusBar().showMessage(
-                    f"Native boundary case exported: {result}; select it explicitly for a solver run"
+                self._show_status(
+                    "Native boundary case exported: "
+                    f"{_clean_display(str(result))}; "
+                    "select it explicitly for a solver run"
                 )
 
         def _show_volume_partition(
             self, source: str, start: int, count: int, field: str | None
         ) -> None:
-            if self.view3d is None:
-                self.statusBar().showMessage("3D backend unavailable (VTK/Qt required)")
+            if getattr(self, "view3d", None) is None:
+                self._show_status("3D backend unavailable (VTK/Qt required)")
+                return
+            # Exact ints before the tile arithmetic in the success message:
+            # a non-int start/count otherwise raised TypeError after the
+            # load, reporting a crash for a tile that was actually read.
+            if (
+                type(start) is not int
+                or type(count) is not int
+                or start < 0
+                or count <= 0
+            ):
+                self._show_status("Volume tile refused: invalid tile range")
                 return
             try:
                 self.view3d.load_progressive_volume(
                     source, start_cell=start, count=count, field=field
                 )
-            except (ValueError, OSError, RuntimeError) as exc:
-                self.statusBar().showMessage(f"Volume tile refused: {exc}")
+            except _SLOT_ERRORS as exc:
+                self._show_status(f"Volume tile refused: {_error_text(exc)}")
             else:
-                self.statusBar().showMessage(
+                self._show_status(
                     f"Reading actual CFDX volume tile {start}-{start + count - 1}"
                 )
 
         def _show_simulation_difference(
             self, left: str, right: str, field: str
         ) -> None:
-            if self.view3d is None:
-                self.statusBar().showMessage("3D backend unavailable")
+            if getattr(self, "view3d", None) is None:
+                self._show_status("3D backend unavailable")
                 return
             try:
                 self.view3d.show_simulation_difference(left, right, field)
-            except (OSError, ValueError, RuntimeError, KeyError, ImportError) as exc:
-                self.statusBar().showMessage(f"3D comparison rejected: {exc}")
+            except _SLOT_ERRORS as exc:
+                self._show_status(f"3D comparison rejected: {_error_text(exc)}")
             else:
-                self.statusBar().showMessage(
-                    f"Displaying signed difference for {field}"
+                self._show_status(
+                    f"Displaying signed difference for {_clean_display(field)}"
                 )
 
         def _save_case(self) -> bool:
@@ -1160,62 +1467,67 @@ if QMainWindow is not object:
                 # The Save capability is idle-only, but the
                 # unsaved-changes prompt and closeEvent call this
                 # directly; never write the case under a running solver.
-                self.statusBar().showMessage(
+                self._show_status(
                     "Save failed: cannot save while a simulation is running"
                 )
                 return False
-            path = (
-                Path(self.application.project_path)
-                if self.application.project_path
-                else None
-            )
-            if path is None:
-                selected, _ = QFileDialog.getSaveFileName(
-                    self,
-                    "Save CFDX Case",
-                    f"{self.session.case.name}.cfdx.h5",
-                    "CFDX Case (*.cfdx.h5)",
-                )
-                if not selected:
-                    return False
-                path = Path(selected)
             try:
-                self.application.save_project(path)
-                self._remember_project(path)
-                if self.application.restart_dat is not None:
-                    self.statusBar().showMessage(
-                        f"Case and restart checkpoint saved: {path.name}"
+                project_path = self.application.project_path
+                path = Path(project_path) if project_path else None
+                if path is None:
+                    selected, _ = QFileDialog.getSaveFileName(
+                        self,
+                        "Save CFDX Case",
+                        f"{_clean_display(getattr(self.session.case, 'name', ''), 'untitled')}.cfdx.h5",
+                        "CFDX Case (*.cfdx.h5)",
                     )
-                else:
-                    self.statusBar().showMessage(f"Case saved: {path.name}")
-            except (OSError, RuntimeError, ValueError) as exc:
-                self.statusBar().showMessage(f"Save failed: {exc}")
+                    if not selected:
+                        return False
+                    path = Path(selected)
+                self.application.save_project(path)
+            except _SLOT_ERRORS as exc:
+                self._show_status(f"Save failed: {_error_text(exc)}")
                 return False
+            # Saved from here on: the recent-projects preference and the
+            # status wording must never turn this into a reported failure
+            # (the unsaved-changes guard would then abort on a saved case).
+            failures: list[str] = []
+            self._isolated(
+                "recent projects", lambda: self._remember_project(path), failures
+            )
+            restart = getattr(self.application, "restart_dat", None) is not None
+            name = _clean_display(path.name, "case")
+            self._show_status(
+                f"Case and restart checkpoint saved: {name}"
+                if restart
+                else f"Case saved: {name}"
+            )
             return True
 
         def _check_case(self) -> None:
             try:
                 state = self.application.validate_case()
-                if state.diagnostics:
-                    self.statusBar().showMessage(
-                        f"Validation: {len(state.diagnostics)} diagnostic(s)"
-                    )
-                else:
-                    self.statusBar().showMessage("Validation: case is valid")
-            except (OSError, RuntimeError, TypeError, ValueError) as exc:
-                self.statusBar().showMessage(f"Validation failed: {exc}")
+                diagnostics = state.diagnostics
+                count = len(diagnostics) if diagnostics else 0
+            except _SLOT_ERRORS as exc:
+                self._show_status(f"Validation failed: {_error_text(exc)}")
+                return
+            if count:
+                self._show_status(f"Validation: {count} diagnostic(s)")
+            else:
+                self._show_status("Validation: case is valid")
 
         def _run(self) -> None:
             try:
                 self.application.run()
-            except (OSError, RuntimeError, ValueError) as exc:
-                self.statusBar().showMessage(f"Run failed: {exc}")
+            except _SLOT_ERRORS as exc:
+                self._show_status(f"Run failed: {_error_text(exc)}")
 
         def _stop(self) -> None:
             try:
                 self.application.stop()
-            except (RuntimeError, ValueError) as exc:
-                self.statusBar().showMessage(f"Stop failed: {exc}")
+            except _SLOT_ERRORS as exc:
+                self._show_status(f"Stop failed: {_error_text(exc)}")
 
         def _build_docks(self) -> None:
             self.overview_panel = OperationsOverviewPanel(self)
@@ -1380,8 +1692,9 @@ if QMainWindow is not object:
                     self._on_volume_partition_failed
                 )
                 self.view3d.progressive_preview_failed.connect(
-                    lambda error: self.statusBar().showMessage(
-                        f"Surface preview unavailable: {error}"
+                    lambda error: self._show_status(
+                        "Surface preview unavailable: "
+                        f"{_clean_display(error, 'unknown error')}"
                     )
                 )
             except RuntimeError as exc:
@@ -1543,62 +1856,76 @@ if QMainWindow is not object:
                 Qt.DockWidgetArea.BottomDockWidgetArea,
             )
 
+        def _clear_view_overlay(self, method: str) -> None:
+            """Clear one renderer overlay; clearing must never mask a failure."""
+            view3d = getattr(self, "view3d", None)
+            if view3d is None:
+                return
+            try:
+                getattr(view3d, method)()
+            except Exception:  # noqa: BLE001, S110 - isolate the renderer surface
+                pass
+
         def _show_cell_hotspot_frame(self, trace, frame, metric: str) -> None:
             """Keep spatial evidence tied to its actual source mesh."""
-            if self.view3d is None:
+            if getattr(self, "view3d", None) is None:
                 return
             try:
                 self.view3d.show_cell_hotspots(trace, frame, metric)
                 self._show_viewport()
-                self.statusBar().showMessage(
-                    f"Cell hotspots: accepted iteration {frame.iteration}, "
-                    f"{len(frame.cells)} sampled cells (not a full-cell heatmap)"
+                iteration = frame.iteration
+                cells = frame.cells
+                count = len(cells) if type(cells) in (tuple, list) else "?"
+                self._show_status(
+                    f"Cell hotspots: accepted iteration {iteration}, "
+                    f"{count} sampled cells (not a full-cell heatmap)"
                 )
-            except (RuntimeError, ValueError, OSError) as exc:
+            except _SLOT_ERRORS as exc:
                 # The rejected frame is not displayed; the previous overlay
                 # must not remain as if it described the current trace.
-                self.view3d.clear_cell_hotspots()
-                self.statusBar().showMessage(f"Hotspot overlay unavailable: {exc}")
+                self._clear_view_overlay("clear_cell_hotspots")
+                self._show_status(f"Hotspot overlay unavailable: {_error_text(exc)}")
 
         def _show_full_cell_map(self, payload) -> None:
-            if self.view3d is None:
+            if getattr(self, "view3d", None) is None:
                 return
             try:
                 self.view3d.show_full_cell_map(payload)
                 self._show_viewport()
-                self.statusBar().showMessage(
-                    f"Full per-cell diagnostics: accepted iteration {payload['iteration']} (not qualification)"
+                iteration = payload.get("iteration") if type(payload) is dict else None
+                self._show_status(
+                    "Full per-cell diagnostics: accepted iteration "
+                    f"{iteration if type(iteration) is int else '?'} "
+                    "(not qualification)"
                 )
-            except (OSError, RuntimeError, ValueError, KeyError) as exc:
-                self.view3d.clear_full_cell_map()
-                self.statusBar().showMessage(f"Full cell map rejected: {exc}")
+            except _SLOT_ERRORS as exc:
+                self._clear_view_overlay("clear_full_cell_map")
+                self._show_status(f"Full cell map rejected: {_error_text(exc)}")
 
         def _show_cell_hotspot(self, trace, cell) -> None:
-            if self.view3d is None:
+            if getattr(self, "view3d", None) is None:
                 return
             try:
                 self.view3d.highlight_cell_hotspot(trace, cell)
                 self._show_viewport()
-                self.statusBar().showMessage(
-                    f"CFDX cell {cell.cell_id}: momentum / RHS={cell.momentum_scaled:.5g}, "
-                    f"|mass defect|={cell.mass_imbalance_abs:.5g}, "
+                self._show_status(
+                    f"CFDX cell {cell.cell_id}: "
+                    f"momentum / RHS={float(cell.momentum_scaled):.5g}, "
+                    f"|mass defect|={float(cell.mass_imbalance_abs):.5g}, "
                     f"non-decrease streak={cell.nondecrease_streak}"
                 )
-            except (RuntimeError, ValueError, OSError) as exc:
-                self.view3d.clear_cell_hotspot_selection()
-                self.statusBar().showMessage(f"Cannot locate cell: {exc}")
+            except _SLOT_ERRORS as exc:
+                self._clear_view_overlay("clear_cell_hotspot_selection")
+                self._show_status(f"Cannot locate cell: {_error_text(exc)}")
 
         def _clear_cell_hotspot_overlay(self) -> None:
-            if self.view3d is not None:
-                self.view3d.clear_cell_hotspots()
+            self._clear_view_overlay("clear_cell_hotspots")
 
         def _clear_full_cell_map(self) -> None:
-            if self.view3d is not None:
-                self.view3d.clear_full_cell_map()
+            self._clear_view_overlay("clear_full_cell_map")
 
         def _clear_cell_hotspot_selection(self) -> None:
-            if self.view3d is not None:
-                self.view3d.clear_cell_hotspot_selection()
+            self._clear_view_overlay("clear_cell_hotspot_selection")
 
         def _build_properties_panel(self) -> QWidget:
             """Compose the typed contextual inspector over the selection."""
@@ -1614,22 +1941,35 @@ if QMainWindow is not object:
                 return
             try:
                 self.application.open_results(directory)
-            except (OSError, RuntimeError, ValueError) as exc:
-                self.statusBar().showMessage(f"Results error: {exc}")
+            except _SLOT_ERRORS as exc:
+                self._show_status(f"Results error: {_error_text(exc)}")
 
         def _on_volume_partition_ready(self, message: str) -> None:
-            self.industrial_tools.volume_note.setText(message)
+            failures: list[str] = []
+            self._isolated(
+                "volume note",
+                lambda: self.industrial_tools.volume_note.setText(
+                    _clean_display(message)
+                ),
+                failures,
+            )
             self._on_progressive_preview_ready(message)
 
         def _on_volume_partition_failed(self, error: str) -> None:
-            message = f"Volume tile refused: {error}"
-            self.industrial_tools.volume_note.setText(message)
-            self.statusBar().showMessage(message)
+            message = f"Volume tile refused: {_clean_display(error, 'unknown error')}"
+            failures: list[str] = []
+            self._isolated(
+                "volume note",
+                lambda: self.industrial_tools.volume_note.setText(message),
+                failures,
+            )
+            self._show_status(message)
 
         def _on_progressive_preview_ready(self, message: str) -> None:
-            if self.view3d is not None:
-                self._show_viewport()
-            self.statusBar().showMessage(message)
+            if getattr(self, "view3d", None) is not None:
+                failures: list[str] = []
+                self._isolated("viewport", self._show_viewport, failures)
+            self._show_status(_clean_display(message, "Preview ready"))
 
         def _open_mesh(self) -> None:
             path, _ = QFileDialog.getOpenFileName(
@@ -1638,6 +1978,7 @@ if QMainWindow is not object:
             if not path:
                 return
             preview_attempted = False
+            metadata_loaded = False
             try:
                 summary = self.application.inspect_case_file(path)
                 if not summary.is_cfdx or not summary.has_mesh:
@@ -1651,10 +1992,11 @@ if QMainWindow is not object:
                         self.view3d.clear()
                         self.viewport_stack.setCurrentWidget(self.viewport_placeholder)
                     self._refresh_action_availability()
+                    metadata_loaded = True
                     if self.view3d is not None:
                         self.view3d.load_progressive_surface(path, summary=summary)
                     self._refresh_operations_overview(self.application.state)
-                    self.statusBar().showMessage(
+                    self._show_status(
                         f"Mesh metadata loaded ({summary.n_cells or 'unknown'} cells); "
                         "bounded boundary-surface preview requested (not full volume)"
                     )
@@ -1673,18 +2015,33 @@ if QMainWindow is not object:
                     self._show_viewport()
                 self._refresh_action_availability()
                 self._refresh_operations_overview(self.application.state)
-                self.statusBar().showMessage(f"Mesh loaded: {path}")
-            except (KeyError, OSError, RuntimeError, TypeError, ValueError) as exc:
-                if preview_attempted and self.view3d is not None:
+                self._show_status(f"Mesh loaded: {path}")
+            except _SLOT_ERRORS as exc:
+                if preview_attempted and getattr(self, "view3d", None) is not None:
                     # The catalog and browser already describe the new mesh;
                     # the previous scene must not remain as if it were it.
-                    self.view3d.clear()
-                    self.viewport_stack.setCurrentWidget(self.viewport_placeholder)
-                    self.statusBar().showMessage(
-                        f"Mesh catalog loaded, but 3D preview failed: {exc}"
+                    failures: list[str] = []
+                    self._isolated("3D view", lambda: self.view3d.clear(), failures)
+                    self._isolated(
+                        "viewport",
+                        lambda: self.viewport_stack.setCurrentWidget(
+                            self.viewport_placeholder
+                        ),
+                        failures,
+                    )
+                    self._show_status(
+                        "Mesh catalog loaded, but 3D preview failed: "
+                        f"{_error_text(exc)}"
+                    )
+                elif metadata_loaded:
+                    # Catalog cleared and metadata shown already; a plain
+                    # "Mesh error" would claim nothing changed.
+                    self._show_status(
+                        "Mesh metadata loaded, but surface preview failed: "
+                        f"{_error_text(exc)}"
                     )
                 else:
-                    self.statusBar().showMessage(f"Mesh error: {exc}")
+                    self._show_status(f"Mesh error: {_error_text(exc)}")
             finally:
                 # Loading or clearing the mesh resets the renderer pipeline;
                 # the operation list must not keep showing the old one.
@@ -1693,9 +2050,7 @@ if QMainWindow is not object:
 
         def _open_dat(self, *, use_for_restart: bool) -> None:
             if self.application.project_path is None:
-                self.statusBar().showMessage(
-                    "Save or open a CFDX case before loading a DAT file"
-                )
+                self._show_status("Save or open a CFDX case before loading a DAT file")
                 return
             path, _ = QFileDialog.getOpenFileName(
                 self,
@@ -1739,13 +2094,13 @@ if QMainWindow is not object:
                         )
                 self._refresh_action_availability()
                 self._refresh_operations_overview(self.application.state)
-                self.statusBar().showMessage(
+                self._show_status(
                     f"DAT loaded: {Path(path).name} | iteration={loaded.iteration} | "
                     f"time={loaded.time:g} | fields={len(fields or loaded.fields)}"
                     + (" | restart enabled" if use_for_restart else "")
                     + viewport_note
                 )
-            except (KeyError, OSError, RuntimeError, TypeError, ValueError) as exc:
+            except _SLOT_ERRORS as exc:
                 if dat_loaded:
                     # The DAT is loaded (and armed as restart when asked);
                     # only the viewport failed. Reporting a plain DAT error
@@ -1753,98 +2108,193 @@ if QMainWindow is not object:
                     # renderer raises TypeError for non-internal cell_faces /
                     # cell_offsets datasets, which preview_supported does not
                     # require, so that failure must be reported here too.
-                    if viewport_attempted and self.view3d is not None:
+                    if viewport_attempted and getattr(self, "view3d", None) is not None:
                         # Do not leave the previous dataset on screen as if
                         # it were the DAT that just loaded.
-                        self.view3d.clear()
-                        self.viewport_stack.setCurrentWidget(self.viewport_placeholder)
+                        failures: list[str] = []
+                        self._isolated("3D view", lambda: self.view3d.clear(), failures)
+                        self._isolated(
+                            "viewport",
+                            lambda: self.viewport_stack.setCurrentWidget(
+                                self.viewport_placeholder
+                            ),
+                            failures,
+                        )
                     restart_note = " (restart enabled)" if use_for_restart else ""
-                    self.statusBar().showMessage(
-                        f"DAT loaded{restart_note}, but viewport failed: {exc}"
+                    self._show_status(
+                        f"DAT loaded{restart_note}, but viewport failed: "
+                        f"{_error_text(exc)}"
                     )
                 else:
-                    self.statusBar().showMessage(f"DAT error: {exc}")
+                    self._show_status(f"DAT error: {_error_text(exc)}")
             finally:
                 if dat_loaded:
-                    self._refresh_visualization_operations()
-                    self._refresh_action_availability()
-                    self._refresh_operations_overview(self.application.state)
+                    failures = []
+                    self._isolated(
+                        "visualization operations",
+                        self._refresh_visualization_operations,
+                        failures,
+                    )
+                    self._isolated(
+                        "action availability",
+                        self._refresh_action_availability,
+                        failures,
+                    )
+                    self._isolated(
+                        "operations overview",
+                        lambda: self._refresh_operations_overview(
+                            self.application.state
+                        ),
+                        failures,
+                    )
 
         def _results_changed(self, event) -> None:
             # Record the new state first: capability availability, the
             # selected field and the operation list must follow it even
-            # when there is no complete frame to render.
-            self._application_state = event.state
-            self._refresh_operations_overview(event.state)
-            result = event.state.results.selected_frame
+            # when there is no complete frame to render.  Each surface is
+            # isolated so one failure cannot skip the later refreshes.
             try:
-                if self.view3d is not None and result is not None and result.complete:
+                state = event.state
+            except Exception as exc:  # noqa: BLE001 - malformed event
+                self._show_status(f"Results update failed: {_error_text(exc)}")
+                return
+            self._application_state = state
+            failures: list[str] = []
+            self._isolated(
+                "operations overview",
+                lambda: self._refresh_operations_overview(state),
+                failures,
+            )
+            try:
+                result = state.results.selected_frame
+                if (
+                    getattr(self, "view3d", None) is not None
+                    and result is not None
+                    and result.complete
+                ):
                     self.view3d.load(result.path)
-                    if event.state.results.selected_field:
-                        self.view3d.set_field(event.state.results.selected_field)
+                    if state.results.selected_field:
+                        self.view3d.set_field(state.results.selected_field)
                     self._show_viewport()
-            except (OSError, RuntimeError, ValueError, KeyError) as exc:
-                self.statusBar().showMessage(f"Renderer error: {exc}")
-            finally:
-                self._refresh_action_availability()
-                self._refresh_visualization_operations()
+            except _SLOT_ERRORS as exc:
+                self._show_status(f"Renderer error: {_error_text(exc)}")
+            self._isolated(
+                "action availability", self._refresh_action_availability, failures
+            )
+            self._isolated(
+                "visualization operations",
+                self._refresh_visualization_operations,
+                failures,
+            )
 
         def _show_viewport(self) -> None:
             """Reveal the renderer after a dataset has loaded successfully."""
-            if self.view3d is not None:
+            if getattr(self, "view3d", None) is not None:
                 self.viewport_stack.setCurrentWidget(self.view3d)
 
         def _capability_context(self) -> CapabilityContext:
             """Snapshot the facts capability availability is computed from."""
-            state = self._application_state
+            state = getattr(self, "_application_state", None)
             view3d = getattr(self, "view3d", None)
             has_renderer = view3d is not None
-            has_frame = state.results.selected_frame is not None
+            try:
+                has_frame = state.results.selected_frame is not None
+            except Exception:  # noqa: BLE001 - unreadable state, no frame
+                has_frame = False
             if view3d is None:
                 has_dataset = False
             else:
                 has_dataset = (
-                    view3d._dat_dataset is not None
-                    or view3d._current_result is not None
+                    getattr(view3d, "_dat_dataset", None) is not None
+                    or getattr(view3d, "_current_result", None) is not None
                 )
-            simulation_active = self._simulation_active()
             return CapabilityContext(
                 renderer_ready=has_renderer,
-                dataset_loaded=has_frame or has_dataset,
-                simulation_active=simulation_active,
-                undo_available=self.application.can_undo(),
-                redo_available=self.application.can_redo(),
+                dataset_loaded=bool(has_frame or has_dataset),
+                simulation_active=self._simulation_active(),
+                undo_available=self.application.can_undo() is True,
+                redo_available=self.application.can_redo() is True,
             )
 
         def _refresh_action_availability(self) -> None:
-            """Compute every registered action's availability from the registry."""
-            context = self._capability_context()
-            for capability_id, action in self._capability_actions.items():
-                status = evaluate_capability(capability_id, context)
-                action.setEnabled(status.available)
-                action.setStatusTip(status.tip)
+            """Compute every registered action's availability from the registry.
+
+            Fail closed: if the context cannot be built, every capability
+            action is disabled rather than left at its previous enabled
+            state (which could offer Run while a solver is active), and the
+            failure is reported instead of leaking out of the many slots
+            and finally blocks that call this.
+            """
+            actions = getattr(self, "_capability_actions", {})
+            try:
+                context = self._capability_context()
+            except Exception as exc:  # noqa: BLE001 - isolate the surface
+                for action in list(actions.values()):
+                    try:
+                        action.setEnabled(False)
+                    except Exception:  # noqa: BLE001, S110 - isolate the action
+                        pass
+                self._show_status(
+                    f"Action availability unavailable: {_error_text(exc)}"
+                )
+                return
+            for capability_id, action in list(actions.items()):
+                try:
+                    status = evaluate_capability(capability_id, context)
+                    action.setEnabled(status.available)
+                    action.setStatusTip(status.tip)
+                except Exception:  # noqa: BLE001 - isolate the action
+                    try:
+                        action.setEnabled(False)
+                    except Exception:  # noqa: BLE001, S110 - isolate the action
+                        pass
 
         def _postprocess_fields(self, *, vector: bool) -> list[str]:
             """Return fields compatible with the requested visualization operation."""
-            if self.view3d is None:
+            if getattr(self, "view3d", None) is None:
                 return []
             dataset = self.view3d._dataset()
             names: set[str] = set()
             for attributes in (dataset.point_data, dataset.cell_data):
-                for name in attributes:
-                    values = attributes[name]
-                    shape = getattr(values, "shape", ())
+                try:
+                    keys = list(attributes)[:8192]
+                except Exception:  # noqa: BLE001, S112 - unreadable attribute set
+                    continue
+                for name in keys:
+                    # Only names the operation itself would accept are
+                    # offered; one hostile dataset entry must not block
+                    # the editor for every other field.
+                    if not _is_clean_text(name):
+                        continue
+                    try:
+                        values = attributes[name]
+                        shape = getattr(values, "shape", ())
+                    except Exception:  # noqa: BLE001, S112 - skip the entry
+                        continue
+                    if type(shape) not in (tuple, list) or any(
+                        type(component) is not int for component in shape
+                    ):
+                        continue
                     is_vector = len(shape) == 2 and shape[1] == 3
                     # Do not offer multi-component arrays as scalar
                     # thresholds; PyVista requires explicit components there.
                     is_scalar = len(shape) <= 1 or (len(shape) == 2 and shape[1] == 1)
                     if is_vector if vector else is_scalar:
-                        names.add(str(name))
+                        names.add(str.__str__(name))
             return sorted(names, key=str.casefold)
 
         def _postprocess(self, mode: str) -> None:
             """Open the modeless editor for a new visualization operation."""
             if getattr(self, "view3d", None) is None:
+                return
+            if type(mode) is not str or mode not in {
+                "contour",
+                "glyph",
+                "slice",
+                "clip",
+                "threshold",
+            }:
+                self._show_status("Post-processing error: unsupported operation")
                 return
             fields: list[str] = []
             try:
@@ -1852,15 +2302,19 @@ if QMainWindow is not object:
                     fields = self._postprocess_fields(vector=mode == "glyph")
                     if not fields:
                         kind = "vector" if mode == "glyph" else "scalar"
-                        self.statusBar().showMessage(
-                            f"No compatible {kind} fields are available for {mode.title()}"
+                        self._show_status(
+                            f"No compatible {kind} fields are available "
+                            f"for {mode.title()}"
                         )
                         return
                 dialog = VisualizationOperationDialog(mode, fields=fields, parent=self)
-            except (KeyError, RuntimeError, ValueError) as exc:
-                self.statusBar().showMessage(f"Post-processing error: {exc}")
+            except _SLOT_ERRORS as exc:
+                self._show_status(f"Post-processing error: {_error_text(exc)}")
                 return
-            selected = self._application_state.results.selected_field
+            try:
+                selected = self._application_state.results.selected_field
+            except Exception:  # noqa: BLE001 - no preselection is fine
+                selected = None
             if mode in {"contour", "glyph", "threshold"} and selected in fields:
                 dialog.field_combo.setCurrentText(selected)
             dialog.applied.connect(
@@ -1869,6 +2323,21 @@ if QMainWindow is not object:
             dialog.show()
             self.visualization_operation_dialog = dialog
 
+        def _pipeline_operations(self) -> tuple | None:
+            """Validated pipeline operations, or None when unreadable."""
+            view3d = getattr(self, "view3d", None)
+            if view3d is None:
+                return ()
+            try:
+                operations = view3d._visualization_pipeline.operations
+            except Exception:  # noqa: BLE001 - unreadable pipeline
+                return None
+            if type(operations) is not tuple or len(operations) > 4096:
+                return None
+            if any(_checked_operation(operation) is None for operation in operations):
+                return None
+            return operations
+
         def _apply_visualization_operation(
             self, mode: str, operation: VisualizationOperation
         ) -> None:
@@ -1876,11 +2345,12 @@ if QMainWindow is not object:
             if getattr(self, "view3d", None) is None:
                 return
             if (
-                not isinstance(operation, VisualizationOperation)
+                type(mode) is not str
+                or _checked_operation(operation) is None
                 or operation.kind != mode
             ):
-                self.statusBar().showMessage(
-                    f"Post-processing error: operation does not match {mode!r}"
+                self._show_status(
+                    "Post-processing error: operation does not match the editor"
                 )
                 return
             try:
@@ -1906,34 +2376,63 @@ if QMainWindow is not object:
                         invert=operation.invert,
                     )
                 else:
-                    raise ValueError(f"unsupported visualization operation: {mode}")
-            except (KeyError, RuntimeError, TypeError, ValueError) as exc:
-                self.statusBar().showMessage(f"Post-processing error: {exc}")
+                    raise ValueError("unsupported visualization operation")
+            except _SLOT_ERRORS as exc:
+                self._show_status(f"Post-processing error: {_error_text(exc)}")
                 return
             self._refresh_visualization_operations()
-            self.statusBar().showMessage(f"Post-processing: {operation.kind}")
+            self._show_status(f"Post-processing: {operation.kind}")
 
         def _visualization_operation_selection_changed(self, row: int) -> None:
             view3d = getattr(self, "view3d", None)
-            count = self.visualization_operations.count()
-            has_selection = 0 <= row < count and view3d is not None
-            self.remove_visualization_operation_button.setEnabled(has_selection)
-            self.edit_visualization_button.setEnabled(has_selection)
-            self.move_up_visualization_button.setEnabled(has_selection and row > 0)
-            self.move_down_visualization_button.setEnabled(
-                has_selection and row < count - 1
-            )
+            try:
+                count = self.visualization_operations.count()
+            except Exception:  # noqa: BLE001 - unreadable list, no selection
+                count = 0
+            valid_row = type(row) is int and type(count) is int
+            has_selection = valid_row and 0 <= row < count and view3d is not None
+            failures: list[str] = []
+            for button, enabled in (
+                ("remove_visualization_operation_button", has_selection),
+                ("edit_visualization_button", has_selection),
+                (
+                    "move_up_visualization_button",
+                    has_selection and row > 0,
+                ),
+                (
+                    "move_down_visualization_button",
+                    has_selection and row < count - 1,
+                ),
+            ):
+                widget = getattr(self, button, None)
+                if widget is not None:
+                    self._isolated(
+                        "visualization buttons",
+                        lambda widget=widget, enabled=enabled: widget.setEnabled(
+                            bool(enabled)
+                        ),
+                        failures,
+                    )
 
         def _refresh_visualization_operations(self) -> None:
-            """Reflect the renderer pipeline in the Workbench operation list."""
+            """Reflect the renderer pipeline in the Workbench operation list.
+
+            Items are built and validated before the list is cleared: a
+            tampered operation previously raised mid-refresh (``:g`` on a
+            string factor) after ``clear()``, leaving an empty list behind
+            a pipeline that still held its operations, and leaking out of
+            the finally blocks that call this.  On failure the previous
+            list stays and the problem is reported.
+            """
             if not hasattr(self, "visualization_operations"):
                 return
-            selected_row = self.visualization_operations.currentRow()
-            self.visualization_operations.clear()
-            view3d = getattr(self, "view3d", None)
-            operations = (
-                view3d._visualization_pipeline.operations if view3d is not None else ()
-            )
+            operations = self._pipeline_operations()
+            if operations is None:
+                self._show_status(
+                    "Visualization operations unavailable; previous list kept"
+                )
+                return
+            items = []
             for index, operation in enumerate(operations, start=1):
                 details = operation.kind
                 if operation.kind == "contour":
@@ -1955,63 +2454,103 @@ if QMainWindow is not object:
                     )
                 item = QListWidgetItem(f"{index}. {details}")
                 item.setData(Qt.ItemDataRole.UserRole, index - 1)
-                self.visualization_operations.addItem(item)
-            self.remove_visualization_operation_button.setEnabled(False)
-            self.edit_visualization_button.setEnabled(False)
-            self.move_up_visualization_button.setEnabled(False)
-            self.move_down_visualization_button.setEnabled(False)
-            self.reset_visualization_button.setEnabled(bool(operations))
-            if operations and selected_row >= 0:
+                items.append(item)
+            try:
+                selected_row = self.visualization_operations.currentRow()
+            except Exception:  # noqa: BLE001 - unreadable selection
+                selected_row = -1
+            failures: list[str] = []
+            self._isolated(
+                "visualization list", self.visualization_operations.clear, failures
+            )
+            for item in items:
+                self._isolated(
+                    "visualization list",
+                    lambda item=item: self.visualization_operations.addItem(item),
+                    failures,
+                )
+            for button in (
+                "remove_visualization_operation_button",
+                "edit_visualization_button",
+                "move_up_visualization_button",
+                "move_down_visualization_button",
+            ):
+                widget = getattr(self, button, None)
+                if widget is not None:
+                    self._isolated(
+                        "visualization buttons",
+                        lambda widget=widget: widget.setEnabled(False),
+                        failures,
+                    )
+            reset = getattr(self, "reset_visualization_button", None)
+            if reset is not None:
+                self._isolated(
+                    "visualization buttons",
+                    lambda: reset.setEnabled(bool(operations)),
+                    failures,
+                )
+            if operations and type(selected_row) is int and selected_row >= 0:
                 # Keep the user's place across refreshes (results events,
                 # mesh loads); the selection handler re-enables the buttons.
-                self.visualization_operations.setCurrentRow(
-                    min(selected_row, len(operations) - 1)
+                self._isolated(
+                    "visualization selection",
+                    lambda: self.visualization_operations.setCurrentRow(
+                        min(selected_row, len(operations) - 1)
+                    ),
+                    failures,
                 )
 
         @staticmethod
         def _is_operation_index(index: object, count: int) -> bool:
-            return (
-                isinstance(index, int)
-                and not isinstance(index, bool)
-                and 0 <= index < count
-            )
+            return type(index) is int and 0 <= index < count
+
+        def _selected_operation_index(self, operations: tuple) -> int | None:
+            try:
+                item = self.visualization_operations.currentItem()
+                if item is None:
+                    return None
+                index = item.data(Qt.ItemDataRole.UserRole)
+            except Exception:  # noqa: BLE001 - unreadable selection
+                return None
+            return index if self._is_operation_index(index, len(operations)) else None
 
         def _remove_visualization_operation(self) -> None:
             """Remove the selected operation and replay the remaining pipeline."""
-            if self.view3d is None:
+            if getattr(self, "view3d", None) is None:
                 return
-            item = self.visualization_operations.currentItem()
-            if item is None:
-                return
-            index = item.data(Qt.ItemDataRole.UserRole)
-            if not self._is_operation_index(
-                index, len(self.view3d._visualization_pipeline.operations)
-            ):
+            operations = self._pipeline_operations()
+            index = (
+                self._selected_operation_index(operations)
+                if operations is not None
+                else None
+            )
+            if index is None:
                 self._refresh_visualization_operations()
-                self.statusBar().showMessage(
+                self._show_status(
                     "Visualization update failed: stale operation selection"
                 )
                 return
             try:
                 self.view3d.remove_visualization_operation(index)
-            except (IndexError, RuntimeError, TypeError, ValueError) as exc:
-                self.statusBar().showMessage(f"Visualization update failed: {exc}")
+            except _SLOT_ERRORS as exc:
+                self._show_status(f"Visualization update failed: {_error_text(exc)}")
                 return
             self._refresh_visualization_operations()
-            self.statusBar().showMessage("Visualization operation removed")
+            self._show_status("Visualization operation removed")
 
         def _edit_visualization_operation(self) -> None:
             """Open the modeless editor prefilled with the selected operation."""
-            if self.view3d is None:
+            if getattr(self, "view3d", None) is None:
                 return
-            item = self.visualization_operations.currentItem()
-            if item is None:
-                return
-            index = item.data(Qt.ItemDataRole.UserRole)
-            operations = self.view3d._visualization_pipeline.operations
-            if not self._is_operation_index(index, len(operations)):
+            operations = self._pipeline_operations()
+            index = (
+                self._selected_operation_index(operations)
+                if operations is not None
+                else None
+            )
+            if index is None or operations is None:
                 self._refresh_visualization_operations()
-                self.statusBar().showMessage(
+                self._show_status(
                     "Visualization update failed: stale operation selection"
                 )
                 return
@@ -2028,8 +2567,8 @@ if QMainWindow is not object:
                     operation=operation,
                     parent=self,
                 )
-            except (KeyError, RuntimeError, ValueError) as exc:
-                self.statusBar().showMessage(f"Visualization update failed: {exc}")
+            except _SLOT_ERRORS as exc:
+                self._show_status(f"Visualization update failed: {_error_text(exc)}")
                 return
             # The editor is modeless: capture the edited operation itself so
             # Apply can refuse if the pipeline moved underneath it instead
@@ -2049,42 +2588,47 @@ if QMainWindow is not object:
             expected: VisualizationOperation | None = None,
         ) -> None:
             """Replace the selected operation and replay the pipeline."""
-            if self.view3d is None:
+            if getattr(self, "view3d", None) is None:
                 return
-            operations = self.view3d._visualization_pipeline.operations
-            if not self._is_operation_index(index, len(operations)) or (
-                expected is not None and operations[index] != expected
+            operations = self._pipeline_operations()
+            if (
+                operations is None
+                or not self._is_operation_index(index, len(operations))
+                or _checked_operation(operation) is None
+                or (
+                    expected is not None
+                    and (
+                        operations[index] != expected or operation.kind != expected.kind
+                    )
+                )
             ):
                 self._refresh_visualization_operations()
-                self.statusBar().showMessage(
+                self._show_status(
                     "Visualization update failed: the pipeline changed while "
                     "editing; reopen the editor"
                 )
                 return
             try:
                 self.view3d.replace_visualization_operation(index, operation)
-            except (IndexError, KeyError, RuntimeError, TypeError, ValueError) as exc:
-                self.statusBar().showMessage(f"Visualization update failed: {exc}")
+            except _SLOT_ERRORS as exc:
+                self._show_status(f"Visualization update failed: {_error_text(exc)}")
                 return
             self._refresh_visualization_operations()
-            self.statusBar().showMessage("Visualization operation updated")
+            self._show_status("Visualization operation updated")
 
         def _move_visualization_operation(self, offset: int) -> None:
             """Move the selected operation one position within the pipeline."""
-            if self.view3d is None:
+            if getattr(self, "view3d", None) is None:
                 return
-            item = self.visualization_operations.currentItem()
-            if item is None:
-                return
-            index = item.data(Qt.ItemDataRole.UserRole)
-            operations = self.view3d._visualization_pipeline.operations
-            if (
-                not self._is_operation_index(index, len(operations))
-                or not isinstance(offset, int)
-                or isinstance(offset, bool)
-            ):
+            operations = self._pipeline_operations()
+            index = (
+                self._selected_operation_index(operations)
+                if operations is not None
+                else None
+            )
+            if index is None or operations is None or type(offset) is not int:
                 self._refresh_visualization_operations()
-                self.statusBar().showMessage(
+                self._show_status(
                     "Visualization update failed: stale operation selection"
                 )
                 return
@@ -2093,53 +2637,75 @@ if QMainWindow is not object:
                 return
             try:
                 self.view3d.move_visualization_operation(index, target)
-            except (IndexError, KeyError, RuntimeError, TypeError, ValueError) as exc:
-                self.statusBar().showMessage(f"Visualization update failed: {exc}")
+            except _SLOT_ERRORS as exc:
+                self._show_status(f"Visualization update failed: {_error_text(exc)}")
                 return
             self._refresh_visualization_operations()
-            self.visualization_operations.setCurrentRow(target)
-            self.statusBar().showMessage("Visualization operation moved")
+            failures: list[str] = []
+            self._isolated(
+                "visualization selection",
+                lambda: self.visualization_operations.setCurrentRow(target),
+                failures,
+            )
+            self._show_status("Visualization operation moved")
 
         def _reset_visualization_pipeline(self) -> None:
             """Clear all derived operations and return to the original dataset."""
-            if self.view3d is None:
+            if getattr(self, "view3d", None) is None:
                 return
             try:
                 self.view3d.reset_visualization()
-            except (RuntimeError, ValueError) as exc:
-                self.statusBar().showMessage(f"Visualization reset failed: {exc}")
+            except _SLOT_ERRORS as exc:
+                self._show_status(f"Visualization reset failed: {_error_text(exc)}")
                 return
             self._refresh_visualization_operations()
-            self.statusBar().showMessage("Visualization pipeline reset")
+            self._show_status("Visualization pipeline reset")
 
         def _mesh_selection_changed(self, selection) -> None:
             """Sync the 3D view, the inspector and the selection state."""
-            if selection.kind not in {"patch", "face", "region"}:
+            try:
+                kind = selection.kind
+                stable_id = selection.stable_id
+                name = selection.name
+                index = selection.index
+            except Exception:  # noqa: BLE001 - malformed selection signal
                 return
-            stable_id = selection.stable_id
-            if stable_id is None and selection.kind == "patch":
-                stable_id = f"patch:{selection.index}"
-            if stable_id is None:
+            if type(kind) is not str or kind not in {"patch", "face", "region"}:
+                return
+            if stable_id is None and kind == "patch":
+                if type(index) is not int or index < 0:
+                    return
+                stable_id = f"patch:{index}"
+            if type(stable_id) is not str:
                 return
             try:
                 summary = selection_label(parse_selection_id(stable_id))
-            except ValueError:
+            except _SLOT_ERRORS:
                 return
-            self.application.select(stable_id, selection.kind, selection.name)
-            if self.view3d is not None:
+            try:
+                self.application.select(stable_id, kind, name)
+            except _SLOT_ERRORS as exc:
+                self._show_status(f"Selection failed: {_error_text(exc)}")
+                return
+            if getattr(self, "view3d", None) is not None:
                 try:
                     self.view3d.select(stable_id)
                     summary = self.view3d.selection_summary()
-                except (KeyError, ValueError):
+                except _SLOT_ERRORS:
                     pass
-            self.statusBar().showMessage(f"Selected: {summary}")
+            self._show_status(f"Selected: {_clean_display(summary, stable_id)}")
 
         def _mesh_view_selection_changed(self, stable_id: str) -> None:
             """Route a renderer patch pick through the shared browser selection."""
-            selection = self.mesh_browser.select_stable_id(stable_id)
+            try:
+                selection = self.mesh_browser.select_stable_id(stable_id)
+            except _SLOT_ERRORS as exc:
+                self._show_status(f"Selection failed: {_error_text(exc)}")
+                return
             if selection is None:
-                self.statusBar().showMessage(
-                    f"Picked mesh object is not in the current catalog: {stable_id}"
+                self._show_status(
+                    "Picked mesh object is not in the current catalog: "
+                    f"{_clean_display(stable_id)}"
                 )
                 return
             self._mesh_selection_changed(selection)
@@ -2150,13 +2716,25 @@ if QMainWindow is not object:
                 return
             try:
                 properties = self.application.properties()
-            except (KeyError, ValueError):
+            except _SLOT_ERRORS:
                 properties = ()
-            self.properties_panel.set_properties(properties)
+            failures: list[str] = []
+            self._isolated(
+                "properties panel",
+                lambda: self.properties_panel.set_properties(properties),
+                failures,
+            )
+            if failures:
+                self._show_status(f"Properties unavailable: {'; '.join(failures)}")
 
         def _setup_changed(self) -> None:
             """Propagate specialized setup edits through the application state."""
-            self.application.set_project_path(self.application.project_path, dirty=True)
+            try:
+                self.application.set_project_path(
+                    self.application.project_path, dirty=True
+                )
+            except _SLOT_ERRORS as exc:
+                self._show_status(f"Setup update failed: {_error_text(exc)}")
 
         def _refresh_setup_case(self) -> None:
             if hasattr(self, "setup_panel"):
@@ -2166,30 +2744,35 @@ if QMainWindow is not object:
             """Apply one typed property value and report failures in clear text."""
             try:
                 self.application.set_property(key, value)
-            except (KeyError, RuntimeError, TypeError, ValueError) as exc:
-                self.statusBar().showMessage(f"Property error: {exc}")
+            except _SLOT_ERRORS as exc:
+                self._show_status(f"Property error: {_error_text(exc)}")
             else:
-                self._refresh_properties()
+                failures: list[str] = []
+                self._isolated("properties", self._refresh_properties, failures)
 
         def _undo(self) -> None:
             """Revert the most recent reversible edit and report the label."""
             try:
                 description = self.application.undo()
-            except (IndexError, KeyError, RuntimeError, TypeError, ValueError) as exc:
-                self.statusBar().showMessage(f"Undo failed: {exc}")
+            except _SLOT_ERRORS as exc:
+                self._show_status(f"Undo failed: {_error_text(exc)}")
             else:
-                self.statusBar().showMessage(f"Undid: {description}")
-                self._refresh_properties()
+                # The undo already happened; a properties refresh failure
+                # must not turn it into a leaked exception.
+                failures: list[str] = []
+                self._isolated("properties", self._refresh_properties, failures)
+                self._show_status(f"Undid: {_clean_display(description)}")
 
         def _redo(self) -> None:
             """Replay the most recent undone edit and report the label."""
             try:
                 description = self.application.redo()
-            except (IndexError, KeyError, RuntimeError, TypeError, ValueError) as exc:
-                self.statusBar().showMessage(f"Redo failed: {exc}")
+            except _SLOT_ERRORS as exc:
+                self._show_status(f"Redo failed: {_error_text(exc)}")
             else:
-                self.statusBar().showMessage(f"Redid: {description}")
-                self._refresh_properties()
+                failures: list[str] = []
+                self._isolated("properties", self._refresh_properties, failures)
+                self._show_status(f"Redid: {_clean_display(description)}")
 
         def _add_dock(
             self, title: str, object_name: str, widget: QWidget, area: Qt.DockWidgetArea
@@ -2202,13 +2785,34 @@ if QMainWindow is not object:
             self._docks[object_name] = dock
             return dock
 
+        def _state_status_line(self, state_value, iteration, time) -> str:
+            try:
+                view = session_state_view(state_value)
+                marker, label = view.marker, view.label
+            except Exception:  # noqa: BLE001 - unknown state still displays
+                marker, label = "[ ]", "unknown"
+            iteration_text = iteration if type(iteration) is int else "?"
+            try:
+                time_text = f"{float(time):g}"
+            except Exception:  # noqa: BLE001 - unreadable time
+                time_text = "?"
+            return (
+                f"State: {marker} {_clean_display(label, 'unknown')} | "
+                f"Iteration: {iteration_text} | Time: {time_text}"
+            )
+
         def _build_status_bar(self) -> None:
             status = QStatusBar(self)
             status.setObjectName("workbench.status_bar")
-            initial_view = session_state_view(self.session.state.value)
-            status.showMessage(
-                f"State: {initial_view.marker} {initial_view.label} | Iteration: {self.session.iteration} | Time: {self.session.time:g}"
-            )
+            try:
+                line = self._state_status_line(
+                    self.session.state.value,
+                    self.session.iteration,
+                    self.session.time,
+                )
+            except Exception:  # noqa: BLE001 - tampered session still opens
+                line = "State: [ ] unknown | Iteration: ? | Time: ?"
+            status.showMessage(line)
             self.setStatusBar(status)
             self.setup_indicator = QLabel("Setup: not checked", status)
             self.setup_indicator.setObjectName("workbench.status.setup")
@@ -2223,15 +2827,21 @@ if QMainWindow is not object:
             status.addPermanentWidget(self.setup_indicator)
             status.addPermanentWidget(self.solver_indicator)
 
+        def _theme_tokens(self):
+            try:
+                return theme_tokens(self._theme)
+            except Exception:  # noqa: BLE001 - corrupt theme falls back
+                return theme_tokens(DEFAULT_THEME)
+
         def _status_color(self, status: WorkflowStatus) -> str:
-            tokens = theme_tokens(self._theme)
+            tokens = self._theme_tokens()
             return {
                 WorkflowStatus.COMPLETE: tokens["status.success"],
                 WorkflowStatus.WARNING: tokens["status.warning"],
                 WorkflowStatus.ERROR: tokens["status.error"],
                 WorkflowStatus.NOT_CONFIGURED: tokens["text.muted"],
                 WorkflowStatus.CONDITIONAL: tokens["status.info"],
-            }[status]
+            }.get(status, tokens["text.muted"])
 
         @staticmethod
         def _status_marker(status: WorkflowStatus) -> str:
@@ -2243,50 +2853,77 @@ if QMainWindow is not object:
                 # Conditional means declared but not currently producible; never
                 # render it as complete or silently omit the workflow capability.
                 WorkflowStatus.CONDITIONAL: "[~]",
-            }[status]
+            }.get(status, "[ ]")
 
         def _refresh_workflow(self, state) -> None:
-            self.workflow_tree.clear()
-            roots = workflow_children(state.workflow, None)
-            for step in roots:
-                root = QTreeWidgetItem(
-                    [f"{step.label}  {self._status_marker(step.status)}"]
+            """Rebuild the workflow tree; keep the previous one on failure.
+
+            Items are built before the tree is cleared, and a failure is
+            reported instead of leaking into the constructor or the state
+            slot (which would skip the refreshes after it).
+            """
+            if not hasattr(self, "workflow_tree"):
+                return
+            try:
+                roots = []
+                for step in workflow_children(state.workflow, None):
+                    root = QTreeWidgetItem(
+                        [f"{step.label}  {self._status_marker(step.status)}"]
+                    )
+                    root.setData(0, Qt.ItemDataRole.UserRole, step.id)
+                    root.setData(0, Qt.ItemDataRole.UserRole + 1, step.kind)
+                    root.setToolTip(
+                        0,
+                        step.message or getattr(step.status, "value", "unknown"),
+                    )
+                    root.setForeground(
+                        0, QBrush(QColor(self._status_color(step.status)))
+                    )
+                    root_font = root.font(0)
+                    root_font.setBold(True)
+                    root.setFont(0, root_font)
+                    for child in workflow_children(state.workflow, step.id):
+                        item = QTreeWidgetItem(
+                            [f"{child.label}  {self._status_marker(child.status)}"]
+                        )
+                        item.setData(0, Qt.ItemDataRole.UserRole, child.id)
+                        item.setData(0, Qt.ItemDataRole.UserRole + 1, child.kind)
+                        item.setToolTip(
+                            0,
+                            child.message or getattr(child.status, "value", "unknown"),
+                        )
+                        item.setForeground(
+                            0, QBrush(QColor(self._status_color(child.status)))
+                        )
+                        root.addChild(item)
+                    root.setExpanded(True)
+                    roots.append(root)
+            except Exception as exc:  # noqa: BLE001 - isolate the surface
+                self._show_status(f"Workflow unavailable: {_error_text(exc)}")
+                return
+            failures: list[str] = []
+            self._isolated(
+                "workflow tree", lambda: self.workflow_tree.clear(), failures
+            )
+            for root in roots:
+                self._isolated(
+                    "workflow tree",
+                    lambda root=root: self.workflow_tree.addTopLevelItem(root),
+                    failures,
                 )
-                root.setData(0, Qt.ItemDataRole.UserRole, step.id)
-                root.setData(0, Qt.ItemDataRole.UserRole + 1, step.kind)
-                root.setToolTip(0, step.message or step.status.value)
-                root.setForeground(0, QBrush(QColor(self._status_color(step.status))))
-                root_font = root.font(0)
-                root_font.setBold(True)
-                root.setFont(0, root_font)
-                self.workflow_tree.addTopLevelItem(root)
-                for child in workflow_children(state.workflow, step.id):
-                    item = QTreeWidgetItem(
-                        [f"{child.label}  {self._status_marker(child.status)}"]
-                    )
-                    item.setData(0, Qt.ItemDataRole.UserRole, child.id)
-                    item.setData(0, Qt.ItemDataRole.UserRole + 1, child.kind)
-                    item.setToolTip(0, child.message or child.status.value)
-                    item.setForeground(
-                        0, QBrush(QColor(self._status_color(child.status)))
-                    )
-                    root.addChild(item)
-                root.setExpanded(True)
 
         def _refresh_operations_overview(self, state) -> None:
             """Project, run and mesh provenance from the shared application."""
             if not hasattr(self, "overview_panel"):
                 return
-            run = (
-                self.application.run_center.state
-                if self.application.run_center
-                else None
-            )
             try:
+                run_center = getattr(self.application, "run_center", None)
+                run = run_center.state if run_center else None
                 self.overview_panel.update_state(
                     state,
                     run=run,
-                    mesh_catalog_loaded=self.application.mesh_catalog is not None,
+                    mesh_catalog_loaded=getattr(self.application, "mesh_catalog", None)
+                    is not None,
                 )
             except Exception:  # noqa: BLE001 - isolate the overview surface
                 # The overview model is stricter than the layers feeding
@@ -2299,67 +2936,105 @@ if QMainWindow is not object:
                 # escape would abort the constructor and skip the
                 # workflow/properties/action refreshes after the state
                 # slot on every publish.
-                status_bar = self.statusBar()
-                if status_bar is not None:
-                    status_bar.showMessage(
-                        "Operations overview unavailable for the current "
-                        "state; previous snapshot kept"
-                    )
+                self._show_status(
+                    "Operations overview unavailable for the current "
+                    "state; previous snapshot kept"
+                )
                 return
-            snapshot = self.overview_panel.snapshot
-            if snapshot is not None and hasattr(self, "setup_indicator"):
-                self.setup_indicator.setText(
-                    {
-                        "passed": "Setup: checked",
-                        "warnings": "Setup: warnings",
-                        "errors": "Setup: errors",
-                        "stale": "Setup: outdated",
-                        "not_checked": "Setup: unchecked",
-                    }[snapshot.check_state]
-                )
-                self.solver_indicator.setText(
-                    {
-                        "converged": "Solver: converged",
-                        "not_converged": "Solver: not converged",
-                        "missing_or_unverified": "Solver: unverified",
-                    }[snapshot.solver_evidence]
-                )
-                tokens = theme_tokens(self._theme)
-                check_color = {
-                    "passed": tokens["status.success"],
-                    "warnings": tokens["status.warning"],
-                    "errors": tokens["status.error"],
-                    "stale": tokens["status.warning"],
-                    "not_checked": tokens["text.muted"],
-                }[snapshot.check_state]
-                solver_color = (
-                    tokens["status.success"]
-                    if snapshot.solver_evidence == "converged"
-                    else tokens["status.error"]
-                    if snapshot.solver_evidence == "not_converged"
-                    else tokens["text.muted"]
-                )
-                self.setup_indicator.setStyleSheet(
+            snapshot = getattr(self.overview_panel, "snapshot", None)
+            if snapshot is None or not hasattr(self, "setup_indicator"):
+                return
+            check_labels = {
+                "passed": "Setup: checked",
+                "warnings": "Setup: warnings",
+                "errors": "Setup: errors",
+                "stale": "Setup: outdated",
+                "not_checked": "Setup: unchecked",
+            }
+            solver_labels = {
+                "converged": "Solver: converged",
+                "not_converged": "Solver: not converged",
+                "missing_or_unverified": "Solver: unverified",
+            }
+            if (
+                getattr(snapshot, "check_state", None) not in check_labels
+                or getattr(snapshot, "solver_evidence", None) not in solver_labels
+            ):
+                return
+            failures: list[str] = []
+            self._isolated(
+                "setup indicator",
+                lambda: self.setup_indicator.setText(
+                    check_labels[snapshot.check_state]
+                ),
+                failures,
+            )
+            self._isolated(
+                "solver indicator",
+                lambda: self.solver_indicator.setText(
+                    solver_labels[snapshot.solver_evidence]
+                ),
+                failures,
+            )
+            tokens = self._theme_tokens()
+            check_color = {
+                "passed": tokens["status.success"],
+                "warnings": tokens["status.warning"],
+                "errors": tokens["status.error"],
+                "stale": tokens["status.warning"],
+                "not_checked": tokens["text.muted"],
+            }[snapshot.check_state]
+            solver_color = (
+                tokens["status.success"]
+                if snapshot.solver_evidence == "converged"
+                else tokens["status.error"]
+                if snapshot.solver_evidence == "not_converged"
+                else tokens["text.muted"]
+            )
+            self._isolated(
+                "setup indicator",
+                lambda: self.setup_indicator.setStyleSheet(
                     f"color: {check_color}; padding: 0 8px;"
-                )
-                self.solver_indicator.setStyleSheet(
+                ),
+                failures,
+            )
+            self._isolated(
+                "solver indicator",
+                lambda: self.solver_indicator.setStyleSheet(
                     f"color: {solver_color}; padding: 0 8px;"
-                )
+                ),
+                failures,
+            )
 
         def _state_changed(self, event) -> None:
-            state = event.state
+            try:
+                state = event.state
+            except Exception as exc:  # noqa: BLE001 - malformed event
+                self._show_status(f"State update failed: {_error_text(exc)}")
+                return
             self._application_state = state
-            self._refresh_operations_overview(state)
-            self._refresh_workflow(state)
-            view = session_state_view(state.simulation_state.value)
-            self.statusBar().showMessage(
-                f"State: {view.marker} {view.label} | Iteration: {state.execution.iteration} | Time: {state.execution.time:g}"
+            failures: list[str] = []
+            self._isolated(
+                "operations overview",
+                lambda: self._refresh_operations_overview(state),
+                failures,
             )
-            self._refresh_properties()
+            self._isolated("workflow", lambda: self._refresh_workflow(state), failures)
+            try:
+                line = self._state_status_line(
+                    state.simulation_state.value,
+                    state.execution.iteration,
+                    state.execution.time,
+                )
+            except Exception:  # noqa: BLE001 - unreadable state fields
+                line = "State: [ ] unknown | Iteration: ? | Time: ?"
+            self._show_status(line)
+            self._isolated("properties", self._refresh_properties, failures)
+            diagnostics_message = None
             if hasattr(self, "setup_panel"):
                 try:
                     self.setup_panel.set_diagnostics(state.diagnostics)
-                except (TypeError, ValueError) as exc:
+                except _SLOT_ERRORS as exc:
                     # The application/workflow layer accepts diagnostics in
                     # looser forms than the setup panel (mapping entries,
                     # unknown-path entries kept in state, "critical"
@@ -2369,20 +3044,36 @@ if QMainWindow is not object:
                     # feedback stays on screen; report the rejection here
                     # instead of escaping the slot on every publish and
                     # skipping the action-availability refresh below.
-                    self.statusBar().showMessage(
-                        f"Diagnostics not displayed in setup panel: {exc}"
+                    diagnostics_message = (
+                        f"Diagnostics not displayed in setup panel: {_error_text(exc)}"
                     )
-            self._refresh_action_availability()
+            self._isolated(
+                "action availability", self._refresh_action_availability, failures
+            )
+            if diagnostics_message is not None:
+                self._show_status(diagnostics_message)
+            elif failures:
+                self._show_status(f"State refresh incomplete: {'; '.join(failures)}")
 
         def _selection_changed(self) -> None:
-            items = self.workflow_tree.selectedItems()
-            if not items:
+            try:
+                items = self.workflow_tree.selectedItems()
+                if not items:
+                    return
+                item = items[0]
+                stable_id = item.data(0, Qt.ItemDataRole.UserRole)
+                kind = item.data(0, Qt.ItemDataRole.UserRole + 1)
+                label = item.text(0).rsplit("  [", 1)[0]
+            except Exception as exc:  # noqa: BLE001 - unreadable selection
+                self._show_status(f"Selection failed: {_error_text(exc)}")
                 return
-            item = items[0]
-            stable_id = item.data(0, Qt.ItemDataRole.UserRole)
-            kind = item.data(0, Qt.ItemDataRole.UserRole + 1)
-            label = item.text(0).rsplit("  [", 1)[0]
-            self.application.select(stable_id, kind, label)
+            if type(stable_id) is not str or type(kind) is not str:
+                self._show_status("Selection failed: invalid workflow selection")
+                return
+            try:
+                self.application.select(stable_id, kind, label)
+            except _SLOT_ERRORS as exc:
+                self._show_status(f"Selection failed: {_error_text(exc)}")
 
         def _selection_state_changed(self, event) -> None:
             """Keep the typed inspector in sync with the selection context."""
@@ -2403,7 +3094,11 @@ if QMainWindow is not object:
                 ("geometry", self.restoreGeometry),
                 ("dock_state", self.restoreState),
             ):
-                value = self._settings.value(key)
+                try:
+                    value = self._settings.value(key)
+                except Exception:  # noqa: BLE001 - unreadable preference
+                    ignored = True
+                    continue
                 if value is None:
                     continue
                 blob = _layout_blob(value)
@@ -2415,23 +3110,26 @@ if QMainWindow is not object:
                         type(value) in (QByteArray, bytes, bytearray)
                         and len(value) == 0
                     ):
-                        self._settings.remove(key)
+                        failures: list[str] = []
+                        self._isolated(
+                            "saved layout",
+                            lambda key=key: self._settings.remove(key),
+                            failures,
+                        )
                         ignored = True
                     continue
                 try:
                     restore(blob)
-                except (RuntimeError, TypeError, ValueError):
-                    self._settings.remove(key)
+                except _SLOT_ERRORS:
+                    failures = []
+                    self._isolated(
+                        "saved layout",
+                        lambda key=key: self._settings.remove(key),
+                        failures,
+                    )
                     ignored = True
             if ignored:
-                # The status bar is built before this runs in the
-                # constructor; stay defensive so reporting a corrupt
-                # preference can never become the startup failure.
-                status_bar = self.statusBar()
-                if status_bar is not None:
-                    status_bar.showMessage(
-                        "Ignored invalid saved panel layout; using defaults"
-                    )
+                self._show_status("Ignored invalid saved panel layout; using defaults")
 
         def closeEvent(self, event) -> None:
             if self._simulation_active():
@@ -2462,13 +3160,29 @@ if QMainWindow is not object:
             if not self._confirm_discard_changes():
                 event.ignore()
                 return
+            # Cleanup is best-effort: an unsubscribe or settings failure
+            # must not trap the window open after the user confirmed.
+            failures: list[str] = []
             for event_type, callback in getattr(self, "_event_subscriptions", ()):
-                self.application.events.unsubscribe(event_type, callback)
+                self._isolated(
+                    "event subscription",
+                    lambda event_type=event_type, callback=callback: (
+                        self.application.events.unsubscribe(event_type, callback)
+                    ),
+                    failures,
+                )
             settings = getattr(self, "_settings", None)
             if settings is not None:
-                settings.setValue("geometry", self.saveGeometry())
-                settings.setValue("dock_state", self.saveState())
-                settings.setValue("workspace", self._workspace)
+                for key, value in (
+                    ("geometry", lambda: self.saveGeometry()),
+                    ("dock_state", lambda: self.saveState()),
+                    ("workspace", lambda: self._workspace),
+                ):
+                    self._isolated(
+                        "saved layout",
+                        lambda key=key, value=value: settings.setValue(key, value()),
+                        failures,
+                    )
             super().closeEvent(event)
 
 else:

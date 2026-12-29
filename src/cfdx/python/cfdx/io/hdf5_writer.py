@@ -16,12 +16,45 @@ import hashlib
 import json
 import os
 import pathlib
+import stat
+import tempfile
+import unicodedata
 
 import h5py
 import numpy as np
 
+from cfdx.io.gap_analysis import GapAnalysis
 from cfdx.io.interfaces import ConversionResult
-from cfdx.io.schema import CFDX_SCHEMA_VERSION
+from cfdx.io.schema import CFDX_SCHEMA_VERSION, CaseSetup, Severity, SourceInfo
+
+# Bounds mirror the downstream consumers, so the writer never emits a case
+# file its own readers reject: text/collections as in io/schema.py,
+# io/interfaces.py and mesh_model.py (4096 chars, 100k entries/patches),
+# topology/field element cap as in mesh_model.py/converter.py (100M), and
+# the converter re-read limit for JSON attributes (16 MiB).  Gap detail
+# keeps the gap_analysis bound (16384).
+_MAX_TEXT_CHARS = 4096
+_MAX_DETAIL_CHARS = 16384
+_MAX_ITEMS = 100_000
+_MAX_ELEMENTS = 100_000_000
+_MAX_JSON_CHARS = 16_777_216
+_MAX_PATH_CHARS = 4096
+_MAX_COMPONENT_BYTES = 255
+_MAX_DEPTH = 32
+_UNCLEAN_CATEGORIES = frozenset({"Cc", "Cf", "Cs", "Zl", "Zp"})
+_NP_INT_TYPES = frozenset(
+    {
+        np.int8,
+        np.int16,
+        np.int32,
+        np.int64,
+        np.uint8,
+        np.uint16,
+        np.uint32,
+        np.uint64,
+    }
+)
+_NP_FLOAT_TYPES = frozenset({np.float16, np.float32, np.float64, np.longdouble})
 
 _ELEMENT_FACES: dict[str, list[list[int]]] = {
     "tetra": [[1, 2, 3], [0, 3, 2], [0, 1, 3], [0, 2, 1]],
@@ -90,39 +123,56 @@ _TYPE_ALIASES: dict[str, str] = {
 }
 
 
-def _check_text(value: object, label: str, *, allow_empty: bool = True) -> str:
-    """Return ``value`` as text that HDF5 can store, or raise ``ValueError``.
+def _check_text(
+    value: object,
+    label: str,
+    *,
+    allow_empty: bool = True,
+    limit: int = _MAX_TEXT_CHARS,
+    clean: bool = True,
+) -> str:
+    """Return ``value`` as exact bounded text HDF5 can store.
 
     Non-strings used to be stored with whatever HDF5 type h5py guessed
-    (an ``int`` solver became an integer attribute) and surrogates crashed
-    mid-write, after the output file had already been truncated.
+    (an ``int`` solver became an integer attribute), surrogates crashed
+    mid-write, and unbounded/control text was emitted for capped
+    consumers (mesh_model, converter re-read) to reject.  A str subclass
+    is judged through the exact ``str`` slot, so hostile
+    ``__contains__``/``__eq__``/``encode`` hooks never run, and the
+    rejected value is never echoed (it can be arbitrarily long).
     """
     if not isinstance(value, str):
-        raise ValueError(f"{label} must be a string, got {type(value).__name__}")  # noqa: TRY004
-    if not allow_empty and not value:
+        raise ValueError(f"{label} must be a string")  # noqa: TRY004
+    exact = str.__str__(value)
+    if len(exact) > limit:
+        raise ValueError(f"{label} exceeds {limit} characters")
+    if not allow_empty and not exact:
         raise ValueError(f"{label} must not be empty")
-    if "\x00" in value:
+    if "\x00" in exact:
         raise ValueError(f"{label} contains a NUL character")
+    if clean and any(
+        unicodedata.category(char) in _UNCLEAN_CATEGORIES for char in exact
+    ):
+        raise ValueError(f"{label} must not contain control or format characters")
     try:
-        value.encode("utf-8")
+        exact.encode("utf-8")
     except UnicodeEncodeError as exc:
-        raise ValueError(f"{label} is not encodable as UTF-8: {value!r}") from exc
-    return value
+        raise ValueError(f"{label} is not encodable as UTF-8") from exc
+    return exact
 
 
 def _check_patch_name(value: object) -> str:
-    """Validate a boundary patch name for the ``boundary_patches`` metadata."""
+    """Validate a boundary patch name for the ``boundary_patches`` metadata.
+
+    Mirrors mesh_model's patch-name contract (no whitespace at all, no
+    control/format characters, at most 4096 chars): names with spaces or
+    bidi marks used to be written and then rejected on re-read.
+    """
     name = _check_text(value, "boundary patch name", allow_empty=False)
-    if (
-        ":" in name
-        or ";" in name
-        or name != name.strip()
-        or any(ord(char) < 0x20 or ord(char) == 0x7F for char in name)
-    ):
+    if ":" in name or ";" in name or any(char.isspace() for char in name):
         raise ValueError(
-            f"boundary patch name {name!r} is empty or contains ':', ';', "
-            "surrounding whitespace or control characters, which the "
-            "boundary_patches metadata cannot encode"
+            "boundary patch name is empty or contains ':', ';' or "
+            "whitespace, which the boundary_patches metadata cannot encode"
         )
     return name
 
@@ -133,12 +183,8 @@ def _patch_type_code(value: object, patch_name: str) -> int:
     An unrecognised type (e.g. OpenFOAM ``mappedPatch``) used to fall back
     to wall, silently turning the patch into a no-slip boundary.
     """
-    if not isinstance(value, str):
-        raise ValueError(  # noqa: TRY004
-            f"boundary patch {patch_name!r} type must be a string, "
-            f"got {type(value).__name__}"
-        )
-    return _PATCH_TYPE_CODES.get(value.strip().lower(), _PATCH_TYPE_CODES["unknown"])
+    exact = _check_text(value, f"boundary patch {patch_name!r} type")
+    return _PATCH_TYPE_CODES.get(exact.strip().lower(), _PATCH_TYPE_CODES["unknown"])
 
 
 def _raw_array(value: object, label: str) -> np.ndarray:
@@ -150,25 +196,43 @@ def _raw_array(value: object, label: str) -> np.ndarray:
     """
     if isinstance(value, np.ma.MaskedArray):
         raise ValueError(f"{label} is a masked array; masked values cannot be written")  # noqa: TRY004
-    if isinstance(value, (list, tuple)):
+    if type(value) in (list, tuple):
         # np.asarray promotes [True, 0] to int64 and [True, 1.0] to float64,
         # hiding booleans (and strings/complex) inside otherwise numeric
-        # lists, so check the leaves before converting.
-        stack = list(value)
+        # lists, so check the leaves before converting.  Exact containers
+        # and leaves only (subclass hooks must not run), depth-capped so
+        # a self-referential list terminates, leaf-capped so validation
+        # never allocates beyond the consumer element bound.
+        leaves = 0
+        stack: list[tuple[object, int]] = [(value, 0)]
         while stack:
-            item = stack.pop()
-            if isinstance(item, (list, tuple)):
-                stack.extend(item)
-            elif isinstance(item, bool) or not isinstance(
-                item, (int, float, np.integer, np.floating)
+            item, depth = stack.pop()
+            if type(item) in (list, tuple):
+                if depth > _MAX_DEPTH:
+                    raise ValueError(f"{label} is nested too deeply")
+                stack.extend((child, depth + 1) for child in item)
+            elif type(item) in (int, float) or type(item) in (
+                _NP_INT_TYPES | _NP_FLOAT_TYPES
             ):
-                raise ValueError(  # noqa: TRY004
-                    f"{label} must contain real numbers, got {item!r}"
-                )
+                leaves += 1
+                if leaves > _MAX_ELEMENTS:
+                    raise ValueError(f"{label} exceeds {_MAX_ELEMENTS} elements")
+            else:
+                raise ValueError(f"{label} must contain real numbers")
+    elif type(value) is np.ndarray:
+        # Logical-size cap before any copy: a broadcast array claiming
+        # 10**8+ elements in a few bytes used to force a proportional
+        # allocation (raw MemoryError) in astype below.
+        if value.size > _MAX_ELEMENTS:
+            raise ValueError(f"{label} exceeds {_MAX_ELEMENTS} elements")
+    else:
+        raise ValueError(f"{label} must be a list or numeric array")
     try:
         arr = np.asarray(value)
-    except (TypeError, ValueError) as exc:
-        raise ValueError(f"{label} is not a regular numeric array: {exc}") from exc
+    except (TypeError, ValueError, MemoryError) as exc:
+        raise ValueError(f"{label} is not a regular numeric array") from exc
+    if arr.size > _MAX_ELEMENTS:
+        raise ValueError(f"{label} exceeds {_MAX_ELEMENTS} elements")
     if arr.dtype.kind not in "fiu":
         raise ValueError(f"{label} must contain real numbers, got dtype {arr.dtype}")
     return arr
@@ -195,9 +259,11 @@ def _int_array(value: object, label: str) -> np.ndarray:
 
 
 def _strict_int(value: object, label: str) -> int:
-    if isinstance(value, bool) or not isinstance(value, (int, np.integer)):
-        raise ValueError(f"{label} must be an integer, got {value!r}")  # noqa: TRY004
-    return int(value)
+    # Exact int / numpy scalar only: an int subclass can hook __int__ and
+    # a hostile __repr__ must never enter the error message.
+    if type(value) is int or type(value) in _NP_INT_TYPES:
+        return int(value)
+    raise ValueError(f"{label} must be an integer")
 
 
 def _fnv1a_update(hash_value: int, values: np.ndarray) -> int:
@@ -274,6 +340,8 @@ def _boundary_patch_metadata(m: dict) -> tuple[str | None, np.ndarray, np.ndarra
     unmatched face, or one claimed by two patches, used to be dropped or
     silently reassigned, losing the adapter's boundary information.
     """
+    if type(m) is not dict:
+        raise ValueError("mesh must be a dict")
     neighbour = _int_array(m.get("neighbour"), "mesh neighbour")
     if neighbour.ndim != 1:
         raise ValueError(f"mesh neighbour must be 1-D, got shape {neighbour.shape}")
@@ -325,33 +393,34 @@ def _validated_assignment(
 
     Returns ``(face_id -> patch name, patch name -> type code)``.
     """
-    if not isinstance(assignment, (list, tuple)):
-        raise ValueError(  # noqa: TRY004
+    if type(assignment) not in (list, tuple) or len(assignment) > _MAX_ITEMS:
+        raise ValueError(
             "boundary_patch_assignment must be a list of "
-            f"{{'name', 'face_ids'}} entries, got {type(assignment).__name__}"
+            f"{{'name', 'face_ids'}} entries (at most {_MAX_ITEMS})"
         )
     face_to_patch: dict[int, str] = {}
     patch_types: dict[str, int] = {}
+    total_ids = 0
     for entry in assignment:
-        if not isinstance(entry, dict):
-            raise ValueError(  # noqa: TRY004
-                "boundary_patch_assignment entries must be dicts, "
-                f"got {type(entry).__name__}"
-            )
+        if type(entry) is not dict:
+            raise ValueError("boundary_patch_assignment entries must be dicts")
         name = _check_patch_name(entry.get("name", "boundary"))
         code = _patch_type_code(entry.get("type", "wall"), name)
         if name in patch_types and patch_types[name] != code:
             raise ValueError(f"boundary patch {name!r} is assigned conflicting types")
         patch_types[name] = code
         face_ids = entry.get("face_ids", [])
-        if isinstance(face_ids, (str, bytes)) or not isinstance(
-            face_ids, (list, tuple, np.ndarray)
-        ):
-            raise ValueError(  # noqa: TRY004
+        if type(face_ids) not in (list, tuple) and type(face_ids) is not np.ndarray:
+            raise ValueError(
                 f"boundary patch {name!r} face_ids must be a list of integers"
             )
         if len(face_ids) == 0:
             raise ValueError(f"boundary patch {name!r} has no face_ids")
+        # More ids than faces guarantees a duplicate/out-of-range id;
+        # reject before walking an unbounded list/array.
+        total_ids += len(face_ids)
+        if total_ids > neighbour.size:
+            raise ValueError("boundary_patch_assignment has more face_ids than faces")
         for raw_fid in face_ids:
             fid = _strict_int(raw_fid, f"boundary patch {name!r} face id")
             if fid < 0 or fid >= neighbour.size:
@@ -381,8 +450,8 @@ def _meshio_to_cfdx(mesh: dict) -> dict | None:
     """
     if mesh is None:
         return None
-    if not isinstance(mesh, dict):
-        raise ValueError(f"mesh must be a dict, got {type(mesh).__name__}")  # noqa: TRY004
+    if type(mesh) is not dict:
+        raise ValueError("mesh must be a dict")
     if not mesh or mesh.get("points") is None:
         return None
 
@@ -406,24 +475,27 @@ def _meshio_to_cfdx(mesh: dict) -> dict | None:
     cells = mesh.get("cells", {})
     if cells is None:
         cells = {}
-    if not isinstance(cells, dict):
-        raise ValueError(  # noqa: TRY004
-            f"mesh cells must be a dict of cell type to connectivity, "
-            f"got {type(cells).__name__}"
+    if type(cells) is not dict or len(cells) > _MAX_ITEMS:
+        raise ValueError(
+            "mesh cells must be a dict of cell type to connectivity "
+            f"(at most {_MAX_ITEMS} entries)"
         )
     if not cells:
         return None
 
     cell_list: list[tuple[str, np.ndarray]] = []
     seen_cells: set[tuple[str, tuple[int, ...]]] = set()
-    for cell_type, conn in cells.items():
-        if not isinstance(cell_type, str):
-            raise ValueError(f"mesh cell type must be a string, got {cell_type!r}")  # noqa: TRY004
+    total_conn = 0
+    for raw_cell_type, conn in cells.items():
+        cell_type = _check_text(raw_cell_type, "mesh cell type", allow_empty=False)
         cfdx_type = _TYPE_ALIASES.get(cell_type, cell_type)
         if cfdx_type not in _ELEMENT_FACES:
             continue
         n_nodes = max(i for face in _ELEMENT_FACES[cfdx_type] for i in face) + 1
         conn_arr = _raw_array(conn, f"{cell_type} connectivity")
+        total_conn += conn_arr.size
+        if total_conn > _MAX_ELEMENTS:
+            raise ValueError(f"mesh connectivity exceeds {_MAX_ELEMENTS} elements")
         if conn_arr.size == 0:
             continue
         if conn_arr.ndim != 2 or conn_arr.shape[1] != n_nodes:
@@ -587,53 +659,73 @@ def _meshio_to_cfdx(mesh: dict) -> dict | None:
 
     # Resolve adapter-supplied named boundary patches onto CSR face indices.
     raw_assignment = mesh.get("boundary_patch_assignment")
-    if raw_assignment:
-        if not isinstance(raw_assignment, (list, tuple)):
+    if raw_assignment is not None and not (
+        type(raw_assignment) in (list, tuple) and len(raw_assignment) == 0
+    ):
+        if (
+            type(raw_assignment) not in (list, tuple)
+            or len(raw_assignment) > _MAX_ITEMS
+        ):
             raise ValueError(
                 "boundary_patch_assignment must be a list of "
-                f"{{'name', 'faces'}} entries, got {type(raw_assignment).__name__}"
+                f"{{'name', 'faces'}} entries (at most {_MAX_ITEMS})"
             )
         # Boundary elements from external adapters are typically edges
-        # (2 vertices) while CSR faces are triangles (3 vertices). Build a
-        # vertex-set index so each boundary element resolves in O(1).
+        # (2 vertices) while CSR faces are triangles (3 vertices). Build
+        # exact vertex-set and edge-pair indexes so each boundary element
+        # resolves in O(1); the old linear containment scan was quadratic
+        # and silently picked the first superset face for an ambiguous
+        # edge shared by several faces.
         face_to_name: dict[int, str] = {}
         name_to_type: dict[str, str] = {}
         face_index: dict[frozenset, int] = {}
+        pair_index: dict[frozenset, list[int]] = {}
         for i, fv in enumerate(face_vertices):
-            face_index[frozenset(int(v) for v in fv)] = i
+            vertices = [int(v) for v in fv]
+            face_index[frozenset(vertices)] = i
+            if len(vertices) <= 64:
+                for a in range(len(vertices)):
+                    for b in range(a + 1, len(vertices)):
+                        pair_index.setdefault(
+                            frozenset((vertices[a], vertices[b])), []
+                        ).append(i)
+        total_faces = 0
         for entry in raw_assignment:
-            if not isinstance(entry, dict):
-                raise ValueError(  # noqa: TRY004
-                    "boundary_patch_assignment entries must be dicts, "
-                    f"got {type(entry).__name__}"
-                )
+            if type(entry) is not dict:
+                raise ValueError("boundary_patch_assignment entries must be dicts")
             raw_name = entry.get("name")
             name = "boundary" if raw_name is None else _check_patch_name(raw_name)
             # Keep the adapter-supplied patch type: dropping it here made
             # every named patch a wall in the written metadata.
             if entry.get("type") is not None:
-                _patch_type_code(entry["type"], name)  # validate type early
-                if name in name_to_type and name_to_type[name] != entry["type"]:
+                patch_type = _check_text(entry["type"], "boundary patch type")
+                _patch_type_code(patch_type, name)  # validate type early
+                if name in name_to_type and name_to_type[name] != patch_type:
                     raise ValueError(
                         f"boundary patch {name!r} is assigned conflicting types"
                     )
-                name_to_type[name] = entry["type"]
+                name_to_type[name] = patch_type
             faces = entry.get("faces", [])
-            if isinstance(faces, (str, bytes)) or not isinstance(
-                faces, (list, tuple, np.ndarray)
-            ):
-                raise ValueError(  # noqa: TRY004
+            if type(faces) not in (list, tuple) and type(faces) is not np.ndarray:
+                raise ValueError(
                     f"boundary patch {name!r} faces must be a list of node lists"
                 )
             if len(faces) == 0:
                 raise ValueError(f"boundary patch {name!r} has no faces")
+            total_faces += len(faces)
+            if total_faces > n_faces:
+                raise ValueError(
+                    "boundary_patch_assignment has more faces than the mesh"
+                )
             for face in faces:
-                if isinstance(face, (str, bytes)) or not isinstance(
-                    face, (list, tuple, np.ndarray)
-                ):
-                    raise ValueError(  # noqa: TRY004
-                        f"boundary patch {name!r} face must be a list of "
-                        f"node indices, got {face!r}"
+                if type(face) not in (list, tuple) and type(face) is not np.ndarray:
+                    raise ValueError(
+                        f"boundary patch {name!r} face must be a list of node indices"
+                    )
+                if len(face) > n_points:
+                    raise ValueError(
+                        f"boundary patch {name!r} face has more nodes "
+                        "than the mesh has points"
                     )
                 nodes = [
                     _strict_int(node, f"boundary patch {name!r} face node")
@@ -651,14 +743,18 @@ def _meshio_to_cfdx(mesh: dict) -> dict | None:
                         f"node outside [0, {n_points})"
                     )
                 needle = frozenset(nodes)
-                # Exact match first, then containment fallback for
-                # edge-vs-triangle boundary elements.
+                # Exact match first, then the edge-pair fallback for
+                # edge-vs-triangle boundary elements.  An edge contained
+                # in several faces is ambiguous, not first-match.
                 idx = face_index.get(needle)
-                if idx is None:
-                    for fs, fi in face_index.items():
-                        if needle <= fs:
-                            idx = fi
-                            break
+                if idx is None and len(nodes) == 2:
+                    candidates = pair_index.get(needle, [])
+                    if len(candidates) > 1:
+                        raise ValueError(
+                            f"boundary patch {name!r} face {nodes} is "
+                            "ambiguous: it matches several mesh faces"
+                        )
+                    idx = candidates[0] if candidates else None
                 if idx is None:
                     raise ValueError(
                         f"boundary patch {name!r} face {nodes} does not "
@@ -700,11 +796,23 @@ def _meshio_to_cfdx(mesh: dict) -> dict | None:
 
 def _numerical_selection_report(setup) -> str:
     """Render the canonical N1 selection deterministically for audit artifacts."""
-    lines = ["case=" + (setup.source.case_name or "")]
-    selection = setup.numerics.selection
-    for entry in selection.entries:
-        lines.append(f"scheme[{entry.family}]={entry.configuration_key}")
-    if not selection.entries:
+    case_name = setup.source.case_name
+    lines = [
+        "case="
+        + ("" if case_name is None else _check_text(case_name, "setup case_name"))
+    ]
+    entries = setup.numerics.selection.entries
+    if type(entries) not in (list, tuple) or len(entries) > _MAX_ITEMS:
+        raise ValueError(
+            f"numerical selection entries must be a list (at most {_MAX_ITEMS})"
+        )
+    for entry in entries:
+        family = _check_text(entry.family, "numerical selection family")
+        key = _check_text(
+            entry.configuration_key, "numerical selection configuration_key"
+        )
+        lines.append(f"scheme[{family}]={key}")
+    if not entries:
         lines.append("error: no explicit numerical selections")
     return "\n".join(lines) + "\n"
 
@@ -719,8 +827,8 @@ def _validated_csr(m: object) -> dict:
     absent (the converter's HDF5 re-read does not store them) and must
     agree with the arrays when present.
     """
-    if not isinstance(m, dict):
-        raise ValueError(f"cfdx_csr must be a dict, got {type(m).__name__}")  # noqa: TRY004
+    if type(m) is not dict:
+        raise ValueError("cfdx_csr must be a dict")
     required = (
         "points",
         "face_vertices",
@@ -849,7 +957,7 @@ def _validated_csr(m: object) -> dict:
         "n_faces": n_faces,
         "n_cells": n_cells,
     }
-    if m.get("boundary_patch_assignment"):
+    if m.get("boundary_patch_assignment") is not None:
         csr["boundary_patch_assignment"] = m["boundary_patch_assignment"]
         _validated_assignment(csr["boundary_patch_assignment"], neighbour)
     return csr
@@ -866,26 +974,19 @@ def _prepared_fields(fields: object, kind: str) -> list[tuple[str, np.ndarray]]:
     """
     if fields is None:
         return []
-    if not isinstance(fields, (list, tuple)):
-        raise ValueError(  # noqa: TRY004
-            f"{kind} fields must be a list of (name, data) pairs, "
-            f"got {type(fields).__name__}"
+    if type(fields) not in (list, tuple) or len(fields) > _MAX_ITEMS:
+        raise ValueError(
+            f"{kind} fields must be a list of (name, data) pairs "
+            f"(at most {_MAX_ITEMS} entries)"
         )
     prepared: list[tuple[str, np.ndarray]] = []
     seen: set[str] = set()
     for entry in fields:
-        if not isinstance(entry, (list, tuple)) or len(entry) != 2:
-            raise ValueError(
-                f"{kind} field entries must be (name, data) pairs, got {entry!r}"
-            )
+        if type(entry) not in (list, tuple) or len(entry) != 2:
+            raise ValueError(f"{kind} field entries must be (name, data) pairs")
         raw_name, data = entry
         name = _check_text(raw_name, f"{kind} field name", allow_empty=False)
-        if (
-            "/" in name
-            or name in {".", ".."}
-            or name != name.strip()
-            or any(ord(char) < 0x20 or ord(char) == 0x7F for char in name)
-        ):
+        if "/" in name or name in {".", ".."} or name != name.strip():
             raise ValueError(
                 f"{kind} field name {name!r} cannot be stored as a single "
                 "HDF5 dataset name"
@@ -911,9 +1012,97 @@ def _prepared_fields(fields: object, kind: str) -> list[tuple[str, np.ndarray]]:
     return prepared
 
 
+def _checked_output_path(value: object) -> pathlib.Path:
+    """Resolve ``output_path`` exactly once under a clean contract.
+
+    A hostile ``__fspath__`` used to leak a raw ``RuntimeError`` (or
+    ``TypeError`` for bytes), surrogates crashed in h5py with a raw
+    ``UnicodeEncodeError``, an over-long component/directory/FIFO raised
+    raw ``OSError``\\ s from inside HDF5, and the target was opened with
+    ``"w"`` in place, truncating the previous case file before any
+    mid-write failure.
+    """
+    if isinstance(value, bool) or not isinstance(value, (str, os.PathLike)):
+        raise TypeError("output_path must be a string or path")
+    try:
+        raw = os.fspath(value)
+    except Exception:  # noqa: BLE001 - hostile __fspath__ is invalid input
+        raise ValueError("output_path must be a string or path") from None
+    if not isinstance(raw, str):
+        raise ValueError("output_path must be a string or path")  # noqa: TRY004
+    raw = _check_text(raw, "output_path", allow_empty=False, limit=_MAX_PATH_CHARS)
+    if not raw.strip():
+        raise ValueError("output_path must not be empty")
+    path = pathlib.Path(raw)
+    if path.name in ("", ".", ".."):
+        raise ValueError("output_path must name a file")
+    if any(
+        len(part.encode("utf-8")) > _MAX_COMPONENT_BYTES
+        for part in path.parts
+        if part not in (path.anchor, path.drive)
+    ):
+        raise ValueError("output_path component is too long")
+    parent = path.parent
+    try:
+        parent_mode = parent.stat().st_mode
+    except OSError:
+        parent_mode = None
+    if parent_mode is None or not stat.S_ISDIR(parent_mode):
+        raise ValueError("output_path parent is not an existing directory")
+    try:
+        mode = path.stat().st_mode
+    except OSError:
+        mode = None
+    if mode is not None and not stat.S_ISREG(mode):
+        raise ValueError("output_path is not a regular file")
+    if path.is_symlink():
+        # Resolve so atomic replacement keeps the link pointing at the
+        # case file (dat_io precedent); a loop stats as missing above.
+        try:
+            path = path.resolve()
+        except (OSError, RuntimeError) as exc:
+            raise ValueError("output_path cannot be resolved") from exc
+        if path.name in ("", ".", "..") or not path.parent.is_dir():
+            raise ValueError("output_path must name a file in an existing directory")
+    return path
+
+
+def _publish_atomically(destination: pathlib.Path, write) -> None:
+    """Write via a sibling temp file and ``os.replace``.
+
+    Opening the destination with ``"w"`` truncated the previous case
+    file first, so a failed write (disk full, interruption) destroyed
+    it and a concurrent reader could observe a partial file.
+    """
+    fd, temporary_name = tempfile.mkstemp(
+        prefix=f".{destination.name[:32]}.",
+        suffix=".tmp",
+        dir=destination.parent,
+    )
+    os.close(fd)
+    temporary = pathlib.Path(temporary_name)
+    try:
+        write(temporary)
+        with temporary.open("rb") as stream:
+            os.fsync(stream.fileno())
+        try:
+            mode = stat.S_IMODE(destination.stat().st_mode)
+        except OSError:
+            mode = None
+        if mode is not None:
+            temporary.chmod(mode)
+        os.replace(temporary, destination)
+    except BaseException:
+        try:
+            temporary.unlink()
+        except OSError:
+            pass
+        raise
+
+
 def _source_text(source: object, attribute: str, default: str) -> str:
     value = getattr(source, attribute, None)
-    if value is None or value == "":
+    if value is None or (isinstance(value, str) and str.__str__(value) == ""):
         return default
     return _check_text(value, f"source.{attribute}")
 
@@ -940,21 +1129,15 @@ def write_case_cfdx_h5(result: ConversionResult, output_path) -> None:
     Everything is validated and prepared before the output file is opened,
     so a malformed result raises without truncating a previous case file.
     """
-    if not isinstance(result, ConversionResult):
-        raise TypeError(
-            f"result must be a ConversionResult, got {type(result).__name__}"
-        )
-    if isinstance(output_path, bool) or not isinstance(output_path, (str, os.PathLike)):
-        raise TypeError(
-            f"output_path must be a string or path, got {type(output_path).__name__}"
-        )
-    output_path = pathlib.Path(output_path)
-    if not str(output_path):
-        raise ValueError("output_path must not be empty")
+    # Exact types only: a subclass can hook attribute access and lie or
+    # crash after the interfaces layer validated the assignment.
+    if type(result) is not ConversionResult:
+        raise TypeError("result must be a ConversionResult")
+    destination = _checked_output_path(output_path)
 
     source = result.source
-    if source is None:
-        raise ValueError("result.source must not be None")
+    if type(source) is not SourceInfo:
+        raise ValueError("result.source must be a SourceInfo")
     attrs: dict[str, str] = {
         "format": CFDX_HDF5_FORMAT,
         "format_version": "1",
@@ -966,34 +1149,53 @@ def write_case_cfdx_h5(result: ConversionResult, output_path) -> None:
         "source_case_path": _source_text(source, "case_path", ""),
         "source_case_name": _source_text(source, "case_name", ""),
     }
-    if result.field_data_source:
-        field_source = result.field_data_source
-        if isinstance(field_source, os.PathLike):
-            field_source = os.fspath(field_source)
+    field_source = result.field_data_source
+    if field_source is not None and not (
+        isinstance(field_source, str) and str.__str__(field_source) == ""
+    ):
+        if isinstance(field_source, os.PathLike) and not isinstance(field_source, str):
+            try:
+                field_source = os.fspath(field_source)
+            except Exception:  # noqa: BLE001 - hostile __fspath__
+                raise ValueError("field_data_source path is not readable") from None
         attrs["field_data_source"] = _check_text(
             field_source, "field_data_source", allow_empty=False
         )
-    if result.available_fields:
-        available = result.available_fields
-        if not isinstance(available, dict):
+    available = result.available_fields
+    if available is not None and not (type(available) is dict and not available):
+        if type(available) is not dict or len(available) > _MAX_ITEMS:
             raise ValueError(
-                "available_fields must be a dict of name lists, "
-                f"got {type(available).__name__}"
+                "available_fields must be a dict of name lists "
+                f"(at most {_MAX_ITEMS} entries)"
             )
         checked: dict[str, list[str]] = {}
+        total_names = 0
+        total_chars = 0
         for key, names in available.items():
             checked_key = _check_text(key, "available_fields key", allow_empty=False)
-            if isinstance(names, (str, bytes)) or not isinstance(names, (list, tuple)):
-                raise ValueError(  # noqa: TRY004
-                    f"available_fields[{key!r}] must be a list of field names"
-                )
-            checked[checked_key] = [
+            if type(names) not in (list, tuple):
+                raise ValueError("available_fields values must be lists of field names")
+            total_names += len(names)
+            if total_names > _MAX_ITEMS:
+                raise ValueError(f"available_fields exceeds {_MAX_ITEMS} entries")
+            checked_names = [
                 _check_text(name, "available field name", allow_empty=False)
                 for name in names
             ]
+            # Bound the JSON before building it: 100k names of 4096
+            # chars used to allocate/write hundreds of MiB (raw ENOSPC,
+            # partial file) for an attribute no reader accepts that big.
+            total_chars += len(checked_key) + sum(
+                len(name) + 4 for name in checked_names
+            )
+            if total_chars > _MAX_JSON_CHARS:
+                raise ValueError("available_fields_json is too large")
+            checked[checked_key] = checked_names
         attrs["available_fields_json"] = json.dumps(checked, ensure_ascii=False)
 
     if result.setup is not None:
+        if type(result.setup) is not CaseSetup:
+            raise ValueError("result.setup must be a CaseSetup")
         try:
             setup_json = result.setup.model_dump(mode="json")
             attrs["case_setup_json"] = json.dumps(
@@ -1002,21 +1204,32 @@ def write_case_cfdx_h5(result: ConversionResult, output_path) -> None:
             attrs["numerical_selection_report"] = _numerical_selection_report(
                 result.setup
             )
-        except (AttributeError, TypeError, ValueError) as exc:
-            raise ValueError(f"result.setup cannot be serialised: {exc}") from exc
-        _check_text(attrs["case_setup_json"], "case_setup_json")
-        _check_text(attrs["numerical_selection_report"], "numerical_selection_report")
+        except Exception as exc:
+            raise ValueError("result.setup cannot be serialised") from exc
+        _check_text(
+            attrs["case_setup_json"],
+            "case_setup_json",
+            limit=_MAX_JSON_CHARS,
+            clean=False,
+        )
+        _check_text(
+            attrs["numerical_selection_report"],
+            "numerical_selection_report",
+            limit=_MAX_JSON_CHARS,
+            clean=False,
+        )
 
     attrs["gap_report_json"] = _check_text(
-        _gap_report_to_json(result.gap_report), "gap_report_json"
+        _gap_report_to_json(result.gap_report),
+        "gap_report_json",
+        limit=_MAX_JSON_CHARS,
+        clean=False,
     )
 
     cfdx_mesh = None
     if result.mesh is not None:
-        if not isinstance(result.mesh, dict):
-            raise ValueError(
-                f"result.mesh must be a dict, got {type(result.mesh).__name__}"
-            )
+        if type(result.mesh) is not dict:
+            raise ValueError("result.mesh must be a dict")
         if result.mesh.get("cfdx_csr") is not None:
             # Native polyhedral topology (OpenFOAM) is used exactly as
             # supplied, after validation, whether or not the mesh dict also
@@ -1038,21 +1251,31 @@ def write_case_cfdx_h5(result: ConversionResult, output_path) -> None:
     if cfdx_mesh is not None:
         # Validate patch assignment now, not after datasets are written.
         patch_metadata = _boundary_patch_metadata(cfdx_mesh)
+        if patch_metadata[0] is not None:
+            _check_text(
+                patch_metadata[0],
+                "boundary_patches",
+                limit=_MAX_JSON_CHARS,
+                clean=False,
+            )
 
-    with h5py.File(output_path, "w") as f:
-        for key, value in attrs.items():
-            f.attrs[key] = value
-        if cfdx_mesh is not None:
-            _write_mesh_topology(f, cfdx_mesh, patch_metadata)
-        fields_grp = f.create_group("fields")
-        if scalar_fields:
-            sgrp = fields_grp.create_group("scalar")
-            for name, data in scalar_fields:
-                sgrp.create_dataset(name, data=data)
-        if vec_fields:
-            vgrp = fields_grp.create_group("vector")
-            for name, data in vec_fields:
-                vgrp.create_dataset(name, data=data)
+    def _write(temporary: pathlib.Path) -> None:
+        with h5py.File(temporary, "w") as f:
+            for key, value in attrs.items():
+                f.attrs[key] = value
+            if cfdx_mesh is not None:
+                _write_mesh_topology(f, cfdx_mesh, patch_metadata)
+            fields_grp = f.create_group("fields")
+            if scalar_fields:
+                sgrp = fields_grp.create_group("scalar")
+                for name, data in scalar_fields:
+                    sgrp.create_dataset(name, data=data)
+            if vec_fields:
+                vgrp = fields_grp.create_group("vector")
+                for name, data in vec_fields:
+                    vgrp.create_dataset(name, data=data)
+
+    _publish_atomically(destination, _write)
 
 
 def _write_mesh_topology(
@@ -1124,41 +1347,49 @@ def _gap_report_to_json(gap) -> str:
             ensure_ascii=False,
         )
 
-    raw_findings = getattr(gap, "findings", None)
-    if not isinstance(raw_findings, (list, tuple)):
-        raise ValueError("result.gap_report.findings must be a list of findings")  # noqa: TRY004
+    # Exact type + unbound revalidation: a subclass/mutated report used
+    # to be trusted through getattr/counter hooks, and unbounded finding
+    # text produced a gap_report_json the converter re-read rejects
+    # (>16 MiB) after allocating it in full.
+    if type(gap) is not GapAnalysis:
+        raise ValueError("result.gap_report must be a GapAnalysis")
+    try:
+        validated = GapAnalysis._validated(gap)
+    except Exception as exc:
+        raise ValueError("result.gap_report findings are not valid") from exc
+    if len(validated) > _MAX_ITEMS:
+        raise ValueError(f"result.gap_report exceeds {_MAX_ITEMS} findings")
     findings = []
-    for finding in raw_findings:
-        severity = getattr(getattr(finding, "severity", None), "value", None)
-        entry = {"severity": _check_text(severity, "gap finding severity")}
+    total_chars = 0
+    counts = {severity: 0 for severity in Severity}
+    for finding in validated:
+        counts[finding.severity] += 1
+        entry = {"severity": finding.severity.value}
         for attribute in ("category", "feature", "detail", "suggestion"):
-            value = getattr(finding, attribute, None)
-            entry[attribute] = (
-                "" if value is None else _check_text(value, f"gap finding {attribute}")
+            limit = _MAX_DETAIL_CHARS if attribute == "detail" else _MAX_TEXT_CHARS
+            entry[attribute] = _check_text(
+                getattr(finding, attribute),
+                f"gap finding {attribute}",
+                limit=limit,
+                clean=False,
             )
+            total_chars += len(entry[attribute]) + 32
+        if total_chars > _MAX_JSON_CHARS:
+            raise ValueError("gap_report_json is too large")
         findings.append(entry)
 
-    try:
-        summary = {
-            "supported": gap.n_supported(),
-            "approximated": gap.n_approximated(),
-            "unsupported_nonblocking": gap.n_unsupported_nonblocking(),
-            "unsupported_blocking": gap.n_unsupported_blocking(),
-            "unavailable": gap.n_unavailable(),
-            "total": len(raw_findings),
-        }
-        has_blocking = gap.has_blocking()
-    except (AttributeError, TypeError, ValueError) as exc:
-        raise ValueError(f"result.gap_report cannot be summarised: {exc}") from exc
-    for key, value in summary.items():
-        if isinstance(value, bool) or not isinstance(value, int) or value < 0:
-            raise ValueError(f"gap report count {key} is not a valid count: {value!r}")
-    if not isinstance(has_blocking, bool):
-        raise ValueError(f"gap report has_blocking is not a bool: {has_blocking!r}")  # noqa: TRY004
-
+    summary = {
+        # n_supported() semantics: supported includes approximated.
+        "supported": counts[Severity.SUPPORTED] + counts[Severity.APPROXIMATED],
+        "approximated": counts[Severity.APPROXIMATED],
+        "unsupported_nonblocking": counts[Severity.UNSUPPORTED_NONBLOCK],
+        "unsupported_blocking": counts[Severity.UNSUPPORTED_BLOCK],
+        "unavailable": counts[Severity.UNAVAILABLE],
+        "total": len(validated),
+    }
     return json.dumps(
         {
-            "has_blocking": has_blocking,
+            "has_blocking": counts[Severity.UNSUPPORTED_BLOCK] > 0,
             "summary": summary,
             "findings": findings,
         },

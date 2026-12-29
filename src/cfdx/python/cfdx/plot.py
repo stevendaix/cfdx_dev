@@ -9,6 +9,7 @@ from .metrics import SolverMetrics
 
 _MAX_ITERATION = 2**64 - 1  # native size_t iteration counter
 _MAX_POINTS = 2**64 - 1  # a point count beyond size_t is never storable
+_MAX_RESIDUALS = 4096  # same stored-residual bound as SolverMetrics
 
 
 def _validate_max_points(value: object) -> int:
@@ -24,6 +25,56 @@ def _validate_max_points(value: object) -> int:
     if not 1 <= max_points <= _MAX_POINTS:
         raise ValueError("max_points must be between 1 and 2**64 - 1")
     return max_points
+
+
+def _read_attribute(owner: object, attribute: str, label: str) -> object:
+    try:
+        return getattr(owner, attribute)
+    except Exception:  # noqa: BLE001 - a hostile attribute is invalid input
+        raise TypeError(label) from None
+
+
+def _stored_residual(metrics: SolverMetrics, residual_name: str) -> float | None:
+    """Judge the stored residual pairs, never an overridden residual().
+
+    A subclass override could return a value that was never stored, and
+    duplicate pairs mutated past the frozen dataclass must resolve
+    last-wins, matching SolverMetrics construction.
+    """
+    raw = _read_attribute(
+        metrics, "residuals", "metrics residuals must be name/value pairs"
+    )
+    if type(raw) not in (tuple, list) or len(raw) > _MAX_RESIDUALS:
+        raise TypeError("metrics residuals must be name/value pairs")
+    value: float | None = None
+    for pair in raw:
+        if type(pair) not in (tuple, list) or len(pair) != 2:
+            raise TypeError("metrics residuals must be name/value pairs")
+        key, candidate = pair
+        if type(key) is not str:
+            raise TypeError("metrics residuals must be name/value pairs")
+        if key == residual_name:
+            value = candidate
+    return value
+
+
+def _validate_points(iterations: list[object], residuals: list[object]) -> list[float]:
+    """Validate stored points, returning residuals with -0.0 normalized."""
+    normalized: list[float] = []
+    for iteration in iterations:
+        if type(iteration) is not int or not 0 <= iteration <= _MAX_ITERATION:
+            raise ValueError("history iterations must be non-negative integers")
+    for value in residuals:
+        if type(value) not in (int, float):
+            raise ValueError("history residuals must be finite real numbers")
+        try:
+            residual = float(value)
+        except OverflowError as exc:
+            raise ValueError("history residuals must be finite real numbers") from exc
+        if not math.isfinite(residual):
+            raise ValueError("history residuals must be finite real numbers")
+        normalized.append(0.0 if residual == 0 else residual)
+    return normalized
 
 
 class MetricsHistory:
@@ -42,18 +93,16 @@ class MetricsHistory:
         # a hostile subclass could raise from __bool__ instead of validating.
         if type(residual_name) is not str or not residual_name:
             raise TypeError("residual_name must be a non-empty string")
-        try:
-            value = metrics.residual(residual_name)
-        except Exception:  # noqa: BLE001 - junk residuals are invalid input
-            # Residuals mutated past the frozen SolverMetrics dataclass
-            # must be rejected here, not escape raw from residual().
-            raise TypeError("metrics residuals must be name/value pairs") from None
-        if metrics.iteration is None or value is None:
+        value = _stored_residual(metrics, residual_name)
+        raw_iteration = _read_attribute(
+            metrics, "iteration", "metrics iteration must be readable"
+        )
+        if raw_iteration is None or value is None:
             return
-        if isinstance(metrics.iteration, bool):
+        if isinstance(raw_iteration, bool):
             raise TypeError("metrics iteration must be a non-negative integer")
         try:
-            iteration = operator.index(metrics.iteration)
+            iteration = operator.index(raw_iteration)  # type: ignore[arg-type]
         except Exception:  # noqa: BLE001 - a hostile __index__ is invalid input
             raise ValueError(
                 "metrics iteration must be a non-negative integer"
@@ -70,16 +119,35 @@ class MetricsHistory:
             raise ValueError("residual value must be a finite real number") from exc
         if not math.isfinite(residual):
             raise ValueError("residual value must be a finite real number")
+        residual = 0.0 if residual == 0 else residual
         # max_points and the two lists are public: revalidate before
         # mutating so a mutated bound cannot silently unbound or empty
-        # the history, and a desynced history is rejected, not extended.
-        max_points = _validate_max_points(self.max_points)
-        _validate_history_lists(self.iterations, self.residuals)
-        self.max_points = max_points
-        self.iterations.append(iteration)
-        self.residuals.append(residual)
-        del self.iterations[:-max_points]
-        del self.residuals[:-max_points]
+        # the history, a desynced history is rejected, not extended, and
+        # junk already stored in the retained tail is rejected here
+        # instead of being carried into the plot.
+        max_points = _validate_max_points(
+            _read_attribute(self, "max_points", "history max_points must be readable")
+        )
+        iterations = _read_attribute(
+            self, "iterations", "history iterations must be readable"
+        )
+        residuals = _read_attribute(
+            self, "residuals", "history residuals must be readable"
+        )
+        _validate_history_lists(iterations, residuals)
+        assert isinstance(iterations, list) and isinstance(residuals, list)
+        keep = max_points - 1
+        retained_iterations = iterations[-keep:] if keep else []
+        retained_residuals = residuals[-keep:] if keep else []
+        normalized = _validate_points(retained_iterations, retained_residuals)
+        try:
+            self.max_points = max_points
+        except Exception:  # noqa: BLE001 - a hostile attribute is invalid input
+            raise TypeError("history max_points must be writable") from None
+        iterations[:] = retained_iterations
+        residuals[:] = normalized
+        iterations.append(iteration)
+        residuals.append(residual)
 
 
 def _validate_history_lists(iterations: object, residuals: object) -> None:
@@ -93,29 +161,33 @@ def create_metrics_plot(history: MetricsHistory):
     """Create a pyqtgraph PlotWidget from history, importing it lazily."""
     if not isinstance(history, MetricsHistory):
         raise TypeError("history must be a MetricsHistory")
-    # Validate every point before importing pyqtgraph, as probe_plot
-    # validates every sample before touching the widget: junk mutated
-    # into the public lists must be rejected here, not crash or be
-    # silently plotted downstream.
-    _validate_history_lists(history.iterations, history.residuals)
-    for iteration in history.iterations:
-        if type(iteration) is not int or not 0 <= iteration <= _MAX_ITERATION:
-            raise ValueError("history iterations must be non-negative integers")
-    for value in history.residuals:
-        if type(value) not in (int, float):
-            raise ValueError("history residuals must be finite real numbers")
-        try:
-            residual = float(value)
-        except OverflowError as exc:
-            raise ValueError("history residuals must be finite real numbers") from exc
-        if not math.isfinite(residual):
-            raise ValueError("history residuals must be finite real numbers")
+    # Snapshot and validate every point before importing pyqtgraph, as
+    # probe_plot validates every sample before touching the widget: junk
+    # mutated into the public lists must be rejected here, not crash or
+    # be silently plotted downstream, and the stored length must respect
+    # the history bound instead of plotting without limit. Drawing reads
+    # only this snapshot, never the caller's lists again.
+    max_points = _validate_max_points(
+        _read_attribute(history, "max_points", "history max_points must be readable")
+    )
+    iterations = _read_attribute(
+        history, "iterations", "history iterations must be readable"
+    )
+    residuals = _read_attribute(
+        history, "residuals", "history residuals must be readable"
+    )
+    _validate_history_lists(iterations, residuals)
+    assert isinstance(iterations, list) and isinstance(residuals, list)
+    if len(iterations) > max_points:
+        raise ValueError("history length must not exceed max_points")
+    snapshot_iterations = list(iterations)
+    snapshot_residuals = _validate_points(snapshot_iterations, list(residuals))
     try:
         import pyqtgraph as pg
     except ImportError as exc:
         raise RuntimeError("pyqtgraph is required for metrics plots") from exc
     plot = pg.PlotWidget()
-    plot.plot(history.iterations, history.residuals)
+    plot.plot(snapshot_iterations, snapshot_residuals)
     plot.setLabel("bottom", "Iteration")
     plot.setLabel("left", "Residual")
     return plot

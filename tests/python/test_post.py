@@ -81,3 +81,76 @@ def test_reduce_values_rejects_non_finite_or_non_numeric(values: list) -> None:
 def test_reduce_values_rejects_string_input() -> None:
     with pytest.raises(TypeError):
         reduce_values("123")  # type: ignore[arg-type]
+
+
+def test_post_boundaries_fail_closed(tmp_path: Path, monkeypatch) -> None:
+    import os
+
+    import cfdx.post as post_module
+    from cfdx.post import MonitorPoint
+
+    class HostileStr(str):
+        def strip(self, *args, **kwargs):  # type: ignore[no-untyped-def]
+            raise RuntimeError("boom")
+
+    class HostileFloat(float):
+        def __float__(self) -> float:
+            raise RuntimeError("boom")
+
+    class HostileDict(dict):
+        def items(self):  # type: ignore[no-untyped-def]
+            raise RuntimeError("boom")
+
+    class HostilePath(os.PathLike):
+        def __fspath__(self) -> str:
+            raise RuntimeError("boom")
+
+    # Hostile subclasses are judged on their stored value, never raw.
+    assert MonitorPoint(HostileFloat(1), {"drag": HostileFloat(2)}).values == {
+        "drag": 2.0
+    }
+    with pytest.raises((TypeError, ValueError)):
+        MonitorPoint(0, {HostileStr("drag"): 1})
+    with pytest.raises((TypeError, ValueError)):
+        MonitorPoint(0, HostileDict(drag=1))
+    with pytest.raises(TypeError):
+        read_monitor_csv(HostilePath())  # type: ignore[arg-type]
+    # Unclean or unbounded names/columns are rejected, not stored/echoed.
+    for bad_name in ("drag\u202e", "dra\ng", "x" * 1025):
+        with pytest.raises(ValueError):
+            MonitorPoint(0, {bad_name: 1})
+        with pytest.raises(ValueError):
+            read_monitor_csv(_write_csv(tmp_path, f"time,{bad_name}\n0,1\n"))
+    with pytest.raises(ValueError):
+        MonitorPoint(0, {f"v{i}": 1 for i in range(4097)})
+    # -0.0 time normalizes like the other monitor artifacts.
+    import math
+
+    assert math.copysign(1.0, MonitorPoint(-0.0, {}).time) == 1.0
+    # Directory, empty and FIFO paths fail cleanly without blocking.
+    with pytest.raises(ValueError):
+        read_monitor_csv(tmp_path)
+    with pytest.raises(ValueError):
+        read_monitor_csv("")  # type: ignore[arg-type]
+    fifo = tmp_path / "monitor.fifo"
+    os.mkfifo(fifo)
+    with pytest.raises(ValueError):
+        read_monitor_csv(fifo)
+    # Oversized numeric tokens are rejected without echoing the token.
+    with pytest.raises(ValueError) as excinfo:
+        read_monitor_csv(_write_csv(tmp_path, "time,drag\n0," + "1" * 5000 + "\n"))
+    assert "1111" not in str(excinfo.value)
+    # Row and reduction counts are bounded.
+    monkeypatch.setattr(post_module, "_MAX_POINTS", 2)
+    with pytest.raises(ValueError):
+        read_monitor_csv(_write_csv(tmp_path, "time,drag\n0,1\n1,2\n2,3\n"))
+    monkeypatch.setattr(post_module, "_MAX_REDUCED_VALUES", 2)
+    with pytest.raises(ValueError):
+        reduce_values(iter([1.0, 2.0, 3.0]))
+
+    def hostile_values():  # type: ignore[no-untyped-def]
+        yield 1.0
+        raise RuntimeError("boom")
+
+    with pytest.raises((TypeError, ValueError)):
+        reduce_values(hostile_values())

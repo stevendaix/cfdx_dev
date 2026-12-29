@@ -364,3 +364,206 @@ def test_pipeline_adapter_exception_recorded(
     result = pipeline_convert(source, solver="su2")
     assert result.success is False
     assert any("boom" in f.detail for f in result.gap_report.findings)
+
+
+def test_pipeline_hostile_adapter_failures_become_findings(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from cfdx.io.gap_analysis import GapAnalysis
+
+    source = tmp_path / "case.su2"
+    source.write_text("NDIME= 2\n", encoding="utf-8")
+
+    class HugeErrorAdapter:
+        def convert(self, path, result):  # type: ignore[no-untyped-def]
+            raise RuntimeError("x" * 100_000)
+
+    monkeypatch.setattr(
+        pipeline_module, "create_adapter", lambda solver: HugeErrorAdapter()
+    )
+    result = pipeline_convert(source, solver="su2")
+    assert result.success is False
+    assert all(len(f.detail) <= 16_384 for f in result.gap_report.findings)
+
+    class BadStrError(Exception):
+        def __str__(self) -> str:
+            raise RuntimeError("unprintable")
+
+    class BadStrAdapter:
+        def convert(self, path, result):  # type: ignore[no-untyped-def]
+            raise BadStrError()
+
+    monkeypatch.setattr(
+        pipeline_module, "create_adapter", lambda solver: BadStrAdapter()
+    )
+    result = pipeline_convert(source, solver="su2")
+    assert result.success is False
+
+    class SilentFailureAdapter:
+        def convert(self, path, result):  # type: ignore[no-untyped-def]
+            return False
+
+    monkeypatch.setattr(
+        pipeline_module, "create_adapter", lambda solver: SilentFailureAdapter()
+    )
+    result = pipeline_convert(source, solver="su2")
+    assert result.success is False
+    assert result.gap_report.findings
+
+    class SubGap(GapAnalysis):
+        pass
+
+    class SubGapAdapter:
+        def convert(self, path, result):  # type: ignore[no-untyped-def]
+            result.gap_report = SubGap()
+            result.gap_report.supported("mesh", "points")
+            return True
+
+    monkeypatch.setattr(
+        pipeline_module, "create_adapter", lambda solver: SubGapAdapter()
+    )
+    out = tmp_path / "out"
+    result = pipeline_convert(source, output_path=out, solver="su2")
+    assert (out / "gap_analysis.json").exists()
+    assert any(f.feature == "points" for f in result.gap_report.findings)
+
+
+def test_pipeline_solver_and_path_arguments_are_exact_and_bounded(
+    tmp_path: Path,
+) -> None:
+    from cfdx.io.pipeline import create_adapter
+
+    class SpoofSolver(str):
+        def strip(self, *args):  # type: ignore[no-untyped-def]
+            return self
+
+        def lower(self):  # type: ignore[no-untyped-def]
+            return self
+
+        def __hash__(self) -> int:
+            return hash("su2")
+
+        def __eq__(self, other: object) -> bool:
+            return True
+
+    with pytest.raises(TypeError):
+        create_adapter(SpoofSolver("evil"))  # type: ignore[arg-type]
+    with pytest.raises(ValueError, match="Unknown solver") as excinfo:
+        create_adapter("x" * 100_000)
+    assert len(str(excinfo.value)) < 1_000
+
+    class BadRepr:
+        def __repr__(self) -> str:
+            raise RuntimeError("repr boom")
+
+    with pytest.raises(TypeError):
+        create_adapter(BadRepr())  # type: ignore[arg-type]
+    with pytest.raises(ValueError):
+        detect_adapter("x" * 100_000 + ".su2")
+
+    class BadPathStr(str):
+        def strip(self, *args):  # type: ignore[no-untyped-def]
+            raise RuntimeError("strip boom")
+
+    with pytest.raises(TypeError):
+        detect_adapter(BadPathStr("case.su2"))  # type: ignore[arg-type]
+
+
+def test_pipeline_malformed_mesh_never_crashes_output(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    source = tmp_path / "case.su2"
+    source.write_text("NDIME= 2\n", encoding="utf-8")
+    points = [[0.0, 0.0, 0.0], [1.0, 0.0, 0.0], [0.0, 1.0, 0.0]]
+
+    class BadDict(dict):
+        def get(self, *args):  # type: ignore[no-untyped-def]
+            raise RuntimeError("get boom")
+
+    class BadArray:
+        def __array__(self, *args, **kwargs):  # type: ignore[no-untyped-def]
+            raise RuntimeError("array boom")
+
+    meshes = [
+        BadDict(points=points),
+        {"points": points, "cells": {"triangle": BadArray()}},
+        {"points": points, "cells": {"triangle": [[0, 1, 999]]}},
+        {"points": points, "cells": {"x" * 100_000: [[0, 1, 2]]}},
+    ]
+    for index, mesh in enumerate(meshes):
+
+        class MeshAdapter:
+            def convert(self, path, result, mesh=mesh):  # type: ignore[no-untyped-def]
+                result.mesh = mesh
+                return True
+
+        monkeypatch.setattr(
+            pipeline_module, "create_adapter", lambda solver: MeshAdapter()
+        )
+        out = tmp_path / f"out{index}"
+        result = pipeline_convert(source, output_path=out, solver="su2")
+        assert (out / "gap_analysis.json").exists()
+        assert any(f.feature == "mesh_vtk" for f in result.gap_report.findings)
+        assert all(len(f.detail) <= 16_384 for f in result.gap_report.findings)
+
+
+def test_pipeline_saturne_exports_deduped_and_silent_import_reported(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    source = tmp_path / "case.xml"
+    source.write_text("<x/>\n", encoding="utf-8")
+    calls: list[str] = []
+
+    class SaturneAdapter:
+        def __init__(self) -> None:
+            self.readable_neutral_exports = [
+                str(tmp_path / "results.vtk"),
+                str(tmp_path / "./results.vtk"),
+            ]
+
+        def convert(self, path, result):  # type: ignore[no-untyped-def]
+            return True
+
+        def import_results(self, path, result):  # type: ignore[no-untyped-def]
+            calls.append(path)
+            return False
+
+    monkeypatch.setattr(
+        pipeline_module, "create_adapter", lambda solver: SaturneAdapter()
+    )
+    result = pipeline_convert(source, solver="saturne", include_results=True)
+    assert calls == [str(tmp_path / "results.vtk")]
+    # A silent False from import_results is reported, not swallowed.
+    assert any(f.category == "results" for f in result.gap_report.findings)
+
+
+def test_pipeline_output_targets_preflighted(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    source = tmp_path / "mesh.vtk"
+    source.write_text("original", encoding="utf-8")
+
+    class OkAdapter:
+        def convert(self, path, result):  # type: ignore[no-untyped-def]
+            result.mesh = {
+                "points": [[0.0, 0.0, 0.0]],
+                "cells": {"vertex": [[0]]},
+            }
+            return True
+
+    monkeypatch.setattr(pipeline_module, "create_adapter", lambda solver: OkAdapter())
+    # Writing mesh.vtk into the case directory would overwrite the source.
+    with pytest.raises(ValueError, match="overwrite"):
+        pipeline_convert(source, output_path=tmp_path, solver="saturne")
+    assert source.read_text(encoding="utf-8") == "original"
+
+    out = tmp_path / "out"
+    (out / "gap_analysis.md").mkdir(parents=True)
+    with pytest.raises(ValueError, match="not a regular file"):
+        pipeline_convert(source, output_path=out, solver="saturne")
+
+
+def test_detect_adapter_does_not_open_fifo(tmp_path: Path) -> None:
+    fifo = tmp_path / "pipefile"
+    os.mkfifo(fifo)
+    assert detect_adapter(fifo) is None

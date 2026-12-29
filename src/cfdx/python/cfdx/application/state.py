@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import os
+import unicodedata
 from collections.abc import Iterable, Mapping
 from dataclasses import dataclass
 from math import isfinite
@@ -10,50 +11,109 @@ from pathlib import Path
 from typing import TYPE_CHECKING, Any
 
 from ..session import CaseNode, CFDXSession, SimulationState
-from .results import ResultsState
-from .workflow import WorkflowStepState, build_workflow_state
+from .results import ResultFrameState, ResultsState
+from .workflow import WorkflowStatus, WorkflowStepState, build_workflow_state
 
 if TYPE_CHECKING:
     from ..execution import ExecutionController
 
+# Snapshot text is displayed by every frontend, so it follows the
+# neighbouring clean-text contracts (exact str, no Cc/Cf/Cs/Zl/Zp) with
+# the same 4096-char display/path cap and 4096-entry collection cap.
+# Counts (revisions, iteration, monitor samples) use the native UInt64
+# bound instead: a long run legitimately archives more than 4096
+# monitor samples, but an unbounded count poisons int->str formatting.
+_MAX_TEXT_CHARS = 4096
+# Workflow messages carry diagnostic text, whose producer contract
+# (setup_model) already bounds messages at 16384 chars.
+_MAX_MESSAGE_CHARS = 16384
+_MAX_ENTRIES = 4096
+_MAX_COUNT = 2**64 - 1
+_UNCLEAN_CATEGORIES = frozenset({"Cc", "Cf", "Cs", "Zl", "Zp"})
 
-def _require_text(value: Any, what: str, *, allow_empty: bool = False) -> str:
-    if not isinstance(value, str) or (not allow_empty and not value.strip()):
+
+def _require_text(
+    value: Any,
+    what: str,
+    *,
+    allow_empty: bool = False,
+    max_chars: int = _MAX_TEXT_CHARS,
+    allow_newlines: bool = False,
+) -> str:
+    # Exact str only: a hostile subclass overriding strip/hash crashed
+    # validation (or was stored and crashed downstream), and
+    # bidi/format or line/paragraph separators were displayed verbatim
+    # unlike every neighbouring label.
+    if type(value) is not str or (not allow_empty and not value.strip()):
         raise ValueError(
             f"{what} must be a {'string' if allow_empty else 'non-empty string'}"
         )
-    try:
-        value.encode("utf-8")
-    except UnicodeEncodeError as exc:
-        raise ValueError(f"{what} must be encodable as UTF-8") from exc
+    if len(value) > max_chars:
+        raise ValueError(f"{what} is too long")
+    if any(
+        unicodedata.category(char) in _UNCLEAN_CATEGORIES
+        and not (allow_newlines and char in "\n\r\t")
+        for char in value
+    ):
+        raise ValueError(f"{what} must be clean text")
     return value
 
 
-def _require_optional_text(value: Any, what: str) -> str | None:
+def _require_optional_text(
+    value: Any,
+    what: str,
+    *,
+    max_chars: int = _MAX_TEXT_CHARS,
+    allow_newlines: bool = False,
+) -> str | None:
     if value is None:
         return None
-    return _require_text(value, what, allow_empty=True)
+    return _require_text(
+        value,
+        what,
+        allow_empty=True,
+        max_chars=max_chars,
+        allow_newlines=allow_newlines,
+    )
 
 
 def _require_bool(value: Any, what: str) -> bool:
-    if not isinstance(value, bool):
+    if type(value) is not bool:
         raise TypeError(f"{what} must be a bool")
     return value
 
 
 def _require_count(value: Any, what: str) -> int:
-    if isinstance(value, bool) or not isinstance(value, int) or value < 0:
+    # Exact int only: a hostile subclass overriding __lt__ crashed
+    # validation with a raw RuntimeError, and an unbounded count
+    # (10**5000) crashed int->str formatting downstream.
+    if type(value) is not int or value < 0 or value > _MAX_COUNT:
         raise ValueError(f"{what} must be a non-negative integer")
     return value
 
 
-def _require_tuple(value: Any, what: str, item_type: type | None = None) -> tuple:
-    if isinstance(value, (str, bytes, Mapping)) or not isinstance(value, (tuple, list)):
+def _require_time(value: Any) -> float:
+    if type(value) not in (int, float):
+        raise TypeError("execution time must be a number")
+    try:
+        number = float(value)
+    except OverflowError:
+        raise ValueError("execution time must be finite") from None
+    if not isfinite(number):
+        raise ValueError("execution time must be finite")
+    # Normalize -0.0 so snapshots never carry a signed zero.
+    return 0.0 if number == 0 else number
+
+
+def _require_tuple(value: Any, what: str) -> tuple:
+    # Exact tuple/list only: a hostile subclass crashed iteration with
+    # a raw RuntimeError, and an unbounded collection flooded every
+    # frontend rendering the snapshot.
+    if type(value) not in (tuple, list):
         raise TypeError(f"{what} must be a tuple")
-    items = tuple(value)
-    if item_type is not None and not all(isinstance(item, item_type) for item in items):
-        raise TypeError(f"{what} must contain only {item_type.__name__}")
-    return items
+    if len(value) > _MAX_ENTRIES:
+        raise ValueError(f"{what} has too many entries")
+    return tuple(value)
 
 
 @dataclass(frozen=True)
@@ -63,7 +123,10 @@ class ProjectState:
     dirty: bool
 
     def __post_init__(self) -> None:
-        _require_text(self.name, "project name", allow_empty=True)
+        # case_io loads case names with allow_newlines=True, so a loaded
+        # name may legitimately contain newlines; format/bidi characters
+        # stay rejected.
+        _require_text(self.name, "project name", allow_empty=True, allow_newlines=True)
         if self.path is not None:
             _require_text(self.path, "project path")
         _require_bool(self.dirty, "project dirty")
@@ -91,12 +154,79 @@ class ExecutionState:
 
     def __post_init__(self) -> None:
         _require_count(self.iteration, "execution iteration")
-        if isinstance(self.time, bool) or not isinstance(self.time, (int, float)):
-            raise TypeError("execution time must be a number")
-        if not isfinite(self.time):
-            raise ValueError("execution time must be finite")
-        object.__setattr__(self, "time", float(self.time))
+        object.__setattr__(self, "time", _require_time(self.time))
         _require_count(self.monitor_sample_count, "monitor sample count")
+
+
+def _validate_project(value: Any) -> ProjectState:
+    # Exact type plus re-validation: a subclass can override a field
+    # with a hostile property, and object.__setattr__ can tamper with
+    # a frozen snapshot after construction; either previously entered
+    # ApplicationState verbatim and poisoned every frontend refresh.
+    if type(value) is not ProjectState:
+        raise TypeError("project must be a ProjectState")
+    value.__post_init__()
+    return value
+
+
+def _validate_selection(value: Any) -> SelectionState:
+    if type(value) is not SelectionState:
+        raise TypeError("selection must be a SelectionState")
+    value.__post_init__()
+    return value
+
+
+def _validate_execution(value: Any) -> ExecutionState:
+    if type(value) is not ExecutionState:
+        raise TypeError("execution must be an ExecutionState")
+    value.__post_init__()
+    return value
+
+
+def _validate_results(value: Any) -> ResultsState:
+    if type(value) is not ResultsState:
+        raise TypeError("results must be a ResultsState")
+    if type(value.frames) in (tuple, list):
+        for frame in value.frames:
+            if type(frame) is not ResultFrameState:
+                raise TypeError("results frames must be ResultFrameState entries")
+            frame.__post_init__()
+    value.__post_init__()
+    return value
+
+
+def _validate_case_node(value: Any) -> CaseNode:
+    if type(value) is not CaseNode:
+        raise TypeError("case_tree must contain only CaseNode")
+    _require_text(value.id, "case node id")
+    _require_text(value.label, "case node label")
+    _require_text(value.kind, "case node kind")
+    if value.parent is not None:
+        _require_text(value.parent, "case node parent")
+    value.__post_init__()
+    return value
+
+
+def _validate_workflow_step(value: Any) -> WorkflowStepState:
+    if type(value) is not WorkflowStepState:
+        raise TypeError("workflow must contain only WorkflowStepState")
+    _require_text(value.id, "workflow step id")
+    _require_text(value.label, "workflow step label")
+    _require_text(value.kind, "workflow step kind")
+    if type(value.status) is not WorkflowStatus:
+        raise TypeError("workflow step status must be a WorkflowStatus")
+    if value.parent is not None:
+        _require_text(value.parent, "workflow step parent")
+    # Diagnostic messages may span lines (the setup_model producer
+    # allows newlines); bidi/format controls stay rejected.
+    _require_optional_text(
+        value.message,
+        "workflow step message",
+        max_chars=_MAX_MESSAGE_CHARS,
+        allow_newlines=True,
+    )
+    value.__post_init__()
+    return value
 
 
 @dataclass(frozen=True)
@@ -114,7 +244,7 @@ class ApplicationState:
     selection: SelectionState
     capabilities: tuple[str, ...]
     diagnostics: tuple[Any, ...]
-    case_tree: tuple[Any, ...]
+    case_tree: tuple[CaseNode, ...]
     workflow: tuple[WorkflowStepState, ...]
     results: ResultsState
     # A successful setup-validator invocation, not a physical qualification.
@@ -124,9 +254,8 @@ class ApplicationState:
     validation_with_mesh: bool = False
 
     def __post_init__(self) -> None:
-        if not isinstance(self.project, ProjectState):
-            raise TypeError("project must be a ProjectState")
-        if not isinstance(self.simulation_state, SimulationState):
+        _validate_project(self.project)
+        if type(self.simulation_state) is not SimulationState:
             raise TypeError("simulation_state must be a SimulationState")
         for name in (
             "case_revision",
@@ -136,27 +265,32 @@ class ApplicationState:
         ):
             _require_count(getattr(self, name), name)
         _require_bool(self.requires_restart, "requires_restart")
-        if not isinstance(self.execution, ExecutionState):
-            raise TypeError("execution must be an ExecutionState")
-        if not isinstance(self.selection, SelectionState):
-            raise TypeError("selection must be a SelectionState")
-        capabilities = _require_tuple(self.capabilities, "capabilities", str)
+        _validate_execution(self.execution)
+        _validate_selection(self.selection)
+        capabilities = _require_tuple(self.capabilities, "capabilities")
         for capability in capabilities:
             _require_text(capability, "capability")
-        object.__setattr__(self, "capabilities", capabilities)
+        # Same normalisation as the builder, so direct construction
+        # cannot produce a snapshot with duplicate/unsorted capabilities.
+        object.__setattr__(self, "capabilities", tuple(sorted(set(capabilities))))
         object.__setattr__(
             self, "diagnostics", _require_tuple(self.diagnostics, "diagnostics")
         )
-        object.__setattr__(
-            self, "case_tree", _require_tuple(self.case_tree, "case_tree", CaseNode)
+        case_tree = tuple(
+            _validate_case_node(node)
+            for node in _require_tuple(self.case_tree, "case_tree")
         )
-        object.__setattr__(
-            self,
-            "workflow",
-            _require_tuple(self.workflow, "workflow", WorkflowStepState),
+        if len({node.id for node in case_tree}) != len(case_tree):
+            raise ValueError("case_tree node ids must be unique")
+        object.__setattr__(self, "case_tree", case_tree)
+        workflow = tuple(
+            _validate_workflow_step(step)
+            for step in _require_tuple(self.workflow, "workflow")
         )
-        if not isinstance(self.results, ResultsState):
-            raise TypeError("results must be a ResultsState")
+        if len({step.id for step in workflow}) != len(workflow):
+            raise ValueError("workflow step ids must be unique")
+        object.__setattr__(self, "workflow", workflow)
+        _validate_results(self.results)
         for name in (
             "validation_performed",
             "validation_current",
@@ -179,10 +313,21 @@ class ApplicationState:
 def _iterable_items(value: Any, what: str) -> tuple:
     if value is None or isinstance(value, (str, bytes, Mapping)):
         raise TypeError(f"{what} must be an iterable, not {type(value).__name__}")
+    # Bounded collection: an unbounded/hostile iterable must not be
+    # materialised whole before the snapshot cap applies, and a
+    # hostile iterator must fail as a TypeError, not a raw error.
+    items: list[Any] = []
     try:
-        return tuple(value)
-    except TypeError as exc:
+        iterator = iter(value)
+        for item in iterator:
+            items.append(item)
+            if len(items) > _MAX_ENTRIES:
+                break
+    except Exception as exc:
         raise TypeError(f"{what} must be an iterable") from exc
+    if len(items) > _MAX_ENTRIES:
+        raise ValueError(f"{what} has too many entries")
+    return tuple(items)
 
 
 def build_application_state(
@@ -203,20 +348,25 @@ def build_application_state(
     if not isinstance(session, CFDXSession):
         raise TypeError("session must be a CFDXSession")
     _require_bool(dirty, "dirty")
-    if selection is not None and not isinstance(selection, SelectionState):
-        raise TypeError("selection must be a SelectionState or None")
-    if results is not None and not isinstance(results, ResultsState):
-        raise TypeError("results must be a ResultsState or None")
+    if selection is not None:
+        _validate_selection(selection)
+    if results is not None:
+        _validate_results(results)
 
     path: str | None = None
     if project_path is not None:
         if isinstance(project_path, (str, os.PathLike)):
-            raw = os.fspath(project_path)
+            try:
+                raw = os.fspath(project_path)
+            except Exception as exc:
+                raise TypeError("project_path must be a string, path, or None") from exc
         else:
             raise TypeError("project_path must be a string, path, or None")
-        if not isinstance(raw, str):
+        if type(raw) is not str:
             raise TypeError("project_path must resolve to a string path")
-        path = str(Path(_require_text(raw, "project_path")))
+        path = _require_text(
+            str(Path(_require_text(raw, "project_path"))), "project_path"
+        )
 
     capability_items = _iterable_items(capabilities, "capabilities")
     for capability in capability_items:
@@ -227,12 +377,21 @@ def build_application_state(
     latest_metrics = None
     execution_error = None
     if controller is not None:
-        latest_metrics = getattr(controller, "latest_metrics", None)
-        execution_error = getattr(controller, "error", None)
-        monitor_series = getattr(controller, "monitor_series", None)
+        try:
+            latest_metrics = getattr(controller, "latest_metrics", None)
+            execution_error = getattr(controller, "error", None)
+            monitor_series = getattr(controller, "monitor_series", None)
+            samples = (
+                getattr(monitor_series, "samples", None)
+                if monitor_series is not None
+                else None
+            )
+        except Exception as exc:
+            raise TypeError("controller state must be readable") from exc
         if monitor_series is not None:
-            samples = getattr(monitor_series, "samples", None)
-            if not isinstance(samples, (list, tuple)):
+            # Exact list/tuple only: a hostile subclass lied about its
+            # length (negative/huge) and poisoned the sample count.
+            if type(samples) not in (list, tuple):
                 raise TypeError("controller monitor samples must be a list or tuple")
             monitor_count = len(samples)
 
@@ -256,7 +415,7 @@ def build_application_state(
             error=execution_error,
         ),
         selection=selection if selection is not None else SelectionState(),
-        capabilities=tuple(sorted(set(capability_items))),
+        capabilities=capability_items,
         diagnostics=diagnostics_tuple,
         case_tree=_iterable_items(session.case_tree(), "case_tree"),
         workflow=build_workflow_state(session, diagnostics=diagnostics_tuple),

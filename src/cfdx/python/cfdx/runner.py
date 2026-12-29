@@ -7,6 +7,7 @@ import os
 import signal
 import subprocess
 import threading
+import unicodedata
 from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass
 from pathlib import Path
@@ -24,30 +25,34 @@ def validate_command(command: Sequence[str]) -> tuple[str, ...]:
     a mapping would silently contribute only its keys, and non-string
     items used to be coerced (``None`` became the argument ``"None"``).
     """
-    if isinstance(command, (str, bytes, bytearray)) or not command:
-        raise ValueError("command must be a non-empty sequence of arguments")
-    if isinstance(command, (Mapping, set, frozenset)):
-        raise ValueError(  # noqa: TRY004 - same contract as a bare string
+    if isinstance(command, (str, bytes, bytearray, Mapping, set, frozenset)):
+        raise ValueError(  # noqa: TRY004 - same contract as an empty sequence
             "command must be a non-empty sequence of arguments"
         )
     try:
-        items = tuple(command)
-    except TypeError:
+        raw_items = tuple(command)
+    except Exception:  # noqa: BLE001 - a hostile __iter__ is invalid input
         raise ValueError("command must be a non-empty sequence of arguments") from None
-    if not items:
+    if not raw_items:
         raise ValueError("command must be a non-empty sequence of arguments")
-    for item in items:
+    # Judge and return exact str copies: __contains__/__bool__/__len__ on
+    # a hostile subclass can hide a NUL byte or an empty executable from
+    # the checks while exec receives the stored text.
+    items: list[str] = []
+    for item in raw_items:
         if not isinstance(item, str):
             raise TypeError("command arguments must be strings")
-        if "\x00" in item:
+        exact = str.__str__(item)
+        if "\x00" in exact:
             raise ValueError("command arguments must not contain NUL bytes")
         try:
-            os.fsencode(item)
+            os.fsencode(exact)
         except UnicodeEncodeError:
             raise ValueError("command arguments must be encodable for exec") from None
+        items.append(exact)
     if not items[0]:
         raise ValueError("command executable must not be empty")
-    return items
+    return tuple(items)
 
 
 def validate_timeout(timeout: float) -> float:
@@ -55,7 +60,13 @@ def validate_timeout(timeout: float) -> float:
     if isinstance(timeout, bool) or not isinstance(timeout, (int, float)):
         raise TypeError("timeout must be a number of seconds")
     try:
-        value = float(timeout)
+        # Exact slot: a hostile __float__ must not raise raw or make a
+        # negative/NaN stored value look like a valid timeout.
+        value = (
+            float.__float__(timeout)
+            if isinstance(timeout, float)
+            else int.__float__(timeout)
+        )
     except OverflowError:
         raise ValueError("timeout is too large") from None
     if not math.isfinite(value) or value < 0.0 or value > _MAX_TIMEOUT_SECONDS:
@@ -64,21 +75,34 @@ def validate_timeout(timeout: float) -> float:
 
 
 def validate_path(value: Path | str | os.PathLike[str], name: str) -> Path:
+    label = str.__str__(name) if isinstance(name, str) else "path"
     if isinstance(value, (bytes, bytearray)) or not isinstance(
         value, (str, os.PathLike)
     ):
-        raise TypeError(f"{name} must be a path")
-    # Path("") is Path("."), so check the raw text first: an empty cwd or
-    # output_dir must not silently become the current directory.
-    if isinstance(value, str) and not value.strip():
-        raise ValueError(f"{name} must not be empty or blank")
-    path = Path(value)
+        raise TypeError(f"{label} must be a path")
+    if isinstance(value, str):
+        raw: object = value
+    else:
+        try:
+            raw = os.fspath(value)
+        except Exception:  # noqa: BLE001 - a hostile __fspath__ is invalid input
+            raise TypeError(f"{label} must be a path") from None
+    if not isinstance(raw, str):
+        raise TypeError(f"{label} must be a path")
+    # Judge the stored text: strip/__contains__ on a hostile subclass can
+    # raise raw or hide a blank/NUL path. Path("") is Path("."), so check
+    # the raw text first: an empty cwd or output_dir must not silently
+    # become the current directory.
+    exact = str.__str__(raw)
+    if not exact.strip():
+        raise ValueError(f"{label} must not be empty or blank")
+    path = Path(exact)
     if not str(path).strip() or "\x00" in str(path):
-        raise ValueError(f"{name} must not be empty or contain NUL bytes")
+        raise ValueError(f"{label} must not be empty or contain NUL bytes")
     try:
         os.fsencode(str(path))
     except UnicodeEncodeError:
-        raise ValueError(f"{name} must be encodable for exec") from None
+        raise ValueError(f"{label} must be encodable for exec") from None
     return path
 
 
@@ -91,20 +115,33 @@ def validate_restart_option(restart_option: str | None) -> str | None:
 
     ``"foo"`` would become a positional argument and ``"--x=y"`` would
     leave the restart path as a stray positional; the path is always
-    appended as the following argument.
+    appended as the following argument. ``"--"`` is the conventional
+    end-of-options marker, so it would likewise demote the path to a
+    positional instead of naming the restart option.
     """
-    if restart_option is not None and (
-        not isinstance(restart_option, str)
-        or len(restart_option) < 2
-        or not restart_option.startswith("-")
-        or "=" in restart_option
+    if restart_option is None:
+        return None
+    if not isinstance(restart_option, str):
+        raise ValueError(  # noqa: TRY004 - same contract as a bad token
+            "restart_option must be a single option token"
+        )
+    # Judge and return the stored text: len/startswith/__contains__/
+    # __iter__ on a hostile subclass can report a valid token while exec
+    # receives "x", "--x=y z" or a NUL byte.
+    exact = str.__str__(restart_option)
+    if (
+        len(exact) < 2
+        or exact == "--"
+        or not exact.startswith("-")
+        or "=" in exact
         or any(
-            char.isspace() or char == "\x00" or ord(char) < 0x20
-            for char in restart_option
+            char.isspace()
+            or unicodedata.category(char) in {"Cc", "Cf", "Cs", "Zl", "Zp"}
+            for char in exact
         )
     ):
         raise ValueError("restart_option must be a single option token")
-    return restart_option
+    return exact
 
 
 @dataclass(frozen=True)
@@ -116,6 +153,9 @@ class ProcessResult:
     def __post_init__(self) -> None:
         if isinstance(self.returncode, bool) or not isinstance(self.returncode, int):
             raise TypeError("returncode must be an integer")
+        # Store the exact int: a hostile subclass would otherwise raise
+        # raw on the first comparison or hash by a consumer.
+        object.__setattr__(self, "returncode", int.__int__(self.returncode))
         object.__setattr__(self, "command", validate_command(self.command))
         if self.output_dir is not None:
             object.__setattr__(
@@ -176,7 +216,7 @@ class SolverRunner:
                 raise TypeError(f"{name} must be callable or None")
         if restart_path is not None and restart_option is None:
             raise ValueError("restart_option must be configured for a restart")
-        validate_restart_option(restart_option)
+        restart_option = validate_restart_option(restart_option)
         checked_output_dir = (
             None if output_dir is None else validate_path(output_dir, "output_dir")
         )
@@ -321,8 +361,43 @@ class SolverRunner:
         # after SIGTERM was already sent, leaving the run half-stopped.
         timeout = validate_timeout(timeout)
         process = self._process
-        if process is None or process.poll() is not None:
+        if process is None:
             self._paused = False
+            return
+        if process.poll() is not None:
+            # The leader exited, but descendants (e.g. MPI children) may
+            # still hold the output pipes open, keeping the monitor
+            # blocked in the reader joins and completion undelivered.
+            # Stop must still reach the remaining process group instead
+            # of returning just because the leader is gone; without
+            # this, no later start() can proceed either.
+            thread = self._thread
+            current = threading.current_thread()
+            if thread is None or not thread.is_alive() or thread is current:
+                self._paused = False
+                return
+            if os.name == "posix":
+                try:
+                    os.killpg(process.pid, signal.SIGTERM)
+                    if self._paused:
+                        # A stopped process cannot act on SIGTERM until
+                        # continued.
+                        os.killpg(process.pid, signal.SIGCONT)
+                except ProcessLookupError:
+                    pass
+            self._paused = False
+            if current in self._readers:
+                # Called from an output callback: the monitor joins the
+                # reader threads, so joining it here would deadlock.
+                # The signal above lets the pipes reach EOF.
+                return
+            thread.join(timeout=timeout)
+            if thread.is_alive() and os.name == "posix":
+                try:
+                    os.killpg(process.pid, signal.SIGKILL)
+                except ProcessLookupError:
+                    pass
+                thread.join(timeout=timeout)
             return
         if os.name == "posix":
             try:

@@ -376,9 +376,10 @@ def test_direct_frame_rejects_nonfinite_metrics(tmp_path) -> None:
         with pytest.raises(ValueError, match="finite|numeric"):
             CellSample(2, (0, 0, 0), (0, 0, 0), score, 0, 0)  # type: ignore[arg-type]
     # A sample mutated after construction is still rejected by consumers.
+    # The frame stores a revalidated snapshot, so mutate the stored copy.
     sample = CellSample(2, (0, 0, 0), (0, 0, 0), 1.0, 0, 0)
     frame = CellFrame(4, 6, 0, 5, 2, True, (2.0, 1.0, 1.0), (sample,))
-    object.__setattr__(sample, "momentum_scaled", float("nan"))
+    object.__setattr__(frame.cells[0], "momentum_scaled", float("nan"))
     with pytest.raises(ValueError, match="finite"):
         frame.ranked()
     with pytest.raises(ValueError, match="finite"):

@@ -19,6 +19,14 @@ _NUMBER = re.compile(
 _XML_SUFFIXES = frozenset({".vtu", ".vtp", ".pvtu"})
 _XML_HEADER = b"<?xml"
 _LEGACY_HEADER = b"# vtk DataFile Version"
+# Field-name bounds mirror the other name contracts (1024 chars); the count
+# cap keeps a crafted file from flooding the panel combo box. The native
+# writer emits iteration as UInt64, so that is the exact iteration bound.
+_MAX_FIELD_NAME_CHARS = 1024
+_MAX_FIELDS = 4096
+_MAX_INSPECTED_FIELD_KEYS = 16384
+_MAX_ITERATION = 2**64 - 1
+_UNCLEAN_CATEGORIES = frozenset({"Cc", "Cf", "Cs", "Zl", "Zp"})
 
 
 def _checked_frame_path(value: object) -> Path:
@@ -37,13 +45,15 @@ def _checked_frame_path(value: object) -> Path:
         raise ValueError("result frame path must be a non-empty file path")
     if len(raw) > 4096:
         raise ValueError("result frame path is too long")
-    if any(unicodedata.category(char) in {"Cc", "Cf", "Cs"} for char in raw):
+    if any(unicodedata.category(char) in _UNCLEAN_CATEGORIES for char in raw):
         raise ValueError("result frame path must be clean text")
     return Path(raw)
 
 
 def _checked_count(value: object, label: str) -> int:
-    if isinstance(value, bool) or not isinstance(value, int) or value < 0:
+    # Exact int: an int subclass was stored verbatim and its hostile
+    # __format__/__eq__ crashed consumers (build_results_state stable id).
+    if type(value) is not int or value < 0:
         raise ValueError(f"{label} must be a non-negative integer")
     return value
 
@@ -60,21 +70,28 @@ def _checked_frame_time(value: object) -> float | None:
         raise ValueError(message) from None
     if not math.isfinite(number) or number < 0:
         raise ValueError(message)
-    return number
+    return 0.0 if number == 0 else number
+
+
+def _is_clean_field_name(field: object) -> bool:
+    # Exact str, as in the application contracts: a hostile subclass could
+    # crash the set lookups in field_names()/the panel. Format characters
+    # (bidi overrides, zero-width) are rejected like in paths: the name is
+    # displayed in the panel combo and status label.
+    return (
+        type(field) is str
+        and bool(field.strip())
+        and len(field) <= _MAX_FIELD_NAME_CHARS
+        and not any(unicodedata.category(char) in _UNCLEAN_CATEGORIES for char in field)
+    )
 
 
 def _checked_frame_fields(value: object) -> tuple[str, ...]:
-    if isinstance(value, (str, bytes)) or not isinstance(value, (tuple, list)):
-        raise ValueError("result frame fields must be a tuple of field names")  # noqa: TRY004
+    if type(value) not in (tuple, list) or len(value) > _MAX_FIELDS:
+        raise ValueError("result frame fields must be a tuple of field names")
     fields: list[str] = []
     for field in value:
-        # Exact str, as in the application contracts: a hostile subclass
-        # could crash the set lookups in field_names()/the panel.
-        if (
-            type(field) is not str
-            or not field.strip()
-            or any(unicodedata.category(char) in {"Cc", "Cs"} for char in field)
-        ):
+        if not _is_clean_field_name(field):
             raise ValueError("result frame fields entries must be clean field names")
         fields.append(field)
     if len(set(fields)) != len(fields):
@@ -117,8 +134,10 @@ class ResultFrame:
         if not isinstance(self.complete, bool):
             raise ValueError("result frame complete must be a boolean")  # noqa: TRY004
         object.__setattr__(self, "fields", _checked_frame_fields(self.fields))
-        if self.iteration is not None:
-            _checked_count(self.iteration, "result frame iteration")
+        if self.iteration is not None and (
+            _checked_count(self.iteration, "result frame iteration") > _MAX_ITERATION
+        ):
+            raise ValueError("result frame iteration is too large")
         if self.time_source is not None:
             if type(self.time_source) is not str or (
                 self.time_source not in _TIME_SOURCES
@@ -135,13 +154,13 @@ class ResultSeries:
     frames: tuple[ResultFrame, ...]
 
     def __post_init__(self) -> None:
-        if isinstance(self.frames, (str, bytes)) or not isinstance(
-            self.frames, (tuple, list)
-        ):
-            raise ValueError("result series frames must be a tuple of ResultFrame")  # noqa: TRY004
+        if type(self.frames) not in (tuple, list):
+            raise ValueError("result series frames must be a tuple of ResultFrame")
         frames = tuple(self.frames)
         if any(not isinstance(frame, ResultFrame) for frame in frames):
             raise ValueError("result series frames must be a tuple of ResultFrame")
+        if len({frame.path for frame in frames}) != len(frames):
+            raise ValueError("result series frames must not contain duplicate paths")
         # Discovery numbers frames by position and the panel requires it;
         # a duplicate or offset sequence only failed in a consumer.
         for position, frame in enumerate(frames):
@@ -165,7 +184,7 @@ class ResultSeries:
             raise TypeError("result frame index must be an integer, not bool")
         try:
             index = operator.index(index)
-        except TypeError as exc:
+        except Exception as exc:
             raise TypeError("result frame index must be an integer") from exc
         try:
             return self.frames[index]
@@ -179,6 +198,32 @@ def _sort_key(path: Path) -> tuple[float, int, str]:
     return (value, 0, path.name)
 
 
+def _metadata_raw(field_data, name: str):
+    """One raw metadata scalar, or None when absent/not a single value."""
+    if name not in field_data:
+        return None
+    value = field_data[name]
+    try:
+        if hasattr(value, "reshape"):
+            value = value.reshape(-1)
+        if len(value) != 1:
+            return None
+        return value[0]
+    except (TypeError, ValueError, IndexError, OverflowError):
+        return None
+
+
+def _is_boolean_scalar(raw: object) -> bool:
+    # pyvista hands back numpy scalars, so a stored boolean is a numpy
+    # bool, not a Python bool: isinstance(raw, bool) never fired for the
+    # real producer and True was trusted as metadata time 1.0. The dtype
+    # kind identifies it without importing numpy here.
+    if isinstance(raw, bool):
+        return True
+    dtype = getattr(raw, "dtype", None)
+    return getattr(dtype, "kind", None) == "b"
+
+
 def _metadata_scalar(field_data, names: tuple[str, ...]) -> float | None:
     """Read one non-negative finite scalar (physical time or iteration).
 
@@ -188,21 +233,51 @@ def _metadata_scalar(field_data, names: tuple[str, ...]) -> float | None:
     crashing discovery or being silently converted.
     """
     for name in names:
-        if name not in field_data:
+        raw = _metadata_raw(field_data, name)
+        if raw is None or _is_boolean_scalar(raw):
             continue
-        value = field_data[name]
+        if isinstance(raw, (str, bytes)):
+            continue
         try:
-            if hasattr(value, "reshape"):
-                value = value.reshape(-1)
-            if len(value) != 1:
-                continue
-            raw = value[0]
-            if isinstance(raw, (bool, str, bytes)):
-                continue
             value = float(raw)
-        except (TypeError, ValueError, IndexError, OverflowError):
+        except (TypeError, ValueError, OverflowError):
             continue
         if math.isfinite(value) and value >= 0:
+            return value
+    return None
+
+
+def _metadata_iteration(field_data, names: tuple[str, ...]) -> int | None:
+    """Read the iteration exactly, without routing it through float.
+
+    The native writer emits a UInt64; float conversion rounded values
+    above 2**53 and turned 2**64-1 into 2**64, which the bound then
+    rejected. Integral scalars keep their exact value via __index__;
+    a legacy float-stored iteration is accepted when it is integral and
+    representable.
+    """
+    for name in names:
+        raw = _metadata_raw(field_data, name)
+        if raw is None or _is_boolean_scalar(raw):
+            continue
+        if isinstance(raw, (str, bytes)):
+            continue
+        try:
+            value = operator.index(raw)
+        except Exception:  # noqa: BLE001 - not an integral scalar; try float
+            try:
+                number = float(raw)
+            except Exception:  # noqa: BLE001, S112 - hostile __float__ is malformed metadata
+                continue
+            if (
+                not math.isfinite(number)
+                or not number.is_integer()
+                or number < 0
+                or number > _MAX_ITERATION
+            ):
+                continue
+            return int(number)
+        if 0 <= value <= _MAX_ITERATION:
             return value
     return None
 
@@ -300,7 +375,7 @@ def _checked_directory(value: object) -> Path:
         raise ValueError("results directory must be a non-empty string path")
     if len(raw) > 4096:
         raise ValueError("results directory is too long")
-    if any(unicodedata.category(char) in {"Cc", "Cf", "Cs"} for char in raw):
+    if any(unicodedata.category(char) in _UNCLEAN_CATEGORIES for char in raw):
         raise ValueError("results directory must be clean text")
     return Path(raw)
 
@@ -331,14 +406,22 @@ def discover_result_series(
         is_directory = False
     if not is_directory:
         raise NotADirectoryError(directory)
-    paths = sorted(
-        (
-            p
-            for p in directory.iterdir()
-            if p.is_file() and p.suffix.lower() in _SUPPORTED
-        ),
-        key=_sort_key,
-    )
+    paths = []
+    for p in directory.iterdir():
+        if not p.is_file() or p.suffix.lower() not in _SUPPORTED:
+            continue
+        try:
+            # A name the frame contract cannot represent (newline, bidi
+            # control, surrogate from a non-UTF-8 name, over-long path)
+            # crashed the whole discovery at ResultFrame construction,
+            # losing every good frame in the watcher refresh. Such a file
+            # cannot be stored or displayed under the consumers' contract,
+            # so it is skipped instead of taking the series down.
+            _checked_frame_path(p)
+        except ValueError:
+            continue
+        paths.append(p)
+    paths.sort(key=_sort_key)
     frames = []
     for p in paths:
         try:
@@ -361,12 +444,36 @@ def discover_result_series(
                 # dataset is therefore the only usable unreadability signal.
                 if _dataset_is_empty(dataset):
                     complete = False
-                fields = tuple(
-                    sorted(
-                        set(dataset.point_data.keys()) | set(dataset.cell_data.keys())
-                    )
-                )
-                iteration_value = _metadata_scalar(
+                # Bounded, clean field names only: an unusable name (or a
+                # flood of names) crashed discovery at ResultFrame
+                # construction, outside the reader error handling, or
+                # flooded the panel. Valid names survive and the frame is
+                # flagged incomplete when its list is not the file's.
+                names: set[str] = set()
+                inspected_keys = 0
+                fields_complete = True
+                for keys in (dataset.point_data.keys(), dataset.cell_data.keys()):
+                    for name in keys:
+                        inspected_keys += 1
+                        if inspected_keys > _MAX_INSPECTED_FIELD_KEYS:
+                            fields_complete = False
+                            break
+                        if not _is_clean_field_name(name):
+                            fields_complete = False
+                            continue
+                        names.add(name)
+                        if len(names) > _MAX_FIELDS:
+                            fields_complete = False
+                            break
+                    if not fields_complete and (
+                        inspected_keys > _MAX_INSPECTED_FIELD_KEYS
+                        or len(names) > _MAX_FIELDS
+                    ):
+                        break
+                fields = tuple(sorted(names)[:_MAX_FIELDS])
+                if not fields_complete:
+                    complete = False
+                iteration = _metadata_iteration(
                     dataset.field_data, ("iteration", "Iteration", "step", "Step")
                 )
                 metadata_time = _metadata_scalar(
@@ -379,14 +486,6 @@ def discover_result_series(
                         "timeValue",
                         "TIME",
                     ),
-                )
-                iteration = (
-                    int(iteration_value)
-                    if iteration_value is not None
-                    and iteration_value.is_integer()
-                    # The native writer emits a std::size_t iteration.
-                    and iteration_value < 2**64
-                    else None
                 )
             except (
                 ImportError,

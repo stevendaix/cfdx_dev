@@ -182,7 +182,7 @@ def test_fluent_convert_directory_pairs_dat_by_stem(tmp_path):
     assert not any(f.feature == "fluent_dat" for f in result.gap_report.findings)
 
 
-def test_fluent_cas_h5_face_connectivity_remapped(monkeypatch):
+def test_fluent_cas_h5_face_connectivity_remapped(monkeypatch, tmp_path):
     class FakeMesh:
         def get_surface_ids(self):
             return [1, 2]
@@ -229,8 +229,12 @@ def test_fluent_cas_h5_face_connectivity_remapped(monkeypatch):
         monkeypatch.setitem(sys.modules, name, types.ModuleType(name))
     sys.modules["ansys.fluent.core.filereader.case_file"].CaseFile = FakeCaseFile
 
+    # A real regular file: parse_cas_h5 refuses missing/FIFO paths
+    # before handing them to pyfluent.
+    cas_h5 = tmp_path / "case.cas.h5"
+    cas_h5.write_bytes(b"fake")
     adapter = FluentAdapter()
-    assert adapter.parse_cas_h5("case.cas.h5")
+    assert adapter.parse_cas_h5(str(cas_h5))
     assert len(adapter._points) == 4
     assert adapter._face_nodes[0] == [0, 1, 2]
     # Surface 2 local (0,1,2) is global (2,1,3), not (0,1,2).
