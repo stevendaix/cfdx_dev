@@ -855,7 +855,12 @@ if QMainWindow is not object:
                     "workbench.dock.monitor",
                 },
             }
-            if workspace not in layouts:
+            # Exact str only: every producer emits one (toolbar and
+            # quickstart constants, str(settings value), the overview
+            # panel's validated navigation), and an unhashable value or
+            # hostile str subclass must fall back like an unknown name,
+            # never raise out of the navigation slot or be persisted.
+            if type(workspace) is not str or workspace not in layouts:
                 workspace = "setup"
             visible_docks = layouts[workspace]
             for object_name, dock in self._docks.items():
@@ -902,6 +907,10 @@ if QMainWindow is not object:
             # project's patches or fields over a newly created case.
             self.case_file_panel.clear()
             self.mesh_browser.clear()
+            # The volume-tile source follows the loaded mesh (Open Mesh
+            # sets it); a new empty project must not keep pointing at
+            # the previous project's mesh file.
+            self.industrial_tools.volume_file.setText("")
             if self.view3d is not None:
                 self.view3d.clear()
                 self.viewport_stack.setCurrentWidget(self.viewport_placeholder)
@@ -969,19 +978,24 @@ if QMainWindow is not object:
         def _open_case_path(self, path: str | Path) -> None:
             """Guarded shared loader for both Open and Open Recent actions."""
             project_opened = False
+            catalog_displayed = False
+            volume_source_current = False
             try:
                 summary = self.application.inspect_case_file(path)
                 if not summary.is_cfdx:
                     raise ValueError("file does not contain a recognised CFDX layout")
                 if not summary.has_project_config:
-                    # Mesh-interchange inspection is non-destructive: it does
-                    # not swap the active case or its existing result viewport.
-                    self.case_file_panel.set_summary(summary)
                     if not summary.has_mesh:
+                        # Rejected before any panel update: the case-file
+                        # panel must keep describing the active project,
+                        # not a file that was just refused.
                         raise ValueError(
                             "CFDX HDF5 file has neither a project configuration "
                             "nor readable mesh topology"
                         )
+                    # Mesh-interchange inspection is non-destructive: it does
+                    # not swap the active case or its existing result viewport.
+                    self.case_file_panel.set_summary(summary)
                     self.statusBar().showMessage(
                         "Mesh interchange file inspected; active project unchanged. "
                         "Viewport remains on the active project; use Open Mesh "
@@ -1001,6 +1015,16 @@ if QMainWindow is not object:
                 if summary.preview_supported:
                     catalog = self.application.load_mesh(path)
                     self.mesh_browser.set_catalog(catalog)
+                    catalog_displayed = True
+                    # The volume-tile source follows the loaded mesh, as
+                    # in _open_mesh; set it once the catalog is displayed
+                    # so a preview failure keeps a consistent source.
+                    self.industrial_tools.volume_file.setText(str(path))
+                    volume_source_current = True
+                    # open_project published state before load_mesh, so
+                    # the overview snapshot still says no catalog is
+                    # loaded; refresh it now, as _open_mesh does.
+                    self._refresh_operations_overview(self.application.state)
                     if self.view3d is not None:
                         self.view3d.load_cfdx_mesh(path, summary=summary)
                         self._show_viewport()
@@ -1013,6 +1037,11 @@ if QMainWindow is not object:
                     )
                 elif summary.has_mesh:
                     self.mesh_browser.clear()
+                    # Metadata-only mesh, mirroring _open_mesh: the
+                    # volume-tile source still follows this project's
+                    # mesh even though no catalog is displayed.
+                    self.industrial_tools.volume_file.setText(str(path))
+                    volume_source_current = True
                     if self.view3d is not None:
                         self.view3d.clear()
                         self.viewport_stack.setCurrentWidget(self.viewport_placeholder)
@@ -1025,6 +1054,8 @@ if QMainWindow is not object:
                     )
                 else:
                     self.mesh_browser.clear()
+                    self.industrial_tools.volume_file.setText("")
+                    volume_source_current = True
                     if self.view3d is not None:
                         self.view3d.clear()
                         self.viewport_stack.setCurrentWidget(self.viewport_placeholder)
@@ -1038,7 +1069,19 @@ if QMainWindow is not object:
                     # The project switch already happened; saying "Open
                     # failed" while the new case is active (and the old mesh
                     # still on screen) would misrepresent the state.
-                    self.mesh_browser.clear()
+                    if not catalog_displayed:
+                        self.mesh_browser.clear()
+                        # load_mesh stores the catalog on the application
+                        # before the browser displays it; if displaying
+                        # (or loading) failed, no panel shows that mesh,
+                        # so the application must not keep it either.
+                        if getattr(self.application, "mesh_catalog", None) is not None:
+                            self.application.clear_mesh_catalog()
+                    # Otherwise the catalog is loaded and browsable and
+                    # only the 3D preview failed: keep browser, catalog
+                    # and volume source, like _open_mesh does.
+                    if not volume_source_current:
+                        self.industrial_tools.volume_file.setText("")
                     if self.view3d is not None:
                         self.view3d.clear()
                         self.viewport_stack.setCurrentWidget(self.viewport_placeholder)
@@ -1599,9 +1642,9 @@ if QMainWindow is not object:
                 summary = self.application.inspect_case_file(path)
                 if not summary.is_cfdx or not summary.has_mesh:
                     raise ValueError("file does not contain a recognised CFDX mesh")
-                self.case_file_panel.set_summary(summary)
-                self.industrial_tools.volume_file.setText(str(path))
                 if not summary.preview_supported:
+                    self.case_file_panel.set_summary(summary)
+                    self.industrial_tools.volume_file.setText(str(path))
                     self.application.clear_mesh_catalog()
                     self.mesh_browser.clear()
                     if self.view3d is not None:
@@ -1617,6 +1660,12 @@ if QMainWindow is not object:
                     )
                     return
                 catalog = self.application.load_mesh(path)
+                # Only now do the summary panel and volume-tile source
+                # describe the new mesh: updating them before load_mesh
+                # left them pointing at a rejected file while the
+                # catalog, browser and viewport still showed the old one.
+                self.case_file_panel.set_summary(summary)
+                self.industrial_tools.volume_file.setText(str(path))
                 self.mesh_browser.set_catalog(catalog)
                 if self.view3d is not None:
                     preview_attempted = True
@@ -1660,7 +1709,11 @@ if QMainWindow is not object:
             viewport_attempted = False
             try:
                 case_path = Path(self.application.project_path)
-                summary = self.application.inspect_case_file(case_path)
+                # Load the DAT (and arm the restart) first: the case
+                # summary only feeds the viewport, so a case file moved
+                # or deleted after opening must not stop the DAT itself
+                # from loading. An inspection failure after this point
+                # is a viewport failure, reported as such below.
                 loaded = self.application.load_dat(
                     path, use_for_restart=use_for_restart
                 )
@@ -1668,8 +1721,9 @@ if QMainWindow is not object:
                 fields = []
                 viewport_note = ""
                 if self.view3d is not None:
+                    viewport_attempted = True
+                    summary = self.application.inspect_case_file(case_path)
                     if summary.preview_supported:
-                        viewport_attempted = True
                         fields = self.view3d.load_cfdx_dat(
                             str(case_path), path, summary=summary
                         )
@@ -2228,11 +2282,30 @@ if QMainWindow is not object:
                 if self.application.run_center
                 else None
             )
-            self.overview_panel.update_state(
-                state,
-                run=run,
-                mesh_catalog_loaded=self.application.mesh_catalog is not None,
-            )
+            try:
+                self.overview_panel.update_state(
+                    state,
+                    run=run,
+                    mesh_catalog_loaded=self.application.mesh_catalog is not None,
+                )
+            except Exception:  # noqa: BLE001 - isolate the overview surface
+                # The overview model is stricter than the layers feeding
+                # it (a loaded case may carry a blank name, which the
+                # application accepts and the overview rejects), and the
+                # panel validates before mutating, so the previous
+                # snapshot and indicators stay consistent.  Reporting
+                # must not become the failure, and the rejected text is
+                # never echoed: a fixed message only.  Letting this
+                # escape would abort the constructor and skip the
+                # workflow/properties/action refreshes after the state
+                # slot on every publish.
+                status_bar = self.statusBar()
+                if status_bar is not None:
+                    status_bar.showMessage(
+                        "Operations overview unavailable for the current "
+                        "state; previous snapshot kept"
+                    )
+                return
             snapshot = self.overview_panel.snapshot
             if snapshot is not None and hasattr(self, "setup_indicator"):
                 self.setup_indicator.setText(

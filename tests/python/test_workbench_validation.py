@@ -706,6 +706,9 @@ def test_new_project_discard_proceeds_and_clears_pipeline_list(wb):
     window.session = window.application.session
     window.case_file_panel = types.SimpleNamespace(clear=lambda: None)
     window.mesh_browser = types.SimpleNamespace(clear=lambda: None)
+    window.industrial_tools = types.SimpleNamespace(
+        volume_file=types.SimpleNamespace(setText=lambda text: None)
+    )
     window.viewport_stack = types.SimpleNamespace(setCurrentWidget=lambda w: None)
     window.viewport_placeholder = object()
     window._refresh_setup_case = lambda: None
@@ -1044,6 +1047,9 @@ def test_open_case_preview_failure_reports_opened_project(wb):
     window.mesh_browser = types.SimpleNamespace(
         set_catalog=lambda c: None, clear=lambda: cleared.append("browser")
     )
+    window.industrial_tools = types.SimpleNamespace(
+        volume_file=types.SimpleNamespace(setText=lambda text: None)
+    )
     window.viewport_stack = types.SimpleNamespace(setCurrentWidget=lambda w: None)
     window.viewport_placeholder = object()
     window._remember_project = lambda path: None
@@ -1146,6 +1152,87 @@ def test_open_mesh_preview_failure_keeps_catalog_and_clears_viewport(wb, monkeyp
     assert window.visualization_operations.count() == 0
 
 
+def test_open_dat_case_inspection_failure_still_loads_restart(wb, monkeypatch):
+    # The case summary only feeds the viewport; a case file moved or
+    # deleted after opening must not stop the DAT itself (and its
+    # restart arming) from loading.
+    window = _window(wb)
+    window.view3d = _View([Op.slice()])
+    window._refresh_visualization_operations()
+    loaded = types.SimpleNamespace(iteration=7, time=1.5, fields=("p",))
+    calls = []
+
+    def fail_inspect(path):
+        raise OSError("case file moved")
+
+    def load_dat(path, use_for_restart=False):
+        calls.append((path, use_for_restart))
+        return loaded
+
+    window.application = types.SimpleNamespace(
+        project_path="/tmp/case.cfdx.h5",
+        inspect_case_file=fail_inspect,
+        load_dat=load_dat,
+        state=object(),
+    )
+    window.viewport_stack = types.SimpleNamespace(
+        setCurrentWidget=lambda w: setattr(window, "_viewport_widget", w)
+    )
+    window.viewport_placeholder = object()
+    window._refresh_action_availability = lambda: None
+    window._refresh_operations_overview = lambda state: None
+    monkeypatch.setattr(
+        wb.QFileDialog,
+        "getOpenFileName",
+        staticmethod(lambda *a, **k: ("/tmp/restart.dat", "")),
+        raising=False,
+    )
+    window._open_dat(use_for_restart=True)
+    assert calls == [("/tmp/restart.dat", True)]
+    message = window._status.currentMessage()
+    assert message.startswith("DAT loaded (restart enabled), but viewport failed")
+    assert "case file moved" in message
+    assert window.view3d.calls == ["clear"]
+    assert window._viewport_widget is window.viewport_placeholder
+
+
+def test_open_mesh_load_failure_keeps_previous_panel_and_volume_file(wb, monkeypatch):
+    # The summary panel and volume-tile source must not describe the
+    # new mesh while the catalog/browser/viewport still show the old
+    # one when load_mesh rejects the file.
+    window = _window(wb)
+    summary = types.SimpleNamespace(
+        is_cfdx=True, has_mesh=True, preview_supported=True, n_cells=10
+    )
+
+    def fail_load(path):
+        raise OSError("mesh catalog unreadable")
+
+    window.application = types.SimpleNamespace(
+        inspect_case_file=lambda path: summary,
+        load_mesh=fail_load,
+        state=object(),
+    )
+    summaries = []
+    volume_texts = []
+    window.case_file_panel = types.SimpleNamespace(set_summary=summaries.append)
+    window.industrial_tools = types.SimpleNamespace(
+        volume_file=types.SimpleNamespace(setText=volume_texts.append)
+    )
+    window._refresh_action_availability = lambda: None
+    window._refresh_operations_overview = lambda state: None
+    monkeypatch.setattr(
+        wb.QFileDialog,
+        "getOpenFileName",
+        staticmethod(lambda *a, **k: ("/tmp/mesh.h5", "")),
+        raising=False,
+    )
+    window._open_mesh()
+    assert window._status.currentMessage().startswith("Mesh error")
+    assert summaries == []
+    assert volume_texts == []
+
+
 def test_open_case_type_error_is_reported_not_raised(wb):
     window = _window(wb)
     summary = types.SimpleNamespace(
@@ -1162,6 +1249,194 @@ def test_open_case_type_error_is_reported_not_raised(wb):
     )
     window._open_case_path("/tmp/bad.cfdx.h5")
     assert window._status.currentMessage().startswith("Open failed")
+
+
+def _open_case_window(wb, summary, *, load_mesh=None, set_catalog=None):
+    window = _window(wb)
+    session = types.SimpleNamespace(case=types.SimpleNamespace(name="newcase"))
+    catalog = object()
+    browser = []
+    volume_texts = []
+
+    def default_load_mesh(path):
+        window.application.mesh_catalog = catalog
+        return catalog
+
+    def clear_mesh_catalog():
+        window.application.mesh_catalog = None
+        browser.append("catalog-cleared")
+
+    window.application = types.SimpleNamespace(
+        dirty=False,
+        mesh_catalog=None,
+        inspect_case_file=lambda path: summary,
+        open_project=lambda path: None,
+        session=session,
+        load_mesh=load_mesh or default_load_mesh,
+        clear_mesh_catalog=clear_mesh_catalog,
+        state=object(),
+    )
+    window.case_file_panel = types.SimpleNamespace(set_summary=lambda s: None)
+    window.mesh_browser = types.SimpleNamespace(
+        set_catalog=set_catalog or (lambda c: browser.append(("catalog", c))),
+        clear=lambda: browser.append("clear"),
+    )
+    window.industrial_tools = types.SimpleNamespace(
+        volume_file=types.SimpleNamespace(setText=volume_texts.append)
+    )
+    window._remember_project = lambda path: None
+    window._refresh_setup_case = lambda: None
+    window._refresh_action_availability = lambda: None
+    window._refresh_operations_overview = lambda state: None
+    return window, catalog, browser, volume_texts
+
+
+def _project_summary(**overrides):
+    values = {
+        "is_cfdx": True,
+        "has_project_config": True,
+        "has_mesh": True,
+        "preview_supported": True,
+        "n_cells": 10,
+        "n_faces": 20,
+        "total_field_count": 1,
+        "path": Path("/tmp/new.cfdx.h5"),
+    }
+    values.update(overrides)
+    return types.SimpleNamespace(**values)
+
+
+def test_open_case_rejected_interchange_keeps_previous_panel(wb):
+    # A recognised CFDX file with neither a project configuration nor a
+    # mesh is rejected; the case-file panel must keep describing the
+    # active project, not the rejected file (same rule as _open_mesh).
+    window = _window(wb)
+    summaries = []
+    window.case_file_panel = types.SimpleNamespace(set_summary=summaries.append)
+    window.application = types.SimpleNamespace(
+        dirty=False,
+        inspect_case_file=lambda path: types.SimpleNamespace(
+            is_cfdx=True, has_project_config=False, has_mesh=False
+        ),
+    )
+    window._open_case_path("/tmp/empty.cfdx.h5")
+    assert window._status.currentMessage().startswith("Open failed")
+    assert summaries == []
+
+
+def test_open_case_preview_failure_keeps_loaded_catalog_and_volume(wb):
+    # The catalog loaded and is browsable; only the 3D preview failed.
+    # Clearing the browser (while application.mesh_catalog stays loaded)
+    # would lose the patch browser for the opened project, unlike
+    # _open_mesh, which keeps catalog and browser on preview failure.
+    window, catalog, browser, volume_texts = _open_case_window(wb, _project_summary())
+    window.view3d = _View()
+
+    def fail_render(path, summary=None):
+        raise OSError("topology unreadable")
+
+    window.view3d.load_cfdx_mesh = fail_render
+    window._open_case_path("/tmp/new.cfdx.h5")
+    assert window._status.currentMessage().startswith(
+        "Project opened, but mesh preview failed"
+    )
+    assert browser == [("catalog", catalog)]
+    assert window.application.mesh_catalog is catalog
+    assert volume_texts == ["/tmp/new.cfdx.h5"]
+    assert window.view3d.calls == ["clear"]
+
+
+def test_open_case_preview_refreshes_overview_with_loaded_catalog(wb):
+    # open_project publishes state before load_mesh runs, so the
+    # overview snapshot taken then says no catalog is loaded; without a
+    # refresh after load_mesh (as _open_mesh does) the overview mesh
+    # provenance stays wrong for the opened project.
+    window, _catalog, _browser, _volume_texts = _open_case_window(
+        wb, _project_summary()
+    )
+    window.view3d = _View()
+    window.view3d.load_cfdx_mesh = lambda path, summary=None: None
+    overview_catalog_loaded = []
+    window._refresh_operations_overview = lambda state: overview_catalog_loaded.append(
+        window.application.mesh_catalog is not None
+    )
+    window._open_case_path("/tmp/new.cfdx.h5")
+    assert overview_catalog_loaded == [True]
+
+
+def test_open_case_catalog_display_failure_clears_catalog_and_volume(wb):
+    # load_mesh stored the catalog on the application before the browser
+    # rejected it; the handler must not leave application.mesh_catalog
+    # (and the volume-tile source) describing a mesh no panel shows.
+    def fail_catalog(catalog):
+        raise ValueError("duplicate patch id")
+
+    window, _catalog, browser, volume_texts = _open_case_window(
+        wb, _project_summary(), set_catalog=fail_catalog
+    )
+    window.view3d = _View()
+    window._open_case_path("/tmp/new.cfdx.h5")
+    assert window._status.currentMessage().startswith(
+        "Project opened, but mesh preview failed"
+    )
+    assert browser == ["clear", "catalog-cleared"]
+    assert window.application.mesh_catalog is None
+    assert volume_texts == [""]
+
+
+def test_open_case_without_mesh_clears_volume_source(wb):
+    window, _catalog, browser, volume_texts = _open_case_window(
+        wb, _project_summary(has_mesh=False, preview_supported=False)
+    )
+    window._open_case_path("/tmp/new.cfdx.h5")
+    assert "no embedded mesh topology" in window._status.currentMessage()
+    assert browser == ["clear"]
+    assert volume_texts == [""]
+
+
+def test_open_case_progressive_mesh_sets_volume_source(wb):
+    # Mirrors _open_mesh's metadata-only branch: the volume-tile source
+    # follows the opened project's mesh even without a full preview.
+    window, _catalog, browser, volume_texts = _open_case_window(
+        wb, _project_summary(preview_supported=False)
+    )
+    window.view3d = _View()
+    queued = []
+    window.view3d.load_progressive_surface = lambda path, summary=None: queued.append(
+        path
+    )
+    window._open_case_path("/tmp/new.cfdx.h5")
+    assert "surface-only preview queued" in window._status.currentMessage()
+    assert browser == ["clear"]
+    assert volume_texts == ["/tmp/new.cfdx.h5"]
+    assert queued == ["/tmp/new.cfdx.h5"]
+
+
+def test_new_project_clears_volume_source(wb):
+    # The volume-tile source follows the loaded mesh (_open_mesh sets
+    # it); a new empty project must not keep pointing at the old mesh.
+    window = _window(wb)
+    volume_texts = []
+    window.application = types.SimpleNamespace(
+        dirty=False,
+        new_project=lambda: None,
+        session=types.SimpleNamespace(case=types.SimpleNamespace(name="untitled")),
+        state=object(),
+        properties=lambda: (),
+    )
+    window.case_file_panel = types.SimpleNamespace(clear=lambda: None)
+    window.mesh_browser = types.SimpleNamespace(clear=lambda: None)
+    window.industrial_tools = types.SimpleNamespace(
+        volume_file=types.SimpleNamespace(setText=volume_texts.append)
+    )
+    window.properties_panel = types.SimpleNamespace(
+        set_properties=lambda properties: None
+    )
+    window._refresh_setup_case = lambda: None
+    window._refresh_action_availability = lambda: None
+    window._refresh_operations_overview = lambda state: None
+    window._new_project()
+    assert volume_texts == [""]
 
 
 def test_results_changed_updates_state_without_complete_frame(wb):
@@ -1570,4 +1845,158 @@ def test_state_changed_forwards_valid_diagnostics(wb):
     window._state_changed(event)
     assert calls == ["overview", "workflow", "properties", "actions"]
     assert window.setup_panel.shown == (diagnostic,)
+    assert window._status.currentMessage().startswith("State: ")
+
+
+# --- Workspace selection and operations overview must fail closed ----------
+#
+# _set_workspace already fell back to "setup" for an unknown name, but an
+# unhashable value (list/dict) or a hostile str subclass raised out of the
+# navigation slot instead.  Every real producer emits an exact str
+# (toolbar/quickstart constants, str(settings value), the overview panel's
+# validated navigation), so anything else is the same invalid input.
+#
+# The overview model is stricter than the layers feeding it: a case file
+# may legally carry a blank name (case_io accepts clean blank text,
+# ProjectState allows an empty name), yet OperationsOverview requires
+# clean non-empty project text.  _refresh_operations_overview let that
+# rejection escape, so the constructor never opened the window and the
+# state slot skipped workflow/properties/action refreshes on every
+# publish.  The panel validates before mutating, so isolating the
+# refresh keeps the previous snapshot and indicators untouched.
+
+
+class _HostileWorkspaceStr(str):
+    def __hash__(self):
+        raise RuntimeError("hostile hash")
+
+
+def _workspace_window(wb):
+    window = _window(wb)
+    window._docks = {
+        name: _Widget()
+        for name in (
+            "workbench.dock.workflow",
+            "workbench.dock.overview",
+            "workbench.dock.setup",
+            "workbench.dock.monitor",
+            "workbench.dock.results",
+        )
+    }
+    window.workspace_actions = {
+        key: _Action()
+        for key in ("overview", "setup", "mesh", "run", "analyze", "validate")
+    }
+    return window
+
+
+@pytest.mark.parametrize(
+    "workspace",
+    [
+        ["run"],
+        {"workspace": "run"},
+        None,
+        42,
+        b"run",
+        "bogus",
+        _HostileWorkspaceStr("run"),
+        type("WorkspaceStr", (str,), {})("run"),
+    ],
+)
+def test_set_workspace_invalid_value_falls_back_to_setup(wb, workspace):
+    window = _workspace_window(wb)
+    window._set_workspace("run")
+    assert window._workspace == "run"
+    window._set_workspace(workspace)  # must not raise out of the slot
+    assert window._workspace == "setup"
+    assert type(window._workspace) is str
+    assert window._docks["workbench.dock.setup"].isHidden() is False
+    assert window._docks["workbench.dock.overview"].isHidden() is True
+    assert window.workspace_actions["setup"].isChecked() is True
+    assert window.workspace_actions["run"].isChecked() is False
+
+
+def test_set_workspace_valid_names_still_apply(wb):
+    window = _workspace_window(wb)
+    window._set_workspace("overview")
+    assert window._workspace == "overview"
+    assert window._docks["workbench.dock.overview"].isHidden() is False
+    assert window._docks["workbench.dock.results"].isHidden() is True
+    assert window.workspace_actions["overview"].isChecked() is True
+
+
+class _OverviewPanelDouble:
+    """Faithful to OperationsOverviewPanel.update_state validation order."""
+
+    def __init__(self):
+        self.snapshot = None
+
+    def update_state(self, state, *, run=None, mesh_catalog_loaded=False):
+        from cfdx.operations_overview import build_operations_overview
+
+        # The real panel builds and validates the snapshot before
+        # mutating any widget; a rejection leaves the old snapshot.
+        self.snapshot = build_operations_overview(
+            state, run=run, mesh_catalog_loaded=mesh_catalog_loaded
+        )
+
+
+def _overview_window(wb, application):
+    window = _window(wb)
+    window.application = application
+    window.overview_panel = _OverviewPanelDouble()
+    window.setup_indicator = _Widget("Setup: previous")
+    window.solver_indicator = _Widget("Solver: previous")
+    return window
+
+
+def test_refresh_operations_overview_nominal(wb):
+    from cfdx.application import Application
+
+    application = Application()
+    window = _overview_window(wb, application)
+    window._refresh_operations_overview(application.state)
+    assert window.overview_panel.snapshot is not None
+    assert window.setup_indicator.text() == "Setup: unchecked"
+    assert window.solver_indicator.text() == "Solver: unverified"
+
+
+@pytest.mark.parametrize("name", ["", "   ", " \n"])
+def test_refresh_operations_overview_blank_project_name_is_isolated(wb, name):
+    from cfdx.case import Case
+    from cfdx.session import CFDXSession
+
+    from cfdx.application import Application
+
+    window = _overview_window(wb, Application())
+    window._refresh_operations_overview(window.application.state)
+    previous_snapshot = window.overview_panel.snapshot
+    assert previous_snapshot is not None
+    # Real producer: a loaded case may carry a blank name; the state is
+    # valid for the application layer but rejected by the overview model.
+    application = Application(CFDXSession(case=Case(name=name)))
+    window.application = application
+    window._refresh_operations_overview(application.state)  # must not raise
+    assert window.overview_panel.snapshot is previous_snapshot
+    assert window.setup_indicator.text() == "Setup: unchecked"
+    assert window.solver_indicator.text() == "Solver: unverified"
+    assert "overview" in window._status.currentMessage().lower()
+
+
+def test_state_changed_survives_overview_rejected_state(wb):
+    from cfdx.case import Case
+    from cfdx.session import CFDXSession
+
+    from cfdx.application import Application, ApplicationStateChanged
+
+    application = Application(CFDXSession(case=Case(name="")))
+    window = _overview_window(wb, application)
+    calls = []
+    window._refresh_workflow = lambda _state: calls.append("workflow")
+    window._refresh_properties = lambda: calls.append("properties")
+    window._refresh_action_availability = lambda: calls.append("actions")
+    window.setup_panel = _SetupPanelDouble()
+    window._state_changed(ApplicationStateChanged(application.state))
+    assert calls == ["workflow", "properties", "actions"]
+    assert window.overview_panel.snapshot is None
     assert window._status.currentMessage().startswith("State: ")

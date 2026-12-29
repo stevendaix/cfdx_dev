@@ -164,6 +164,49 @@ def test_workbench_inspects_mesh_interchange_without_replacing_project(
 @pytest.mark.skipif(
     importlib.util.find_spec("PySide6") is None, reason="PySide6 optional"
 )
+def test_rejected_interchange_keeps_case_file_panel(tmp_path) -> None:
+    import h5py
+    from cfdx.gui import create_application
+
+    app = create_application(["cfdx-workbench-rejected-interchange-test"])
+    session = CFDXSession()
+    window = CFDXWorkbenchWindow(session)
+    path = tmp_path / "empty.cfdx.h5"
+    with h5py.File(path, "w") as h5:
+        h5.attrs["format"] = "CFDX-HDF5-mesh-v1"
+
+    window._open_case_path(path)
+
+    # Neither a project configuration nor a mesh: rejected, and the
+    # case-file panel must not describe the refused file.
+    assert window.case_file_panel.summary is None
+    assert window.application.session is session
+    assert window.statusBar().currentMessage().startswith("Open failed")
+    window.close()
+    app.quit()
+
+
+@pytest.mark.skipif(
+    importlib.util.find_spec("PySide6") is None, reason="PySide6 optional"
+)
+def test_new_project_clears_volume_tile_source() -> None:
+    from cfdx.gui import create_application
+
+    app = create_application(["cfdx-workbench-new-project-volume-test"])
+    window = CFDXWorkbenchWindow(CFDXSession())
+    window.industrial_tools.volume_file.setText("/tmp/old-mesh.cfdx.h5")
+
+    window._new_project()
+
+    assert window.industrial_tools.volume_file.text() == ""
+    assert window.case_file_panel.summary is None
+    window.close()
+    app.quit()
+
+
+@pytest.mark.skipif(
+    importlib.util.find_spec("PySide6") is None, reason="PySide6 optional"
+)
 def test_metadata_only_mesh_open_clears_stale_mesh_catalog(
     tmp_path, monkeypatch
 ) -> None:
