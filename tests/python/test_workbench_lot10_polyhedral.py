@@ -327,3 +327,92 @@ def test_convex_remap_rejects_non_string_paths(tmp_path):
             conservative_convex_remap(bad, good, "/fields/scalar/T")
         with pytest.raises(IncompatibleSimulations, match="string path|UTF-8"):
             conservative_convex_remap(good, bad, "/fields/scalar/T")
+
+
+def test_convex_remap_rejects_hostile_boundary_inputs(tmp_path):
+    """Hostile path/field objects refuse as IncompatibleSimulations.
+
+    A hostile ``__fspath__``, a flip-flopping PathLike (valid during
+    validation, bytes/NUL when ``Path(...)`` resolves it again), a hostile
+    ``str`` subclass and NUL/blank/control path text previously escaped
+    as raw RuntimeError/TypeError/ValueError/FileNotFoundError; a
+    non-text or hostile-subclass field escaped ``_field`` likewise.
+    """
+    import os
+
+    good = make_cartesian_case(tmp_path / "good.h5", [(0, 1)], [1.0])
+
+    class HostilePath(os.PathLike):
+        def __fspath__(self):
+            raise RuntimeError("boom")
+
+    class FlipPath(os.PathLike):
+        def __init__(self, values):
+            self.values = list(values)
+
+        def __fspath__(self):
+            return self.values.pop(0) if len(self.values) > 1 else self.values[0]
+
+    class HostileStr(str):
+        def encode(self, *args, **kwargs):
+            raise RuntimeError("boom")
+
+        def split(self, *args, **kwargs):
+            raise RuntimeError("boom")
+
+    # Factories: a flip-flopping PathLike is stateful, so each position
+    # needs a fresh instance.
+    bad_path_factories = (
+        HostilePath,
+        lambda: FlipPath([b"/tmp/x.h5", str(good)]),
+        lambda: FlipPath(["a\x00b.h5", str(good)]),
+        lambda: "a\x00b.h5",
+        lambda: "",
+        lambda: "   ",
+        lambda: "a\nb.h5",
+        lambda: "a\u202eb.h5",
+    )
+    for make_bad in bad_path_factories:
+        with pytest.raises(IncompatibleSimulations, match="string path|UTF-8"):
+            conservative_convex_remap(make_bad(), good, "/fields/scalar/T")
+        with pytest.raises(IncompatibleSimulations, match="string path|UTF-8"):
+            conservative_convex_remap(good, make_bad(), "/fields/scalar/T")
+    for bad_field in (123, None, b"/fields/scalar/T"):
+        with pytest.raises(IncompatibleSimulations, match="field must be"):
+            conservative_convex_remap(good, good, bad_field)
+    # The single resolved value is the one opened: a PathLike that
+    # would flip to bytes/NUL on a second resolution, and a hostile
+    # str subclass naming the good file, are normalized and accepted
+    # (they may still refuse later without SciPy, but never with the
+    # string-path message).
+    for legit in (
+        FlipPath([str(good), b"/tmp/x.h5"]),
+        FlipPath([str(good), "a\x00b.h5"]),
+        HostileStr(str(good)),
+    ):
+        try:
+            conservative_convex_remap(legit, good, "/fields/scalar/T")
+        except IncompatibleSimulations as exc:
+            assert "string path" not in str(exc)
+    try:
+        conservative_convex_remap(good, good, HostileStr("/fields/scalar/T"))
+    except IncompatibleSimulations as exc:
+        assert "field must be" not in str(exc)
+
+
+@requires_scipy
+def test_convex_remap_rejects_unrepresentable_field_difference(tmp_path):
+    """Extreme opposite finite fields overflow the float64 difference.
+
+    This must refuse as unrepresentable (like an unrepresentable
+    integral), without a numpy overflow warning or the report's plain
+    ValueError.
+    """
+    import warnings
+
+    hot = make_cartesian_case(tmp_path / "hot.h5", [(0, 1)], [1.7e308])
+    cold = make_cartesian_case(tmp_path / "cold.h5", [(0, 1)], [-1.7e308])
+    with warnings.catch_warnings():
+        warnings.simplefilter("error")
+        with pytest.raises(IncompatibleSimulations, match="not representable"):
+            conservative_convex_remap(hot, cold, "/fields/scalar/T")

@@ -13,6 +13,7 @@ from __future__ import annotations
 import itertools
 import math
 import os
+import unicodedata
 from dataclasses import dataclass
 from pathlib import Path
 
@@ -302,6 +303,67 @@ def _intersection_volume(a: _Cell, b: _Cell) -> float:
     return result
 
 
+def _checked_path(value: object, label: str) -> Path:
+    """Resolve a remap input path exactly once, as clean exact text.
+
+    Calling ``os.fspath`` separately for validation and for ``Path(...)``
+    let a flip-flopping PathLike validate one value and open another
+    (bytes/NUL results then crashed with raw TypeError/ValueError), and a
+    hostile ``__fspath__`` or ``str`` subclass escaped as RuntimeError.
+    Blank text silently became ``"."`` and NUL/control text reported a
+    misleading raw OSError/ValueError instead of the refusal contract.
+    """
+    if not isinstance(value, (str, os.PathLike)):
+        raise IncompatibleSimulations(f"convex remap {label} must be a string path")
+    try:
+        raw = os.fspath(value)
+    except Exception:  # noqa: BLE001 - a hostile __fspath__ is invalid input
+        raise IncompatibleSimulations(
+            f"convex remap {label} must be a string path"
+        ) from None
+    if not isinstance(raw, str):
+        raise IncompatibleSimulations(f"convex remap {label} must be a string path")
+    try:
+        # Normalize through the C encoder so a hostile str subclass cannot
+        # override encode/strip/iteration during validation below.
+        text = str.encode(raw, "utf-8").decode("utf-8")
+    except UnicodeEncodeError:
+        raise IncompatibleSimulations(
+            f"convex remap {label} must be valid UTF-8 text"
+        ) from None
+    if (
+        not text.strip()
+        or len(text) > 4096
+        or any(
+            unicodedata.category(char) in {"Cc", "Cf", "Cs"} or char in "\u2028\u2029"
+            for char in text
+        )
+    ):
+        raise IncompatibleSimulations(
+            f"convex remap {label} must be a non-empty clean string path"
+        )
+    return Path(text)
+
+
+def _checked_field(value: object) -> str:
+    """Field name as exact text, under the same refusal contract.
+
+    A non-text field or a hostile ``str`` subclass previously escaped
+    ``_field`` as a plain ValueError/RuntimeError, unlike the box remap
+    which refuses a malformed field as IncompatibleSimulations.
+    """
+    if not isinstance(value, str):
+        raise IncompatibleSimulations(
+            "field must be an absolute /fields/... HDF5 dataset path"
+        )
+    try:
+        return str.encode(value, "utf-8").decode("utf-8")
+    except UnicodeEncodeError:
+        raise IncompatibleSimulations(
+            "field must be an absolute /fields/... HDF5 dataset path"
+        ) from None
+
+
 def conservative_convex_remap(
     source: str | Path, target: str | Path, field: str
 ) -> tuple[np.ndarray, ConservativeRemapReport]:
@@ -311,18 +373,9 @@ def conservative_convex_remap(
     matching time and units, positive cell volumes and conservative integrals.
     It does not certify the CFD solutions or handle concave general polyhedra.
     """
-    for label, value in (("source", source), ("target", target)):
-        if not isinstance(value, (str, os.PathLike)) or not isinstance(
-            os.fspath(value), str
-        ):
-            raise IncompatibleSimulations(f"convex remap {label} must be a string path")
-        try:
-            os.fspath(value).encode("utf-8")
-        except UnicodeEncodeError:
-            raise IncompatibleSimulations(
-                f"convex remap {label} must be valid UTF-8 text"
-            ) from None
-    source, target = Path(source), Path(target)
+    source = _checked_path(source, "source")
+    target = _checked_path(target, "target")
+    field = _checked_field(field)
     if source.is_symlink() or target.is_symlink():
         raise IncompatibleSimulations("convex remap refuses symbolic link files")
 
@@ -339,7 +392,13 @@ def conservative_convex_remap(
         receivers = _read_cells(ht, scale_exponent)
         if len(donors) * len(receivers) > _MAX_PAIRS:
             raise IncompatibleSimulations("convex remap pair budget exceeded")
-        a, b = _field(hs, field), _field(ht, field)
+        try:
+            a, b = _field(hs, field), _field(ht, field)
+        except ValueError as exc:
+            # _field raises plain ValueError; this entry point refuses
+            # incompatible inputs as IncompatibleSimulations (a subclass,
+            # so ValueError callers are unaffected).
+            raise IncompatibleSimulations(str(exc)) from None
         if a.size != len(donors) or b.size != len(receivers):
             raise IncompatibleSimulations(
                 "convex remap scalar field/cell count mismatch"
@@ -405,7 +464,22 @@ def conservative_convex_remap(
             raise IncompatibleSimulations(
                 "convex remap domain volume is not representable"
             )
-        difference = mapped - vb
+        # Extreme opposite field values make the difference (or its norm)
+        # overflow float64 although both fields are finite; refuse like
+        # an unrepresentable integral instead of leaking a numpy warning
+        # plus the report's plain ValueError.
+        with np.errstate(over="ignore", invalid="ignore"):
+            difference = mapped - vb
+            l2_difference = float(np.linalg.norm(difference))
+            linf_difference = float(np.max(np.abs(difference)))
+        if not (
+            np.isfinite(difference).all()
+            and math.isfinite(l2_difference)
+            and math.isfinite(linf_difference)
+        ):
+            raise IncompatibleSimulations(
+                "convex remap field difference is not representable"
+            )
         if before != (signature(source), signature(target)):
             raise IncompatibleSimulations("convex remap HDF5 changed during evaluation")
         return mapped, ConservativeRemapReport(
@@ -419,8 +493,8 @@ def conservative_convex_remap(
             target_int,
             mapped_int,
             err,
-            float(np.linalg.norm(difference)),
-            float(np.max(np.abs(difference))),
+            l2_difference,
+            linf_difference,
         )
 
 

@@ -192,6 +192,41 @@ def test_recent_cases_survive_malformed_settings_entries(tmp_path: Path):
         assert remember_recent_project(invalid, previous) == previous
 
 
+def test_recent_cases_survive_hostile_containers_and_entries(tmp_path: Path):
+    case_a = tmp_path / "a.cfdx.h5"
+    case_a.write_bytes(b"x")
+    previous = (str(case_a),)
+
+    class HostileList(list):
+        def __getitem__(self, key):
+            raise RuntimeError("hostile slice")
+
+    class HostileTuple(tuple):
+        def __getitem__(self, key):
+            raise RuntimeError("hostile slice")
+
+    class HostileStr(str):
+        def __contains__(self, item):
+            raise RuntimeError("hostile contains")
+
+        def __len__(self):
+            raise RuntimeError("hostile len")
+
+    class HostilePath:
+        def __fspath__(self):
+            raise RuntimeError("hostile fspath")
+
+    # Malformed settings must be skipped, never crash the recent menu:
+    # only exact str/list/tuple containers and exact str entries count.
+    assert normalize_recent_projects(HostileList([str(case_a)])) == ()
+    assert normalize_recent_projects(HostileTuple([str(case_a)])) == ()
+    assert normalize_recent_projects(HostileStr(str(case_a))) == ()
+    assert normalize_recent_projects([HostileStr(str(case_a)), str(case_a)]) == previous
+    assert normalize_recent_projects([str(case_a)], require_existing="yes") == ()
+    assert remember_recent_project(HostilePath(), previous) == previous
+    assert remember_recent_project(str(case_a), HostileList()) == previous
+
+
 def test_new_project_emits_result_and_selection_reset_events():
     from cfdx.application import ResultsChanged, SelectionChanged
 

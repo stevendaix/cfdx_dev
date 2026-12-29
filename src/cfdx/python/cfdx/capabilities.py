@@ -220,11 +220,22 @@ _CAPABILITY_DEFS = (
     Capability("workbench.action.stop", "Stop", 1, (PREREQUISITES["active"],)),
     Capability("workbench.action.undo", "Undo", 2, (PREREQUISITES["undo"],)),
     Capability("workbench.action.redo", "Redo", 2, (PREREQUISITES["redo"],)),
-    Capability("workbench.action.new_project", "New Project", 1, ()),
-    Capability("workbench.action.open", "Open", 1, ()),
+    # New/Open replace the session (refused while a solver is active) and
+    # Open DAT Checkpoint arms a restart, so they require an idle
+    # simulation like Run/Check/Save.  Open Mesh / Open DAT Result only
+    # inspect data and stay available while the solver runs.
+    Capability(
+        "workbench.action.new_project", "New Project", 1, (PREREQUISITES["idle"],)
+    ),
+    Capability("workbench.action.open", "Open", 1, (PREREQUISITES["idle"],)),
     Capability("workbench.action.open_mesh", "Open Mesh", 1, ()),
     Capability("workbench.action.open_dat_result", "Open DAT Result", 1, ()),
-    Capability("workbench.action.open_dat_checkpoint", "Open DAT Checkpoint", 1, ()),
+    Capability(
+        "workbench.action.open_dat_checkpoint",
+        "Open DAT Checkpoint",
+        1,
+        (PREREQUISITES["idle"],),
+    ),
     Capability("workbench.workspace.overview", "Overview workspace", 7, ()),
     Capability("workbench.workspace.setup", "Setup workspace", 1, ()),
     Capability("workbench.workspace.mesh", "Mesh workspace", 1, ()),

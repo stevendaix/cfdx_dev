@@ -230,6 +230,30 @@ def test_file_and_workspace_commands_are_always_available() -> None:
         assert status.tip == ""
 
 
+def test_session_replacing_and_restart_actions_require_idle() -> None:
+    # New/Open replace the session, which the application refuses while a
+    # solver is active, and Open DAT Checkpoint arms a restart (the legacy
+    # GUI disables it while running too): offering them enabled only leads
+    # to a file dialog, a discard prompt whose Save bypasses the disabled
+    # Save action, then a refusal.  Open Mesh / Open DAT Result stay
+    # available: they only inspect data while the solver runs.
+    active = CapabilityContext(simulation_active=True)
+    for capability_id in (
+        "workbench.action.new_project",
+        "workbench.action.open",
+        "workbench.action.open_dat_checkpoint",
+    ):
+        status = evaluate_capability(capability_id, active)
+        assert not status.available
+        assert "no simulation currently running" in status.reason
+        assert evaluate_capability(capability_id, CapabilityContext()).available
+    for capability_id in (
+        "workbench.action.open_mesh",
+        "workbench.action.open_dat_result",
+    ):
+        assert evaluate_capability(capability_id, active).available
+
+
 def test_capability_labels_are_unique() -> None:
     labels = [capability.label for capability in CAPABILITIES.values()]
     assert len(labels) == len(set(labels))

@@ -15,6 +15,7 @@ import importlib.util
 import sys
 import types
 from pathlib import Path
+from typing import ClassVar
 
 import pytest
 from cfdx.visualization_pipeline import VisualizationOperation as Op
@@ -111,6 +112,10 @@ class _Widget:
     def close(self):
         self._visible = False
         return True
+
+    def closeEvent(self, event):
+        # QMainWindow.closeEvent accepts the event by default.
+        self._super_closed = True
 
     def accept(self):
         self.accepted = True
@@ -296,6 +301,12 @@ class _Action(_Widget):
     def data(self):
         return self._data
 
+    def setStatusTip(self, tip):
+        self._status_tip = tip
+
+    def statusTip(self):
+        return getattr(self, "_status_tip", "")
+
     def trigger(self):
         if self._enabled:
             self.triggered.emit(False)
@@ -306,11 +317,17 @@ class _MessageBox(_Widget):
         Save = enum.auto()
         Discard = enum.auto()
         Cancel = enum.auto()
+        Yes = enum.auto()
+        No = enum.auto()
 
-    answer = None  # tests set the button question() returns
+    answer = None  # tests set the button question() returns (or a list queue)
+    questions: ClassVar[list] = []  # (title, text) of every question() call
 
     @staticmethod
     def question(*args, **kwargs):
+        _MessageBox.questions.append(args[1:3])
+        if isinstance(_MessageBox.answer, list):
+            return _MessageBox.answer.pop(0)
         if _MessageBox.answer is not None:
             return _MessageBox.answer
         return _MessageBox.StandardButton.Discard
@@ -354,6 +371,10 @@ class _Qt:
         return _Enum()
 
 
+class _ByteArray(bytes):
+    """QByteArray double: distinct exact type, bytes content."""
+
+
 class _Settings:
     def __init__(self, *a):
         self._values = {}
@@ -376,6 +397,7 @@ def load_workbench():
         sys.modules[name] = mod
 
     core = types.ModuleType("PySide6.QtCore")
+    core.QByteArray = _ByteArray
     core.QSettings = _Settings
     core.Qt = _Qt()
     core.Signal = _Signal
@@ -504,6 +526,10 @@ def _window(wb):
     window._theme = "black"
     window._workspace = "setup"
     window.view3d = None
+    window.viewport_placeholder = object()
+    window.viewport_stack = types.SimpleNamespace(
+        setCurrentWidget=lambda w: setattr(window, "_viewport_widget", w)
+    )
     window.visualization_operations = _ListWidget()
     for name in (
         "remove_visualization_operation_button",
@@ -701,6 +727,225 @@ def test_new_project_while_running_reports_instead_of_crashing(wb):
     assert "New project failed" in window._status.currentMessage()
 
 
+def _running_state():
+    return types.SimpleNamespace(
+        simulation_state=types.SimpleNamespace(value="RUNNING")
+    )
+
+
+def test_save_refused_while_running_even_via_discard_prompt(wb):
+    # The Save capability is idle-only, but the unsaved-changes prompt and
+    # closeEvent call _save_case directly; that path must not write the
+    # case file underneath a running solver either.
+    window = _window(wb)
+    window._application_state = _running_state()
+    window.application = types.SimpleNamespace(
+        project_path="/tmp/case.cfdx.h5",
+        restart_dat=None,
+        save_project=lambda path: pytest.fail("must not save while running"),
+    )
+    assert window._save_case() is False
+    assert "while a simulation is running" in window._status.currentMessage()
+
+
+def test_recent_projects_disabled_while_running(wb):
+    # Open is idle-only in the capability registry; the Recent menu and the
+    # command palette rebuild their own actions and must not bypass it.
+    window = _window(wb)
+    window._application_state = _running_state()
+    window._recent_project_paths = lambda: ("/tmp/a.cfdx.h5",)
+
+    class _Menu:
+        def __init__(self):
+            self.items = []
+
+        def clear(self):
+            self.items = []
+
+        def addAction(self, label):
+            action = _Action(label)
+            self.items.append(action)
+            return action
+
+        def addSeparator(self):
+            pass
+
+        def actions(self):
+            return self.items
+
+    window.recent_menu = _Menu()
+    window._settings = _Settings()
+    window._refresh_recent_menu()
+    recent = window.recent_menu.items[0]
+    assert not recent.isEnabled()
+    assert "no simulation" in recent.statusTip()
+
+    from cfdx.capabilities import CapabilityContext
+
+    window._capability_actions = {}
+    window._capability_context = lambda: CapabilityContext(simulation_active=True)
+    window.theme_actions = {}
+    window.reset_layout_action = _Action("Reset")
+    window._show_command_palette()
+    results = window.command_palette_results
+    items = [results.item(row) for row in range(results.count())]
+    recent_item = next(i for i in items if i.text().startswith("Recent project:"))
+    assert "Requires:" in recent_item.text()
+    assert not recent_item.data(256).isEnabled()
+
+
+def test_recent_menu_escapes_ampersand_in_project_name(wb):
+    # QAction text treats "&" as a mnemonic marker, so a project named
+    # "R&D.cfdx.h5" would display as "RD.cfdx.h5" with a stray shortcut.
+    # The menu label must double the ampersand; the stored path is raw.
+    window = _window(wb)
+    window._recent_project_paths = lambda: ("/tmp/R&D.cfdx.h5",)
+
+    class _Menu:
+        def __init__(self):
+            self.items = []
+
+        def clear(self):
+            self.items = []
+
+        def addAction(self, label):
+            action = _Action(label)
+            self.items.append(action)
+            return action
+
+        def addSeparator(self):
+            pass
+
+        def actions(self):
+            return self.items
+
+    window.recent_menu = _Menu()
+    window._settings = _Settings()
+    window._refresh_recent_menu()
+    recent = window.recent_menu.items[0]
+    assert recent.text() == "R&&D.cfdx.h5"
+    assert recent.data() == "/tmp/R&D.cfdx.h5"
+
+
+# --- Closing while a simulation is active -----------------------------------
+#
+# The solver runs in its own process group/session (SolverRunner uses
+# start_new_session) with daemon monitor threads and no atexit hook, so
+# closing the window without stopping it orphans the solver. The legacy
+# GUI asks "Stop it before closing?" first; the workbench must too, and
+# before the unsaved-changes prompt (Save is refused while running).
+
+
+def _active_window(wb, answers, *, state="RUNNING", dirty=False, stop=None):
+    window = _window(wb)
+    window._application_state = types.SimpleNamespace(
+        simulation_state=types.SimpleNamespace(value=state)
+    )
+    stopped = []
+
+    def _stop():
+        stopped.append(True)
+        # Application.stop() publishes the STOPPED state, which the
+        # window's state slot stores before closeEvent continues.
+        window._application_state = types.SimpleNamespace(
+            simulation_state=types.SimpleNamespace(value="STOPPED")
+        )
+
+    window.application = types.SimpleNamespace(
+        dirty=dirty,
+        stop=stop or _stop,
+        events=types.SimpleNamespace(unsubscribe=lambda *args: None),
+        project_path="/tmp/case.cfdx.h5",
+        restart_dat=None,
+    )
+    window._event_subscriptions = ()
+    window._settings = _Settings()
+    wb.QMessageBox.answer = list(answers)
+    wb.QMessageBox.questions = []
+    return window, stopped
+
+
+def _close(wb, window):
+    event = types.SimpleNamespace(ignored=False)
+    event.ignore = lambda: setattr(event, "ignored", True)
+    try:
+        window.closeEvent(event)
+    finally:
+        wb.QMessageBox.answer = None
+    return event
+
+
+@pytest.mark.parametrize("state", ["RUNNING", "PAUSED"])
+def test_close_while_active_no_keeps_window_open(wb, state):
+    window, stopped = _active_window(
+        wb, [wb.QMessageBox.StandardButton.No], state=state
+    )
+    event = _close(wb, window)
+    assert event.ignored
+    assert stopped == []
+    assert not getattr(window, "_super_closed", False)
+    assert wb.QMessageBox.questions[0][0] == "Solver still running"
+
+
+def test_close_while_paused_yes_stops_then_closes(wb):
+    window, stopped = _active_window(
+        wb, [wb.QMessageBox.StandardButton.Yes], state="PAUSED"
+    )
+    event = _close(wb, window)
+    assert not event.ignored
+    assert stopped == [True]
+    assert window._super_closed
+
+
+def test_close_while_running_stop_failure_keeps_window_open(wb):
+    def fail_stop():
+        raise RuntimeError("cannot signal solver")
+
+    window, _ = _active_window(
+        wb, [wb.QMessageBox.StandardButton.Yes], dirty=True, stop=fail_stop
+    )
+    event = _close(wb, window)
+    assert event.ignored
+    assert not getattr(window, "_super_closed", False)
+    assert "Stop failed" in window._status.currentMessage()
+    # The unsaved-changes prompt must not follow a failed stop.
+    assert len(wb.QMessageBox.questions) == 1
+
+
+def test_close_while_running_yes_then_save(wb):
+    # Stop first, then the unsaved-changes prompt: Save is refused while
+    # the solver runs, so prompting first would trap the close.
+    window, stopped = _active_window(
+        wb,
+        [wb.QMessageBox.StandardButton.Yes, wb.QMessageBox.StandardButton.Save],
+        dirty=True,
+    )
+    saved = []
+
+    def save_project(path):
+        saved.append(path)
+        window.application.dirty = False
+
+    window.application.save_project = save_project
+    event = _close(wb, window)
+    assert not event.ignored
+    assert stopped == [True]
+    assert len(saved) == 1
+    assert [title for title, _ in wb.QMessageBox.questions] == [
+        "Solver still running",
+        "Unsaved changes",
+    ]
+
+
+def test_close_while_idle_asks_nothing(wb):
+    window, stopped = _active_window(wb, [], state="STOPPED")
+    event = _close(wb, window)
+    assert not event.ignored
+    assert stopped == []
+    assert wb.QMessageBox.questions == []
+    assert window._super_closed
+
+
 # --- RuntimeError from the application layer is reported, not raised -------
 
 
@@ -813,6 +1058,112 @@ def test_open_case_preview_failure_reports_opened_project(wb):
     assert window.visualization_operations.count() == 0
 
 
+def test_open_dat_renderer_type_error_is_reported_and_clears_viewport(wb, monkeypatch):
+    # gui_3d raises TypeError when cell_faces/cell_offsets are not internal
+    # HDF5 datasets; preview_supported does not require those datasets, so a
+    # previewable case can still hit it after the DAT (and restart) loaded.
+    window = _window(wb)
+    window.view3d = _View([Op.slice()])
+    window._refresh_visualization_operations()
+
+    def fail_render(*args, **kwargs):
+        raise TypeError("DAT preview requires an internal HDF5 cell_faces dataset")
+
+    window.view3d.load_cfdx_dat = fail_render
+    loaded = types.SimpleNamespace(iteration=7, time=1.5, fields=("p",))
+    window.application = types.SimpleNamespace(
+        project_path="/tmp/case.cfdx.h5",
+        inspect_case_file=lambda path: types.SimpleNamespace(preview_supported=True),
+        load_dat=lambda path, use_for_restart=False: loaded,
+        state=object(),
+    )
+    window.viewport_stack = types.SimpleNamespace(
+        setCurrentWidget=lambda w: setattr(window, "_viewport_widget", w)
+    )
+    window.viewport_placeholder = object()
+    window._refresh_action_availability = lambda: None
+    window._refresh_operations_overview = lambda state: None
+    monkeypatch.setattr(
+        wb.QFileDialog,
+        "getOpenFileName",
+        staticmethod(lambda *a, **k: ("/tmp/restart.dat", "")),
+        raising=False,
+    )
+    window._open_dat(use_for_restart=True)
+    message = window._status.currentMessage()
+    assert message.startswith("DAT loaded (restart enabled), but viewport failed")
+    assert "cell_faces" in message
+    # The previous dataset must not stay on screen as if it were the new DAT.
+    assert window.view3d.calls == ["clear"]
+    assert window._viewport_widget is window.viewport_placeholder
+    assert window.visualization_operations.count() == 0
+
+
+def test_open_mesh_preview_failure_keeps_catalog_and_clears_viewport(wb, monkeypatch):
+    window = _window(wb)
+    window.view3d = _View([Op.slice()])
+    window._refresh_visualization_operations()
+
+    def fail_render(path):
+        raise KeyError("points")
+
+    window.view3d.load_cfdx_mesh = fail_render
+    summary = types.SimpleNamespace(
+        is_cfdx=True, has_mesh=True, preview_supported=True, n_cells=10
+    )
+    catalog = object()
+    browser = []
+    window.application = types.SimpleNamespace(
+        inspect_case_file=lambda path: summary,
+        load_mesh=lambda path: catalog,
+        state=object(),
+    )
+    window.case_file_panel = types.SimpleNamespace(set_summary=lambda s: None)
+    window.industrial_tools = types.SimpleNamespace(
+        volume_file=types.SimpleNamespace(setText=lambda text: None)
+    )
+    window.mesh_browser = types.SimpleNamespace(
+        set_catalog=browser.append, clear=lambda: browser.append("clear")
+    )
+    window.viewport_stack = types.SimpleNamespace(
+        setCurrentWidget=lambda w: setattr(window, "_viewport_widget", w)
+    )
+    window.viewport_placeholder = object()
+    window._refresh_action_availability = lambda: None
+    window._refresh_operations_overview = lambda state: None
+    monkeypatch.setattr(
+        wb.QFileDialog,
+        "getOpenFileName",
+        staticmethod(lambda *a, **k: ("/tmp/mesh.h5", "")),
+        raising=False,
+    )
+    window._open_mesh()
+    message = window._status.currentMessage()
+    assert message.startswith("Mesh catalog loaded, but 3D preview failed")
+    assert browser == [catalog]
+    assert window.view3d.calls == ["clear"]
+    assert window._viewport_widget is window.viewport_placeholder
+    assert window.visualization_operations.count() == 0
+
+
+def test_open_case_type_error_is_reported_not_raised(wb):
+    window = _window(wb)
+    summary = types.SimpleNamespace(
+        is_cfdx=True, has_project_config=True, has_mesh=False
+    )
+
+    def fail_open(path):
+        raise TypeError("case config entry is not a mapping")
+
+    window.application = types.SimpleNamespace(
+        dirty=False,
+        inspect_case_file=lambda path: summary,
+        open_project=fail_open,
+    )
+    window._open_case_path("/tmp/bad.cfdx.h5")
+    assert window._status.currentMessage().startswith("Open failed")
+
+
 def test_results_changed_updates_state_without_complete_frame(wb):
     window = _window(wb)
     window.view3d = _View([Op.slice()])
@@ -909,3 +1260,314 @@ def test_command_palette_keeps_open_for_unavailable_command(wb):
     results.setCurrentRow(0)
     results.itemActivated.emit(results.item(0))
     assert not window.command_palette_dialog.accepted
+
+
+# --- Saved layout restore: corrupt QSettings must not block startup ---------
+
+
+def _layout_window(wb, values, fail_geometry=False):
+    window = _window(wb)
+    settings = _Settings()
+    settings._values.update(values)
+    window._settings = settings
+    calls = []
+
+    def restore_geometry(blob):
+        calls.append(("geometry", blob))
+        if fail_geometry:
+            raise TypeError("restoreGeometry(): unexpected type")
+        return True
+
+    window.restoreGeometry = restore_geometry
+    window.restoreState = lambda blob: calls.append(("dock_state", blob)) or True
+    return window, settings, calls
+
+
+@pytest.mark.parametrize(
+    "corrupt", ["corrupt", 42, 1.5, True, ["x"], {"a": 1}, (b"x",)]
+)
+def test_corrupt_geometry_type_ignored_valid_dock_still_restored(wb, corrupt):
+    dock = _ByteArray(b"dock")
+    window, settings, calls = _layout_window(
+        wb, {"geometry": corrupt, "dock_state": dock}
+    )
+    window._restore_layout()  # must not raise TypeError in the constructor
+    assert calls == [("dock_state", dock)]
+    assert "geometry" not in settings._values
+    assert settings._values["dock_state"] is dock
+    assert "invalid saved panel layout" in window._status.currentMessage()
+
+
+@pytest.mark.parametrize("corrupt", ["corrupt", 42, ["x"], {"a": 1}])
+def test_corrupt_dock_state_type_ignored_valid_geometry_still_restored(wb, corrupt):
+    geometry = _ByteArray(b"geo")
+    window, settings, calls = _layout_window(
+        wb, {"geometry": geometry, "dock_state": corrupt}
+    )
+    window._restore_layout()
+    assert calls == [("geometry", geometry)]
+    assert "dock_state" not in settings._values
+    assert settings._values["geometry"] is geometry
+
+
+def test_valid_layout_blobs_passed_through_unchanged(wb):
+    geometry, dock = _ByteArray(b"geo"), _ByteArray(b"dock")
+    window, settings, calls = _layout_window(
+        wb, {"geometry": geometry, "dock_state": dock}
+    )
+    window._restore_layout()
+    assert calls == [("geometry", geometry), ("dock_state", dock)]
+    assert calls[0][1] is geometry and calls[1][1] is dock
+    assert settings._values == {"geometry": geometry, "dock_state": dock}
+    assert window._status.messages == []
+
+
+def test_bytes_layout_blobs_are_converted_to_qbytearray(wb):
+    window, _settings, calls = _layout_window(
+        wb, {"geometry": b"geo", "dock_state": bytearray(b"dock")}
+    )
+    window._restore_layout()
+    assert calls == [
+        ("geometry", _ByteArray(b"geo")),
+        ("dock_state", _ByteArray(b"dock")),
+    ]
+    assert all(type(blob) is _ByteArray for _key, blob in calls)
+
+
+def test_layout_blob_subclasses_are_not_trusted(wb):
+    class HostileBlob(_ByteArray):
+        pass
+
+    class HostileBytes(bytes):
+        pass
+
+    window, settings, calls = _layout_window(
+        wb, {"geometry": HostileBlob(b"geo"), "dock_state": HostileBytes(b"dock")}
+    )
+    window._restore_layout()
+    assert calls == []
+    assert settings._values == {}
+
+
+@pytest.mark.parametrize(
+    "values",
+    [
+        {},
+        {"geometry": None, "dock_state": None},
+        {"geometry": b"", "dock_state": _ByteArray(b"")},
+    ],
+)
+def test_absent_or_empty_layout_is_a_no_op(wb, values):
+    window, settings, calls = _layout_window(wb, values)
+    window._restore_layout()
+    assert calls == []
+    assert settings._values == values
+    assert window._status.messages == []
+
+
+def test_restore_failure_does_not_block_the_other_key(wb):
+    dock = _ByteArray(b"dock")
+    window, settings, calls = _layout_window(
+        wb,
+        {"geometry": _ByteArray(b"geo"), "dock_state": dock},
+        fail_geometry=True,
+    )
+    window._restore_layout()
+    assert calls == [("geometry", _ByteArray(b"geo")), ("dock_state", dock)]
+    assert "geometry" not in settings._values
+    assert settings._values["dock_state"] is dock
+
+
+# --- Theme switch: one failing panel must not block the others -------------
+
+
+class _ThemePanel:
+    def __init__(self, name, calls, failure=None):
+        self._name = name
+        self._calls = calls
+        self._failure = failure
+
+    def apply_theme(self, theme):
+        self._calls.append((self._name, theme))
+        if self._failure is not None:
+            raise self._failure
+
+
+def _theme_window(wb, monkeypatch, failures=None):
+    failures = failures or {}
+    window = _window(wb)
+    window._settings = _Settings()
+    window.theme_switcher = _Widget()
+    window.theme_actions = {key: _Action(key) for key in ("black", "graphite", "light")}
+    calls = []
+    monkeypatch.setattr(
+        wb,
+        "apply_workbench_theme",
+        lambda _window, theme: calls.append(("shell", theme)),
+    )
+
+    def set_background(color):
+        calls.append(("view3d", color))
+        if "view3d" in failures:
+            raise failures["view3d"]
+
+    window.view3d = types.SimpleNamespace(set_workbench_background=set_background)
+    for name in ("run_panel", "probes_panel", "overview_panel"):
+        setattr(window, name, _ThemePanel(name, calls, failures.get(name)))
+    window.workflow_tree = object()
+    window._application_state = object()
+    window._refresh_workflow = lambda _state: calls.append(("refresh_workflow",))
+    window._refresh_operations_overview = lambda _state: calls.append(
+        ("refresh_overview",)
+    )
+    return window, calls
+
+
+def test_theme_switch_nominal_order_and_no_message(wb, monkeypatch):
+    window, calls = _theme_window(wb, monkeypatch)
+    window._apply_theme("light")
+    assert calls == [
+        ("shell", "light"),
+        ("view3d", "#F5F7FA"),
+        ("run_panel", "light"),
+        ("probes_panel", "light"),
+        ("overview_panel", "light"),
+        ("refresh_workflow",),
+        ("refresh_overview",),
+    ]
+    assert window._theme == "light"
+    assert window._settings._values == {"appearance/theme": "light"}
+    assert window.theme_switcher.text() == "Theme: Light"
+    assert window._status.messages == []
+
+
+def test_theme_panel_failure_does_not_block_later_panels(wb, monkeypatch):
+    window, calls = _theme_window(
+        wb, monkeypatch, {"run_panel": RuntimeError("plot styling exploded")}
+    )
+    window._apply_theme("light")  # must not raise out of the Qt slot
+    assert ("probes_panel", "light") in calls
+    assert ("overview_panel", "light") in calls
+    assert ("refresh_workflow",) in calls
+    assert ("refresh_overview",) in calls
+    # The shell theme was applied and the user's choice stays persisted;
+    # the failure is reported instead of leaving a half-themed window
+    # behind a raw exception.
+    assert window._theme == "light"
+    assert window._settings._values == {"appearance/theme": "light"}
+    assert window.theme_actions["light"].isChecked()
+    message = window._status.currentMessage()
+    assert "run panel" in message
+    assert "plot styling exploded" in message
+
+
+def test_theme_all_surfaces_failing_still_refreshes_and_reports(wb, monkeypatch):
+    window, calls = _theme_window(
+        wb,
+        monkeypatch,
+        {
+            "view3d": RuntimeError("vtk background refused"),
+            "run_panel": TypeError("plot must provide callable setBackground"),
+            "probes_panel": KeyError("missing series"),
+            "overview_panel": ValueError("unsupported CFDX theme"),
+        },
+    )
+    window._apply_theme("graphite")
+    assert ("refresh_workflow",) in calls
+    assert ("refresh_overview",) in calls
+    assert window._theme == "graphite"
+    assert window._settings._values == {"appearance/theme": "graphite"}
+    message = window._status.currentMessage()
+    for label in ("3D view", "run panel", "probes panel", "overview panel"):
+        assert label in message
+
+
+def test_theme_panel_failure_without_persist_or_status_bar(wb, monkeypatch):
+    # Constructor path: persist=False, and reporting must never become
+    # the startup failure if the status bar is unavailable.
+    window, calls = _theme_window(
+        wb, monkeypatch, {"probes_panel": RuntimeError("redraw failed")}
+    )
+    window.statusBar = lambda: None
+    window._apply_theme("light", persist=False)
+    assert window._settings._values == {}
+    assert ("overview_panel", "light") in calls
+
+
+# --- State refresh: diagnostics the setup panel rejects must not crash it --
+#
+# The application/workflow layer accepts diagnostics in looser forms than
+# the setup panel (mapping entries, unknown-path entries kept in state,
+# "critical" severity): build_workflow_state paints them and
+# Application.set_diagnostics commits them.  CaseSetupPanel.set_diagnostics
+# requires severity/code/message/path attributes and raises ValueError
+# otherwise, so an unguarded call in _state_changed escaped the Qt slot on
+# every publish and skipped the action-availability refresh after it.
+
+
+class _SetupPanelDouble:
+    """Faithful to CaseSetupPanel.set_diagnostics validation-before-mutation."""
+
+    def __init__(self):
+        self.shown = None
+
+    def set_diagnostics(self, diagnostics):
+        diagnostics = tuple(diagnostics)
+        for item in diagnostics:
+            if (
+                getattr(item, "severity", None) not in {"info", "warning", "error"}
+                or not isinstance(getattr(item, "code", None), str)
+                or not isinstance(getattr(item, "message", None), str)
+                or not isinstance(getattr(item, "path", None), str)
+            ):
+                raise ValueError(
+                    "each diagnostic needs severity, code, message and path"
+                )
+        self.shown = diagnostics
+
+
+def _state_window(wb, diagnostics):
+    from cfdx.application import Application, ApplicationStateChanged
+
+    window = _window(wb)
+    calls = []
+    window._refresh_operations_overview = lambda _state: calls.append("overview")
+    window._refresh_workflow = lambda _state: calls.append("workflow")
+    window._refresh_properties = lambda: calls.append("properties")
+    window._refresh_action_availability = lambda: calls.append("actions")
+    window.setup_panel = _SetupPanelDouble()
+    # Real producer: set_diagnostics commits and publishes; capture the
+    # exact state the slot would receive, without a subscriber attached.
+    state = Application().set_diagnostics(diagnostics)
+    return window, calls, ApplicationStateChanged(state)
+
+
+@pytest.mark.parametrize(
+    "diagnostics",
+    [
+        [{"path": "mesh.x", "severity": "error", "message": "e"}],
+        [object()],
+        [
+            types.SimpleNamespace(
+                severity="critical", code="C", message="m", path="mesh.x"
+            )
+        ],
+    ],
+)
+def test_state_changed_survives_panel_rejected_diagnostics(wb, diagnostics):
+    window, calls, event = _state_window(wb, diagnostics)
+    window._state_changed(event)  # must not raise out of the Qt slot
+    assert calls == ["overview", "workflow", "properties", "actions"]
+    assert window.setup_panel.shown is None  # previous feedback untouched
+    assert "diagnostic" in window._status.currentMessage().lower()
+
+
+def test_state_changed_forwards_valid_diagnostics(wb):
+    from cfdx.setup_model import SetupDiagnostic
+
+    diagnostic = SetupDiagnostic("error", "X", "density is invalid", "materials.air")
+    window, calls, event = _state_window(wb, [diagnostic])
+    window._state_changed(event)
+    assert calls == ["overview", "workflow", "properties", "actions"]
+    assert window.setup_panel.shown == (diagnostic,)
+    assert window._status.currentMessage().startswith("State: ")

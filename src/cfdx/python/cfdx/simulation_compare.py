@@ -11,6 +11,7 @@ import math
 import numbers
 import operator
 import os
+import unicodedata
 from dataclasses import asdict, dataclass
 from pathlib import Path
 
@@ -34,35 +35,53 @@ class IncompatibleSimulations(ValueError):
     """Cannot compare without an independently verified common mesh or units."""
 
 
-def _clean_text(value: object) -> str | None:
-    """Return exact, printable, UTF-8-encodable text, or None."""
-    if not isinstance(value, str) or not value or value != value.strip():
-        return None
-    if any(ord(char) < 32 or ord(char) == 127 for char in value):
+def _exact_text(value: object) -> str | None:
+    """Exact ``str`` via the C encoder, or None for non-text/hostile input.
+
+    A hostile ``str`` subclass could override ``strip``/``encode``/``__eq__``
+    and escape validation as a raw ``RuntimeError`` (or validate one value
+    and store another); normalising through ``str.encode`` first means
+    every later check and the stored value use the same exact text.
+    """
+    if not isinstance(value, str):
         return None
     try:
-        value.encode("utf-8")
+        return str.encode(value, "utf-8").decode("utf-8")
     except UnicodeEncodeError:
         return None
-    return value
+
+
+def _is_clean(text: str) -> bool:
+    return not any(
+        unicodedata.category(char) in {"Cc", "Cf", "Cs"} or char in "\u2028\u2029"
+        for char in text
+    )
+
+
+def _clean_text(value: object) -> str | None:
+    """Return exact, printable, UTF-8-encodable text, or None."""
+    text = _exact_text(value)
+    if text is None or not text or text != text.strip() or not _is_clean(text):
+        return None
+    return text
 
 
 def _validated_path(value: object, label: str) -> Path:
-    """Return a text path, rejecting bytes/int coercion and unsafe text."""
-    if isinstance(value, (str, os.PathLike)):
-        text = os.fspath(value)
-    else:
-        text = None
-    if (
-        not isinstance(text, str)
-        or not text.strip()
-        or any(ord(char) < 32 or ord(char) == 127 for char in text)
-    ):
-        raise ValueError(f"{label} must be a non-empty text path")
+    """Return a text path, rejecting bytes/int coercion and unsafe text.
+
+    ``os.fspath`` is resolved exactly once and a hostile ``__fspath__``
+    is invalid input, not a raw ``RuntimeError`` escaping the refusal
+    contract. Mirrors the remap entry points.
+    """
+    if not isinstance(value, (str, os.PathLike)):
+        raise ValueError(f"{label} must be a non-empty text path")  # noqa: TRY004
     try:
-        text.encode("utf-8")
-    except UnicodeEncodeError:
+        raw = os.fspath(value)
+    except Exception:  # noqa: BLE001 - a hostile __fspath__ is invalid input
         raise ValueError(f"{label} must be a non-empty text path") from None
+    text = _exact_text(raw)
+    if text is None or not text.strip() or len(text) > 4096 or not _is_clean(text):
+        raise ValueError(f"{label} must be a non-empty text path")
     return Path(text)
 
 
@@ -70,9 +89,11 @@ def _exact_int(value: object) -> int | None:
     if isinstance(value, bool):
         return None
     try:
-        return operator.index(value)  # type: ignore[arg-type]
-    except TypeError:
+        result = operator.index(value)  # type: ignore[arg-type]
+    except Exception:  # noqa: BLE001 - a hostile __index__ is invalid input
         return None
+    # Exact int via the C slot: a hostile int subclass cannot override it.
+    return int.__int__(result)
 
 
 def _finite_float(value: object) -> float | None:
@@ -80,7 +101,11 @@ def _finite_float(value: object) -> float | None:
     if isinstance(value, bool) or not isinstance(value, (int, float)):
         return None
     try:
-        result = float(value)
+        # C slots: a hostile int/float subclass cannot override conversion.
+        if isinstance(value, float):
+            result = float.__float__(value)
+        else:
+            result = float(int.__int__(value))
     except OverflowError:
         return None
     return result if math.isfinite(result) else None
@@ -108,8 +133,10 @@ def _validated_time(value: object) -> float | None:
     if isinstance(value, bool) or not isinstance(value, numbers.Real):
         raise IncompatibleSimulations("physical time must be a finite real scalar")
     try:
-        result = float(value)
-    except OverflowError:
+        # C slot for float subclasses; other Real scalars (numpy, Fraction)
+        # go through float() but a hostile __float__ is invalid input.
+        result = float.__float__(value) if isinstance(value, float) else float(value)
+    except Exception:  # noqa: BLE001 - a hostile __float__ is invalid input
         raise IncompatibleSimulations(
             "physical time must be a finite real scalar"
         ) from None
@@ -226,6 +253,56 @@ class ComparisonReport:
     nonfinite: int
     certificate: bool = False
 
+    def __post_init__(self) -> None:
+        # A directly constructed report must not carry hostile subclasses,
+        # format/control text, negative counts or non-finite norms into
+        # JSON/display consumers. Mirrors the remap reports.
+        for label in ("field", "units", "mesh_sha256"):
+            text = _clean_text(getattr(self, label))
+            if text is None:
+                raise ValueError(
+                    f"comparison report {label} must be nonempty clean text"
+                )
+            object.__setattr__(self, label, text)
+        for label, minimum in (
+            ("cells", 1),
+            ("compared_points", 1),
+            ("nonfinite", 0),
+        ):
+            value = getattr(self, label)
+            if isinstance(value, bool) or not isinstance(value, int):
+                raise ValueError(  # noqa: TRY004
+                    f"comparison report {label} must be a positive integer"
+                )
+            count = int.__int__(value)
+            if count < minimum or count > 2**63 - 1:
+                raise ValueError(
+                    f"comparison report {label} must be a positive integer"
+                )
+            object.__setattr__(self, label, count)
+        if self.time is not None:
+            time = _finite_float(self.time)
+            if time is None:
+                raise ValueError("comparison report time must be finite")
+            object.__setattr__(self, "time", time)
+        for label in (
+            "l2_difference",
+            "rms_difference",
+            "linf_difference",
+            "relative_l2_difference",
+        ):
+            value = getattr(self, label)
+            if value is None and label == "relative_l2_difference":
+                continue
+            number = _finite_float(value)
+            if number is None or number < 0:
+                raise ValueError(
+                    f"comparison report {label} must be finite and nonnegative"
+                )
+            object.__setattr__(self, label, number)
+        if not isinstance(self.certificate, bool):
+            raise ValueError("comparison report certificate must be a bool")  # noqa: TRY004
+
     def to_dict(self):
         return asdict(self)
 
@@ -242,6 +319,14 @@ def compare_scalar_fields(
         raise ValueError("comparison block budget must be 1 KiB..8 MiB")
     left_path = _validated_path(left, "left")
     right_path = _validated_path(right, "right")
+    # Exact text before _field/report storage: a hostile str subclass
+    # must not validate one name and be stored/displayed as another.
+    field_text = _exact_text(field)
+    if field_text is None:
+        raise IncompatibleSimulations(
+            "field must be an absolute /fields/... HDF5 dataset path"
+        )
+    field = field_text
     with h5py.File(left_path, "r") as a, h5py.File(right_path, "r") as b:
         mesh_a = _mesh_sha256(a)
         mesh_b = _mesh_sha256(b)
