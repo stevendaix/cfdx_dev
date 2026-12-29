@@ -367,10 +367,35 @@ def test_renderer_patch_pick_selects_shared_mesh_catalog_entry() -> None:
     app.quit()
 
 
+def _close_dirty_workbench(window, monkeypatch) -> None:
+    """Respond only to the expected unsaved-change prompt in test teardown."""
+    from PySide6.QtWidgets import QMessageBox
+
+    assert window.application.dirty
+    questions = []
+
+    def discard(parent, title, text, buttons, default):
+        questions.append(title)
+        assert parent is window
+        assert title == "Unsaved changes"
+        assert buttons == (
+            QMessageBox.StandardButton.Save
+            | QMessageBox.StandardButton.Discard
+            | QMessageBox.StandardButton.Cancel
+        )
+        assert default == QMessageBox.StandardButton.Save
+        return QMessageBox.StandardButton.Discard
+
+    with monkeypatch.context() as patch:
+        patch.setattr(QMessageBox, "question", discard)
+        assert window.close()
+    assert questions == ["Unsaved changes"]
+
+
 @pytest.mark.skipif(
     importlib.util.find_spec("PySide6") is None, reason="PySide6 optional"
 )
-def test_properties_inspector_applies_typed_cfl_value() -> None:
+def test_properties_inspector_applies_typed_cfl_value(monkeypatch) -> None:
     from cfdx.gui import create_application
     from cfdx.session import SimulationState
     from PySide6.QtWidgets import QDoubleSpinBox, QPushButton
@@ -386,14 +411,14 @@ def test_properties_inspector_applies_typed_cfl_value() -> None:
     window.findChild(QPushButton, "workbench.property.apply.numerics.cfl").click()
     assert session.case.numerics["cfl"] == 2.5
     assert isinstance(session.case.numerics["cfl"], float)
-    window.close()
+    _close_dirty_workbench(window, monkeypatch)
     app.quit()
 
 
 @pytest.mark.skipif(
     importlib.util.find_spec("PySide6") is None, reason="PySide6 optional"
 )
-def test_properties_inspector_applies_typed_physics_toggle() -> None:
+def test_properties_inspector_applies_typed_physics_toggle(monkeypatch) -> None:
     from cfdx.gui import create_application
     from cfdx.session import SimulationState
     from PySide6.QtWidgets import QCheckBox, QPushButton
@@ -412,7 +437,7 @@ def test_properties_inspector_applies_typed_physics_toggle() -> None:
         QPushButton, "workbench.property.apply.physics.energy.enabled"
     ).click()
     assert session.case.physics["energy"]["enabled"] is False
-    window.close()
+    _close_dirty_workbench(window, monkeypatch)
     app.quit()
 
 
@@ -456,7 +481,7 @@ def test_mesh_selection_updates_typed_inspector_context() -> None:
 @pytest.mark.skipif(
     importlib.util.find_spec("PySide6") is None, reason="PySide6 optional"
 )
-def test_undo_and_redo_restore_previous_property_value() -> None:
+def test_undo_and_redo_restore_previous_property_value(monkeypatch) -> None:
     from cfdx.gui import create_application
     from cfdx.session import SimulationState
     from PySide6.QtCore import QCoreApplication, QEvent
@@ -496,7 +521,7 @@ def test_undo_and_redo_restore_previous_property_value() -> None:
     assert window.statusBar().currentMessage() == "Redid: set numerics.cfl to 2.5"
     assert window.undo_action.isEnabled()
     assert not window.redo_action.isEnabled()
-    window.close()
+    _close_dirty_workbench(window, monkeypatch)
     app.quit()
 
 
