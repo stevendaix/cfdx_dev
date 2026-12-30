@@ -238,3 +238,88 @@ def test_quality_limits_must_be_integers(kwargs):
         analyze_surface_quality(
             points, np.asarray([0, 1, 2]), np.asarray([0, 3]), **kwargs
         )
+
+
+def test_coerced_surface_arrays_are_not_silently_read_as_numbers():
+    # bytearray/memoryview octets and bools mixed into numeric lists used
+    # to bypass the dtype checks (vertices, offsets and point rows alike).
+    points = np.asarray(
+        [[0.0, 0.0, 0.0], [1.0, 0.0, 0.0], [1.0, 1.0, 0.0], [0.0, 1.0, 0.0]]
+    )
+    for vertices, offsets in [
+        (bytearray(b"\x00\x01\x02\x03"), [0, 4]),
+        ([0, 1, 2, 3], memoryview(b"\x00\x04")),
+        ([False, 1, 2, 3], [0, 4]),
+        ([0, 1, 2, 3], [False, 4]),
+    ]:
+        with pytest.raises(ValueError, match="integer array"):
+            analyze_surface_quality(points, vertices, offsets)
+    byte_rows = [
+        bytearray(row)
+        for row in (b"\x00\x00\x00", b"\x01\x00\x00", b"\x01\x01\x00", b"\x00\x01\x00")
+    ]
+    with pytest.raises(ValueError, match="real numeric"):
+        analyze_surface_quality(byte_rows, [0, 1, 2, 3], [0, 4])
+    with pytest.raises(ValueError, match="real numeric"):
+        analyze_surface_quality(
+            [[True, 0, 0], [1, 0, 0], [1, 1, 0], [0, 1, 0]], [0, 1, 2, 3], [0, 4]
+        )
+
+
+@pytest.mark.skipif(
+    np.dtype(np.longdouble).itemsize <= 8, reason="longdouble is float64 here"
+)
+def test_unrepresentable_longdouble_points_are_rejected():
+    # Finite longdouble coordinates outside the float64 range used to
+    # overflow/underflow in the float64 computation and report NaN
+    # metrics (or a silently degenerate face) instead of failing.
+    for value in ["1e4000", "1e-4000"]:
+        extent = np.longdouble(value)
+        points = np.array(
+            [[0, 0, 0], [extent, 0, 0], [extent, extent, 0], [0, extent, 0]],
+            dtype=np.longdouble,
+        )
+        with pytest.raises(ValueError, match="representable in float64"):
+            analyze_surface_quality(points, [0, 1, 2, 3], [0, 4])
+
+
+def test_worst_warpage_ties_keep_ascending_face_ids():
+    square = [[0.0, 0.0, 0.0], [1.0, 0.0, 0.0], [1.0, 1.0, 0.0], [0.0, 1.0, 0.0]]
+    points = np.asarray(square + [[x + 2.0, y, z] for x, y, z in square])
+    report = analyze_surface_quality(
+        points, [0, 1, 2, 3, 4, 5, 6, 7], [0, 4, 8], max_reported_faces=2
+    )
+    assert report.worst_warpage_face_ids == (0, 1)
+
+
+def test_surface_file_rejects_malformed_path_and_signature(tmp_path):
+    path = tmp_path / "surface.cfdx.h5"
+    with h5py.File(path, "w") as h5:
+        h5.create_dataset(
+            "points",
+            data=[[0.0, 0.0, 0.0], [1.0, 0.0, 0.0], [1.0, 1.0, 0.0], [0.0, 1.0, 0.0]],
+        )
+        h5.create_dataset("face_vertices", data=[0, 1, 2, 3])
+        h5.create_dataset("face_offsets", data=[0, 4])
+    stat = path.stat()
+    signature = [stat.st_dev, stat.st_ino, stat.st_size, stat.st_mtime_ns]
+    # A list signature is normalized like in mesh_health; malformed
+    # identities fail cleanly instead of a raw TypeError or a misleading
+    # "changed since inspection" RuntimeError.
+    assert (
+        analyze_cfdx_surface_file(path, expected_signature=signature).valid_face_count
+        == 1
+    )
+    for bad_path in [123, b"surface.cfdx.h5", ""]:
+        with pytest.raises(ValueError, match="string path"):
+            analyze_cfdx_surface_file(bad_path)
+    for bad_signature in ["1234", (True, 2, 3, 4), (1, 2, -3, 4), (1, 2, 3)]:
+        with pytest.raises(ValueError, match="expected signature"):
+            analyze_cfdx_surface_file(path, expected_signature=bad_signature)
+    # A negative (pre-epoch) mtime is a well-formed signature that simply
+    # does not match this file.
+    with pytest.raises(RuntimeError, match="changed since metadata inspection"):
+        analyze_cfdx_surface_file(
+            path,
+            expected_signature=(stat.st_dev, stat.st_ino, stat.st_size, -1),
+        )

@@ -128,3 +128,62 @@ def test_monitor_read_json_rejects_duplicate_fields_and_deep_nesting(tmp_path):
     path.write_text("[]")
     with pytest.raises(ValueError, match="invalid monitor"):
         MonitorSeries.read_json(path)
+
+
+def test_monitor_rejects_hostile_subclasses_and_unbounded_names():
+    import os
+
+    import pytest
+
+    class HostileStr(str):
+        def strip(self, *args):  # type: ignore[override]
+            raise RuntimeError("strip")
+
+    class HostileFloat(float):
+        def __float__(self):  # type: ignore[override]
+            raise RuntimeError("float")
+
+    class HostileIndex:
+        def __index__(self):
+            raise RuntimeError("index")
+
+    class HostileMapping(dict):
+        def items(self):  # type: ignore[override]
+            raise RuntimeError("items")
+
+    class HostileList(list):
+        def __iter__(self):  # type: ignore[override]
+            raise RuntimeError("iter")
+
+    class HostilePath(os.PathLike):
+        def __fspath__(self):
+            raise RuntimeError("fspath")
+
+    class BytesPath(os.PathLike):
+        def __fspath__(self):
+            return b"/tmp/monitor.json"
+
+    series = MonitorSeries("solver", [])
+    for sample in (
+        MonitorSample(HostileIndex(), 0.1, {"p": 1.0}),  # type: ignore[arg-type]
+        MonitorSample(2**64, 0.1, {"p": 1.0}),
+        MonitorSample(1, HostileFloat(0.1), {"p": 1.0}),
+        MonitorSample(1, 0.1, {"p": HostileFloat(1.0)}),
+        MonitorSample(1, 0.1, HostileMapping(p=1.0)),
+        MonitorSample(1, 0.1, {"p\u200b": 1.0}),
+    ):
+        with pytest.raises(ValueError, match="invalid monitor"):
+            series.append(sample)
+    assert series.samples == []
+    with pytest.raises(ValueError, match="invalid monitor"):
+        MonitorSeries(HostileStr("solver"), []).to_dict()  # type: ignore[arg-type]
+    with pytest.raises(ValueError, match="invalid monitor"):
+        MonitorSeries("s" * 1025, []).to_dict()
+    with pytest.raises(ValueError, match="invalid monitor"):
+        MonitorSeries("solver", HostileList()).to_dict()  # type: ignore[arg-type]
+    with pytest.raises(ValueError, match="invalid monitor"):
+        MonitorSeries.from_dict(HostileMapping(name="solver", samples=[]))
+    with pytest.raises(TypeError, match="path"):
+        series.write_json(HostilePath())  # type: ignore[arg-type]
+    with pytest.raises(TypeError, match="path"):
+        series.write_json(BytesPath())  # type: ignore[arg-type]

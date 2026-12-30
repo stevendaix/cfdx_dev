@@ -18,15 +18,11 @@ _KEY_PATTERN = re.compile(r"[A-Z][A-Z0-9_]*")
 
 
 def _clean_text(value: object, name: str) -> str:
-    if not isinstance(value, str):
-        raise TypeError(f"method {name} must be text")
-    if not value.strip():
-        raise ValueError(f"method {name} must be non-empty text")
-    try:
-        value.encode("utf-8")
-    except UnicodeEncodeError:
-        raise ValueError(f"method {name} must be encodable text") from None
-    if any(unicodedata.category(char) == "Cc" for char in value):
+    if not isinstance(value, str) or not value.strip():
+        raise ValueError(f"method {name} must be a non-empty string")
+    if len(value) > 512:
+        raise ValueError(f"method {name} is too long")
+    if any(unicodedata.category(char) in {"Cc", "Cf", "Cs"} for char in value):
         raise ValueError(f"method {name} must not contain control characters")
     return value
 
@@ -58,7 +54,9 @@ class MethodInfo:
         # certification claim invented by a direct construction.
         if self.integration not in _INTEGRATION_STATUSES:
             raise ValueError("method integration must be a documented catalog status")
-        if not self.reference.startswith("https://"):
+        if not self.reference.startswith("https://") or any(
+            char.isspace() for char in self.reference
+        ):
             raise ValueError("method reference must be an https URL")
 
 
@@ -167,12 +165,8 @@ METHODS: tuple[MethodInfo, ...] = (
 
 def _filter_text(value: object, name: str) -> str:
     if not isinstance(value, str):
-        raise TypeError(f"method {name} filter must be text")
-    try:
-        value.encode("utf-8")
-    except UnicodeEncodeError:
-        raise ValueError(f"method {name} filter must be encodable text") from None
-    if any(unicodedata.category(char) == "Cc" for char in value):
+        raise ValueError(f"method {name} must be a string")  # noqa: TRY004
+    if any(unicodedata.category(char) in {"Cc", "Cs"} for char in value):
         raise ValueError(f"method {name} filter must not contain control characters")
     return value
 
@@ -186,7 +180,7 @@ def methods_for_family(family: str = "") -> tuple[MethodInfo, ...]:
 
 def method_by_key(key: str) -> MethodInfo:
     if not isinstance(key, str):
-        raise TypeError("method key must be text")
+        raise ValueError("method key must be a string")  # noqa: TRY004
     for method in METHODS:
         if method.key == key:
             return method
@@ -231,11 +225,9 @@ def search_methods(
 
 def compare_methods(left: str, right: str) -> str:
     """Build a reversible, evidence-aware comparison, not a solver selection."""
-    if not isinstance(left, str) or not isinstance(right, str):
-        raise TypeError("comparison needs two method keys as text")
-    if left == right:
-        raise ValueError("comparison needs two different numerical methods")
     a, b = method_by_key(left), method_by_key(right)
+    if a.key == b.key:
+        raise ValueError("comparison needs two different numerical methods")
     return (
         "METHOD COMPARISON (READ ONLY)\n"
         "Adapter mapping is not certification; no current-HEAD benchmark is included.\n\n"

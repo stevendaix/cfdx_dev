@@ -1,11 +1,14 @@
 """Strict tests for persisted execution and convergence evidence."""
 
 import json
+import os
 
 import pytest
 from cfdx.convergence_evidence import (
+    ConvergenceEvidence,
     EvidenceError,
     baseline_signatures,
+    file_signature,
     load_run_evidence,
 )
 
@@ -190,3 +193,162 @@ def test_load_run_evidence_rejects_deeply_nested_json(tmp_path):
 def test_load_run_evidence_rejects_malformed_baseline(tmp_path, baseline):
     with pytest.raises(EvidenceError, match="baseline"):
         _load_converged(tmp_path, baseline=baseline)
+
+
+class _BadInt(int):
+    def __lt__(self, other):
+        raise RuntimeError("lt boom")
+
+    def __eq__(self, other):
+        raise RuntimeError("eq boom")
+
+    __hash__ = int.__hash__
+
+
+class _LyingInt(int):
+    def __lt__(self, other):
+        return False
+
+    def __eq__(self, other):
+        return False
+
+    __hash__ = int.__hash__
+
+
+class _BadFloat(float):
+    def __float__(self):
+        raise RuntimeError("float boom")
+
+
+class _BadStr(str):
+    def __iter__(self):
+        raise RuntimeError("iter boom")
+
+    def __len__(self):
+        raise RuntimeError("len boom")
+
+
+class _BadList(list):
+    def __iter__(self):
+        raise RuntimeError("list iter boom")
+
+    def __len__(self):
+        raise RuntimeError("list len boom")
+
+
+class _BadPath(os.PathLike):
+    def __fspath__(self):
+        raise RuntimeError("fspath boom")
+
+
+class _BytesPath(os.PathLike):
+    def __fspath__(self):
+        return b"/tmp"
+
+
+class _BadIndex:
+    def __index__(self):
+        raise RuntimeError("index boom")
+
+
+def _direct_evidence(**overrides):
+    values = {
+        "overall_converged": True,
+        "flow_converged": True,
+        "iterations": 2,
+        "reason": "ok",
+        "convergence_status": 0,
+        "final_metrics": (("momentum_residual", 1e-6),),
+        "flow_history_count": 2,
+        "execution_sha256": "a" * 64,
+        "convergence_sha256": "b" * 64,
+        "output_directory": "/work/run",
+    }
+    values.update(overrides)
+    return ConvergenceEvidence(**values)
+
+
+def test_direct_evidence_normalizes_hostile_subclasses():
+    evidence = _direct_evidence(
+        iterations=_BadInt(2),
+        reason=_BadStr("ok"),
+        final_metrics=_BadList([(_BadStr("m"), _BadFloat(1.0))]),
+        execution_sha256=_BadStr("a" * 64),
+    )
+    assert type(evidence.iterations) is int
+    assert type(evidence.reason) is str
+    assert evidence.final_metrics == (("m", 1.0),)
+    assert type(evidence.execution_sha256) is str
+
+
+@pytest.mark.parametrize(
+    "overrides",
+    [
+        {"iterations": _LyingInt(-5)},
+        {"iterations": 10**5000},
+        {"convergence_status": 10**5000},
+        {"reason": "ok\u202e\u0085\u2028"},
+        {"output_directory": "   "},
+        {"source": "  "},
+        {"final_metrics": (("   ", 1.0),)},
+        {"final_metrics": ((" m ", 1.0),)},
+        {"final_metrics": tuple((f"m{i}", 1.0) for i in range(4097))},
+        {"flow_history_count": 100},
+    ],
+)
+def test_direct_evidence_rejects_hostile_or_unbounded_values(overrides):
+    with pytest.raises(EvidenceError):
+        _direct_evidence(**overrides)
+
+
+@pytest.mark.parametrize(
+    "path",
+    [_BadPath(), _BytesPath(), "   ", "a\x00b", "/tmp/" + "a" * 5000, "/tmp/no\x1bpe"],
+)
+def test_evidence_paths_fail_closed_with_labelled_error(path):
+    with pytest.raises(EvidenceError, match="evidence path"):
+        file_signature(path)  # type: ignore[arg-type]
+    with pytest.raises(EvidenceError, match="output directory"):
+        baseline_signatures(path)  # type: ignore[arg-type]
+
+
+def test_load_rejects_hostile_index_and_unbounded_budget(tmp_path):
+    with pytest.raises(EvidenceError, match="exit code"):
+        _load_converged(tmp_path, process_exit_code=_BadIndex())
+    with pytest.raises(TypeError, match="max_bytes"):
+        _load_converged(tmp_path, max_bytes=_BadIndex())
+    with pytest.raises(ValueError, match="max_bytes"):
+        _load_converged(tmp_path, max_bytes=10**18)
+
+
+def test_lying_baseline_signature_cannot_bypass_stale_check(tmp_path):
+    _load_converged(tmp_path)
+    baseline = {
+        name: tuple(_LyingInt(part) for part in file_signature(tmp_path / name))
+        for name in ("execution.json", "convergence.json")
+    }
+    with pytest.raises(EvidenceError, match="previous run"):
+        load_run_evidence(tmp_path, process_exit_code=0, baseline=baseline)
+
+
+def test_bidi_reason_and_metric_are_rejected(tmp_path):
+    def mutate(execution, convergence):
+        execution["convergence_reason"] = "ok\u202e"
+
+    with pytest.raises(EvidenceError, match="reason"):
+        _load_converged(tmp_path, mutate)
+
+    def mutate_metric(execution, convergence):
+        convergence["history"][1]["m\u202e"] = 1e-6
+
+    second = tmp_path / "second"
+    second.mkdir()
+    with pytest.raises(EvidenceError, match="metric name"):
+        _load_converged(second, mutate_metric)
+
+
+def test_duplicate_key_error_does_not_echo_untrusted_key(tmp_path):
+    raw = '{"format": "CFDX-CONVERGENCE", "bad\\u001b[31m": 1, "bad\\u001b[31m": 2}'
+    with pytest.raises(EvidenceError, match="duplicate evidence JSON key") as caught:
+        _load_converged(tmp_path, raw_convergence=raw)
+    assert "\x1b" not in str(caught.value)

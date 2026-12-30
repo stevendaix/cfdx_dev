@@ -5,7 +5,7 @@ from __future__ import annotations
 import os
 from pathlib import Path
 
-from .checkpoint import save_checkpoint
+from .checkpoint import save_checkpoint, validate_checkpoint_path
 from .session import Checkpoint
 
 
@@ -23,7 +23,9 @@ def save_checkpoint_durable(checkpoint: Checkpoint, path: Path) -> None:
     """
     if os.name != "posix" or not hasattr(os, "O_DIRECTORY"):
         raise NotImplementedError("directory sync is unavailable on this platform")
-    path = Path(path)
+    if not isinstance(checkpoint, Checkpoint):
+        raise TypeError("checkpoint must be a Checkpoint")
+    path = validate_checkpoint_path(path)
     directory_fd = os.open(path.parent, os.O_RDONLY | os.O_DIRECTORY)
     try:
         save_checkpoint(checkpoint, path)
@@ -36,4 +38,9 @@ def save_checkpoint_durable(checkpoint: Checkpoint, path: Path) -> None:
                 str(path),
             ) from exc
     finally:
-        os.close(directory_fd)
+        try:
+            os.close(directory_fd)
+        except OSError:
+            # A close failure must not mask the publication result or a
+            # CheckpointDurabilityError already on its way out.
+            pass

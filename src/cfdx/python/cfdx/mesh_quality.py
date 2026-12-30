@@ -7,6 +7,8 @@ cell aspect ratio, which require complete cell geometry and adjacency.
 
 from __future__ import annotations
 
+import operator
+import os
 from dataclasses import dataclass
 from math import frexp, ldexp, prod
 from pathlib import Path
@@ -22,12 +24,80 @@ def _validated_limit(value: Any, label: str, *, minimum: int) -> int:
     if isinstance(value, (bool, np.bool_)):
         raise ValueError(f"{label} must be an integer")  # noqa: TRY004
     try:
-        limit = value.__index__()
-    except AttributeError:
+        limit = operator.index(value)
+    except TypeError:
         raise ValueError(f"{label} must be an integer") from None
     if limit < minimum:
         raise ValueError(f"{label} must be at least {minimum}")
     return int(limit)
+
+
+def _reject_coerced_values(values: Any, *, message: str, depth: int = 0) -> None:
+    """Reject inputs NumPy would silently read as plausible numbers.
+
+    A bool mixed into a list of numbers is coerced to 1/0 before any
+    dtype exists, and bytearray/bytes-like memoryviews (including as
+    point rows) are read as their octet values.
+    """
+    if isinstance(values, (bool, np.bool_, bytes, bytearray)) or (
+        isinstance(values, memoryview) and values.format in (None, "B", "b", "c")
+    ):
+        raise ValueError(message)
+    if depth > 8:
+        raise ValueError(message)
+    if isinstance(values, (list, tuple)):
+        for item in values:
+            _reject_coerced_values(item, message=message, depth=depth + 1)
+    elif isinstance(values, np.ndarray) and values.dtype.kind in "bO":
+        for item in values.flat:
+            _reject_coerced_values(item, message=message, depth=depth + 1)
+
+
+def _validated_points(values: Any) -> np.ndarray:
+    _reject_coerced_values(
+        values, message="point coordinates must be real numeric values"
+    )
+    coordinates = np.asarray(values)
+    if coordinates.ndim != 2 or coordinates.shape[1] != 3:
+        raise ValueError("points must have shape (n_points, 3)")
+    if coordinates.dtype.kind not in "fiu":
+        raise ValueError("point coordinates must be real numeric values")
+    if not np.isfinite(coordinates).all():
+        raise ValueError("point coordinates must all be finite")
+    if coordinates.dtype.kind == "f" and coordinates.dtype.itemsize > 8:
+        # Wider floats (longdouble) are computed in float64 below: a
+        # finite 1e4000 would overflow to inf/NaN metrics and 1e-4000
+        # would silently collapse the mesh to the origin.
+        with np.errstate(over="ignore", under="ignore"):
+            converted = coordinates.astype(np.float64)
+        unrepresentable = (coordinates != 0) & (
+            (converted == 0) | ~np.isfinite(converted)
+        )
+        if np.any(unrepresentable):
+            raise ValueError("point coordinates must be representable in float64")
+    return coordinates
+
+
+def _validated_signature(
+    expected_signature: tuple[int, int, int, int],
+) -> tuple[int, int, int, int]:
+    if (
+        not isinstance(expected_signature, (tuple, list))
+        or len(expected_signature) != 4
+    ):
+        raise ValueError("invalid expected signature")
+    values: list[int] = []
+    for value in expected_signature:
+        if isinstance(value, bool):
+            raise ValueError("invalid expected signature")  # noqa: TRY004
+        try:
+            values.append(operator.index(value))
+        except TypeError:
+            raise ValueError("invalid expected signature") from None
+    # st_mtime_ns (last component) is negative before the epoch.
+    if any(value < 0 for value in values[:3]):
+        raise ValueError("invalid expected signature")
+    return values[0], values[1], values[2], values[3]
 
 
 def _file_signature(path: Path) -> tuple[int, int, int, int]:
@@ -52,9 +122,17 @@ def analyze_cfdx_surface_file(
 
     max_source_bytes = _validated_limit(max_source_bytes, "max_source_bytes", minimum=1)
     max_block_bytes = _validated_limit(max_block_bytes, "max_block_bytes", minimum=1)
-    source = Path(path)
+    text = os.fspath(path) if isinstance(path, (str, os.PathLike)) else None
+    if not isinstance(text, str) or not text:
+        raise ValueError("path must be a non-empty string path")
+    source = Path(text)
+    expected = (
+        _validated_signature(expected_signature)
+        if expected_signature is not None
+        else None
+    )
     signature_before = _file_signature(source)
-    if expected_signature is not None and signature_before != expected_signature:
+    if expected is not None and signature_before != expected:
         raise RuntimeError("mesh file changed since metadata inspection")
     with h5py.File(source, "r") as h5:
         datasets = {}
@@ -163,15 +241,17 @@ def analyze_surface_quality(
     max_reported_faces = _validated_limit(
         max_reported_faces, "max_reported_faces", minimum=0
     )
-    coordinates = np.asarray(points)
+    coordinates = _validated_points(points)
+    _reject_coerced_values(
+        face_vertices,
+        message="face_vertices must be a one-dimensional integer array",
+    )
+    _reject_coerced_values(
+        face_offsets,
+        message="face_offsets must be a one-dimensional integer array",
+    )
     vertices = np.asarray(face_vertices)
     offsets = np.asarray(face_offsets)
-    if coordinates.ndim != 2 or coordinates.shape[1] != 3:
-        raise ValueError("points must have shape (n_points, 3)")
-    if coordinates.dtype.kind not in "fiu":
-        raise ValueError("point coordinates must be real numeric values")
-    if not np.isfinite(coordinates).all():
-        raise ValueError("point coordinates must all be finite")
     if vertices.ndim != 1 or vertices.dtype.kind not in "iu":
         raise ValueError("face_vertices must be a one-dimensional integer array")
     if offsets.ndim != 1 or offsets.dtype.kind not in "iu":
@@ -261,7 +341,9 @@ def analyze_surface_quality(
             worst_warpage_face_ids=(),
         )
 
-    worst_ids.sort(reverse=True)
+    # Stable descending order: equal warpages keep ascending face ids,
+    # as in mesh_health's worst cells.
+    worst_ids.sort(key=lambda item: (-item[0], item[1]))
     return SurfaceQualityReport(
         face_count=face_count,
         valid_face_count=len(areas),

@@ -6,6 +6,7 @@ import argparse
 import fcntl
 import hashlib
 import json
+import math
 import os
 import re
 import shutil
@@ -242,23 +243,89 @@ def _execute(root, commands, timeout, pycache):
 
 
 def native_evidence(path):
-    """Distinguish a real native pass from CTest accepting all skips."""
+    """Count executed CTest cases only from structurally consistent evidence."""
     try:
-        cases = ET.parse(path).findall(".//testcase")
+        root = ET.parse(path).getroot()
     except (OSError, ET.ParseError) as exc:
         return {"error": str(exc)}
     counts = {"passed": 0, "skipped": 0, "invalid": 0}
-    for case in cases:
-        state = case.get("status")
-        if not case.get("name") or any(
-            case.find(tag) is not None for tag in ("failure", "error")
-        ):
+    suites = [root] if root.tag == "testsuite" else root.findall("testsuite")
+    if root.tag not in ("testsuite", "testsuites") or not suites:
+        return {**counts, "invalid": 1}
+    cases = [case for suite in suites for case in suite.findall("testcase")]
+    if cases != root.findall(".//testcase"):
+        return {**counts, "invalid": 1}
+    names = set()
+    terminal_tags = {"failure", "error", "skipped"}
+    direct_markers = {
+        child for case in cases for child in case if child.tag in terminal_tags
+    }
+    if any(
+        element.tag in terminal_tags and element not in direct_markers
+        for element in root.iter()
+    ):
+        counts["invalid"] += 1
+
+    def check_counts(element, observed):
+        for key, actual in observed.items():
+            value = element.get(key)
+            if value is not None and (
+                not re.fullmatch(r"[0-9]+", value)
+                or (value.lstrip("0") or "0") != str(actual)
+            ):
+                counts["invalid"] += 1
+
+    def elapsed_valid(element):
+        try:
+            seconds = float(element.get("time", "0"))
+        except ValueError:
+            return False
+        return math.isfinite(seconds) and seconds >= 0
+
+    totals = {"tests": 0, "failures": 0, "errors": 0, "skipped": 0, "disabled": 0}
+    for suite in suites:
+        observed = {"tests": 0, "failures": 0, "errors": 0, "skipped": 0, "disabled": 0}
+        if not elapsed_valid(suite):
             counts["invalid"] += 1
-        elif state in ("notrun", "disabled") or case.find("skipped") is not None:
-            counts["skipped"] += 1
-        elif state == "run":
-            counts["passed"] += 1
-        else:
+        for case in suite.findall("testcase"):
+            observed["tests"] += 1
+            name = case.get("name", "")
+            state = case.get("status")
+            failed = case.find("failure") is not None
+            error = case.find("error") is not None
+            skip_markers = case.findall("skipped")
+            skipped = bool(skip_markers)
+            if len(skip_markers) > 1 or (skipped and state != "notrun"):
+                counts["invalid"] += 1
+            if failed:
+                observed["failures"] += 1
+            if error:
+                observed["errors"] += 1
+            if state == "disabled":
+                observed["disabled"] += 1
+            elif state == "notrun" or skipped:
+                observed["skipped"] += 1
+            if (
+                not name.strip()
+                or name in names
+                or not elapsed_valid(case)
+                or failed
+                or error
+            ):
+                counts["invalid"] += 1
+            elif state in ("notrun", "disabled") or skipped:
+                counts["skipped"] += 1
+            elif state == "run":
+                counts["passed"] += 1
+            else:
+                counts["invalid"] += 1
+            names.add(name)
+        check_counts(suite, observed)
+        for key, value in observed.items():
+            totals[key] += value
+    if root.tag == "testsuites":
+        check_counts(root, totals)
+        if not elapsed_valid(root):
             counts["invalid"] += 1
     return counts
 
