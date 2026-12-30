@@ -1,0 +1,12 @@
+jacobian_relative_error=2.78e-09 smooth_rows=198888/199024 all_rows_error=1.68e-05
+initial_original 0.00021271403151135182
+  preconditioner shift=0.0
+  preconditioner time=1.30
+eps=0 it=0 inf=0.00021270105 L2=0.00591413 update_h=0.0001865 alpha=6.104e-05 linear=13/7.6e-09 time=2.2
+eps=0 it=1 inf=0.00021270064 L2=0.00591412 update_h=3.456e-05 alpha=1.907e-06 linear=23/3.4e-08 time=3.5
+Traceback (most recent call last):
+  File "/workspace/scratch/787e86acf866/n128/continuation/solve.py", line 226, in <module>
+    run(ap.parse_args())
+  File "/workspace/scratch/787e86acf866/n128/continuation/solve.py", line 199, in run
+    raise RuntimeError("nonlinear line search failed")
+RuntimeError: nonlinear line search failed

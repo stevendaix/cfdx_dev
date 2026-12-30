@@ -1,0 +1,30 @@
+N=32 field=initial relative_l2=0.0485465912608
+  signed constant residual_inf=0.258857247046
+  signed distance residual_inf=4.14076278239
+  face constant residual_inf=0.709719711261
+  face distance residual_inf=4.5916252466
+N=32 field=analytic relative_l2=0
+  signed constant residual_inf=0.301913987616
+  signed distance residual_inf=0.432356755327
+  face constant residual_inf=0.474211505503
+  face distance residual_inf=0.616705218167
+N=64 field=initial relative_l2=0.0372104009077
+  signed constant residual_inf=0.91118676989
+  signed distance residual_inf=12.5305653958
+  face constant residual_inf=2.55700935569
+  face distance residual_inf=14.1763879816
+N=64 field=analytic relative_l2=0
+  signed constant residual_inf=0.301913987616
+  signed distance residual_inf=0.432356755327
+  face constant residual_inf=0.474211505503
+  face distance residual_inf=0.616705218167
+N=128 field=initial relative_l2=0.0250699869993
+  signed constant residual_inf=1.67521269993
+  signed distance residual_inf=32.051071405
+  face constant residual_inf=3.445693149
+  face distance residual_inf=33.821551854
+N=128 field=analytic relative_l2=0
+  signed constant residual_inf=0.301913987616
+  signed distance residual_inf=0.432356755327
+  face constant residual_inf=0.474211505503
+  face distance residual_inf=0.616705218167
