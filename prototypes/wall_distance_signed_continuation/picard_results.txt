@@ -1,0 +1,124 @@
+=== n128-full-warm.log ===
+it=1 own=8.098184789e-09 historical=8.0981849e-09 update_h=1.789075554e-09 linear_inf=1.49e-12 krylov=0 sec=10.86
+status=own_converged
+it=1 own=8.098184789e-09 historical=8.0981849e-09 update_h=1.789075554e-09 linear_inf=1.49e-12 krylov=0 sec=10.86
+status=own_converged
+N=128 active=1712880 cut=0 initial_residual=1.6752126999342551
+native_residual=8.098155701574683e-09 previous_residual=9.1938965329774192e-09 max_update=2.8174351740517523e-11 gate_update=1.5748031496062991e-10 fixed_drift=0 relative_l2=0.032095618048760016 relative_linf=0.044343145914800368 near_l2=0.019477707723667345 monotonicity_violations=50064 bvh_violations=50064 oracle_difference=0
+=== n128-signed-constant.log ===
+it=1 own=1.169070741 historical=1.169070741 update_h=0.5911089773 linear_inf=7.42e-11 krylov=11 sec=20.79
+it=2 own=1.139778482 historical=1.139778482 update_h=0.6360441257 linear_inf=3e-10 krylov=11 sec=33.20
+it=14 own=1.477914338 historical=1.477914338 update_h=0.2556791105 linear_inf=7.39e-12 krylov=12 sec=169.67
+it=15 own=0.8510757216 historical=0.8510757216 update_h=0.515306898 linear_inf=5.96e-11 krylov=12 sec=178.82
+it=16 own=0.4548171911 historical=0.4548171911 update_h=0.241951795 linear_inf=1.69e-11 krylov=12 sec=187.77
+status=timeout
+N=128 active=1712880 cut=0 initial_residual=1.6752126999342551
+native_residual=0.45481719106263596 previous_residual=0.85107572161925615 max_update=0.0038102644876780722 gate_update=1.5748031496062991e-10 fixed_drift=0 relative_l2=0.032093387411972527 relative_linf=0.044340303124728198 near_l2=0.019477707704197812 monotonicity_violations=50064 bvh_violations=50064 oracle_difference=0
+=== n128-sym-signed-constant.log ===
+representative_rows=37135 full_rows=1712880
+it=1 own=1.169070741 historical=1.169070741 update_h=0.5911089773 linear_inf=1.48e-10 krylov=20 sec=0.75
+it=199 own=0.2841219423 historical=0.2841219423 update_h=0.07744166911 linear_inf=6.61e-12 krylov=6 sec=15.77
+it=200 own=0.5736367943 historical=0.5736367943 update_h=0.09729407368 linear_inf=1.01e-11 krylov=6 sec=15.86
+full_own=0.5736367943 full_update_h=0.09729407368
+status=full_gate_failed
+N=128 active=1712880 cut=0 initial_residual=1.6752126999342551
+native_residual=0.57363679429151904 previous_residual=0.28412194234190857 max_update=0.0015321901366329715 gate_update=1.5748031496062991e-10 fixed_drift=0 relative_l2=0.03210115411382878 relative_linf=0.044343145914801013 near_l2=0.019477707723667359 monotonicity_violations=50064 bvh_violations=50064 oracle_difference=0
+=== n128-sym-w.1.log ===
+representative_rows=37135 full_rows=1712880
+it=1 own=1.50769143 historical=1.50769143 update_h=0.08444413961 linear_inf=1.48e-10 krylov=20 sec=1.08
+it=349 own=0.4224705856 historical=0.4224705856 update_h=0.0254789093 linear_inf=2.07e-11 krylov=8 sec=40.79
+it=350 own=0.3785475211 historical=0.3785475211 update_h=0.02303599042 linear_inf=2.05e-11 krylov=8 sec=40.85
+full_own=0.3785475211 full_update_h=0.02303599042
+status=full_gate_failed
+N=128 active=1712880 cut=0 initial_residual=1.6752126999342551
+native_residual=0.37854752112102252 previous_residual=0.42247058562092521 max_update=0.00036277150269736769 gate_update=1.5748031496062991e-10 fixed_drift=0 relative_l2=0.032097520290817284 relative_linf=0.044343145913735948 near_l2=0.019477707723667213 monotonicity_violations=50064 bvh_violations=50064 oracle_difference=0
+=== n128-sym-w.2.log ===
+representative_rows=37135 full_rows=1712880
+it=1 own=1.34017016 historical=1.34017016 update_h=0.1688882792 linear_inf=1.48e-10 krylov=20 sec=0.94
+it=349 own=0.0001098971649 historical=0.0001098971649 update_h=1.768492206e-05 linear_inf=6.96e-12 krylov=3 sec=32.89
+it=350 own=8.79175709e-05 historical=8.79175709e-05 update_h=1.425547213e-05 linear_inf=6.08e-12 krylov=3 sec=32.92
+full_own=8.79175709e-05 full_update_h=1.425547213e-05
+status=full_gate_failed
+N=128 active=1712880 cut=0 initial_residual=1.6752126999342551
+native_residual=8.7917570906315134e-05 previous_residual=0.00010989716485898526 max_update=2.2449562409043722e-07 gate_update=1.5748031496062991e-10 fixed_drift=0 relative_l2=0.032094816906880347 relative_linf=0.044343145914796267 near_l2=0.019477707723667314 monotonicity_violations=50064 bvh_violations=50064 oracle_difference=0
+=== n128-sym-w.4.log ===
+representative_rows=37135 full_rows=1712880
+it=1 own=1.00512762 historical=1.00512762 update_h=0.3377765584 linear_inf=1.48e-10 krylov=20 sec=0.98
+it=204 own=1.045456943e-08 historical=1.045456943e-08 update_h=2.312994241e-09 linear_inf=5.49e-12 krylov=1 sec=17.20
+it=205 own=9.194033979e-09 historical=9.194033979e-09 update_h=2.033800683e-09 linear_inf=4.82e-12 krylov=1 sec=17.23
+full_own=9.194033979e-09 full_update_h=2.033800683e-09
+status=own_converged
+N=128 active=1712880 cut=0 initial_residual=1.6752126999342551
+native_residual=9.1938965329774192e-09 previous_residual=1.0454538901250032e-08 max_update=3.2028379948201291e-11 gate_update=1.5748031496062991e-10 fixed_drift=0 relative_l2=0.032095618048757685 relative_linf=0.044343145914800243 near_l2=0.019477707723667335 monotonicity_violations=50064 bvh_violations=50064 oracle_difference=0
+=== n32-face-constant.log ===
+it=1 own=1.047232282 historical=0.3246269363 update_h=0.7789231537 linear_inf=9.81e-11 krylov=9 sec=0.33
+it=2 own=0.2360871702 historical=0.5718473811 update_h=0.2315674026 linear_inf=1.12e-10 krylov=10 sec=0.40
+it=15 own=3.205686538e-08 historical=0.5703792865 update_h=2.118600584e-08 linear_inf=1.2e-13 krylov=7 sec=1.29
+it=16 own=1.018520923e-08 historical=0.5703792873 update_h=8.011824093e-09 linear_inf=3.76e-12 krylov=6 sec=1.34
+it=17 own=2.975154789e-09 historical=0.5703792877 update_h=2.67955258e-09 linear_inf=2.02e-12 krylov=6 sec=1.38
+status=own_converged
+N=32 active=21168 cut=0 initial_residual=0.25885724704613833
+native_residual=0.57037928770133839 previous_residual=0.57037928727259479 max_update=1.728743814766176e-10 gate_update=6.4516129032258062e-10 fixed_drift=0 relative_l2=0.094883113223118792 relative_linf=0.14179358196782946 near_l2=0.066044451107463889 monotonicity_violations=2352 bvh_violations=2352 oracle_difference=0
+=== n32-face-distance.log ===
+it=1 own=1.191045749 historical=0.3924961435 update_h=1.010565807 linear_inf=2.4e-10 krylov=14 sec=0.35
+it=2 own=0.2880135935 historical=0.4803246109 update_h=0.2646887657 linear_inf=2.3e-10 krylov=13 sec=0.44
+it=16 own=1.407560135e-08 historical=0.4725692865 update_h=4.604959258e-08 linear_inf=3.1e-12 krylov=8 sec=1.41
+it=17 own=4.688674782e-09 historical=0.4725692947 update_h=1.555683671e-08 linear_inf=1.11e-12 krylov=8 sec=1.46
+it=18 own=1.562159291e-09 historical=0.4725692974 update_h=5.253431468e-09 linear_inf=4.33e-13 krylov=8 sec=1.52
+status=own_converged
+N=32 active=21168 cut=0 initial_residual=0.25885724704613833
+native_residual=0.47256929743434872 previous_residual=0.47256929469397013 max_update=3.3893110540361704e-10 gate_update=6.4516129032258062e-10 fixed_drift=0 relative_l2=0.10645896691979889 relative_linf=0.16274260095673626 near_l2=0.083246704522488987 monotonicity_violations=1032 bvh_violations=1032 oracle_difference=0
+=== n32-signed-constant.log ===
+it=1 own=0.1727185098 historical=0.1727185098 update_h=0.1684778667 linear_inf=1.14e-10 krylov=10 sec=0.33
+it=2 own=0.273822997 historical=0.273822997 update_h=0.1525336802 linear_inf=2.5e-11 krylov=10 sec=0.38
+it=30 own=2.110163688e-08 historical=2.110163688e-08 update_h=1.314039189e-08 linear_inf=9.81e-13 krylov=3 sec=1.35
+it=31 own=1.121292503e-08 historical=1.121292503e-08 update_h=6.995653834e-09 linear_inf=4.97e-13 krylov=3 sec=1.37
+it=32 own=5.953310955e-09 historical=5.953311177e-09 update_h=3.720424857e-09 linear_inf=2.37e-12 krylov=2 sec=1.39
+status=own_converged
+N=32 active=21168 cut=0 initial_residual=0.25885724704613833
+native_residual=5.95331028918622e-09 previous_residual=1.1212924810877212e-08 max_update=2.4002733134409482e-10 gate_update=6.4516129032258062e-10 fixed_drift=0 relative_l2=0.060365778956599864 relative_linf=0.10766974281171983 near_l2=0.036014847243446377 monotonicity_violations=816 bvh_violations=816 oracle_difference=0
+=== n32-signed-distance.log ===
+it=1 own=1.17704065 historical=0.2738984738 update_h=0.5959650002 linear_inf=6.33e-10 krylov=13 sec=0.35
+it=2 own=0.3440970936 historical=0.3548858626 update_h=0.1956040357 linear_inf=4.44e-10 krylov=12 sec=0.42
+it=17 own=6.294797583e-08 historical=0.3898944308 update_h=5.503419054e-08 linear_inf=8.81e-13 krylov=8 sec=1.39
+it=18 own=2.307962266e-08 historical=0.3898944308 update_h=2.014522593e-08 linear_inf=1.14e-12 krylov=7 sec=1.44
+it=19 own=8.433761023e-09 historical=0.3898944308 update_h=7.350919873e-09 linear_inf=1.5e-12 krylov=7 sec=1.48
+status=own_converged
+N=32 active=21168 cut=0 initial_residual=0.25885724704613833
+native_residual=0.38989443080792796 previous_residual=0.38989443083619379 max_update=4.7425285920610349e-10 gate_update=6.4516129032258062e-10 fixed_drift=0 relative_l2=0.081828917591465655 relative_linf=0.1285884779265388 near_l2=0.052136700676546799 monotonicity_violations=648 bvh_violations=648 oracle_difference=0
+=== n64-face-constant.log ===
+it=1 own=0.9377444417 historical=0.4594030181 update_h=1.119146444 linear_inf=4.45e-10 krylov=7 sec=2.48
+it=2 own=0.1383050167 historical=0.6281161181 update_h=0.3198017238 linear_inf=1.06e-10 krylov=10 sec=3.64
+it=15 own=9.018800551e-08 historical=0.6672364081 update_h=5.773627976e-08 linear_inf=1.02e-12 krylov=5 sec=16.95
+it=16 own=3.249457992e-08 historical=0.6672364012 update_h=2.387261588e-08 linear_inf=2.56e-13 krylov=5 sec=17.72
+it=17 own=9.566195613e-09 historical=0.6672363993 update_h=8.821835706e-09 linear_inf=1.81e-12 krylov=5 sec=18.45
+status=own_converged
+N=64 active=199024 cut=0 initial_residual=0.91118676988963609
+native_residual=0.667236399273196 previous_residual=0.66723640124359407 max_update=2.800583098760967e-10 gate_update=3.1746031746031743e-10 fixed_drift=0 relative_l2=0.073765078256343833 relative_linf=0.10164368144391525 near_l2=0.049049830629904298 monotonicity_violations=14880 bvh_violations=14880 oracle_difference=0
+=== n64-face-distance.log ===
+it=1 own=4.6972674 historical=0.5487658917 update_h=2.059255878 linear_inf=1.57e-09 krylov=13 sec=2.91
+it=2 own=1.248304302 historical=0.656231925 update_h=0.5951989978 linear_inf=6.85e-10 krylov=13 sec=4.34
+it=17 own=1.452275256e-08 historical=0.6838215976 update_h=6.743958103e-08 linear_inf=5.01e-13 krylov=8 sec=24.49
+it=18 own=5.051511209e-09 historical=0.6838216055 update_h=2.350203587e-08 linear_inf=1.56e-13 krylov=8 sec=25.36
+it=19 own=1.755945611e-09 historical=0.6838216082 update_h=8.186081146e-09 linear_inf=5.47e-13 krylov=7 sec=26.09
+status=own_converged
+N=64 active=199024 cut=0 initial_residual=0.91118676988963609
+native_residual=0.68382160820927784 previous_residual=0.68382160548690329 max_update=2.5987562102258721e-10 gate_update=3.1746031746031743e-10 fixed_drift=0 relative_l2=0.10431697348801031 relative_linf=0.148937062494513 near_l2=0.06088842444627883 monotonicity_violations=8208 bvh_violations=8208 oracle_difference=0
+=== n64-signed-constant.log ===
+it=1 own=0.7333810768 historical=0.7333810768 update_h=0.3969634563 linear_inf=1.11e-10 krylov=7 sec=2.18
+it=2 own=0.6042875238 historical=0.6042875238 update_h=0.3681976177 linear_inf=2.84e-10 krylov=8 sec=3.14
+it=42 own=1.975604924e-08 historical=1.975604924e-08 update_h=8.272394325e-09 linear_inf=2.81e-13 krylov=4 sec=28.66
+it=43 own=1.237134795e-08 historical=1.237134795e-08 update_h=5.180233131e-09 linear_inf=1.81e-13 krylov=4 sec=29.02
+it=44 own=7.747002373e-09 historical=7.747002373e-09 update_h=3.24389049e-09 linear_inf=1.17e-13 krylov=4 sec=29.37
+status=own_converged
+N=64 active=199024 cut=0 initial_residual=0.91118676988963609
+native_residual=7.7469872739044376e-09 previous_residual=1.2371336843841618e-08 max_update=1.0298062402824826e-10 gate_update=3.1746031746031743e-10 fixed_drift=0 relative_l2=0.047432876753809486 relative_linf=0.06823336731130486 near_l2=0.026786725106811567 monotonicity_violations=8736 bvh_violations=8736 oracle_difference=0
+=== n64-signed-distance.log ===
+it=1 own=4.46946344 historical=0.4633068532 update_h=1.49579648 linear_inf=1.64e-09 krylov=12 sec=2.82
+it=2 own=1.320986995 historical=0.5786407109 update_h=0.4966026787 linear_inf=3.1e-10 krylov=12 sec=4.17
+it=18 own=4.930425668e-08 historical=0.6094235229 update_h=5.072834242e-08 linear_inf=4.97e-13 krylov=8 sec=23.73
+it=19 own=1.814328021e-08 historical=0.6094235295 update_h=1.860059839e-08 linear_inf=4.05e-13 krylov=7 sec=24.48
+it=20 own=6.662762786e-09 historical=0.6094235319 update_h=6.816360809e-09 linear_inf=2.42e-13 krylov=7 sec=25.17
+status=own_converged
+N=64 active=199024 cut=0 initial_residual=0.91118676988963609
+native_residual=0.60942353188631371 previous_residual=0.60942352947642953 max_update=2.1639245950666464e-10 gate_update=3.1746031746031743e-10 fixed_drift=0 relative_l2=0.086171640993939938 relative_linf=0.12562131788074518 near_l2=0.038166065208282043 monotonicity_violations=5592 bvh_violations=5592 oracle_difference=0

@@ -121,3 +121,8 @@ exact endpoint equality for both homotopies, invalid active boundary
 rejected). Native N32 certificate repeated on the published prototype.
 The targeted diagnostic #1324 unit regression remains separate. Ruff/full
 CMake/CI of this research package have not been run locally.
+
+
+## Follow-up: frozen-coefficient Picard (2026-12-31)
+
+See [PICARD.md](PICARD.md) for the independent N128 historical dual-gate certificate, unreduced confirmation, and negative geometry findings.
