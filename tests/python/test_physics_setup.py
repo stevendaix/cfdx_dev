@@ -221,3 +221,32 @@ def test_python_selectability_matches_canonical_qualification_matrix():
         for key, model in catalog_models.items()
         if model.status is TurbulenceStatus.SOLVER_READY
     } == set(expected_selectable)
+
+
+def test_default_turbulence_parameters_validate_and_choices_stay_on_model():
+    import pytest
+
+    params = default_parameters(physics_spec("turbulence"))
+    for parameter in params:
+        parameter.validate()
+        if parameter.name != "model":
+            assert parameter.choices == ()
+    assert turbulence_model(" sst ").key == "SST"
+    with pytest.raises(KeyError):
+        turbulence_model_requirements(123)  # type: ignore[arg-type]
+    for context in (
+        TurbulenceSelectionContext(dimensions=2.0),  # type: ignore[arg-type]
+        TurbulenceSelectionContext(target_y_plus=float("nan")),
+        TurbulenceSelectionContext(target_y_plus="10"),  # type: ignore[arg-type]
+    ):
+        with pytest.raises(ValueError):
+            recommend_turbulence_models(context)
+    for values in (
+        {"model": "LAMINAR", "corrections": [["a", 1]]},
+        {"model": "LAMINAR", "corrections": 123},
+        {"model": "LAMINAR", "wall_treatment": ["resolved"]},
+        {"model": "LAMINAR", "transition": "none"},
+    ):
+        with pytest.raises(ValueError):
+            validate_turbulence_selection(values)  # type: ignore[arg-type]
+    assert turbulence_model_from_case({"model": " laminar "})["model"] == "LAMINAR"

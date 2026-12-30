@@ -161,11 +161,28 @@ def audit(campaign: dict, require_captures: bool = True) -> dict:
     same_fingerprint = compare_six_fingerprints(entries, names)
     hashes = []
     table = []
+    evidence_paths = set()
+    evidence_inodes = set()
+
+    def unique_evidence(path: Path, method: str, kind: str) -> None:
+        # The runner emits a distinct log and a distinct A/b/x0 file for
+        # every method, even when their bytes are equal. A shared file
+        # cannot establish that the six captures were independently made.
+        resolved = path.resolve(strict=True)
+        stat = resolved.stat()
+        inode = (stat.st_dev, stat.st_ino)
+        if resolved in evidence_paths or (stat.st_ino and inode in evidence_inodes):
+            raise ValueError(f"reused native evidence file: {method}/{kind}")
+        evidence_paths.add(resolved)
+        if stat.st_ino:
+            evidence_inodes.add(inode)
+
     for item in entries:
         method = item["schur"]
         log_path = Path(item["log"])
         if not log_path.is_file() or file_sha256(log_path) != item["log_sha256"]:
             raise ValueError(f"missing or mutated execution log: {method}")
+        unique_evidence(log_path, method, "log")
         text = log_path.read_text(encoding="utf-8", errors="replace")
         fingerprint = parse_fingerprint(text)
         if (
@@ -191,6 +208,7 @@ def audit(campaign: dict, require_captures: bool = True) -> dict:
                 if actual != capture[name]["sha256"]:
                     raise ValueError(f"mutated {name} capture file: {method}")
                 path = Path(capture[name]["path"])
+                unique_evidence(path, method, name)
                 if (
                     capture_fingerprint(path, name, rows, fingerprint["nnz"])
                     != fingerprint[name]

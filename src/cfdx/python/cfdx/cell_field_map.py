@@ -49,10 +49,22 @@ class CellFieldMap:
     """Read-only, memory-mapped observations; uncommitted tail is omitted."""
 
     def __init__(self, path: str | Path, max_bytes: int = MAX_MAP_BYTES):
-        if not isinstance(path, (str, os.PathLike)):
+        if isinstance(path, str):
+            text = path
+        elif isinstance(path, os.PathLike):
+            text = os.fspath(path)
+            if not isinstance(text, str):
+                raise TypeError("cell map path must be a string or path-like object")
+        else:
             raise TypeError("cell map path must be a string or path-like object")
+        if not text or "\x00" in text:
+            # Path("") is "." and a NUL would truncate at the C boundary;
+            # neither names the map the caller asked for.
+            raise CellMapError(
+                "cannot safely open map: path must not be empty or contain NUL"
+            )
         max_bytes = _exact_int(max_bytes, "max_bytes")
-        self.path = Path(path)
+        self.path = Path(text)
         self._mapping = None
         flags = (
             os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_NONBLOCK", 0)
@@ -118,9 +130,14 @@ class CellFieldMap:
             self.mesh_source = raw[36:pos].decode("utf-8")
         except UnicodeDecodeError as exc:
             raise CellMapError("mesh provenance is not valid UTF-8") from exc
-        if not self.mesh_source:
-            raise CellMapError("empty mesh provenance")
-        self.frames = []
+        if not self.mesh_source or any(
+            ord(char) < 0x20 or 0x7F <= ord(char) <= 0x9F for char in self.mesh_source
+        ):
+            # Same provenance rule as the cell-convergence trace reader:
+            # a NUL breaks Path(mesh_source) in consumers and other
+            # controls can forge lines in reports.
+            raise CellMapError("invalid mesh provenance: empty or control characters")
+        frames: list[CellMapFrame] = []
         self.complete = False
         self.accepted_iterations = None
         previous = 0
@@ -134,7 +151,7 @@ class CellFieldMap:
                 if (
                     accepted < previous
                     or pos + 12 != len(raw)
-                    or (accepted > 0 and not self.frames)
+                    or (accepted > 0 and not frames)
                 ):
                     raise CellMapError("invalid end marker")
                 self.complete = True
@@ -160,12 +177,17 @@ class CellFieldMap:
                 or raw[end - 4 : end] != b"DONE"
             ):
                 raise CellMapError("invalid or uncommitted cell frame")
-            self.frames.append(CellMapFrame(iteration, pos + 13, bool(comparable)))
+            frames.append(CellMapFrame(iteration, pos + 13, bool(comparable)))
             previous = iteration
             pos = end
+        # Immutable: a caller appending a forged frame offset would
+        # otherwise reach np.frombuffer as a raw ValueError.
+        self.frames: tuple[CellMapFrame, ...] = tuple(frames)
         # Closing a frame stream does NOT establish physical or solver convergence.
 
     def frame(self, iteration: int | None = None) -> CellMapFrame:
+        if self._mapping is None:
+            raise CellMapError("cell map is closed")
         if not self.frames:
             raise CellMapError("no committed full-cell map frame")
         if iteration is None:
@@ -180,6 +202,12 @@ class CellFieldMap:
         if self._mapping is None:
             raise CellMapError("cell map is closed")
         frame = self.frame(iteration)
+        if (
+            not 0
+            <= frame.offset
+            <= len(self._mapping) - self.n_cells * ROW_DTYPE.itemsize
+        ):
+            raise CellMapError("cell frame offset is outside the map")
         rows = np.frombuffer(
             self._mapping, dtype=ROW_DTYPE, count=self.n_cells, offset=frame.offset
         )
