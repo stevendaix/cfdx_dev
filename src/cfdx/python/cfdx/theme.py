@@ -74,9 +74,24 @@ TOKENS: Mapping[str, str] = THEMES[DEFAULT_THEME]
 
 def theme_tokens(theme: str = DEFAULT_THEME) -> Mapping[str, str]:
     """Return tokens for an explicitly supported theme (never silent fallback)."""
-    if not isinstance(theme, str) or theme not in THEMES:
-        raise ValueError(f"unsupported CFDX theme: {theme!r}")
+    # Exact str only: a hostile subclass could raise from __hash__ during
+    # the mapping lookup or from __repr__ while formatting the error, and
+    # an unbounded name must not be echoed back in full.
+    if type(theme) is not str or theme not in THEMES:
+        shown = f": {theme!r}" if type(theme) is str and len(theme) <= 64 else ""
+        raise ValueError(f"unsupported CFDX theme{shown}")
     return THEMES[theme]
+
+
+def _read_callable(owner: object, attribute: str, label: str):
+    """Resolve one callable attribute, converting hostile access to TypeError."""
+    try:
+        value = getattr(owner, attribute, None)
+    except Exception:  # noqa: BLE001 - a hostile attribute is invalid input
+        raise TypeError(label) from None
+    if not callable(value):
+        raise TypeError(label)
+    return value
 
 
 _STYLE_TEMPLATE = """
@@ -352,9 +367,14 @@ def apply_workbench_theme(window: object, theme: str = DEFAULT_THEME) -> None:
 
     # Validate the target before mutating it: a widget missing one of the
     # setters must not be left with a new palette and the old stylesheet.
-    for setter in ("setPalette", "setStyleSheet", "setProperty"):
-        if not callable(getattr(window, setter, None)):
-            raise TypeError(f"theme target must provide a callable {setter}")
+    # Resolve each setter once and call the resolved object, so a property
+    # that turns hostile on a later access cannot split the update.
+    setters = {
+        setter: _read_callable(
+            window, setter, f"theme target must provide a callable {setter}"
+        )
+        for setter in ("setPalette", "setStyleSheet", "setProperty")
+    }
     stylesheet = workbench_stylesheet(theme)
 
     palette = QPalette()
@@ -383,34 +403,43 @@ def apply_workbench_theme(window: object, theme: str = DEFAULT_THEME) -> None:
             QPalette.ColorGroup.Disabled, role, QColor(tokens["text.muted"])
         )
 
-    window.setPalette(palette)
-    window.setStyleSheet(stylesheet)
-    window.setProperty("cfdxTheme", theme)
+    setters["setPalette"](palette)
+    setters["setStyleSheet"](stylesheet)
+    setters["setProperty"]("cfdxTheme", theme)
 
 
 def style_scientific_plot(plot: object, theme: str = DEFAULT_THEME) -> None:
     """Style pyqtgraph axes/background only; do not touch data or scalings."""
     tokens = theme_tokens(theme)
     # Resolve and validate every axis before changing the background, so a
-    # malformed plot is not left half-styled.
-    if not callable(getattr(plot, "setBackground", None)) or not callable(
-        getattr(plot, "getPlotItem", None)
-    ):
-        raise TypeError("plot must provide callable setBackground and getPlotItem")
-    axes_item = plot.getPlotItem()
-    if not callable(getattr(axes_item, "getAxis", None)):
-        raise TypeError("plot item must provide a callable getAxis")
+    # malformed plot is not left half-styled. Each callable is resolved
+    # once and hostile attribute access becomes a labelled TypeError.
+    label = "plot must provide callable setBackground and getPlotItem"
+    set_background = _read_callable(plot, "setBackground", label)
+    get_plot_item = _read_callable(plot, "getPlotItem", label)
+    try:
+        axes_item = get_plot_item()
+    except Exception:  # noqa: BLE001 - a hostile plot item is invalid input
+        raise TypeError("plot getPlotItem must return a plot item") from None
+    get_axis = _read_callable(
+        axes_item, "getAxis", "plot item must provide a callable getAxis"
+    )
     axes = []
     for direction in ("left", "bottom"):
-        axis = axes_item.getAxis(direction)
-        if not callable(getattr(axis, "setPen", None)) or not callable(
-            getattr(axis, "setTextPen", None)
-        ):
-            raise TypeError(
-                f"plot {direction} axis must provide callable setPen and setTextPen"
+        try:
+            axis = get_axis(direction)
+        except Exception:  # noqa: BLE001 - a hostile axis lookup is invalid
+            raise TypeError(f"plot getAxis must return the {direction} axis") from None
+        axis_label = (
+            f"plot {direction} axis must provide callable setPen and setTextPen"
+        )
+        axes.append(
+            (
+                _read_callable(axis, "setPen", axis_label),
+                _read_callable(axis, "setTextPen", axis_label),
             )
-        axes.append(axis)
-    plot.setBackground(tokens["surface.canvas"])
-    for axis in axes:
-        axis.setPen(tokens["border.subtle"])
-        axis.setTextPen(tokens["text.secondary"])
+        )
+    set_background(tokens["surface.canvas"])
+    for set_pen, set_text_pen in axes:
+        set_pen(tokens["border.subtle"])
+        set_text_pen(tokens["text.secondary"])

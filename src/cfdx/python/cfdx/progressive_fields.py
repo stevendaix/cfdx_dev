@@ -9,6 +9,7 @@ from __future__ import annotations
 import math
 import operator
 import os
+import unicodedata
 from dataclasses import dataclass
 from pathlib import Path
 
@@ -17,6 +18,62 @@ import numpy as np
 
 MAX_BLOCK_BYTES = 8 * 1024 * 1024
 MAX_PREVIEW = 2048
+
+
+def _exact_text(value: object) -> str | None:
+    """Exact ``str`` via the C encoder, or None for non-text/hostile input.
+
+    A hostile ``str`` subclass could override ``split``/``encode``/
+    ``__contains__``/``__iter__`` and escape validation as a raw
+    ``RuntimeError`` (or validate one value and open/store another);
+    normalising through ``str.encode`` first means every later check,
+    the HDF5 lookup and the stored value use the same exact text.
+    Mirrors simulation_compare.
+    """
+    if not isinstance(value, str):
+        return None
+    try:
+        return str.encode(value, "utf-8").decode("utf-8")
+    except UnicodeEncodeError:
+        return None
+
+
+def _is_clean(text: str) -> bool:
+    return not any(
+        unicodedata.category(char) in {"Cc", "Cf", "Cs"} or char in "\u2028\u2029"
+        for char in text
+    )
+
+
+def _clean_text(value: object) -> str | None:
+    """Return exact, nonempty, unpadded, clean text, or None."""
+    text = _exact_text(value)
+    if text is None or not text or text != text.strip() or not _is_clean(text):
+        return None
+    return text
+
+
+def _finite_float(value: object) -> float | None:
+    if isinstance(value, bool) or not isinstance(value, (int, float)):
+        return None
+    try:
+        # C slots: a hostile int/float subclass cannot override conversion.
+        if isinstance(value, float):
+            result = float.__float__(value)
+        else:
+            result = float(int.__int__(value))
+    except OverflowError:
+        return None
+    return result if math.isfinite(result) else None
+
+
+def _exact_tuple(value: object) -> tuple | None:
+    """Exact tuple via the C slots, or None for a non-tuple."""
+    if not isinstance(value, tuple):
+        return None
+    return tuple(
+        tuple.__getitem__(value, index) for index in range(tuple.__len__(value))
+    )
 
 
 @dataclass(frozen=True, slots=True)
@@ -33,48 +90,136 @@ class FieldStatistics:
     # JSON-serializable with allow_nan=False like min/max/mean.
     preview: tuple[float | None, ...]
 
+    def __post_init__(self) -> None:
+        # A directly constructed statistic must not carry hostile
+        # subclasses, format/control text, inconsistent counts or
+        # non-finite values into JSON/display consumers. Mirrors the
+        # comparison/remap reports.
+        path = _exact_text(self.path)
+        components = path.split("/")[1:] if path is not None else []
+        if (
+            path is None
+            or len(path) > 4096
+            or not _is_clean(path)
+            or len(components) < 2
+            or components[0] != "fields"
+            or any(component in ("", ".", "..") for component in components)
+        ):
+            raise ValueError(
+                "field statistics path must be an absolute "
+                "/fields/... HDF5 dataset path"
+            )
+        object.__setattr__(self, "path", path)
+        units = _clean_text(self.units)
+        if units is None or len(units) > 128:
+            raise ValueError("field statistics units must be nonempty clean text")
+        object.__setattr__(self, "units", units)
+        shape = _exact_tuple(self.shape)
+        if (
+            shape is None
+            or len(shape) != 1
+            or isinstance(shape[0], bool)
+            or not isinstance(shape[0], int)
+        ):
+            raise ValueError("field statistics shape must be a one-dimensional size")
+        size = int.__int__(shape[0])
+        if not 1 <= size <= 2**63 - 1:
+            raise ValueError("field statistics shape must be a one-dimensional size")
+        object.__setattr__(self, "shape", (size,))
+        for label in ("count", "finite_count"):
+            value = getattr(self, label)
+            if isinstance(value, bool) or not isinstance(value, int):
+                raise ValueError(  # noqa: TRY004
+                    f"field statistics {label} must be an integer"
+                )
+            object.__setattr__(self, label, int.__int__(value))
+        if self.count != size or not 0 <= self.finite_count <= self.count:
+            raise ValueError("field statistics counts are inconsistent")
+        for label in ("minimum", "maximum", "mean"):
+            value = getattr(self, label)
+            if not self.finite_count:
+                if value is not None:
+                    raise ValueError(
+                        f"field statistics {label} must be None without finite values"
+                    )
+                continue
+            number = _finite_float(value)
+            if number is None:
+                raise ValueError(f"field statistics {label} must be finite")
+            object.__setattr__(self, label, number)
+        if self.finite_count and self.minimum > self.maximum:
+            raise ValueError("field statistics minimum exceeds maximum")
+        preview = _exact_tuple(self.preview)
+        if preview is None or len(preview) > min(MAX_PREVIEW, self.count):
+            raise ValueError("field statistics preview exceeds the preview budget")
+        samples = []
+        for sample in preview:
+            if sample is None:
+                samples.append(None)
+                continue
+            number = _finite_float(sample)
+            if number is None:
+                raise ValueError("field statistics preview must be finite or None")
+            samples.append(number)
+        object.__setattr__(self, "preview", tuple(samples))
+
 
 def _exact_int(value, label: str) -> int:
     if isinstance(value, (bool, np.bool_)):
         raise ValueError(f"{label} must be an integer")  # noqa: TRY004
     try:
-        return operator.index(value)
-    except TypeError:
+        result = operator.index(value)
+    except Exception:  # noqa: BLE001 - a hostile __index__ is invalid input
         raise ValueError(f"{label} must be an integer") from None
+    # Exact int via the C slot: a hostile int subclass cannot override it.
+    return int.__int__(result)
 
 
 def _validated_path(path: str | Path) -> str:
-    if isinstance(path, str):
-        text = path
-    elif isinstance(path, os.PathLike):
-        text = os.fspath(path)
-        if not isinstance(text, str):
-            raise TypeError("field path must be a string or path-like object")
-    else:
+    """Resolve a field file path exactly once, as clean exact text.
+
+    A hostile ``__fspath__`` or ``str`` subclass previously escaped as
+    a raw ``RuntimeError``, hid a NUL from the ``in`` check (HDF5 then
+    truncates at the C boundary and silently opens a different file),
+    or reported blank/control/format/surrogate/oversized text as a
+    misleading raw ``OSError``. Mirrors the remap/compare entry points.
+    """
+    if not isinstance(path, (str, os.PathLike)):
         raise TypeError("field path must be a string or path-like object")
-    if not text or "\x00" in text:
-        # HDF5 truncates a NUL-containing name at the C boundary and
-        # would silently open a different file.
+    try:
+        raw = os.fspath(path)
+    except Exception:  # noqa: BLE001 - a hostile __fspath__ is invalid input
+        raise TypeError("field path must be a string or path-like object") from None
+    if not isinstance(raw, str):
+        raise TypeError("field path must be a string or path-like object")
+    text = _exact_text(raw)
+    if text is not None and (not text or "\x00" in text):
         raise ValueError("field path must not be empty or contain NUL")
+    if text is None or not text.strip() or len(text) > 4096 or not _is_clean(text):
+        raise ValueError(
+            "field path must not be blank or contain control/format "
+            "characters or exceed 4096 characters"
+        )
     return text
 
 
 def _field(h5, name: str):
-    components = name.split("/")[1:] if isinstance(name, str) else []
+    # Exact text first: a hostile str subclass must not validate one
+    # name (split/iteration/encode overrides) and open another, and
+    # format/bidi text or an oversized name is refused, not streamed
+    # into catalogs, statistics and displays.
+    text = _exact_text(name)
+    components = text.split("/")[1:] if text is not None else []
     if (
-        not isinstance(name, str)
+        text is None
+        or len(text) > 4096
+        or not _is_clean(text)
         or len(components) < 2
         or components[0] != "fields"
         or any(component in ("", ".", "..") for component in components)
-        or any(ord(char) < 0x20 or 0x7F <= ord(char) <= 0x9F for char in name)
     ):
         raise ValueError("field must be an absolute /fields/... HDF5 dataset path")
-    try:
-        name.encode("utf-8")
-    except UnicodeEncodeError:
-        raise ValueError(
-            "field must be an absolute /fields/... HDF5 dataset path"
-        ) from None
+    name = text
     # Every component, not just the dataset, must be hard-linked:
     # an intermediate soft/external link would otherwise stream a
     # dataset from outside this file.
@@ -188,16 +333,11 @@ def stream_field_statistics(
                 units = units.decode("utf-8")
             except UnicodeDecodeError:
                 raise ValueError("invalid field units") from None
-        if (
-            not isinstance(units, str)
-            or len(units) > 128
-            or any(ord(char) < 0x20 or 0x7F <= ord(char) <= 0x9F for char in units)
-        ):
+        # Same clean-text contract as simulation_compare units: empty,
+        # padded or format/bidi units are refused, not displayed.
+        units = _clean_text(units)
+        if units is None or len(units) > 128:
             raise ValueError("invalid field units")
-        try:
-            units.encode("utf-8")
-        except UnicodeEncodeError:
-            raise ValueError("invalid field units") from None
         return FieldStatistics(
             name,
             (n,),

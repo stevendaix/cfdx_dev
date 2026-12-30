@@ -395,3 +395,66 @@ def test_patch_field_row_rejects_garbage_direct_construction():
 
     with pytest.raises(ValueError):
         PatchFieldRow("", "", "", "", "", "", "yes", None)
+
+
+def test_matrix_boundary_inputs_fail_closed_on_hostile_objects():
+    from collections.abc import Mapping
+
+    from cfdx.boundary_matrix import PatchFieldRow
+
+    class HostileFloat(float):
+        def __float__(self):
+            raise RuntimeError("boom")
+
+    class HostileList(list):
+        def __iter__(self):
+            raise RuntimeError("boom")
+
+    class HostileMapping(Mapping):
+        def __getitem__(self, key):
+            raise RuntimeError("boom")
+
+        def __iter__(self):
+            return iter(["type"])
+
+        def __len__(self):
+            return 1
+
+    # Hostile numeric subclass: exact stored value is used, no raw error.
+    rows = field_rows(
+        "out",
+        {
+            "type": "outlet",
+            "fields": HostileList(["pressure"]),
+            "scalar_type": "FIXED_VALUE",
+            "value": HostileFloat(2.0),
+            "gradient": 0.0,
+        },
+    )
+    assert rows[0].value == "2"
+    # Hostile containers/iterables become labeled ValueError.
+    with pytest.raises(ValueError, match="mapping"):
+        field_rows("out", HostileMapping())
+    with pytest.raises(ValueError, match="patch names"):
+        boundary_matrix(HostileMapping())
+
+    def hostile_names():
+        raise RuntimeError("boom")
+        yield "out"
+
+    with pytest.raises(ValueError, match="mesh patch names"):
+        setup_advice({}, hostile_names())
+    # Line/paragraph separators are format spoofing in displayed names.
+    with pytest.raises(ValueError, match="patch name"):
+        field_rows("a\u2028b", _scalar("pressure", 1))
+    # Direct rows enforce the same clean/bounded text contract.
+    for value, units, note in [
+        ("1\u202e999", "Pa", "note"),
+        ("9" * 129, "Pa", "note"),
+        ("1", "Pa", "n" * 513),
+        ("1", "Pa\u202e", "note"),
+    ]:
+        with pytest.raises(ValueError, match="invalid patch field row"):
+            PatchFieldRow(
+                "out", "outlet", "pressure", "FIXED_VALUE", value, units, True, note
+            )

@@ -623,3 +623,90 @@ def test_operations_export_rejects_directory_and_missing_folder(panels, tmp_path
     panel._export_snapshot()
     assert json.loads(dest.read_text(encoding="utf-8"))["schema_version"] == 1
     assert "Snapshot exported" in panel.info_label.text()
+
+
+def test_operations_tampered_snapshot_never_rendered_or_exported(panels, tmp_path):
+    panel = panels["operations_overview_panel"].OperationsOverviewPanel()
+    from cfdx.operations_overview import OverviewFinding
+
+    from cfdx import CFDXSession
+    from cfdx.application import Application
+
+    panel.update_state(Application(CFDXSession()).state)
+    rows = panel.findings.count()
+    assert rows > 0
+
+    class _EvilRepr:
+        def __repr__(self):
+            raise RuntimeError("repr boom")
+
+    finding = panel.snapshot.findings[0]
+    original_level = finding.level
+    for level in (["error"], _EvilRepr()):
+        object.__setattr__(finding, "level", level)
+        with pytest.raises(ValueError, match="invalid operations overview snapshot"):
+            panel.apply_theme("light")
+        # Neither the theme nor the rendered rows moved.
+        assert panel._theme == "black"
+        assert panel.findings.count() == rows
+    object.__setattr__(finding, "level", original_level)
+
+    # A generator of findings must not render as "no pending actions".
+    object.__setattr__(
+        panel.snapshot, "findings", (item for item in panel.snapshot.findings)
+    )
+    with pytest.raises(ValueError, match="invalid operations overview snapshot"):
+        panel.apply_theme("light")
+    assert panel.findings.count() == rows
+
+    # Findings route only to workspaces the overview model accepts.
+    routed = OverviewFinding("k", "t", "d", "action", "setup")
+    object.__setattr__(routed, "workspace", "analyze")
+    object.__setattr__(panel.snapshot, "findings", (routed,))
+    with pytest.raises(ValueError, match="invalid operations overview snapshot"):
+        panel.apply_theme("light")
+    assert panel.findings.count() == rows
+
+    # A forged converged verdict without signatures is not exportable
+    # evidence, and no file is created for it.
+    panel.update_state(Application(CFDXSession()).state)
+    object.__setattr__(panel.snapshot, "solver_evidence", "converged")
+    object.__setattr__(panel.snapshot, "solver_evidence_sha256", None)
+    dest = tmp_path / "forged.json"
+    _FileDialog.result = (str(dest), "")
+    panel._export_snapshot()
+    assert not dest.exists()
+    assert "invalid operations overview snapshot" in panel.info_label.text()
+
+
+def test_operations_navigation_and_export_display_fail_closed(panels, tmp_path):
+    panel = panels["operations_overview_panel"].OperationsOverviewPanel()
+    from cfdx import CFDXSession
+    from cfdx.application import Application
+
+    panel.update_state(Application(CFDXSession()).state)
+    emitted = []
+    panel.workspace_requested.connect(emitted.append)
+
+    class _EvilHash(str):
+        def __hash__(self):
+            raise RuntimeError("hash boom")
+
+    item = panel.findings.currentItem()
+    for data in (["setup"], _EvilHash("setup"), "analyze", None):
+        item.setData(256, data)
+        panel._navigate_item(item)  # ignored, never a raw slot crash
+    assert emitted == []
+    item.setData(256, "setup")
+    panel._navigate_item(item)
+    assert emitted == ["setup"]
+
+    # A filename carrying a newline/bidi control cannot forge a second
+    # status line in the info label.
+    dest = tmp_path / "x\nConverged (solver) \u202eevil.json"
+    _FileDialog.result = (str(dest), "")
+    panel._export_snapshot()
+    assert dest.exists()
+    assert "\n" not in panel.info_label.text()
+    assert "\u202e" not in panel.info_label.text()
+    assert "Snapshot exported" in panel.info_label.text()
