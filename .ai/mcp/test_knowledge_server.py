@@ -181,8 +181,50 @@ async def exercise_archive_coverage():
         print(f"{len(BAD)} malformed pages rejected; valid page accepted via MCP 2.3.0")
 
 
+async def exercise_strict_provider_json():
+    """Malformed complete HTTP bodies never become archive candidates."""
+    args = {"query": "finite volume", "dataset": HF_DATASETS[0], "public_query": True}
+    split = b'{"splits":[{"config":"default","split":"train"}]}'
+    good = (
+        b'{"rows":[{"row_idx":7,"row":{"text":"candidate","n":1.25}}],"partial":false}'
+    )
+    malformed = [
+        good.replace(b"1.25", term)
+        for term in (b"NaN", b"Infinity", b"-Infinity", b"1e309", b"-1e309")
+    ]
+    malformed.extend(
+        (
+            good.replace(b'"row_idx":7', b'"row_idx":9,"row_idx":7'),
+            good.replace(b'"partial":false', b'"partial":true,"partial":false'),
+            good.replace(b"1.25", b"[" * 129 + b"0" + b"]" * 129),
+        )
+    )
+    async with Client(create_server(True)) as client:
+        for body in [*malformed, good]:
+            with patch("search.urllib.request.build_opener") as opener:
+                opener.return_value.open.side_effect = [
+                    framed_response(split),
+                    framed_response(body),
+                ]
+                result = await client.call_tool("knowledge.search_archive", args)
+            if body is good:
+                assert result.structured_content["ok"] is True
+                assert result.structured_content["records"][0]["id"] == "7"
+            else:
+                assert result.structured_content == {
+                    "ok": False,
+                    "error_type": "ValueError",
+                    "source": HF_DATASETS[0],
+                }
+            assert opener.return_value.open.call_count == 2
+        print(
+            f"{len(malformed)} ambiguous/non-finite/deep complete JSON bodies rejected via MCP"
+        )
+
+
 if __name__ == "__main__":
     asyncio.run(exercise())
     asyncio.run(exercise_provider_contract())
     asyncio.run(exercise_archive_transport_contract())
     asyncio.run(exercise_archive_coverage())
+    asyncio.run(exercise_strict_provider_json())

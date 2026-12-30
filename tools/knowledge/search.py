@@ -3,6 +3,7 @@
 import argparse
 import http.client
 import json
+import math
 import os
 import sys
 import urllib.error
@@ -27,6 +28,7 @@ HF_DATASETS = (
     "ConMoo/ChatCFD_dataset",
 )
 MAX_BYTES = 8 * 1024 * 1024
+MAX_JSON_NESTING = 128
 
 
 class NoRedirect(urllib.request.HTTPRedirectHandler):
@@ -60,8 +62,48 @@ def get_bytes(url, params, headers=None):
     return body
 
 
+def reject_json_constant(_value):
+    raise ValueError("provider JSON contains a non-finite number")
+
+
+def finite_json_float(value):
+    number = float(value)
+    if not math.isfinite(number):
+        raise ValueError("provider JSON contains a non-finite number")
+    return number
+
+
+def unique_json_object(pairs):
+    result = {}
+    for key, value in pairs:
+        if key in result:
+            raise ValueError("provider JSON contains a duplicate object key")
+        result[key] = value
+    return result
+
+
+def check_json_nesting(value, depth=0):
+    if isinstance(value, (dict, list)):
+        if depth >= MAX_JSON_NESTING:
+            raise ValueError("provider JSON exceeds nesting limit")
+        children = value.values() if isinstance(value, dict) else value
+        for child in children:
+            check_json_nesting(child, depth + 1)
+
+
 def get_json(url, params, headers=None):
-    return json.loads(get_bytes(url, params, headers))
+    """Reject non-JSON values and ambiguous keys before evidence extraction."""
+    try:
+        result = json.loads(
+            get_bytes(url, params, headers),
+            parse_constant=reject_json_constant,
+            parse_float=finite_json_float,
+            object_pairs_hook=unique_json_object,
+        )
+        check_json_nesting(result)
+        return result
+    except RecursionError as error:
+        raise ValueError("provider JSON nesting exceeds parser capacity") from error
 
 
 def json_object(value, *, optional=False):
