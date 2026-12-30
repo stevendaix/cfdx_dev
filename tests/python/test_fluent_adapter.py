@@ -157,10 +157,52 @@ class TestFluentAdapter:
         dat_file = os.path.join(pytest.DATA_DIR, "fluent", "h5", "mixing_elbow.dat.h5")
         if not os.path.exists(dat_file):
             pytest.skip("mixing_elbow.dat.h5 not available")
-        adapter.parse_cas_h5(h5_file)
+        assert adapter.parse_cas_h5(h5_file)
         result = ConversionResult(source=SourceInfo())
         ok = adapter.import_results(dat_file, result)
         assert ok
         assert "scalar" in result.available_fields
         assert "vector" in result.available_fields
         assert len(result.available_fields["scalar"]) >= 1
+
+        # The real file uses HDF5 groups with one cell-ID segment.
+        # Check values, not just the available-fields catalogue.
+        import h5py
+        import numpy as np
+
+        with h5py.File(dat_file, "r") as native:
+            cells = native["results/1/phase-1/cells"]
+            np.testing.assert_array_equal(
+                dict(result.scalar_fields)["pressure"], cells["SV_P/1"][:]
+            )
+            np.testing.assert_array_equal(
+                dict(result.vec_fields)["velocity"],
+                np.column_stack(
+                    [cells[f"{name}/1"][:] for name in ("SV_U", "SV_V", "SV_W")]
+                ),
+            )
+
+    @pytest.mark.skipif(not PYFLUENT_AVAILABLE, reason="pyfluent not installed")
+    def test_import_dat_h5_rejects_noncanonical_cell_id_range(self, tmp_path):
+        import shutil
+
+        import h5py
+
+        h5_file = os.path.join(pytest.DATA_DIR, "fluent", "h5", "mixing_elbow.cas.h5")
+        dat_file = os.path.join(pytest.DATA_DIR, "fluent", "h5", "mixing_elbow.dat.h5")
+        if not os.path.exists(dat_file):
+            pytest.skip("mixing_elbow.dat.h5 not available")
+        bad = tmp_path / "bad.dat.h5"
+        shutil.copyfile(dat_file, bad)
+        with h5py.File(bad, "r+") as native:
+            native["results/1/phase-1/cells/SV_P/1"].attrs.modify("minId", [2])
+        adapter = FluentAdapter()
+        assert adapter.parse_cas_h5(h5_file)
+        result = ConversionResult(source=SourceInfo())
+        assert adapter.import_results(str(bad), result)
+        assert "pressure" not in dict(result.scalar_fields)
+        assert "velocity" in dict(result.vec_fields)
+        assert any(
+            f.feature == "pressure" and "cell ID range" in f.detail
+            for f in result.gap_report.findings
+        )

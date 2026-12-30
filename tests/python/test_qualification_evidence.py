@@ -4,6 +4,8 @@ from __future__ import annotations
 
 import hashlib
 import json
+import os
+from pathlib import Path
 
 import pytest
 from cfdx.qualification_evidence import qualification_evidence_manifest
@@ -113,3 +115,74 @@ def test_evidence_root_must_be_string_path(workspace, bad_root):
     registry, _root = workspace
     with pytest.raises(TypeError, match="evidence_root"):
         qualification_evidence_manifest(registry, bad_root, SHA)
+
+
+def test_deeply_nested_proof_json_stays_unverified(workspace):
+    registry, root = workspace
+    (root / "CASE-1.json").write_text("[" * 100_000 + "]" * 100_000)
+    assert _status(registry, root) == "UNVERIFIED"
+
+
+def test_commit_sha_str_subclass_is_rejected(workspace):
+    registry, root = workspace
+    _proof(root)
+
+    class HostileSha(str):
+        def __eq__(self, other):
+            raise RuntimeError("hostile eq")
+
+        __hash__ = str.__hash__
+
+    with pytest.raises(ValueError, match="40-character"):
+        qualification_evidence_manifest(registry, root, HostileSha(SHA))
+
+
+def test_evidence_root_pathlike_is_snapshotted_once(workspace):
+    registry, root = workspace
+    _proof(root)
+    calls = []
+
+    class FlipFlop(os.PathLike):
+        def __fspath__(self):
+            calls.append(1)
+            return str(root) if len(calls) == 1 else b"proofs"
+
+    manifest = qualification_evidence_manifest(registry, FlipFlop(), SHA)
+    assert manifest["cases"][0]["proof_status"] == "PASS_EVIDENCED"
+    assert len(calls) == 1
+
+
+def test_evidence_root_hostile_pathlike_is_type_error(workspace):
+    registry, _root = workspace
+
+    class Hostile(os.PathLike):
+        def __fspath__(self):
+            raise RuntimeError("hostile fspath")
+
+    with pytest.raises(TypeError, match="evidence_root"):
+        qualification_evidence_manifest(registry, Hostile(), SHA)
+
+
+def test_unresolvable_evidence_root_stays_unverified(workspace, tmp_path):
+    registry, root = workspace
+    _proof(root)
+    loop = tmp_path / "loop"
+    loop.symlink_to(loop)
+    manifest = qualification_evidence_manifest(registry, loop, SHA)
+    assert manifest["cases"][0]["proof_status"] == "UNVERIFIED"
+    manifest = qualification_evidence_manifest(registry, "bad\x00root", SHA)
+    assert manifest["cases"][0]["proof_status"] == "UNVERIFIED"
+
+
+def test_proof_vanishing_before_open_stays_unverified(workspace, monkeypatch):
+    registry, root = workspace
+    _proof(root)
+    real_open = os.open
+
+    def flaky_open(path, *args, **kwargs):
+        if Path(path).name == "CASE-1.json":
+            raise OSError("vanished")
+        return real_open(path, *args, **kwargs)
+
+    monkeypatch.setattr(os, "open", flaky_open)
+    assert _status(registry, root) == "UNVERIFIED"

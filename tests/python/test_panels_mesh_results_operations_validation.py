@@ -512,6 +512,113 @@ def test_mesh_paging_placeholder_selection_and_tampered_cursor(panels):
     assert item.child(500) is more
 
 
+def test_mesh_catalog_hostile_values_rejected_before_mutation(panels):
+    panel = panels["mesh_browser_panel"].MeshBrowserPanel()
+    good = MeshCatalog(16, 19, 5, (MeshPatch(0, "inlet", "inlet", 2),))
+    panel.set_catalog(good)
+
+    class BadIndex:
+        def __index__(self):
+            raise RuntimeError("boom")
+
+    class LyingStr(str):
+        def strip(self, *args):
+            return str(self)
+
+    class HostileRepr(str):
+        def __repr__(self):
+            raise RuntimeError("repr boom")
+
+    empty_region = MeshRegion("flu\u202eid", 8, 0, 3, (), ())
+    bad_catalogs = [
+        MeshCatalog(16, 19, 10**5000, (MeshPatch(0, "inlet", "inlet", 2),)),
+        MeshCatalog(16, 19, 5, (MeshPatch(0, "inlet", "inlet", 10**5000),)),
+        MeshCatalog(16, 19, 5, (MeshPatch(0, "inlet", "wa\u202ell", 2),)),
+        MeshCatalog(16, 19, 5, (MeshPatch(0, "inlet", "w" * 100000, 2),)),
+        MeshCatalog(BadIndex(), 19, 5, ()),
+        MeshCatalog(16, 19, 5, (MeshPatch(0, LyingStr(" inlet "), "inlet", 2),)),
+        MeshCatalog(16, 19, 5, (MeshPatch(0, HostileRepr("a/b"), "inlet", 2),)),
+        # A region without patches still builds a region selection, so its
+        # name must be proven before the tree is cleared.
+        MeshCatalog(16, 0, 5, (), (empty_region,)),
+        MeshCatalog(
+            16,
+            2,
+            5,
+            (MeshPatch(0, "wall", "wall", 2, "fluid"),),
+            (
+                MeshRegion(
+                    "fluid",
+                    8,
+                    2,
+                    3,
+                    (MeshPatch(0, "wall", "wall", 2, "fluid"),),
+                    ("cell:\u202e0", "cell:\u202e0"),
+                ),
+            ),
+        ),
+    ]
+    for bad in bad_catalogs:
+        with pytest.raises((TypeError, ValueError)):
+            panel.set_catalog(bad)
+        assert panel.catalog is good
+        assert panel.patches.topLevelItemCount() == 1
+        assert panel.status.text() == "5 cells / 19 faces / 16 points"
+
+
+def test_mesh_catalog_flip_flop_values_are_snapshotted(panels):
+    panel = panels["mesh_browser_panel"].MeshBrowserPanel()
+
+    class FlipIndex:
+        def __init__(self):
+            self.calls = 0
+
+        def __index__(self):
+            self.calls += 1
+            return 2 if self.calls == 1 else 10**5000
+
+    patch = MeshPatch(0, "inlet", "inlet", FlipIndex())
+    panel.set_catalog(MeshCatalog(16, 19, 5, (patch,)))
+    stored = panel.catalog.patches[0]
+    assert type(stored.face_count) is int
+    assert stored.face_count == 2
+    item = panel.patches.topLevelItem(0)
+    assert item.text(0).endswith("faces=2")
+    item.setExpanded(True)
+    assert item.childCount() == 2
+
+
+def test_mesh_selection_entry_points_fail_closed(panels):
+    panel = panels["mesh_browser_panel"].MeshBrowserPanel()
+    panel.set_catalog(MeshCatalog(16, 19, 5, (MeshPatch(0, "inlet", "inlet", 5),)))
+
+    class AnyEq:
+        def __eq__(self, other):
+            return True
+
+        def __hash__(self):
+            return 1
+
+    for bad_id in (AnyEq(), None, 42, "patch:in\u202elet", "p" * 100000):
+        assert panel.select_stable_id(bad_id) is None
+    assert panel.patches.currentItem() is None
+
+    emitted = []
+    panel.selection_changed.connect(emitted.append)
+    item = panel.patches.topLevelItem(0)
+    item.setData(0, 256, "not-a-selection")
+    panel.patches.setCurrentItem(item)
+    assert emitted == []
+
+    # A tampered patch behind a row must not leak out of the expand slot.
+    item.setData(0, 257, MeshPatch(0, "a/b", "wall", 5))
+    item.setExpanded(True)
+    assert item.childCount() == 0
+    item.setData(0, 257, MeshPatch(0, "inlet", "inlet", 10**5000))
+    item.setExpanded(True)
+    assert item.childCount() == 0
+
+
 def test_results_series_honest_state_and_no_load_emission(panels):
     panel = panels["results_series_panel"].ResultsSeriesPanel()
     frames, fields = [], []
@@ -556,6 +663,85 @@ def test_results_invalid_series_and_checkpoint_preserve_state(panels):
         panel.set_checkpoint_fields(["U", "U"], -1, float("nan"), "a\nb")
     assert panel.status.text() == "Checkpoint — iteration=3, t=0.5 — ckpt.dat"
     assert panel.field.currentText() == "p"
+
+
+def test_results_panel_bounds_and_clean_names_preserve_state(panels):
+    panel = panels["results_series_panel"].ResultsSeriesPanel()
+    good = _series()
+    panel.set_series(good)
+    status = panel.status.text()
+    # The checkpoint entry point must apply the same clean/bounded name
+    # contract as results_series (no bidi/format characters, bounded field
+    # count and name length, iteration within the native UInt64 range):
+    # a crafted DAT name or field list must not flood or spoof the panel,
+    # and a huge iteration must be rejected before any widget is mutated
+    # instead of failing while formatting the status after the swap.
+    bad_checkpoints = [
+        (["a\u202eb"], 3, 0.5, "ckpt.dat"),
+        (["a\u2028b"], 3, 0.5, "ckpt.dat"),
+        (["U"], 3, 0.5, "a\u202eb.dat"),
+        (["x" * 1025], 3, 0.5, "ckpt.dat"),
+        ([f"f{i}" for i in range(4097)], 3, 0.5, "ckpt.dat"),
+        (["U"], 3, 0.5, "x" * 4097),
+        (["U"], 2**64, 0.5, "ckpt.dat"),
+        (["U"], 10**5000, 0.5, "ckpt.dat"),
+    ]
+    for fields, iteration, moment, source in bad_checkpoints:
+        with pytest.raises((TypeError, ValueError)):
+            panel.set_checkpoint_fields(fields, iteration, moment, source)
+        assert panel.series is good
+        assert panel.status.text() == status
+        assert panel.field.currentText() == "U"
+    panel.set_checkpoint_fields(["U"], 2**64 - 1, -0.0, "ckpt.dat")
+    assert panel.status.text() == (
+        "Checkpoint — iteration=18446744073709551615, t=0.0 — ckpt.dat"
+    )
+    # A tampered series gets the same second line of defence: bidi file
+    # names, an unbounded union of field names across frames, duplicate
+    # paths and an out-of-range iteration are rejected with the previous
+    # checkpoint state intact.
+    checkpoint_status = panel.status.text()
+
+    def tampered(mutate):
+        frame = ResultFrame(Path("x.vtu"), 0, 1.0, True, ("U",), None, "metadata")
+        mutate(frame)
+        return ResultSeries((frame,))
+
+    bad_series = [
+        tampered(lambda f: object.__setattr__(f, "path", Path("a\u202eb.vtu"))),
+        tampered(lambda f: object.__setattr__(f, "iteration", 10**5000)),
+        tampered(
+            lambda f: object.__setattr__(
+                f, "fields", tuple(f"f{i}" for i in range(4097))
+            )
+        ),
+    ]
+    first = ResultFrame(Path("x.vtu"), 0, 1.0, True, ("U",), None, "metadata")
+    second = ResultFrame(Path("y.vtu"), 1, 2.0, True, ("U",), None, "metadata")
+    duplicate = ResultSeries((first, second))
+    object.__setattr__(second, "path", Path("x.vtu"))
+    bad_series.append(duplicate)
+    many = ResultSeries(
+        tuple(
+            ResultFrame(
+                Path(f"s{i}.vtu"),
+                i,
+                float(i),
+                True,
+                tuple(f"f{i}_{j}" for j in range(1000)),
+                i,
+                "metadata",
+            )
+            for i in range(5)
+        )
+    )
+    bad_series.append(many)
+    for invalid in bad_series:
+        with pytest.raises((TypeError, ValueError)):
+            panel.set_series(invalid)
+        assert panel.series is None
+        assert panel.status.text() == checkpoint_status
+        assert panel.field.currentText() == "U"
 
 
 def test_results_single_frame_series_stops_playback(panels):
@@ -710,3 +896,35 @@ def test_operations_navigation_and_export_display_fail_closed(panels, tmp_path):
     assert "\n" not in panel.info_label.text()
     assert "\u202e" not in panel.info_label.text()
     assert "Snapshot exported" in panel.info_label.text()
+
+
+def test_operations_project_name_display_and_export_durability(
+    panels, tmp_path, monkeypatch
+):
+    panel = panels["operations_overview_panel"].OperationsOverviewPanel()
+    from dataclasses import replace
+
+    from cfdx import CFDXSession
+    from cfdx.application import Application
+
+    state = Application(CFDXSession()).state
+    # A project name may legitimately carry newlines (case_io), but the
+    # one-line project label must not let it forge a solver verdict line.
+    named = replace(
+        state, project=replace(state.project, name="case\nConverged (solver)")
+    )
+    panel.update_state(named)
+    assert "\n" not in panel.project_label.text()
+    assert panel.snapshot.project == "case\nConverged (solver)"
+
+    # The exported evidence bundle is fsynced before the atomic rename,
+    # like the mesh-audit export, so a crash cannot leave a torn file
+    # that looks like a valid snapshot.
+    synced = []
+    module = panels["operations_overview_panel"]
+    monkeypatch.setattr(module.os, "fsync", synced.append)
+    dest = tmp_path / "overview.json"
+    _FileDialog.result = (str(dest), "")
+    panel._export_snapshot()
+    assert dest.exists()
+    assert len(synced) == 1

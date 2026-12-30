@@ -126,6 +126,108 @@ def test_failing_subscriber_does_not_starve_the_others() -> None:
     assert order == ["boom", "second", "state"]
 
 
+def test_events_and_bus_reject_hostile_and_corrupt_inputs() -> None:
+    from cfdx.application.state import ApplicationState
+
+    state = _state()
+    sample = ProbeStreamSample("p", "T", "K", 1, 0.1, 300.0)
+
+    class EvilState(ApplicationState):
+        @property
+        def project(self):  # type: ignore[override]
+            raise RuntimeError("evil project")
+
+    evil_state = object.__new__(EvilState)
+    evil_state.__dict__.update(state.__dict__)
+    with pytest.raises(TypeError, match="ApplicationState"):
+        ProjectChanged(evil_state)
+
+    class EvilSample(ProbeStreamSample):
+        @property
+        def name(self):  # type: ignore[override]
+            raise RuntimeError("evil name")
+
+    evil_sample = object.__new__(EvilSample)
+    evil_sample.__dict__.update(sample.__dict__)
+    with pytest.raises(TypeError, match="ProbeStreamSample"):
+        ProbeSampleReceived(state, evil_sample)
+
+    # Frozen fields can be tampered with after construction; publish must
+    # revalidate instead of delivering a corrupt event to every panel.
+    bus = EventBus()
+    seen = []
+    bus.subscribe(ProjectChanged, seen.append)
+    tampered = ProjectChanged(state)
+    object.__setattr__(tampered, "state", None)
+    with pytest.raises(TypeError, match="ApplicationState"):
+        bus.publish(tampered)
+    assert seen == []
+    tampered_probe = ProbeSampleReceived(state, sample)
+    object.__setattr__(tampered_probe, "sample", 42)
+    with pytest.raises(TypeError, match="ProbeStreamSample"):
+        bus.publish(tampered_probe)
+
+    # Callback equality is only trusted for bound/builtin methods (the
+    # panel-rebuild dedupe): a hostile __eq__ must neither crash subscribe
+    # nor block other callbacks by claiming equality with everything.
+    class EvilEq:
+        def __call__(self, _event):
+            pass
+
+        def __eq__(self, _other):
+            raise RuntimeError("evil eq")
+
+        __hash__ = object.__hash__
+
+    class AlwaysEq:
+        def __call__(self, _event):
+            pass
+
+        def __eq__(self, _other):
+            return True
+
+        __hash__ = object.__hash__
+
+    bus = EventBus()
+    bus.subscribe(ProjectChanged, EvilEq())
+    bus.subscribe(ProjectChanged, AlwaysEq())
+    calls = []
+    bus.subscribe(ProjectChanged, calls.append)
+    bus.publish(ProjectChanged(state))
+    assert len(calls) == 1
+    bus.unsubscribe(ProjectChanged, calls.append)
+    bus.publish(ProjectChanged(state))
+    assert len(calls) == 1
+
+    # A corrupt subscriber registry fails closed with a clean error
+    # instead of leaking AttributeError/TypeError from its internals.
+    class EvilDict(dict):
+        def get(self, *_args):
+            raise RuntimeError("evil get")
+
+        def setdefault(self, *_args):
+            raise RuntimeError("evil setdefault")
+
+    for corrupt in (EvilDict(), "junk", {ProjectChanged: "notalist"}, {int: []}):
+        bus = EventBus()
+        bus._subscribers = corrupt
+        with pytest.raises(TypeError, match="subscribers"):
+            bus.subscribe(ProjectChanged, calls.append)
+        with pytest.raises(TypeError, match="subscribers"):
+            bus.publish(ProjectChanged(state))
+    bus = EventBus()
+    bus._subscribers = {ProjectChanged: [42]}
+    with pytest.raises(TypeError, match="subscribers"):
+        bus.publish(ProjectChanged(state))
+
+    # Subscriptions are bounded like every neighbouring registry.
+    bus = EventBus()
+    for _ in range(4096):
+        bus.subscribe(ProjectChanged, lambda _e: None)
+    with pytest.raises(ValueError, match="too many"):
+        bus.subscribe(ProjectChanged, lambda _e: None)
+
+
 # --- history ---
 
 
@@ -193,6 +295,43 @@ def test_history_is_not_reentrant_during_undo() -> None:
         history.undo()
     assert history.can_undo
     assert not history.can_redo
+
+
+def test_history_rejects_unclean_unbounded_and_tampered_entries() -> None:
+    class EvilStr(str):
+        def strip(self, *args):
+            raise RuntimeError("evil strip")
+
+    class EvilInt(int):
+        def __lt__(self, other):
+            raise RuntimeError("evil lt")
+
+    for label in ("a\u202eb", "a\u2028b", "x" * 32769):
+        with pytest.raises(ValueError, match="control|too long"):
+            HistoryEntry(label, lambda: None, lambda: None)
+    with pytest.raises(TypeError, match="string"):
+        HistoryEntry(EvilStr("x"), lambda: None, lambda: None)
+    with pytest.raises(TypeError, match="integer"):
+        EditHistory(max_depth=EvilInt(5))
+    with pytest.raises(ValueError, match="at most"):
+        EditHistory(max_depth=10**18)
+
+    history = EditHistory()
+    history.push(_entry("first"))
+    history.undo()
+    tampered = _entry("bad")
+    object.__setattr__(tampered, "undo", 42)
+    object.__setattr__(tampered, "description", None)
+    with pytest.raises(TypeError, match="string|callable"):
+        history.push(tampered)
+    assert history.can_redo
+    assert not history.can_undo
+
+    history = EditHistory()
+    history.push(_entry("first"))
+    history._max_depth = -1
+    with pytest.raises(ValueError, match="at least 1"):
+        history.push(_entry("second"))
 
 
 # --- properties ---
@@ -325,3 +464,77 @@ def test_mesh_properties_validate_catalog_and_counts() -> None:
     duplicate = MeshCatalog(16, 19, 5, (inlet, inlet), (region,))
     with pytest.raises(ValueError, match="ambiguous"):
         mesh_selection_properties(duplicate, "region:fluid/patch:inlet")
+
+
+def test_properties_reject_unclean_unbounded_and_hostile_inputs() -> None:
+    class EvilStr(str):
+        def strip(self, *args):
+            raise RuntimeError("evil strip")
+
+        def startswith(self, *args):
+            raise RuntimeError("evil startswith")
+
+        def split(self, *args):
+            raise RuntimeError("evil split")
+
+    class EvilInt(int):
+        def __format__(self, *args):
+            raise RuntimeError("evil format")
+
+    class EvilDict(dict):
+        def items(self):
+            raise RuntimeError("evil items")
+
+    # Displayed text follows the neighbouring contracts: no bidi/format or
+    # line/paragraph separators, bounded length, exact types only.
+    with pytest.raises(ValueError, match="control"):
+        PropertyState("k", "a\u202eb", 1, ParameterType.INTEGER)
+    with pytest.raises(ValueError, match="control"):
+        PropertyState("a\u2028b", "K", 1, ParameterType.INTEGER)
+    with pytest.raises(ValueError, match="too long"):
+        PropertyState("k", "x" * 5000, 1, ParameterType.INTEGER)
+    with pytest.raises(TypeError, match="string"):
+        PropertyState("k", EvilStr("K"), 1, ParameterType.INTEGER)
+    # Integer rows are rendered as text by the panel: keep them inside the
+    # native unsigned range and free of hostile subclasses.
+    with pytest.raises(ValueError, match="integer"):
+        PropertyState("k", "K", 10**5000, ParameterType.INTEGER)
+    with pytest.raises(TypeError, match="integer"):
+        PropertyState("k", "K", EvilInt(3), ParameterType.INTEGER)
+    assert repr(PropertyState("k", "K", -0.0, ParameterType.REAL).value) == "0.0"
+
+    case = _case()
+    with pytest.raises(TypeError, match="stable_id"):
+        properties_for_selection(case, EvilStr("numerics"))
+    with pytest.raises(TypeError, match="property key"):
+        set_property(case, EvilStr("numerics.cfl"), 2.0)
+    with pytest.raises(KeyError, match="not editable") as excinfo:
+        set_property(case, "x" * 100_000, 1)
+    assert len(str(excinfo.value)) < 200
+
+    # Section rows feed one editor widget per entry: bounded, exact dicts.
+    case.materials = {f"m{i}": "steel" for i in range(5000)}
+    with pytest.raises(ValueError, match="too many"):
+        properties_for_selection(case, "materials")
+    case.materials = {"steel": {"density": "x" * 100_000}}
+    with pytest.raises(ValueError, match="too long"):
+        properties_for_selection(case, "materials")
+    case.physics = EvilDict(energy={"enabled": True})
+    with pytest.raises(ValueError, match="mapping"):
+        properties_for_selection(case, "physics")
+
+    # Solver paths are displayed and reach argv: clean and bounded.
+    with pytest.raises(ValueError, match="control"):
+        set_property(case, "execution.solver", "/bin/\u202esolver")
+    with pytest.raises(ValueError, match="too long"):
+        set_property(case, "execution.solver", "/" + "x" * 100_000)
+
+    # Mesh counts are native unsigned values, not arbitrary-precision ints
+    # that crash text rendering.
+    patch = MeshPatch(0, "inlet", "inlet", 10**5000, "fluid")
+    region = MeshRegion("fluid", 16, 19, 10**5000, (patch,), ("c0",))
+    catalog = MeshCatalog(16, 19, 5, (patch,), (region,))
+    with pytest.raises(ValueError, match="integer"):
+        mesh_selection_properties(catalog, "region:fluid")
+    with pytest.raises(ValueError, match="integer"):
+        mesh_selection_properties(catalog, "region:fluid/patch:inlet")

@@ -453,3 +453,240 @@ def test_native_bridge_rejects_malformed_inputs_without_loss(tmp_path):
         h.attrs["case_setup_json"] = json.dumps(existing())
     with pytest.raises(NativeBoundaryError, match="destination directory"):
         write_native_boundary_case(src, src / "o.cfdx.h5", editor())
+
+
+def test_native_bridge_exact_text_snapshot_and_no_overwrite_race(tmp_path, monkeypatch):
+    import os
+
+    import cfdx.native_boundary_bridge as bridge
+
+    def existing(**patch_kw):
+        patch = {"patch_name": "inlet", "type": "inlet", "sst_scalar_conditions": []}
+        patch.update(patch_kw)
+        return {"boundary_conditions": [patch], "numerics": {"x": 1}}
+
+    def editor(**kw):
+        patch = {
+            "type": "inlet",
+            "fields": ["pressure"],
+            "field_conditions": {
+                "pressure": {"scalar_type": "FIXED_VALUE", "value": 1, "gradient": 0}
+            },
+        }
+        patch.update(kw)
+        return {"inlet": patch}
+
+    class LyingFloat(float):
+        def __float__(self):
+            return 999.0
+
+    class HostileFloat(float):
+        def __float__(self):
+            raise RuntimeError("float boom")
+
+    class HostileDict(dict):
+        def get(self, *args, **kwargs):
+            raise RuntimeError("get boom")
+
+    class HostileKey(str):
+        def __eq__(self, other):
+            raise RuntimeError("key eq boom")
+
+        def __hash__(self):
+            return hash("inlet")
+
+    # Stored values win over subclass hooks; hostile hooks never leak raw.
+    out = build_native_boundary_payload(
+        existing(),
+        editor(
+            fields=["velocity"],
+            field_conditions={
+                "velocity": {
+                    "velocity_type": "FIXED_VALUE",
+                    "velocity_value": [LyingFloat(1.0), -0.0, 0],
+                }
+            },
+        ),
+    )
+    assert out["boundary_conditions"][0]["field_conditions"]["velocity"]["value"] == [
+        1.0,
+        0.0,
+        0.0,
+    ]
+    # The returned payload is a snapshot: mutating it cannot rewrite the input.
+    out["numerics"]["x"] = 999
+    assert existing()["numerics"] == {"x": 1}
+    base = existing()
+    snapshot = build_native_boundary_payload(base, editor())
+    snapshot["numerics"]["x"] = 999
+    assert base["numerics"] == {"x": 1}
+
+    # Hostile dict subclasses are read on their stored contents (C slots);
+    # their overridden hooks never run.
+    assert (
+        build_native_boundary_payload(
+            HostileDict(existing()), {"inlet": HostileDict(type="inlet", fields=[])}
+        )["boundary_conditions"][0]["patch_name"]
+        == "inlet"
+    )
+    hostile_velocity = build_native_boundary_payload(
+        existing(),
+        editor(
+            fields=["velocity"],
+            field_conditions={
+                "velocity": {
+                    "velocity_type": "FIXED_VALUE",
+                    "velocity_value": [HostileFloat(2.0), 0, 0],
+                }
+            },
+        ),
+    )
+    assert hostile_velocity["boundary_conditions"][0]["field_conditions"]["velocity"][
+        "value"
+    ] == [2.0, 0.0, 0.0]
+    # A hostile str key is judged on its stored text, never compared.
+    assert (
+        build_native_boundary_payload(
+            existing(), {HostileKey("inlet"): {"type": "inlet", "fields": []}}
+        )["boundary_conditions"][0]["patch_name"]
+        == "inlet"
+    )
+    bad_cases = [
+        # Patch names: clean and bounded like the boundary editor contract.
+        (
+            {"boundary_conditions": [{"patch_name": "in\u202elet", "type": "inlet"}]},
+            {"in\u202elet": {"type": "inlet", "fields": []}},
+        ),
+        (
+            {"boundary_conditions": [{"patch_name": "x" * 257, "type": "inlet"}]},
+            {"x" * 257: {"type": "inlet", "fields": []}},
+        ),
+        # Preserved native conditions must satisfy the C++ contract, not be
+        # copied through as solver-rejected / UNKNOWN conditions.
+        (
+            existing(
+                sst_scalar_conditions=[{"field": "anything", "type": 123, "value": "x"}]
+            ),
+            editor(fields=[]),
+        ),
+        (
+            existing(
+                sst_scalar_conditions=[
+                    {"field": "k", "type": "fixed_value", "value": -1}
+                ]
+            ),
+            editor(fields=[]),
+        ),
+        (
+            existing(field_conditions={"bogus": {"type": "FIXED_VALUE", "value": [1]}}),
+            editor(fields=[]),
+        ),
+        (
+            existing(
+                field_conditions={
+                    "temperature": {"type": "FIXED_VALUE", "value": [-300]}
+                }
+            ),
+            editor(fields=[]),
+        ),
+        # k/omega and temperature values stay physical in every mode.
+        (
+            existing(),
+            editor(
+                fields=["k"],
+                field_conditions={"k": {"scalar_type": "ZERO_GRADIENT", "value": -5}},
+            ),
+        ),
+        (
+            existing(),
+            editor(
+                fields=["temperature"],
+                field_conditions={
+                    "temperature": {
+                        "scalar_type": "FIXED_GRADIENT",
+                        "value": -300,
+                        "gradient": 1,
+                    }
+                },
+            ),
+        ),
+        # Non-JSON / cyclic preserved metadata cannot be a native payload.
+        (
+            {"boundary_conditions": existing()["boundary_conditions"], "x": {1, 2}},
+            editor(),
+        ),
+    ]
+    cyclic = existing()
+    cyclic["self"] = cyclic
+    bad_cases.append((cyclic, editor()))
+    for payload, boundaries in bad_cases:
+        with pytest.raises(NativeBoundaryError):
+            build_native_boundary_payload(payload, boundaries)
+
+    # Paths are resolved exactly once: a flip-flopping PathLike cannot get
+    # one file validated and another opened.
+    src = tmp_path / "in.cfdx.h5"
+    other = tmp_path / "other.cfdx.h5"
+    with h5py.File(src, "w") as h:
+        h.attrs["case_setup_json"] = json.dumps(existing())
+    with h5py.File(other, "w") as h:
+        h.attrs["case_setup_json"] = json.dumps(
+            {"boundary_conditions": [{"patch_name": "other", "type": "inlet"}]}
+        )
+    calls = {"n": 0}
+
+    class Flip(os.PathLike):
+        def __fspath__(self):
+            calls["n"] += 1
+            return str(src) if calls["n"] <= 2 else str(other)
+
+    with pytest.raises(NativeBoundaryError):
+        write_native_boundary_case(
+            Flip(),
+            tmp_path / "flip.cfdx.h5",
+            {"other": {"type": "inlet", "fields": []}},
+        )
+    assert not (tmp_path / "flip.cfdx.h5").exists()
+
+    class HostilePath(os.PathLike):
+        def __fspath__(self):
+            raise RuntimeError("fspath boom")
+
+    for bad_source, bad_dest in (
+        (HostilePath(), tmp_path / "h.cfdx.h5"),
+        (src, tmp_path / "ou\u202et.cfdx.h5"),
+        (src, tmp_path / ("x" * 5000 + ".cfdx.h5")),
+    ):
+        with pytest.raises(NativeBoundaryError):
+            write_native_boundary_case(bad_source, bad_dest, editor())
+    not_hdf5 = tmp_path / "bad.cfdx.h5"
+    not_hdf5.write_bytes(b"not hdf5")
+    with pytest.raises(NativeBoundaryError):
+        write_native_boundary_case(not_hdf5, tmp_path / "bad-out.cfdx.h5", editor())
+
+    # A destination created during the (long) copy is never overwritten, and
+    # a source changed between validation and copy aborts the export.
+    real_copy = bridge.shutil.copyfile
+    dest = tmp_path / "race.cfdx.h5"
+
+    def copy_and_create(source, target):
+        real_copy(source, target)
+        dest.write_text("precious")
+
+    monkeypatch.setattr(bridge.shutil, "copyfile", copy_and_create)
+    with pytest.raises(NativeBoundaryError, match="destination exists"):
+        write_native_boundary_case(src, dest, editor())
+    assert dest.read_text() == "precious"
+    monkeypatch.undo()
+
+    def copy_after_mutating_source(source, target):
+        with h5py.File(src, "r+") as h:
+            h.attrs["case_setup_json"] = json.dumps(
+                {"boundary_conditions": [{"patch_name": "other", "type": "inlet"}]}
+            )
+        real_copy(source, target)
+
+    monkeypatch.setattr(bridge.shutil, "copyfile", copy_after_mutating_source)
+    with pytest.raises(NativeBoundaryError, match="changed"):
+        write_native_boundary_case(src, tmp_path / "mutated.cfdx.h5", editor())
+    assert not (tmp_path / "mutated.cfdx.h5").exists()

@@ -111,7 +111,11 @@ class VolumePartition:
         identity = tuple(
             _exact_int(item, "volume partition source identity") for item in identity
         )
-        if any(item < 0 or item > 2**63 - 1 for item in identity):
+        # Device, inode and size are nonnegative; timestamps before the Unix
+        # epoch are valid signed nanosecond values.
+        if any(item < 0 or item > 2**63 - 1 for item in identity[:3]) or not (
+            -(2**63) <= identity[3] <= 2**63 - 1
+        ):
             raise ValueError("volume partition source identity is invalid")
         object.__setattr__(self, "source_identity", identity)
         total = _exact_int(self.total_cells, "volume partition total_cells")

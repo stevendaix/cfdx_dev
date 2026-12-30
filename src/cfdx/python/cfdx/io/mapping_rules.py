@@ -14,6 +14,7 @@ from __future__ import annotations
 
 import os
 import re
+import unicodedata
 from collections.abc import Mapping
 from pathlib import Path
 from types import MappingProxyType
@@ -26,25 +27,54 @@ from cfdx.io.schema import BCType, BCValueType
 _MAX_PATCH_TYPE = 7
 _PATCH_VALUE_RE = re.compile(r"(?:0|[1-9][0-9]*)\Z")
 
+# Bounds aligned with the neighbouring io modules (schema/converter:
+# text 4096, collections 100_000). The shipped mapping_rules.yaml is a
+# few KiB; the file cap keeps a malformed or hostile rules file from
+# being parsed into unbounded memory before the entry cap can apply.
+_MAX_TEXT_CHARS = 4096
+_MAX_PATH_CHARS = 4096
+_MAX_ITEMS = 100_000
+_MAX_FILE_BYTES = 16 * 1024 * 1024
+
+
+def _type_name(value: object) -> str:
+    name = type(value).__name__
+    if type(name) is str and len(name) <= 64 and name.isprintable():
+        return name
+    return "object"
+
+
+def _validate_text(value: str, what: str) -> str:
+    """Exact, bounded, clean text; the value is never echoed back.
+
+    A ``str`` subclass can hook ``__hash__``/``__eq__`` (a lying key
+    answering for another vendor, or a raw ``RuntimeError`` from a
+    lookup), so only exact ``str`` is stored. Control/format/line-
+    separator characters cannot round-trip through the YAML file or a
+    UTF-8 report and can forge log/display lines.
+    """
+    if type(value) is not str:
+        raise TypeError(f"{what} must be str, got {_type_name(value)}")
+    if len(value) > _MAX_TEXT_CHARS:
+        raise ValueError(f"{what} exceeds {_MAX_TEXT_CHARS} characters")
+    if any(unicodedata.category(char) in ("Cc", "Cf", "Zl", "Zp") for char in value):
+        raise ValueError(f"{what} contains control or format characters")
+    try:
+        value.encode("utf-8")
+    except UnicodeEncodeError as exc:
+        raise ValueError(f"{what} is not UTF-8 encodable") from exc
+    return value
+
 
 def _validate_vendor(vendor: str) -> str:
     """Vendor strings are lookup keys: exact text, never blank.
 
     Leading/trailing spaces stay significant (SU2 ``" inlet"``), but an
-    empty or whitespace-only key can only be a malformed rule, and
-    control/surrogate characters cannot round-trip through the YAML
-    file or a UTF-8 report.
+    empty or whitespace-only key can only be a malformed rule.
     """
-    if not isinstance(vendor, str):
-        raise TypeError(f"vendor must be str, got {type(vendor).__name__}")
+    _validate_text(vendor, "vendor")
     if not vendor.strip():
         raise ValueError("vendor must not be empty or blank")
-    if any(ord(ch) < 0x20 or ord(ch) == 0x7F for ch in vendor):
-        raise ValueError(f"vendor contains control characters: {vendor!r}")
-    try:
-        vendor.encode("utf-8")
-    except UnicodeEncodeError as exc:
-        raise ValueError(f"vendor is not UTF-8 encodable: {vendor!r}") from exc
     return vendor
 
 
@@ -55,17 +85,49 @@ def _validate_mapped_name(name: str, what: str) -> str:
     so storing it (or a padded variant no consumer recognises) would
     silently erase the mapping.
     """
-    if not isinstance(name, str):
-        raise TypeError(f"{what} must be str, got {type(name).__name__}")
+    _validate_text(name, what)
     if not name or name != name.strip():
-        raise ValueError(f"{what} must not be empty or padded: {name!r}")
-    if any(ord(ch) < 0x20 or ord(ch) == 0x7F for ch in name):
-        raise ValueError(f"{what} contains control characters: {name!r}")
-    try:
-        name.encode("utf-8")
-    except UnicodeEncodeError as exc:
-        raise ValueError(f"{what} is not UTF-8 encodable: {name!r}") from exc
+        raise ValueError(f"{what} must not be empty or padded")
     return name
+
+
+def _resolve_path(path: str | os.PathLike[str]) -> Path:
+    """Resolve a rules-file path exactly once, fail closed.
+
+    A hostile ``PathLike`` can raise from ``__fspath__`` or return
+    bytes/an int; a ``str`` subclass can hook the operations ``Path``
+    performs on it. Both are a clean ``TypeError``, like a wrong-typed
+    path, never a raw leak.
+    """
+    if type(path) is str:
+        resolved = path
+    elif isinstance(path, os.PathLike):
+        try:
+            resolved = os.fspath(path)
+        except Exception:  # noqa: BLE001 - hostile hook, fail closed
+            raise TypeError(
+                f"path must be str or PathLike, got {_type_name(path)}"
+            ) from None
+        if type(resolved) is not str:
+            raise TypeError(f"path must be str or PathLike, got {_type_name(path)}")
+    else:
+        raise TypeError(f"path must be str or PathLike, got {_type_name(path)}")
+    if len(resolved) > _MAX_PATH_CHARS:
+        raise ValueError(f"path exceeds {_MAX_PATH_CHARS} characters")
+    return Path(resolved)
+
+
+def _read_rules_file(file_path: Path) -> str | None:
+    """Bounded UTF-8 read of a rules file; ``None`` when oversized.
+
+    ``OSError``/``UnicodeDecodeError`` propagate to the caller, whose
+    policy turns them into the defaults.
+    """
+    with open(file_path, "rb") as stream:
+        raw = stream.read(_MAX_FILE_BYTES + 1)
+    if len(raw) > _MAX_FILE_BYTES:
+        return None
+    return raw.decode("utf-8")
 
 
 _SECTIONS = frozenset({"bc", "bcvt", "turbulence", "schemes", "patches"})
@@ -377,11 +439,12 @@ class MappingRules:
         defaults (plus any valid entries) are returned. An empty file
         loads as the defaults.
         """
-        if not isinstance(path, (str, os.PathLike)):
-            raise TypeError(f"path must be str or PathLike, got {type(path).__name__}")
+        file_path = _resolve_path(path)
         rules = cls.load_default()
-        file_path = Path(path)
-        if not file_path.is_file():
+        try:
+            if not file_path.is_file():
+                return rules
+        except (OSError, ValueError):
             return rules
 
         try:
@@ -394,8 +457,10 @@ class MappingRules:
                 return cls.load_default()
 
         try:
-            with open(file_path, encoding="utf-8") as f:
-                data = yaml.safe_load(f)
+            text = _read_rules_file(file_path)
+            if text is None:
+                return rules
+            data = yaml.safe_load(text)
         except (OSError, UnicodeDecodeError, RecursionError, yaml.YAMLError):
             return rules
 
@@ -407,18 +472,30 @@ class MappingRules:
             return value if isinstance(value, dict) else {}
 
         # Each add_* validates its entry; a malformed one is skipped
-        # without discarding the valid overrides around it.
-        for vendor, cfdx_name in section("bc").items():
-            if isinstance(cfdx_name, str) and cfdx_name in BCType.__members__:
+        # without discarding the valid overrides around it. The total
+        # number of applied entries is capped like the neighbouring
+        # io collections, so an aliased or generated file cannot grow
+        # the tables without bound.
+        budget = [_MAX_ITEMS]
+
+        def entries(name: str):
+            for vendor, value in section(name).items():
+                if budget[0] <= 0:
+                    return
+                budget[0] -= 1
+                yield vendor, value
+
+        for vendor, cfdx_name in entries("bc"):
+            if type(cfdx_name) is str and cfdx_name in BCType.__members__:
                 _try_add(rules.add_bc_mapping, vendor, BCType[cfdx_name])
-        for vendor, cfdx_name in section("bcvt").items():
-            if isinstance(cfdx_name, str) and cfdx_name in BCValueType.__members__:
+        for vendor, cfdx_name in entries("bcvt"):
+            if type(cfdx_name) is str and cfdx_name in BCValueType.__members__:
                 _try_add(rules.add_bcvt_mapping, vendor, BCValueType[cfdx_name])
-        for vendor, cfdx_name in section("turbulence").items():
+        for vendor, cfdx_name in entries("turbulence"):
             _try_add(rules.add_turbulence_mapping, vendor, cfdx_name)
-        for vendor, cfdx_name in section("schemes").items():
+        for vendor, cfdx_name in entries("schemes"):
             _try_add(rules.add_scheme_mapping, vendor, cfdx_name)
-        for vendor, cfdx_type in section("patches").items():
+        for vendor, cfdx_type in entries("patches"):
             _try_add(rules.add_patch_mapping, vendor, cfdx_type)
 
         return rules
@@ -434,63 +511,71 @@ class MappingRules:
         section headers with a trailing comment; anything else
         malformed is skipped, never fatal.
         """
+        text = _read_rules_file(_resolve_path(path))
+        if text is None:
+            return rules
         section = ""
-        with open(path, encoding="utf-8") as f:
-            for line in f:
-                stripped = _strip_yaml_comment(line).strip()
-                if not stripped:
-                    continue
-                key, val, quoted = _split_yaml_entry(stripped)
-                if key is None:
-                    continue
-                if not quoted and key in _SECTIONS:
-                    # Section header, possibly with a flow value we do
-                    # not parse ("bc: {}"): following entries belong to
-                    # this section, never to the previous one.
-                    section = key
-                    continue
-                if section == "bc" and val in BCType.__members__:
-                    _try_add(rules.add_bc_mapping, key, BCType[val])
-                elif section == "bcvt" and val in BCValueType.__members__:
-                    _try_add(rules.add_bcvt_mapping, key, BCValueType[val])
-                elif section == "turbulence":
-                    _try_add(rules.add_turbulence_mapping, key, val)
-                elif section == "schemes":
-                    _try_add(rules.add_scheme_mapping, key, val)
-                elif section == "patches" and _PATCH_VALUE_RE.match(val):
-                    _try_add(rules.add_patch_mapping, key, int(val))
+        applied = 0
+        for line in text.splitlines():
+            stripped = _strip_yaml_comment(line).strip()
+            if not stripped:
+                continue
+            key, val, quoted = _split_yaml_entry(stripped)
+            if key is None:
+                continue
+            if not quoted and key in _SECTIONS:
+                # Section header, possibly with a flow value we do
+                # not parse ("bc: {}"): following entries belong to
+                # this section, never to the previous one.
+                section = key
+                continue
+            if applied >= _MAX_ITEMS:
+                break
+            applied += 1
+            if section == "bc" and val in BCType.__members__:
+                _try_add(rules.add_bc_mapping, key, BCType[val])
+            elif section == "bcvt" and val in BCValueType.__members__:
+                _try_add(rules.add_bcvt_mapping, key, BCValueType[val])
+            elif section == "turbulence":
+                _try_add(rules.add_turbulence_mapping, key, val)
+            elif section == "schemes":
+                _try_add(rules.add_scheme_mapping, key, val)
+            elif section == "patches" and _PATCH_VALUE_RE.match(val):
+                _try_add(rules.add_patch_mapping, key, int(val))
         return rules
 
     # Lookups never raise on a non-text vendor string (a malformed
     # source file can hand the adapters any JSON-ish value): it is
-    # simply unmapped.
+    # simply unmapped. Exact ``str`` only: a subclass can hook
+    # ``__hash__``/``__eq__`` and leak a raw error (or answer for
+    # another vendor) from inside the dict lookup.
     def map_boundary_type(self, vendor_type: str) -> BCType:
-        if isinstance(vendor_type, str):
+        if type(vendor_type) is str:
             return self._bc_map.get(vendor_type, BCType.UNKNOWN)
         return BCType.UNKNOWN
 
     def map_bc_value_type(self, vendor_type: str) -> BCValueType:
-        if isinstance(vendor_type, str):
+        if type(vendor_type) is str:
             return self._bcvt_map.get(vendor_type, BCValueType.UNKNOWN)
         return BCValueType.UNKNOWN
 
     def map_turbulence(self, vendor_turbulence: str) -> str:
-        if isinstance(vendor_turbulence, str):
+        if type(vendor_turbulence) is str:
             return self._turbulence_map.get(vendor_turbulence, "")
         return ""
 
     def map_scheme(self, vendor_scheme: str) -> str:
-        if isinstance(vendor_scheme, str):
+        if type(vendor_scheme) is str:
             return self._scheme_map.get(vendor_scheme, "")
         return ""
 
     def map_patch_type(self, vendor_patch_type: str) -> int:
-        if isinstance(vendor_patch_type, str):
+        if type(vendor_patch_type) is str:
             return self._patch_map.get(vendor_patch_type, -1)
         return -1
 
     def has_bc_mapping(self, vendor: str) -> bool:
-        return isinstance(vendor, str) and vendor in self._bc_map
+        return type(vendor) is str and vendor in self._bc_map
 
     def n_bc_mappings(self) -> int:
         return len(self._bc_map)
@@ -503,13 +588,13 @@ class MappingRules:
 
     # --- Modifiers ---
     def add_bc_mapping(self, vendor: str, cfdx_type: BCType) -> None:
-        if not isinstance(cfdx_type, BCType):
-            raise TypeError(f"cfdx_type must be BCType, got {type(cfdx_type).__name__}")
+        if type(cfdx_type) is not BCType:
+            raise TypeError(f"cfdx_type must be BCType, got {_type_name(cfdx_type)}")
         self._bc_map[_validate_vendor(vendor)] = cfdx_type
 
     def add_bcvt_mapping(self, vendor: str, vtype: BCValueType) -> None:
-        if not isinstance(vtype, BCValueType):
-            raise TypeError(f"vtype must be BCValueType, got {type(vtype).__name__}")
+        if type(vtype) is not BCValueType:
+            raise TypeError(f"vtype must be BCValueType, got {_type_name(vtype)}")
         self._bcvt_map[_validate_vendor(vendor)] = vtype
 
     def add_turbulence_mapping(self, vendor: str, cfdx_name: str) -> None:
@@ -523,16 +608,15 @@ class MappingRules:
         )
 
     def add_patch_mapping(self, vendor: str, cfdx_patch_type: int) -> None:
-        # bool is an int subclass; -1 is the UNKNOWN sentinel of
-        # map_patch_type() and PatchType ends at UNKNOWN=7, so only an
-        # exact int in [0, 7] is a real patch type.
-        if isinstance(cfdx_patch_type, bool) or not isinstance(cfdx_patch_type, int):
+        # bool is an int subclass and other int subclasses can hook
+        # comparisons; -1 is the UNKNOWN sentinel of map_patch_type()
+        # and PatchType ends at UNKNOWN=7, so only an exact int in
+        # [0, 7] is a real patch type. The rejected value is not
+        # echoed: a huge int would blow up the error message itself.
+        if type(cfdx_patch_type) is not int:
             raise TypeError(
-                f"cfdx_patch_type must be int, got {type(cfdx_patch_type).__name__}"
+                f"cfdx_patch_type must be int, got {_type_name(cfdx_patch_type)}"
             )
         if not 0 <= cfdx_patch_type <= _MAX_PATCH_TYPE:
-            raise ValueError(
-                f"cfdx_patch_type must be in [0, {_MAX_PATCH_TYPE}], "
-                f"got {cfdx_patch_type}"
-            )
+            raise ValueError(f"cfdx_patch_type must be in [0, {_MAX_PATCH_TYPE}]")
         self._patch_map[_validate_vendor(vendor)] = cfdx_patch_type

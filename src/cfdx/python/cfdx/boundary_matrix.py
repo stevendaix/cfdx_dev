@@ -8,6 +8,7 @@ as blocked; no silent projection to Fluent/OpenFOAM-specific BC semantics.
 
 from __future__ import annotations
 
+import copy
 import unicodedata
 from collections.abc import Mapping
 from dataclasses import dataclass
@@ -36,6 +37,10 @@ _MAX_PATCH_NAME_CHARS = 256
 _MAX_ROW_VALUE_CHARS = 128
 _MAX_RUNTIME_NOTE_CHARS = 512
 _MAX_MESH_PATCH_NAMES = 100_000
+_MAX_BOUNDARY_PATCHES = 100_000
+_MAX_ADVICE_MESSAGES = 100
+_MAX_ADVICE_NAMES = 20
+_MAX_METADATA_DEPTH = 100
 
 
 def _is_clean_text(value: object, max_chars: int) -> bool:
@@ -89,6 +94,10 @@ def _snapshot_sequence(value: object) -> list[object] | None:
 def _field_list(fields: object) -> list[str] | None:
     if not isinstance(fields, list):
         return None
+    if list.__len__(fields) > len(FIELD_SPECS):
+        # More entries than known fields can only be duplicates or
+        # garbage; reject before copying a potentially huge list.
+        return None
     snapshot = _snapshot_sequence(fields)
     if snapshot is None or not all(
         type(name) is str and name in FIELD_SPECS for name in snapshot
@@ -99,25 +108,36 @@ def _field_list(fields: object) -> list[str] | None:
     return snapshot  # type: ignore[return-value]
 
 
-def _snapshot_mapping(value: object) -> dict[object, object] | None:
+def _snapshot_mapping(
+    value: object, max_items: int | None = None
+) -> dict[object, object] | None:
     """Exact dict copy of a mapping, or None if it cannot be read safely.
 
     Dict subclasses are read through the C slots so hostile
     __iter__/__getitem__ overrides never run; other mappings are read
     once and any failure (including a hostile key hash) is a clean
-    rejection instead of a raw exception.
+    rejection instead of a raw exception. A mapping yielding the same
+    key twice is rejected rather than letting the second value
+    silently win, and ``max_items`` is enforced while copying so an
+    oversized or endless mapping is stopped at the bound.
     """
     if isinstance(value, dict):
-        try:
-            return {key: dict.__getitem__(value, key) for key in dict.__iter__(value)}
-        except Exception:  # noqa: BLE001 - hostile key hash/eq
-            return None
-    if not isinstance(value, Mapping):
+        items = ((key, dict.__getitem__(value, key)) for key in dict.__iter__(value))
+    elif isinstance(value, Mapping):
+        items = ((key, value[key]) for key in value)
+    else:
         return None
+    result: dict[object, object] = {}
     try:
-        return {key: value[key] for key in value}
-    except Exception:  # noqa: BLE001 - hostile mapping hooks
+        for key, item in items:
+            if max_items is not None and len(result) >= max_items:
+                return None
+            if key in result:
+                return None
+            result[key] = item
+    except Exception:  # noqa: BLE001 - hostile key hash/eq or mapping hooks
         return None
+    return result
 
 
 def _snapshot_condition(value: object) -> object:
@@ -150,6 +170,75 @@ def _snapshot_boundary(boundary: object) -> dict[object, object] | None:
             name: _snapshot_condition(entry) for name, entry in staged_snapshot.items()
         }
     return snapshot
+
+
+def _deepcopy_metadata(
+    value: object,
+    memo: dict[int, object] | None = None,
+    depth: int = 0,
+) -> object:
+    """Deep copy preserved metadata without container subclass hooks.
+
+    The removal result must share no nested structure with the stored
+    boundary, so editing the result cannot rewrite the original
+    through aliasing. Cycles are preserved; nesting past the depth
+    bound is a clean rejection instead of a raw RecursionError.
+    """
+    if depth > _MAX_METADATA_DEPTH:
+        raise ValueError("boundary metadata is nested too deeply")
+    if memo is None:
+        memo = {}
+    if isinstance(value, dict):
+        if id(value) in memo:
+            return memo[id(value)]
+        snapshot = _snapshot_mapping(value)
+        if snapshot is None:
+            raise ValueError("boundary metadata must be a readable mapping")
+        result: dict[object, object] = {}
+        memo[id(value)] = result
+        for key, item in snapshot.items():
+            result[key] = _deepcopy_metadata(item, memo, depth + 1)
+        return result
+    if isinstance(value, (list, tuple)):
+        if id(value) in memo:
+            return memo[id(value)]
+        items = _snapshot_sequence(value)
+        assert items is not None
+        if isinstance(value, list):
+            result_list: list[object] = []
+            memo[id(value)] = result_list
+            result_list.extend(
+                _deepcopy_metadata(item, memo, depth + 1) for item in items
+            )
+            return result_list
+        result_tuple = tuple(
+            _deepcopy_metadata(item, memo, depth + 1) for item in items
+        )
+        memo[id(value)] = result_tuple
+        return result_tuple
+    if isinstance(value, (set, frozenset)):
+        try:
+            items = list(
+                set.__iter__(value)
+                if isinstance(value, set)
+                else frozenset.__iter__(value)
+            )
+        except Exception:  # noqa: BLE001 - hostile element hash/eq
+            raise ValueError("boundary metadata set is unreadable") from None
+        copied = [_deepcopy_metadata(item, memo, depth + 1) for item in items]
+        return set(copied) if isinstance(value, set) else frozenset(copied)
+    try:
+        return copy.deepcopy(value, memo)  # type: ignore[arg-type]
+    except Exception as exc:
+        raise ValueError("boundary metadata cannot be copied safely") from exc
+
+
+def _bounded_names(names: list[str]) -> str:
+    """Display at most a few patch names, with an explicit remainder."""
+    shown = ", ".join(names[:_MAX_ADVICE_NAMES])
+    if len(names) > _MAX_ADVICE_NAMES:
+        shown += f", … and {len(names) - _MAX_ADVICE_NAMES} more"
+    return shown
 
 
 def _condition_keys(field: str) -> set[str]:
@@ -297,8 +386,11 @@ def remove_field_condition(
     values = {name: condition_for_field(boundary, name) for name in remaining}
     if any(not values[name] for name in remaining):
         raise ValueError("cannot remove a field when another condition is incomplete")
+    # Preserved metadata is deep-copied: the result must not alias
+    # nested structures of the stored boundary it was derived from.
+    memo: dict[int, object] = {}
     result = {
-        key: value
+        key: _deepcopy_metadata(value, memo)
         for key, value in boundary.items()
         if key not in _LEGACY | {"field_conditions", "fields"}
     }
@@ -322,7 +414,7 @@ def remove_field_condition(
 
 
 def boundary_matrix(boundaries: Mapping[str, object]) -> tuple[PatchFieldRow, ...]:
-    snapshot = _snapshot_mapping(boundaries)
+    snapshot = _snapshot_mapping(boundaries, max_items=_MAX_BOUNDARY_PATCHES)
     if snapshot is None or any(not _clean_name(name) for name in snapshot):
         raise ValueError("patch names must be non-empty strings")
     result = []
@@ -341,6 +433,16 @@ def setup_advice(
     messages = []
     if isinstance(mesh_patch_names, (str, bytes, Mapping)) or mesh_patch_names is None:
         raise ValueError("mesh patch names must be non-empty strings")
+    if isinstance(mesh_patch_names, (list, tuple)):
+        # The cap applies to sequences too, checked through the C
+        # slots before copying, not only to generic iterables below.
+        length = (
+            list.__len__(mesh_patch_names)
+            if isinstance(mesh_patch_names, list)
+            else tuple.__len__(mesh_patch_names)
+        )
+        if length > _MAX_MESH_PATCH_NAMES:
+            raise ValueError("mesh patch names must be non-empty strings")
     mesh_names = _snapshot_sequence(mesh_patch_names)
     if mesh_names is None:
         try:
@@ -356,7 +458,9 @@ def setup_advice(
     if any(not _clean_name(name) for name in mesh_names):
         raise ValueError("mesh patch names must be non-empty strings")
     known = set(mesh_names)
-    boundaries_snapshot = _snapshot_mapping(boundaries)
+    if len(known) != len(mesh_names):
+        raise ValueError("mesh patch names must be non-empty strings")
+    boundaries_snapshot = _snapshot_mapping(boundaries, max_items=_MAX_BOUNDARY_PATCHES)
     if boundaries_snapshot is None or any(
         not _clean_name(name) for name in boundaries_snapshot
     ):
@@ -367,12 +471,13 @@ def setup_advice(
         missing = known - set(boundaries)
         if unknown:
             messages.append(
-                "Configured patches absent from mesh: " + ", ".join(sorted(unknown))
+                "Configured patches absent from mesh: "
+                + _bounded_names(sorted(unknown))
             )
         if missing:
             messages.append(
                 "Mesh patches without explicit editor settings: "
-                + ", ".join(sorted(missing))
+                + _bounded_names(sorted(missing))
             )
     pressure_refs = []
     for name, raw_boundary in boundaries.items():
@@ -402,6 +507,14 @@ def setup_advice(
         ok, reason = boundary_runtime_support(boundary)
         if not ok:
             messages.append(f"{name}: native run blocked — {reason}")
+    if len(messages) > _MAX_ADVICE_MESSAGES:
+        # The panel joins every message into one label; keep the
+        # first warnings and state the remainder explicitly instead
+        # of building an unbounded string.
+        remainder = len(messages) - _MAX_ADVICE_MESSAGES
+        messages = messages[:_MAX_ADVICE_MESSAGES] + [
+            f"… and {remainder} more boundary warnings"
+        ]
     if boundaries and not pressure_refs:
         messages.append(
             "No explicit fixed pressure reference is recorded; verify the solver's pressure gauge strategy"

@@ -239,3 +239,78 @@ def test_update_probe_plot_snapshots_validated_values_before_clearing():
     plot = _FakePlot()
     probe_plot.update_probe_plot(plot, [series])
     assert ("plot", [0.0], [1.0], "probe") in plot.calls
+
+
+def test_update_probe_plot_groups_like_the_panel():
+    # probes_panel groups by (field or "value", unit or ""), so a legacy
+    # series (field/unit None) and one spelling the defaults out ("value",
+    # "") land in one panel group; the plot must draw that group instead
+    # of raising inside the panel slot.
+    plot = _FakePlot()
+    probe_plot.update_probe_plot(
+        plot,
+        [
+            _series([ProbeSample(1, 0.0, 1.0)], name="legacy", field=None, unit=None),
+            _series([ProbeSample(1, 0.0, 2.0)], name="named", field="value", unit=""),
+            _series([ProbeSample(1, 0.0, 3.0)], name="blank", field="", unit=None),
+        ],
+    )
+    drawn = [call[3] for call in plot.calls if call[0] == "plot"]
+    assert drawn == ["legacy", "named", "blank"]
+    # The explicit field spelling wins the axis label over the default.
+    assert ("label", ("left", "value"), {"units": None}) in plot.calls
+
+
+def test_update_probe_plot_still_rejects_distinct_groups():
+    plot = _FakePlot()
+    with pytest.raises(ValueError, match="share one field/unit group"):
+        probe_plot.update_probe_plot(
+            plot,
+            [
+                _series([ProbeSample(1, 0.0, 1.0)], field=None, unit=None),
+                _series([ProbeSample(1, 0.0, 2.0)], name="t", field="T", unit=None),
+            ],
+        )
+    assert plot.calls == []
+
+
+def test_update_probe_plot_bounds_series_and_points(monkeypatch):
+    monkeypatch.setattr(probe_plot, "_MAX_SERIES", 2)
+    monkeypatch.setattr(probe_plot, "_MAX_TOTAL_POINTS", 3)
+    plot = _FakePlot()
+    consumed = 0
+
+    def endless():
+        nonlocal consumed
+        while True:
+            consumed += 1
+            yield _good()
+
+    with pytest.raises(ValueError, match="too many"):
+        probe_plot.update_probe_plot(plot, endless())
+    # Bounded consumption: the generator is not drained without limit.
+    assert consumed <= 3
+    assert plot.calls == []
+    with pytest.raises(ValueError, match="too many"):
+        probe_plot.update_probe_plot(plot, [_good(), _good()])
+    assert plot.calls == []
+
+
+def test_update_probe_plot_bounds_label_length(monkeypatch):
+    monkeypatch.setattr(probe_plot, "_MAX_LABEL_CHARS", 8)
+    plot = _FakePlot()
+    with pytest.raises(ValueError, match="too long"):
+        probe_plot.update_probe_plot(
+            plot, [_series([ProbeSample(1, 0.0, 1.0)], name="x" * 9)]
+        )
+    assert plot.calls == []
+
+
+def test_update_probe_plot_normalizes_signed_zero():
+    import math
+
+    plot = _FakePlot()
+    probe_plot.update_probe_plot(plot, [_series([ProbeSample(1, -0.0, -0.0)])])
+    drawn = [call for call in plot.calls if call[0] == "plot"]
+    assert drawn and math.copysign(1.0, drawn[0][1][0]) > 0
+    assert math.copysign(1.0, drawn[0][2][0]) > 0

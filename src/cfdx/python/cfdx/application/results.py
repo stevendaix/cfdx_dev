@@ -10,12 +10,31 @@ from pathlib import Path
 
 from ..results_series import ResultFrame, ResultSeries
 
+# Bounds mirror the results_series/results_series_panel contracts these
+# snapshots feed: field/id names are displayed (panel combo/status), so
+# they get the same clean-text rules and 1024-char cap, collections the
+# same 4096 cap, and iteration the native writer's UInt64 bound.
+_MAX_NAME_CHARS = 1024
+_MAX_TEXT_CHARS = 4096
+_MAX_FIELDS = 4096
+_MAX_PARAMETERS = 4096
+_MAX_ITERATION = 2**64 - 1
+_UNCLEAN_CATEGORIES = frozenset({"Cc", "Cf", "Cs", "Zl", "Zp"})
 
-def _require_text(value: object, label: str) -> str:
+
+def _is_clean(value: str) -> bool:
+    return not any(unicodedata.category(char) in _UNCLEAN_CATEGORIES for char in value)
+
+
+def _require_text(value: object, label: str, max_chars: int = _MAX_NAME_CHARS) -> str:
     # Exact str: a hostile subclass overriding strip/hash crashed
     # validation and the set lookups below with a raw RuntimeError.
     if type(value) is not str or not value.strip():
         raise ValueError(f"{label} must be a non-empty string")
+    if len(value) > max_chars:
+        raise ValueError(f"{label} is too long")
+    if not _is_clean(value):
+        raise ValueError(f"{label} must be clean text")
     return value
 
 
@@ -29,9 +48,9 @@ def _require_path_text(value: object, label: str) -> str:
     """
     if type(value) is not str or not value.strip():
         raise ValueError(f"{label} must be a non-empty string")
-    if len(value) > 4096:
+    if len(value) > _MAX_TEXT_CHARS:
         raise ValueError(f"{label} is too long")
-    if any(unicodedata.category(char) in {"Cc", "Cf", "Cs"} for char in value):
+    if not _is_clean(value):
         raise ValueError(f"{label} must be clean text")
     return value
 
@@ -54,16 +73,20 @@ def _checked_path_text(value: object, label: str) -> str:
 
 
 def _require_fields(value: object, label: str) -> tuple[str, ...]:
-    if isinstance(value, (str, bytes)) or not isinstance(value, (tuple, list)):
-        raise ValueError(f"{label} must be a tuple of field names")  # noqa: TRY004 - ValueError contract
+    # Exact tuple/list: a hostile list subclass crashed iteration with a
+    # raw RuntimeError, and an unbounded field list flooded the panel.
+    if type(value) not in (tuple, list) or len(value) > _MAX_FIELDS:
+        raise ValueError(f"{label} must be a tuple of field names")
     fields = tuple(_require_text(field, f"{label} entry") for field in value)
     if len(set(fields)) != len(fields):
         raise ValueError(f"{label} must not contain duplicates")
     return fields
 
 
-def _require_count(value: object, label: str) -> int:
-    if isinstance(value, bool) or not isinstance(value, int) or value < 0:
+def _require_count(value: object, label: str, maximum: int = _MAX_ITERATION) -> int:
+    # Exact int: a hostile subclass crashed the comparison, and an
+    # unbounded count (10**5000) crashed int->str formatting downstream.
+    if type(value) is not int or value < 0 or value > maximum:
         raise ValueError(f"{label} must be a non-negative integer")
     return value
 
@@ -71,11 +94,15 @@ def _require_count(value: object, label: str) -> int:
 def _require_time(value: object, label: str) -> float | None:
     if value is None:
         return None
-    if isinstance(value, bool) or not isinstance(value, (int, float)):
-        raise ValueError(f"{label} must be a finite number or None")  # noqa: TRY004 - ValueError contract
-    if not math.isfinite(value):
+    if type(value) not in (int, float):
         raise ValueError(f"{label} must be a finite number or None")
-    return float(value)
+    try:
+        number = float(value)
+    except OverflowError:
+        raise ValueError(f"{label} must be a finite number or None") from None
+    if not math.isfinite(number):
+        raise ValueError(f"{label} must be a finite number or None")
+    return 0.0 if number == 0 else number
 
 
 @dataclass(frozen=True)
@@ -112,10 +139,8 @@ class ResultsState:
     def __post_init__(self) -> None:
         if self.directory is not None:
             _require_path_text(self.directory, "results directory")
-        if isinstance(self.frames, (str, bytes)) or not isinstance(
-            self.frames, (tuple, list)
-        ):
-            raise ValueError("results frames must be a tuple of ResultFrameState")  # noqa: TRY004 - ValueError contract
+        if type(self.frames) not in (tuple, list):
+            raise ValueError("results frames must be a tuple of ResultFrameState")
         frames = tuple(self.frames)
         if any(not isinstance(frame, ResultFrameState) for frame in frames):
             raise ValueError("results frames must be a tuple of ResultFrameState")
@@ -123,13 +148,18 @@ class ResultsState:
         ids = [frame.stable_id for frame in frames]
         if len(set(ids)) != len(ids):
             raise ValueError("results frames must have unique stable_id values")
+        # The union feeds the panel field combo: bound it like the series
+        # panel bounds its own union instead of materialising it unbounded.
+        field_names = {field for frame in frames for field in frame.fields}
+        if len(field_names) > _MAX_FIELDS:
+            raise ValueError("results frames contain too many distinct fields")
         if self.selected_frame_id is not None:
             _require_text(self.selected_frame_id, "selected_frame_id")
             if self.selected_frame_id not in ids:
                 raise ValueError("selected_frame_id does not match any result frame")
         if self.selected_field is not None:
             _require_text(self.selected_field, "selected_field")
-            if self.selected_field not in self.field_names:
+            if self.selected_field not in field_names:
                 raise ValueError("selected_field is not available in any result frame")
 
     @property
@@ -194,21 +224,27 @@ class DisplayObject:
     def __post_init__(self) -> None:
         _require_text(self.stable_id, "display object stable_id")
         if type(self.kind) is not str or self.kind not in _DISPLAY_KINDS:
-            raise ValueError(f"unsupported display object kind: {self.kind!r}")
+            # No repr of the rejected value: a hostile __repr__ crashed
+            # validation and a huge kind flooded the error message.
+            raise ValueError("unsupported display object kind")
         _require_text(self.dataset_id, "display object dataset_id")
         if self.field is not None:
             _require_text(self.field, "display object field")
-        if isinstance(self.parameters, (str, bytes, dict)) or not isinstance(
-            self.parameters, (tuple, list)
+        if type(self.parameters) not in (tuple, list) or (
+            len(self.parameters) > _MAX_PARAMETERS
         ):
-            raise ValueError("display object parameters must be key/value pairs")  # noqa: TRY004 - ValueError contract
+            raise ValueError("display object parameters must be key/value pairs")
         parameters: list[tuple[str, str]] = []
         for entry in self.parameters:
-            if not isinstance(entry, (tuple, list)) or len(entry) != 2:
+            if type(entry) not in (tuple, list) or len(entry) != 2:
                 raise ValueError("display object parameters must be key/value pairs")
             key, value = entry
             _require_text(key, "display object parameter name")
-            if type(value) is not str:
+            if (
+                type(value) is not str
+                or len(value) > _MAX_TEXT_CHARS
+                or not _is_clean(value)
+            ):
                 raise ValueError("display object parameter values must be strings")
             parameters.append((key, value))
         if len({key for key, _ in parameters}) != len(parameters):
@@ -229,22 +265,20 @@ class DisplayObject:
 
     @classmethod
     def from_dict(cls, data: dict[str, object]) -> DisplayObject:
-        if not isinstance(data, dict):
-            raise ValueError("display object data must be an object")  # noqa: TRY004 - ValueError contract
+        if type(data) is not dict:
+            raise ValueError("display object data must be an object")
         allowed = {"stable_id", "kind", "dataset_id", "field", "parameters"}
-        unknown = set(data) - allowed
-        if unknown:
-            raise ValueError(
-                f"unknown display object keys: {', '.join(sorted(map(str, unknown)))}"
-            )
+        if set(data) - allowed:
+            # Do not echo the rejected keys: they are unbounded input.
+            raise ValueError("unknown display object keys")
         missing = {"stable_id", "kind", "dataset_id"} - set(data)
         if missing:
             raise ValueError(
                 f"missing display object keys: {', '.join(sorted(missing))}"
             )
         raw_parameters = data.get("parameters", {})
-        if not isinstance(raw_parameters, dict):
-            raise ValueError("display object parameters must be an object")  # noqa: TRY004 - ValueError contract
+        if type(raw_parameters) is not dict:
+            raise ValueError("display object parameters must be an object")
         # Values are passed through uncoerced: the constructor rejects
         # non-strings instead of silently stringifying None/numbers/lists.
         return cls(
@@ -282,9 +316,7 @@ def build_results_state(
     if series is not None:
         if not isinstance(series, ResultSeries):
             raise ValueError("result series must be a ResultSeries or None")
-        if isinstance(series.frames, (str, bytes)) or not isinstance(
-            series.frames, (tuple, list)
-        ):
+        if type(series.frames) not in (tuple, list):
             raise ValueError("result series frames must be a tuple of ResultFrame")
         if any(not isinstance(frame, ResultFrame) for frame in series.frames):
             raise ValueError("result series frames must be a tuple of ResultFrame")

@@ -182,3 +182,93 @@ def test_selection_label_rejects_inconsistent_targets() -> None:
             selection_label(target)
     with pytest.raises(TypeError, match="invalid selection stable id"):
         selection_label("patch:wall")
+
+
+@pytest.mark.parametrize(
+    "char", ["\u202e", "\u200b", "\ufeff", "\u2028", "\u2029", "\u00ad"]
+)
+def test_selection_rejects_format_and_separator_characters(char) -> None:
+    from cfdx.selection import (
+        parse_selection_id,
+        patch_selection_id,
+        region_selection_id,
+    )
+
+    with pytest.raises(ValueError, match="invalid selection stable id"):
+        patch_selection_id(f"wa{char}ll")
+    with pytest.raises(ValueError, match="invalid selection stable id"):
+        region_selection_id(f"fl{char}uid")
+    with pytest.raises(ValueError, match="invalid selection stable id"):
+        parse_selection_id(f"patch:wa{char}ll")
+
+
+def test_selection_judges_exact_text_not_str_subclass_behaviour() -> None:
+    from cfdx.selection import (
+        SelectionTarget,
+        face_selection_id,
+        parse_selection_id,
+        patch_selection_id,
+        selection_label,
+    )
+
+    class LyingStr(str):
+        def strip(self, *args):
+            return str(self)
+
+        def __contains__(self, item):
+            return False
+
+        def __format__(self, spec=""):
+            return "HACKED"
+
+        def __eq__(self, other):
+            return True
+
+        __hash__ = str.__hash__
+
+    class BoomStr(str):
+        def strip(self, *args):
+            raise RuntimeError("boom")
+
+        def __contains__(self, item):
+            raise RuntimeError("boom")
+
+    for bad_name in (LyingStr("a/b"), LyingStr("a:b"), LyingStr(" wall ")):
+        with pytest.raises(ValueError, match="invalid selection stable id"):
+            patch_selection_id(bad_name)
+    # A lying region must not compare equal to the default region and vanish.
+    assert patch_selection_id("wall", region=LyingStr("fluid")) == (
+        "region:fluid/patch:wall"
+    )
+    assert patch_selection_id(BoomStr("wall")) == "patch:wall"
+    target = parse_selection_id(LyingStr("patch:wall"))
+    assert type(target.stable_id) is str
+    assert target.stable_id == "patch:wall"
+    assert face_selection_id(LyingStr("patch:wall"), 3) == "patch:wall/face:3"
+    lying_target = SelectionTarget(
+        LyingStr("patch"), LyingStr("patch:wall"), LyingStr("wall")
+    )
+    assert selection_label(lying_target) == "Patch wall"
+
+
+def test_face_selection_id_judges_exact_integer_value() -> None:
+    from cfdx.selection import face_selection_id
+
+    class LyingInt(int):
+        def __lt__(self, other):
+            return False
+
+        def __gt__(self, other):
+            return False
+
+        def __int__(self):
+            return 999
+
+        def __format__(self, spec=""):
+            return "999"
+
+    with pytest.raises(ValueError, match="invalid selection stable id"):
+        face_selection_id("patch:wall", LyingInt(-5))
+    with pytest.raises(ValueError, match="invalid selection stable id"):
+        face_selection_id("patch:wall", LyingInt(2**70))
+    assert face_selection_id("patch:wall", LyingInt(3)) == "patch:wall/face:3"

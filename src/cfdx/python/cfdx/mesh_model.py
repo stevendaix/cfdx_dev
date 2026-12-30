@@ -29,24 +29,56 @@ _PATCH_TYPES = {
     7: "unknown",
 }
 _UNSIGNED_DECIMAL = re.compile(r"[0-9]+\Z")
+# Bounds mirror the downstream consumers: counts cross into the native
+# layer and label formatting as int64, names become stable-id segments
+# judged by MeshSelection/the mesh browser (clean, no whitespace, at
+# most 4096 chars, at most 100k patches/regions), and the catalog
+# materialises one cell-id string per cell, so topology datasets and
+# cell counts are capped before anything is loaded or generated.  A
+# sparse chunked dataset can otherwise claim 10**12 elements in a few
+# kilobytes and turn dataset[:] into a multi-tebibyte allocation, and
+# an n_cells attribute alone could generate unbounded synthetic ids.
+_MAX_COUNT = 2**63 - 1
+_MAX_NAME_CHARS = 4096
+_MAX_PATCHES = 100_000
+_MAX_REGIONS = 100_000
+_MAX_ELEMENTS = 100_000_000
+_UNCLEAN_CATEGORIES = frozenset({"Cc", "Cf", "Cs", "Zl", "Zp"})
 
 
 def _exact_index(index: object, size: int, kind: str) -> int:
+    # Never repr the rejected value: a hostile __repr__ must not leak.
     if type(index) is not int or not 0 <= index < size:
-        raise IndexError(f"mesh {kind} index out of range: {index!r}")
+        raise IndexError(f"mesh {kind} index out of range")
     return index
 
 
 def _clean_name(value: object, kind: str) -> str:
+    if not isinstance(value, str):
+        raise ValueError(f"invalid {kind} name")  # noqa: TRY004
+    # Judge the exact stored text; a str subclass may lie about
+    # strip/eq/repr, and the rejected value never enters the message.
+    exact = str.__str__(value)
     if (
-        not isinstance(value, str)
-        or not value
-        or value != value.strip()
-        or any(char in value for char in "/:;")
-        or any(ord(char) < 0x20 or ord(char) == 0x7F for char in value)
+        not exact
+        or len(exact) > _MAX_NAME_CHARS
+        or any(char.isspace() or char in "/:;" for char in exact)
+        or any(unicodedata.category(char) in _UNCLEAN_CATEGORIES for char in exact)
     ):
-        raise ValueError(f"invalid {kind} name: {value!r}")
-    return value
+        raise ValueError(f"invalid {kind} name")
+    return exact
+
+
+def _bounded_decimal(field: str) -> int | None:
+    """Exact non-negative int64 from decimal text, or None.
+
+    The digit cap runs before int() so a multi-thousand-digit field is
+    rejected by this contract instead of Python's conversion limit.
+    """
+    if len(field) > 19 or not _UNSIGNED_DECIMAL.match(field):
+        return None
+    value = int(field)
+    return value if value <= _MAX_COUNT else None
 
 
 @dataclass(frozen=True)
@@ -137,17 +169,18 @@ def _attr_n_cells(h5: h5py.Group, region: str) -> int | None:
         except UnicodeDecodeError as exc:
             raise ValueError(f"region {region!r} has invalid n_cells") from exc
     if isinstance(value, str):
-        if not _UNSIGNED_DECIMAL.match(value):
-            raise ValueError(f"region {region!r} has invalid n_cells: {value!r}")
-        return int(value)
+        result = _bounded_decimal(str.__str__(value))
+        if result is None:
+            raise ValueError(f"region {region!r} has invalid n_cells")
+        return result
     # numpy integers come from HDF5; bool/float/array attributes must not be
     # silently truncated into a cell count.
     if isinstance(value, (int, np.integer)) and not isinstance(value, (bool, np.bool_)):
         result = int(value)
-        if result < 0:
-            raise ValueError(f"region {region!r} has invalid cell count")
+        if not 0 <= result <= _MAX_COUNT:
+            raise ValueError(f"region {region!r} has invalid n_cells")
         return result
-    raise ValueError(f"region {region!r} has invalid n_cells: {value!r}")
+    raise ValueError(f"region {region!r} has invalid n_cells")
 
 
 def _dataset(h5: h5py.Group, region: str, name: str) -> h5py.Dataset:
@@ -159,13 +192,54 @@ def _dataset(h5: h5py.Group, region: str, name: str) -> h5py.Dataset:
     return obj
 
 
-def _int_array(h5: h5py.Group, region: str, name: str) -> np.ndarray:
+def _int_dataset(h5: h5py.Group, region: str, name: str) -> h5py.Dataset:
     dataset = _dataset(h5, region, name)
     if dataset.ndim != 1 or dataset.dtype.kind not in "iu":
         raise ValueError(
             f"region {region!r} dataset {name!r} must be a one-dimensional integer array"
         )
-    return dataset[:]
+    if dataset.shape[0] > _MAX_ELEMENTS:
+        raise ValueError(f"region {region!r} dataset {name!r} is too large")
+    return dataset
+
+
+def _int_array(h5: h5py.Group, region: str, name: str) -> np.ndarray:
+    return _int_dataset(h5, region, name)[:]
+
+
+def _validate_index_dataset(
+    dataset: h5py.Dataset, region: str, name: str, low: int, high: int
+) -> None:
+    """Range-check a topology dataset in blocks, without loading it whole."""
+    for start in range(0, dataset.shape[0], 1_000_000):
+        block = dataset[start : start + 1_000_000]
+        if block.size and (int(block.min()) < low or int(block.max()) >= high):
+            raise ValueError(
+                f"region {region!r} {name} index is outside the cell range"
+            )
+
+
+def _validate_offsets_dataset(dataset: h5py.Dataset, region: str) -> None:
+    """cell_offsets must start at zero and be monotonic, checked in blocks."""
+    previous: int | None = None
+    for start in range(0, dataset.shape[0], 1_000_000):
+        block = dataset[start : start + 1_000_000]
+        if not block.size:
+            continue
+        if previous is None:
+            if int(block[0]) != 0:
+                break
+        elif int(block[0]) < previous:
+            break
+        if block.size > 1 and bool((block[1:] < block[:-1]).any()):
+            break
+        previous = int(block[-1])
+    else:
+        if previous is not None:
+            return
+    raise ValueError(
+        f"region {region!r} cell_offsets must start at zero and be monotonic"
+    )
 
 
 def _parse_patch_metadata(raw: object, region: str) -> list[tuple[str, int, int, int]]:
@@ -181,22 +255,26 @@ def _parse_patch_metadata(raw: object, region: str) -> list[tuple[str, int, int,
         raise ValueError(  # noqa: TRY004
             f"region {region!r} boundary patch metadata must be text"
         )
+    raw = str.__str__(raw)
     if raw == "":
         return []
+    if raw.count(";") + 1 > _MAX_PATCHES:
+        raise ValueError(f"region {region!r} has too many boundary patches")
     entries: list[tuple[str, int, int, int]] = []
     for item in raw.split(";"):
         fields = item.split(":")
         if len(fields) != 4:
-            raise ValueError(f"invalid boundary patch metadata: {item!r}")
+            raise ValueError("invalid boundary patch metadata")
         name = _clean_name(fields[0], "boundary patch")
         numbers = []
         for field in fields[1:]:
-            if not _UNSIGNED_DECIMAL.match(field):
-                raise ValueError(f"invalid boundary patch metadata: {item!r}")
-            numbers.append(int(field))
+            number = _bounded_decimal(field)
+            if number is None:
+                raise ValueError("invalid boundary patch metadata")
+            numbers.append(number)
         start, count, type_code = numbers
         if type_code not in _PATCH_TYPES:
-            raise ValueError(f"invalid boundary patch type code: {type_code}")
+            raise ValueError("invalid boundary patch type code")
         entries.append((name, start, count, type_code))
     return entries
 
@@ -206,11 +284,13 @@ def _region_groups(h5: h5py.File) -> list[tuple[str, h5py.Group]]:
         regions = h5["regions"]
         if not isinstance(regions, h5py.Group):
             raise ValueError("CFDX mesh 'regions' entry is not a group")
+        if len(regions) > _MAX_REGIONS:
+            raise ValueError("CFDX mesh has too many regions")
         groups: list[tuple[str, h5py.Group]] = []
         for name, group in regions.items():
+            name = _clean_name(name, "region")
             if not isinstance(group, h5py.Group):
                 raise ValueError(f"CFDX mesh region {name!r} is not a group")  # noqa: TRY004
-            _clean_name(name, "region")
             if name == "default":
                 raise ValueError("CFDX mesh region name 'default' is reserved")
             groups.append((name, group))
@@ -250,7 +330,7 @@ def _read_cell_ids(h5: h5py.Group, name: str, n_cells: int) -> tuple[str, ...]:
             text = _clean_name(value, "cell ID")
         else:
             raise ValueError(  # noqa: TRY004
-                f"region {name!r} contains an invalid cell ID: {value!r}"
+                f"region {name!r} contains an invalid cell ID"
             )
         ids.append(
             f"region:{name}/cell:{text}" if name != "default" else f"cell:{text}"
@@ -271,12 +351,13 @@ def _read_patches(h5: h5py.Group, name: str, n_faces: int) -> tuple[MeshPatch, .
     if not (has_ids and has_offsets):
         raise ValueError(f"region {name!r} is missing boundary patch datasets")
     metadata = _parse_patch_metadata(h5.attrs.get("boundary_patches", ""), name)
-    offsets = [int(value) for value in _int_array(h5, name, "patch_face_offsets")]
-    face_ids = [int(value) for value in _int_array(h5, name, "patch_face_ids")]
-    if len(offsets) != len(metadata) + 1:
+    offsets_dataset = _int_dataset(h5, name, "patch_face_offsets")
+    if offsets_dataset.shape[0] != len(metadata) + 1:
         raise ValueError(
             f"region {name!r} boundary patch metadata/offset count mismatch"
         )
+    offsets = [int(value) for value in offsets_dataset[:]]
+    face_ids = [int(value) for value in _int_array(h5, name, "patch_face_ids")]
     if not offsets or offsets[0] != 0 or offsets[-1] != len(face_ids):
         raise ValueError(f"region {name!r} patch offsets must span patch_face_ids")
     if any(offsets[i + 1] < offsets[i] for i in range(len(offsets) - 1)):
@@ -293,7 +374,13 @@ def _read_patches(h5: h5py.Group, name: str, n_faces: int) -> tuple[MeshPatch, .
     patches = []
     for i, (patch_name, start, count, type_code) in enumerate(metadata):
         offset_count = offsets[i + 1] - offsets[i]
-        if count != offset_count or start > n_faces or start + count > n_faces:
+        # Both writers store the segment's first face id as start.
+        if (
+            count != offset_count
+            or start > n_faces
+            or start + count > n_faces
+            or (count and start != face_ids[offsets[i]])
+        ):
             raise ValueError(
                 f"region {name!r} boundary patch {patch_name!r} "
                 "face count/range is inconsistent"
@@ -311,36 +398,28 @@ def _read_region(name: str, h5: h5py.Group) -> MeshRegion:
             f"region {name!r} points must be an (n_points, 3) numeric array"
         )
     n_points = int(points.shape[0])
-    owner = _int_array(h5, name, "owner")
-    neighbour = _int_array(h5, name, "neighbour")
-    if len(owner) != len(neighbour):
+    if n_points > _MAX_COUNT:
+        raise ValueError(f"region {name!r} point count is too large")
+    owner = _int_dataset(h5, name, "owner")
+    neighbour = _int_dataset(h5, name, "neighbour")
+    if owner.shape[0] != neighbour.shape[0]:
         raise ValueError(f"region {name!r} owner/neighbour length mismatch")
-    n_faces = len(owner)
+    n_faces = int(owner.shape[0])
 
     attr_n_cells = _attr_n_cells(h5, name)
     if "cell_offsets" in h5:
-        cell_offsets = [int(value) for value in _int_array(h5, name, "cell_offsets")]
-        if (
-            not cell_offsets
-            or cell_offsets[0] != 0
-            or any(
-                cell_offsets[i + 1] < cell_offsets[i]
-                for i in range(len(cell_offsets) - 1)
-            )
-        ):
-            raise ValueError(
-                f"region {name!r} cell_offsets must start at zero and be monotonic"
-            )
-        offsets_n_cells = len(cell_offsets) - 1
+        cell_offsets = _int_dataset(h5, name, "cell_offsets")
+        _validate_offsets_dataset(cell_offsets, name)
+        offsets_n_cells = int(cell_offsets.shape[0]) - 1
         if attr_n_cells is not None and attr_n_cells != offsets_n_cells:
             raise ValueError(f"region {name!r} n_cells/cell_offsets count mismatch")
         n_cells = offsets_n_cells
     else:
         n_cells = attr_n_cells if attr_n_cells is not None else 0
-    if any(int(value) < 0 or int(value) >= n_cells for value in owner):
-        raise ValueError(f"region {name!r} owner index is outside the cell range")
-    if any(int(value) < -1 or int(value) >= n_cells for value in neighbour):
-        raise ValueError(f"region {name!r} neighbour index is outside the cell range")
+    if n_cells > _MAX_ELEMENTS:
+        raise ValueError(f"region {name!r} cell count is too large")
+    _validate_index_dataset(owner, name, "owner", 0, n_cells)
+    _validate_index_dataset(neighbour, name, "neighbour", -1, n_cells)
 
     ids = _read_cell_ids(h5, name, n_cells)
     patches = _read_patches(h5, name, n_faces)
@@ -362,7 +441,7 @@ def _checked_mesh_path(value: object) -> Path:
     if isinstance(value, (str, os.PathLike)):
         try:
             raw = os.fspath(value)
-        except TypeError:
+        except Exception:  # noqa: BLE001 -- a hostile __fspath__ must not leak
             raise ValueError("mesh path must be a string or path") from None
     else:
         raise ValueError("mesh path must be a string or path")  # noqa: TRY004
@@ -372,7 +451,7 @@ def _checked_mesh_path(value: object) -> Path:
         raise ValueError("mesh path must be a non-empty string path")
     if len(raw) > 4096:
         raise ValueError("mesh path is too long")
-    if any(unicodedata.category(char) in {"Cc", "Cf", "Cs"} for char in raw):
+    if any(unicodedata.category(char) in _UNCLEAN_CATEGORIES for char in raw):
         raise ValueError("mesh path must be clean text")
     return Path(raw)
 

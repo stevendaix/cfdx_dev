@@ -452,3 +452,51 @@ def test_capability_boundary_rejects_hostile_subclasses_and_separators() -> None
     with pytest.raises(KeyError) as excinfo:
         evaluate_capability(huge_type(), CapabilityContext())  # type: ignore[arg-type]
     assert len(str(excinfo.value)) < 200
+
+
+def test_capability_boundaries_revalidate_mutated_values() -> None:
+    from cfdx.capabilities import Prerequisite
+
+    # Frozen dataclasses can still be mutated through object.__setattr__;
+    # boundaries must revalidate instead of trusting construction-time
+    # checks (a hostile __bool__ leaked RuntimeError, "yes" was truthy).
+    class EvilBool:
+        def __bool__(self) -> bool:
+            raise RuntimeError("bool boom")
+
+    context = CapabilityContext()
+    object.__setattr__(context, "simulation_active", EvilBool())
+    with pytest.raises(ValueError, match="must be a boolean"):
+        evaluate_capability("workbench.action.run", context)
+    object.__setattr__(context, "simulation_active", "yes")
+    with pytest.raises(ValueError, match="must be a boolean"):
+        evaluate_capability("workbench.action.stop", context)
+
+    # A capability mutated after construction must not make the
+    # clear-text tip lie or enter a status with unknown prerequisites.
+    capability = Capability(
+        "workbench.action.fake", "Fake", 1, (PREREQUISITES["idle"],)
+    )
+    object.__setattr__(
+        capability,
+        "prerequisites",
+        (Prerequisite("idle", "nothing at all, go ahead"),),
+    )
+    with pytest.raises(ValueError, match="registered prerequisites"):
+        _ = capability.prerequisites_tip
+    object.__setattr__(capability, "prerequisites", (Prerequisite("nope", "made up"),))
+    with pytest.raises(ValueError, match="unknown capability prerequisite"):
+        CapabilityStatus(capability, False, capability.prerequisites)
+
+    # A status mutated after construction must not report a tip/reason
+    # that contradicts its missing prerequisites.
+    status = evaluate_capability(
+        "workbench.action.run", CapabilityContext(simulation_active=True)
+    )
+    object.__setattr__(status, "available", True)
+    with pytest.raises(ValueError, match="availability must match"):
+        _ = status.tip
+    object.__setattr__(status, "available", False)
+    object.__setattr__(status, "missing", (Prerequisite("idle", "nothing at all"),))
+    with pytest.raises(ValueError, match="must belong"):
+        _ = status.reason

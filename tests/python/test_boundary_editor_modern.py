@@ -296,3 +296,100 @@ def test_condition_for_field_declaration_is_authoritative():
     )
     condition_for_field(staged, "velocity")["velocity_value"][0] = 99.0
     assert condition_for_field(staged, "velocity")["velocity_value"] == [1.0, 0.0, 0.0]
+
+
+def test_hostile_containers_and_aliasing_do_not_corrupt_boundary():
+    import math
+
+    class LyingList(list):
+        def __len__(self):
+            return 3
+
+        def __iter__(self):
+            yield 1.0
+            yield 2.0
+
+    class BadFloat(float):
+        def __float__(self):
+            raise RuntimeError("boom")
+
+    class BadStr(str):
+        def __hash__(self):
+            raise RuntimeError("hash")
+
+    class BadMap(dict):
+        def get(self, *args):
+            raise RuntimeError("get")
+
+    # Stored contents count, not lying hooks: a real 4-vector is rejected
+    # instead of silently producing a 2-component velocity_value.
+    with pytest.raises(ValueError, match="XYZ"):
+        apply_boundary_condition(
+            {},
+            patch_type="inlet",
+            field="velocity",
+            mode="FIXED_VALUE",
+            velocity=LyingList([1, 2, 3, 4]),
+        )
+    with pytest.raises(ValueError):
+        apply_boundary_condition(
+            {}, patch_type=BadStr("inlet"), field="pressure", mode="FIXED_VALUE"
+        )
+    result = apply_boundary_condition(
+        {},
+        patch_type="inlet",
+        field="pressure",
+        mode="FIXED_VALUE",
+        value=BadFloat(2.5),
+    )
+    assert result["value"] == 2.5
+    assert (
+        condition_for_field(
+            BadMap(
+                fields=["pressure"], scalar_type="FIXED_VALUE", value=1.0, gradient=0.0
+            ),
+            "pressure",
+        )["value"]
+        == 1.0
+    )
+    # Editing must not alias nested metadata or staged conditions.
+    previous = {
+        "type": "inlet",
+        "fields": ["pressure", "velocity"],
+        "field_conditions": {
+            "pressure": {"scalar_type": "FIXED_VALUE", "value": 1.0, "gradient": 0.0},
+            "velocity": {"velocity_type": "FIXED_VALUE", "velocity_value": [1, 2, 3]},
+        },
+        "vendor": {"x": [1]},
+    }
+    new = apply_boundary_condition(
+        previous, patch_type="inlet", field="pressure", mode="FIXED_VALUE", value=2.0
+    )
+    new["vendor"]["x"].append(99)
+    new["field_conditions"]["velocity"]["velocity_value"].append(99)
+    assert previous["vendor"] == {"x": [1]}
+    assert previous["field_conditions"]["velocity"]["velocity_value"] == [1, 2, 3]
+    # Unknown/invalid staged fields are not preserved into a new boundary.
+    with pytest.raises(ValueError):
+        apply_boundary_condition(
+            {
+                "type": "inlet",
+                "fields": ["pressure", "bogus"],
+                "field_conditions": {
+                    "pressure": {"scalar_type": "NOPE", "value": math.nan},
+                    "bogus": {"x": 1},
+                },
+            },
+            patch_type="inlet",
+            field="temperature",
+            mode="FIXED_VALUE",
+            value=300.0,
+        )
+    assert boundary_runtime_support(
+        BadMap(
+            type="wall",
+            fields=["velocity"],
+            velocity_type="FIXED_VALUE",
+            velocity_value=[0.0, 0.0, 0.0],
+        )
+    )[0]

@@ -119,3 +119,84 @@ def test_list_adapters_rejects_extra_arguments() -> None:
 def test_help_is_successful() -> None:
     assert cli.main(["--help"]) == 0
     assert cli.main(["convert", "--help"]) == 0
+
+
+def test_non_ascii_and_control_input_is_displayed_safely(
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    # A non-ASCII path used to crash _display (utf-8 bytes decoded as
+    # ascii) and abort a valid conversion; ESC/newline in user input
+    # reached the terminal raw and could spoof a success line.
+    assert cli.main(["café"]) == 1
+    assert cli.main(["\x1b[2Jfake\nConversion completed successfully"]) == 1
+    out = capsys.readouterr().out
+    assert "\x1b" not in out
+    assert "\nConversion completed successfully" not in out
+    assert "caf" in out
+
+
+def test_hostile_argument_types_are_rejected_not_crashing() -> None:
+    class EvilStr(str):
+        def startswith(self, *args: object, **kwargs: object) -> bool:
+            raise RuntimeError("boom")
+
+    class EqStr(str):
+        def __eq__(self, other: object) -> bool:
+            return True
+
+        __hash__ = str.__hash__  # type: ignore[assignment]
+
+    class FlipList(list):  # type: ignore[type-arg]
+        calls = 0
+
+        def __iter__(self):  # type: ignore[no-untyped-def]
+            FlipList.calls += 1
+            if FlipList.calls == 1:
+                return iter(["convert", "case"])
+            return iter([123, None])
+
+    assert cli.main(["convert", EvilStr("case")]) == 1
+    assert cli.main([EqStr("bogus")]) == 1
+    assert cli.main(FlipList()) == 1
+    assert cli.main(["x" * 5000]) == 1
+    assert cli.main(["convert", "case"] + ["--results"] * 200) == 1
+
+
+def _fake_gap(**overrides: object) -> SimpleNamespace:
+    values: dict[str, object] = {
+        "has_blocking": lambda: False,
+        "n_supported": lambda: 0,
+        "n_approximated": lambda: 0,
+        "n_unsupported_nonblocking": lambda: 0,
+        "n_unsupported_blocking": lambda: 0,
+    }
+    values.update(overrides)
+    return SimpleNamespace(**values)
+
+
+def test_corrupt_conversion_result_is_an_error_not_a_traceback(
+    monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    def fake_convert(case_path, output_path=None, solver=None, include_results=False):
+        return SimpleNamespace(
+            gap_report=_fake_gap(n_supported=lambda: "lots"),
+            mesh={"points": "abc"},
+            field_data_source="src",
+            scalar_fields=None,
+            vec_fields=[],
+        )
+
+    monkeypatch.setattr(cli, "convert", fake_convert)
+    assert cli.main(["convert", "case", "--solver", "su2"]) == 1
+    out = capsys.readouterr().out
+    assert "Conversion completed successfully" not in out
+    assert "Mesh: 3 vertices" not in out
+
+
+def test_corrupt_adapter_list_is_an_error_not_a_traceback(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setattr(cli, "get_available_adapters", lambda: "su2")
+    assert cli.main(["list-adapters"]) == 1
+    monkeypatch.setattr(cli, "get_available_adapters", lambda: None)
+    assert cli.main(["list-adapters"]) == 1
