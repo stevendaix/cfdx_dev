@@ -167,3 +167,74 @@ def test_deeply_nested_report_is_rejected_cleanly(tmp_path):
     right = _run(tmp_path / "b")
     with pytest.raises(IncompatibleSimulations, match="invalid native report"):
         compare_run_reports(left, right)
+
+
+def test_hostile_inputs_are_refused_not_raw_errors(tmp_path):
+    # Audit 2026-12-26: hostile __fspath__/__index__/str/float subclasses
+    # escaped as raw RuntimeError, and bidi/format text was accepted in
+    # units/paths. Mirrors the remap entry points.
+    import os
+
+    from cfdx.simulation_compare import ComparisonReport
+
+    class HostilePath(os.PathLike):
+        def __fspath__(self):
+            raise RuntimeError("boom")
+
+    class HostileIndex:
+        def __index__(self):
+            raise RuntimeError("boom")
+
+    left = _h5(tmp_path / "a.h5", [1.0, 2.0, 3.0])
+    right = _h5(tmp_path / "b.h5", [1.0, 2.0, 3.0])
+    with pytest.raises(ValueError, match="text path"):
+        compare_scalar_fields(HostilePath(), right, "/fields/scalar/p")
+    with pytest.raises(ValueError, match="text path"):
+        compare_scalar_fields("/tmp/a\u202e.h5", right, "/fields/scalar/p")
+    with pytest.raises(ValueError, match="block budget"):
+        compare_scalar_fields(
+            left, right, "/fields/scalar/p", block_bytes=HostileIndex()
+        )
+
+    bidi_left = _h5(tmp_path / "c.h5", [1.0, 2.0, 3.0], units="Pa\u202e")
+    bidi_right = _h5(tmp_path / "d.h5", [1.0, 2.0, 3.0], units="Pa\u202e")
+    with pytest.raises(IncompatibleSimulations, match="units"):
+        compare_scalar_fields(bidi_left, bidi_right, "/fields/scalar/p")
+
+    # Legitimate subclasses are normalised to exact types, not rejected.
+    class Label(str):
+        pass
+
+    report = compare_scalar_fields(left, right, Label("/fields/scalar/p"))
+    assert type(report.field) is str
+    assert type(report.units) is str
+
+    with pytest.raises(ValueError, match="comparison report"):
+        ComparisonReport(
+            field="/fields/scalar/p\u202e",
+            units="Pa",
+            cells=3,
+            mesh_sha256="ab",
+            time=None,
+            l2_difference=0.0,
+            rms_difference=0.0,
+            linf_difference=0.0,
+            relative_l2_difference=None,
+            compared_points=3,
+            nonfinite=0,
+        )
+    with pytest.raises(ValueError, match="comparison report"):
+        ComparisonReport(
+            field="/fields/scalar/p",
+            units="Pa",
+            cells=-1,
+            mesh_sha256="ab",
+            time=float("nan"),
+            l2_difference=-1.0,
+            rms_difference=float("inf"),
+            linf_difference=0.0,
+            relative_l2_difference=None,
+            compared_points=3,
+            nonfinite=0,
+            certificate="yes",
+        )

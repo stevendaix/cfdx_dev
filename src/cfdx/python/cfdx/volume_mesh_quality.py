@@ -8,6 +8,8 @@ Boundary faces are excluded.
 
 from __future__ import annotations
 
+import operator
+import os
 from dataclasses import dataclass
 from math import frexp, isfinite, prod
 from numbers import Real
@@ -26,8 +28,8 @@ def _validated_limit(value: Any, label: str, *, minimum: int) -> int:
     if isinstance(value, (bool, np.bool_)):
         raise ValueError(f"{label} must be an integer")  # noqa: TRY004
     try:
-        limit = value.__index__()
-    except AttributeError:
+        limit = operator.index(value)
+    except TypeError:
         raise ValueError(f"{label} must be an integer") from None
     if limit < minimum:
         raise ValueError(f"{label} must be at least {minimum}")
@@ -39,10 +41,56 @@ def _validated_threshold(value: Any) -> float:
         raise ValueError(  # noqa: TRY004
             "skewness threshold must be finite and positive"
         )
-    threshold = float(value)
+    try:
+        threshold = float(value)
+    except OverflowError:
+        raise ValueError("skewness threshold must be finite and positive") from None
     if not isfinite(threshold) or threshold <= 0:
         raise ValueError("skewness threshold must be finite and positive")
     return threshold
+
+
+def _reject_coerced_values(values: Any, *, message: str, depth: int = 0) -> None:
+    """Reject inputs NumPy would silently read as plausible numbers.
+
+    A bool mixed into a list of numbers is coerced to 1/0 before any
+    dtype exists, and bytearray/bytes-like memoryviews (including as
+    point rows) are read as their octet values.
+    """
+    if isinstance(values, (bool, np.bool_, bytes, bytearray)) or (
+        isinstance(values, memoryview) and values.format in (None, "B", "b", "c")
+    ):
+        raise ValueError(message)
+    if depth > 8:
+        raise ValueError(message)
+    if isinstance(values, (list, tuple)):
+        for item in values:
+            _reject_coerced_values(item, message=message, depth=depth + 1)
+    elif isinstance(values, np.ndarray) and values.dtype.kind in "bO":
+        for item in values.flat:
+            _reject_coerced_values(item, message=message, depth=depth + 1)
+
+
+def _validated_signature(
+    expected_signature: tuple[int, int, int, int],
+) -> tuple[int, int, int, int]:
+    if (
+        not isinstance(expected_signature, (tuple, list))
+        or len(expected_signature) != 4
+    ):
+        raise ValueError("invalid expected signature")
+    values: list[int] = []
+    for value in expected_signature:
+        if isinstance(value, bool):
+            raise ValueError("invalid expected signature")  # noqa: TRY004
+        try:
+            values.append(operator.index(value))
+        except TypeError:
+            raise ValueError("invalid expected signature") from None
+    # st_mtime_ns (last component) is negative before the epoch.
+    if any(value < 0 for value in values[:3]):
+        raise ValueError("invalid expected signature")
+    return values[0], values[1], values[2], values[3]
 
 
 @dataclass(frozen=True)
@@ -82,10 +130,36 @@ def analyze_volume_skewness(
     max_cells = _validated_limit(max_cells, "max_cells", minimum=1)
     max_faces = _validated_limit(max_faces, "max_faces", minimum=1)
     max_connectivity = _validated_limit(max_connectivity, "max_connectivity", minimum=1)
+    _reject_coerced_values(
+        points, message="points must be finite with shape (n_points, 3)"
+    )
     raw_points = np.asarray(points)
     if raw_points.dtype.kind not in "fiu":
         raise ValueError("points must be finite with shape (n_points, 3)")
+    if raw_points.dtype.kind == "f" and raw_points.dtype.itemsize > 8:
+        # Wider floats (longdouble) are computed in float64 below: a
+        # finite 1e4000 would overflow to inf and 1e-4000 would
+        # silently collapse to zero instead of failing.
+        with np.errstate(over="ignore", under="ignore"):
+            converted = raw_points.astype(np.float64)
+        unrepresentable = (raw_points != 0) & (
+            (converted == 0) | ~np.isfinite(converted)
+        )
+        if np.any(unrepresentable):
+            raise ValueError("points must be representable in float64")
     xyz = raw_points.astype(np.float64, copy=False)
+    integer_inputs = (
+        ("face_vertices", face_vertices),
+        ("face_offsets", face_offsets),
+        ("owner", owner),
+        ("neighbour", neighbour),
+        ("cell_faces", cell_faces),
+        ("cell_offsets", cell_offsets),
+    )
+    for name, values in integer_inputs:
+        _reject_coerced_values(
+            values, message=f"{name} must be a one-dimensional integer array"
+        )
     fv = np.asarray(face_vertices)
     fo = np.asarray(face_offsets)
     own = np.asarray(owner)
@@ -314,16 +388,12 @@ def analyze_volume_skewness(
         raise ValueError("mesh has no internal faces; skewness cannot be assessed")
     bad = np.flatnonzero(cell_scores > threshold)
     assessed_cells = np.flatnonzero(np.isfinite(cell_scores))
-    problem_order = [
-        int(i)
-        for i in assessed_cells[np.argsort(cell_scores[assessed_cells])[::-1]]
-        if cell_scores[i] > threshold
-    ]
+    # Stable descending order: ties keep ascending cell ids, like
+    # bad_cell_ids and mesh_health worst cells.
+    ranked = assessed_cells[np.argsort(-cell_scores[assessed_cells], kind="stable")]
+    problem_order = [int(i) for i in ranked if cell_scores[i] > threshold]
     if not problem_order:
-        problem_order = [
-            int(i)
-            for i in assessed_cells[np.argsort(cell_scores[assessed_cells])[::-1]][:20]
-        ]
+        problem_order = [int(i) for i in ranked[:20]]
     return VolumeSkewnessReport(
         cell_skewness=cell_scores,
         face_skewness=face_scores,
@@ -349,7 +419,16 @@ def analyze_cfdx_volume_skewness(
     """Load and analyze root CFDX volume topology under strict HDF5 budgets."""
     import h5py
 
-    source = Path(path)
+    threshold = _validated_threshold(threshold)
+    text = os.fspath(path) if isinstance(path, (str, os.PathLike)) else None
+    if not isinstance(text, str) or not text:
+        raise ValueError("path must be a non-empty string path")
+    source = Path(text)
+    expected = (
+        _validated_signature(expected_signature)
+        if expected_signature is not None
+        else None
+    )
     stat = source.stat()
     signature = (
         int(stat.st_dev),
@@ -357,7 +436,7 @@ def analyze_cfdx_volume_skewness(
         int(stat.st_size),
         int(stat.st_mtime_ns),
     )
-    if expected_signature is not None and signature != expected_signature:
+    if expected is not None and signature != expected:
         raise RuntimeError("mesh file changed since metadata inspection")
     names = (
         "points",

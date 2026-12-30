@@ -172,3 +172,289 @@ def test_matrix_and_advice_reject_malformed_containers():
         "invalid boundary field list" in item
         for item in setup_advice({"a": {"type": "outlet", "fields": ["bogus"]}})
     )
+
+
+def test_matrix_rejects_padded_format_and_huge_patch_names():
+    boundary = {
+        "type": "outlet",
+        "fields": ["pressure"],
+        "scalar_type": "FIXED_VALUE",
+        "value": 1,
+    }
+    for name in (" inlet ", "in\u202elet", "x" * 257):
+        with pytest.raises(ValueError, match="patch"):
+            field_rows(name, boundary)
+    with pytest.raises(ValueError, match="mesh patch names"):
+        setup_advice({"out": boundary}, mesh_patch_names=(" out ",))
+
+
+def test_matrix_rejects_hostile_str_subclasses():
+    class BadStr(str):
+        def __hash__(self):
+            raise RuntimeError("hash boom")
+
+    with pytest.raises(ValueError, match="invalid patch type"):
+        field_rows("out", {"type": BadStr("outlet"), "fields": []})
+    with pytest.raises(ValueError, match="field names"):
+        field_rows("out", {"type": "outlet", "fields": [BadStr("pressure")]})
+    with pytest.raises(ValueError, match="unsupported pressure"):
+        field_rows(
+            "out",
+            {
+                "type": "outlet",
+                "fields": ["pressure"],
+                "scalar_type": BadStr("FIXED_VALUE"),
+                "value": 1,
+            },
+        )
+    with pytest.raises(ValueError, match="mesh patch names"):
+        setup_advice({}, mesh_patch_names=[BadStr("out")])
+
+
+@pytest.mark.parametrize(
+    "remaining",
+    [
+        {"scalar_type": "FIXED_VALUE"},
+        {"scalar_type": "GARBAGE", "value": "hot"},
+        {"scalar_type": "FIXED_VALUE", "value": 300, "evil_key": "x"},
+        {"value": 300},
+    ],
+)
+def test_remove_field_rejects_incomplete_remaining_condition(remaining):
+    staged = {
+        "type": "outlet",
+        "fields": ["pressure", "temperature"],
+        "field_conditions": {
+            "pressure": {"scalar_type": "FIXED_VALUE", "value": 1, "gradient": 0},
+            "temperature": remaining,
+        },
+    }
+    original = {
+        **staged,
+        "field_conditions": dict(staged["field_conditions"]),
+    }
+    with pytest.raises(ValueError):
+        remove_field_condition(staged, "pressure")
+    assert staged == original
+
+
+def test_remove_field_rejects_invalid_patch_type():
+    with pytest.raises(ValueError, match="must not declare"):
+        remove_field_condition(
+            {
+                "type": "symmetry",
+                "fields": ["pressure", "temperature"],
+                "field_conditions": {
+                    "temperature": {
+                        "scalar_type": "FIXED_VALUE",
+                        "value": 300,
+                        "gradient": 0,
+                    }
+                },
+            },
+            "pressure",
+        )
+    with pytest.raises(ValueError, match="invalid patch type"):
+        remove_field_condition({"type": "garbage", "fields": ["pressure"]}, "pressure")
+
+
+def _fixed(value):
+    return {"scalar_type": "FIXED_VALUE", "value": value, "gradient": 0.0}
+
+
+@pytest.mark.parametrize(
+    ("boundary", "field", "match"),
+    [
+        # A third staged condition for an undeclared field is invisible
+        # in the matrix; removing a declared field must not drop it and
+        # launder the boundary into an apparently valid one.
+        (
+            {
+                "type": "outlet",
+                "fields": ["pressure", "temperature"],
+                "field_conditions": {
+                    "pressure": _fixed(1),
+                    "temperature": _fixed(300),
+                    "k": _fixed(0.01),
+                },
+            },
+            "temperature",
+            "undeclared",
+        ),
+        (
+            {
+                "type": "outlet",
+                "fields": ["pressure", "temperature", "k"],
+                "field_conditions": {
+                    "pressure": _fixed(1),
+                    "temperature": _fixed(300),
+                    "k": _fixed(0.01),
+                    "omega": _fixed(10),
+                },
+            },
+            "k",
+            "undeclared",
+        ),
+        (
+            {
+                "type": "wall",
+                "fields": ["velocity"],
+                "velocity_type": "FIXED_VALUE",
+                "velocity_value": [0, 0, 0],
+                "field_conditions": {"pressure": _fixed(999)},
+            },
+            "velocity",
+            "undeclared",
+        ),
+        # A malformed staged container must not vanish with the last field.
+        (
+            {
+                "type": "outlet",
+                "fields": ["pressure"],
+                **_fixed(5),
+                "field_conditions": "junk",
+            },
+            "pressure",
+            "staged field conditions",
+        ),
+        # Stray legacy keys are a condition the matrix does not display.
+        (
+            {
+                "type": "inlet",
+                "fields": ["pressure", "temperature"],
+                "field_conditions": {
+                    "pressure": _fixed(1),
+                    "temperature": _fixed(300),
+                },
+                "velocity_type": "FIXED_VALUE",
+                "velocity_value": [9, 0, 0],
+            },
+            "temperature",
+            "legacy",
+        ),
+        (
+            {
+                "type": "wall",
+                "fields": ["velocity"],
+                "velocity_type": "FIXED_VALUE",
+                "velocity_value": [0, 0, 0],
+                **_fixed(999),
+            },
+            "velocity",
+            "legacy",
+        ),
+        # Legacy keys duplicating a staged single field may disagree
+        # with it; neither representation may silently win by deletion.
+        (
+            {
+                "type": "outlet",
+                "fields": ["pressure"],
+                **_fixed(5),
+                "field_conditions": {"pressure": _fixed(7)},
+            },
+            "pressure",
+            "legacy",
+        ),
+    ],
+)
+def test_remove_field_rejects_undeclared_or_stray_condition_data(
+    boundary, field, match
+):
+    import copy
+
+    original = copy.deepcopy(boundary)
+    with pytest.raises(ValueError, match=match):
+        remove_field_condition(boundary, field)
+    assert boundary == original
+
+
+def test_remove_field_keeps_canonical_single_field_shapes():
+    # Empty staged container beside the legacy shape, and a lone staged
+    # entry, are the removed field's own condition: removal stays legal.
+    assert remove_field_condition(
+        {
+            "type": "outlet",
+            "fields": ["pressure"],
+            **_fixed(5),
+            "field_conditions": {},
+        },
+        "pressure",
+    ) == {"type": "outlet"}
+    assert remove_field_condition(
+        {
+            "type": "outlet",
+            "fields": ["pressure"],
+            "field_conditions": {"pressure": _fixed(5)},
+        },
+        "pressure",
+    ) == {"type": "outlet"}
+
+
+def test_patch_field_row_rejects_garbage_direct_construction():
+    from cfdx.boundary_matrix import PatchFieldRow
+
+    with pytest.raises(ValueError):
+        PatchFieldRow("", "", "", "", "", "", "yes", None)
+
+
+def test_matrix_boundary_inputs_fail_closed_on_hostile_objects():
+    from collections.abc import Mapping
+
+    from cfdx.boundary_matrix import PatchFieldRow
+
+    class HostileFloat(float):
+        def __float__(self):
+            raise RuntimeError("boom")
+
+    class HostileList(list):
+        def __iter__(self):
+            raise RuntimeError("boom")
+
+    class HostileMapping(Mapping):
+        def __getitem__(self, key):
+            raise RuntimeError("boom")
+
+        def __iter__(self):
+            return iter(["type"])
+
+        def __len__(self):
+            return 1
+
+    # Hostile numeric subclass: exact stored value is used, no raw error.
+    rows = field_rows(
+        "out",
+        {
+            "type": "outlet",
+            "fields": HostileList(["pressure"]),
+            "scalar_type": "FIXED_VALUE",
+            "value": HostileFloat(2.0),
+            "gradient": 0.0,
+        },
+    )
+    assert rows[0].value == "2"
+    # Hostile containers/iterables become labeled ValueError.
+    with pytest.raises(ValueError, match="mapping"):
+        field_rows("out", HostileMapping())
+    with pytest.raises(ValueError, match="patch names"):
+        boundary_matrix(HostileMapping())
+
+    def hostile_names():
+        raise RuntimeError("boom")
+        yield "out"
+
+    with pytest.raises(ValueError, match="mesh patch names"):
+        setup_advice({}, hostile_names())
+    # Line/paragraph separators are format spoofing in displayed names.
+    with pytest.raises(ValueError, match="patch name"):
+        field_rows("a\u2028b", _scalar("pressure", 1))
+    # Direct rows enforce the same clean/bounded text contract.
+    for value, units, note in [
+        ("1\u202e999", "Pa", "note"),
+        ("9" * 129, "Pa", "note"),
+        ("1", "Pa", "n" * 513),
+        ("1", "Pa\u202e", "note"),
+    ]:
+        with pytest.raises(ValueError, match="invalid patch field row"):
+            PatchFieldRow(
+                "out", "outlet", "pressure", "FIXED_VALUE", value, units, True, note
+            )

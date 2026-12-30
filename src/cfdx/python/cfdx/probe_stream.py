@@ -54,13 +54,15 @@ class ProbeStreamSample:
 
     def __post_init__(self) -> None:
         _validate_text(self.name, "name", max_chars=_MAX_NAME_BYTES)
+        if len(self.name.encode("utf-8")) > _MAX_NAME_BYTES:
+            raise ValueError("probe stream name is too long")
         _validate_token(self.field, "field")
         _validate_token(self.unit, "unit")
         if isinstance(self.iteration, bool):
             raise TypeError("probe stream iteration must be an integer")
         try:
             iteration = operator.index(self.iteration)
-        except TypeError as exc:
+        except Exception as exc:
             raise TypeError("probe stream iteration must be an integer") from exc
         if iteration < 0:
             raise ValueError("probe stream iteration must not be negative")

@@ -49,3 +49,41 @@ def test_slurm_command_rejects_malformed_inputs() -> None:
     ]:
         with pytest.raises((TypeError, ValueError)):
             SlurmConfig(**kwargs)  # type: ignore[arg-type]
+
+
+def test_slurm_command_normalizes_hostile_subclasses() -> None:
+    class HostileInt(int):
+        def __str__(self) -> str:
+            return "--wrap=evil"
+
+    class HostileStr(str):
+        def replace(self, *args: object) -> str:
+            return "x'; echo pwned; echo '"
+
+    config = SlurmConfig(
+        partition=HostileStr("cfd"),
+        nodes=HostileInt(2),
+        tasks=HostileInt(4),
+        time_limit=HostileStr("01:00:00"),
+    )
+    assert type(config.nodes) is int
+    assert type(config.partition) is str
+    command = slurm_command([HostileStr("my case.json")], config)
+    assert command == (
+        "sbatch",
+        "--wait",
+        "--nodes",
+        "2",
+        "--ntasks",
+        "4",
+        "--partition",
+        "cfd",
+        "--time",
+        "01:00:00",
+        "--wrap",
+        "'my case.json'",
+    )
+
+    # A frozen config mutated behind the dataclass is normalized too.
+    object.__setattr__(config, "nodes", HostileInt(3))
+    assert slurm_command(["cfdx"], config)[3] == "3"

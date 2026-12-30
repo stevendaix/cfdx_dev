@@ -2,8 +2,11 @@
 
 from __future__ import annotations
 
+from math import isfinite
+from numbers import Real
 from pathlib import Path
 
+from .case import validated_mpi_ranks
 from .case_io import read_case, read_case_with_dat, save_case, save_case_with_dat
 from .dat_io import read_dat_restart
 from .execution import ExecutionController
@@ -20,6 +23,41 @@ from .session import CFDXSession, ChangeImpact, SimulationState
 from .tui import TuiRenderer
 from .validation import validate_case
 from .watcher import ResultWatcher
+
+_CFL_DISPLAY_MIN = 0.0
+_CFL_DISPLAY_MAX = 1.0e6
+_CFL_DEFAULT = 1.0
+
+
+def _cfl_display_value(numerics: object) -> float:
+    """Return a spin-box-safe CFL display value without touching the case.
+
+    A loaded case may carry an invalid ``numerics.cfl`` (None, text, a
+    boolean, a non-finite or hostile number): ``validate_case`` reports it,
+    but the window must still open so the user can see and fix it.  The
+    previous ``float(numerics.get("cfl", 1.0))`` raised in the constructor,
+    and in ``_replace_session`` it raised after the session had already
+    been swapped, so a failed open left the new case in place behind a
+    stale case path.  Invalid values display as the default, finite values
+    are clamped to the spin-box range, and the case value itself is never
+    rewritten here.
+    """
+    if not isinstance(numerics, dict):
+        return _CFL_DEFAULT
+    try:
+        value = numerics.get("cfl", _CFL_DEFAULT)
+    except Exception:  # noqa: BLE001 - a hostile mapping is invalid input
+        return _CFL_DEFAULT
+    if isinstance(value, bool) or not isinstance(value, Real):
+        return _CFL_DEFAULT
+    try:
+        number = float(value)
+    except (OverflowError, RuntimeError, TypeError, ValueError):
+        return _CFL_DEFAULT
+    if not isfinite(number):
+        return _CFL_DEFAULT
+    return min(max(number, _CFL_DISPLAY_MIN), _CFL_DISPLAY_MAX)
+
 
 try:
     from PySide6.QtCore import QObject, Qt, QTimer, Signal
@@ -70,9 +108,20 @@ if QApplication is not None:
             super().__init__()
             self.session = session or CFDXSession()
             self.controller = execution_controller
+            # Command/cwd of a controller this window created itself; an
+            # injected controller (None here) is never rebuilt implicitly.
+            self._controller_command: tuple[tuple[str, ...], Path] | None = None
             self._case_path: Path | None = None
             self._restart_dat: Path | None = None
             self._result_source: Path | None = None
+            # Why the 3D view could not be built, kept aside because the
+            # status label is overwritten by later result selections and
+            # must not become the body of the "3D view unavailable" modal.
+            self._view3d_unavailable_reason: str | None = None
+            # (frame path, message) of the load error last shown modally,
+            # so a watcher refresh does not re-open the same modal for a
+            # frame that keeps failing while other files change.
+            self._reported_result_error: tuple[Path, str] | None = None
             self._dirty = False
             self.signals = SessionSignals()
 
@@ -169,9 +218,9 @@ if QApplication is not None:
 
             self.parameters = QFormLayout()
             self.cfl = QDoubleSpinBox()
-            self.cfl.setRange(0.0, 1.0e6)
+            self.cfl.setRange(_CFL_DISPLAY_MIN, _CFL_DISPLAY_MAX)
             self.cfl.setDecimals(6)
-            self.cfl.setValue(float(self.session.case.numerics.get("cfl", 1.0)))
+            self.cfl.setValue(_cfl_display_value(self.session.case.numerics))
             self.cfl.valueChanged.connect(self._set_cfl)
             self.parameters.addRow("CFL", self.cfl)
 
@@ -211,6 +260,7 @@ if QApplication is not None:
                 visualization_layout.addWidget(self.view3d, 1)
             except RuntimeError as exc:
                 self.view3d = None
+                self._view3d_unavailable_reason = str(exc)
                 self.result_status.setText(str(exc))
 
             tabs = QTabWidget()
@@ -243,12 +293,15 @@ if QApplication is not None:
             if not path:
                 return False
             try:
-                catalog = read_mesh_catalog(Path(path))
-                self.mesh_browser.set_catalog(catalog)
+                catalog = read_mesh_catalog(path)
+                # Load the 3D view before publishing the catalog: a failed
+                # preview must not leave the browser describing a mesh the
+                # view never loaded.
                 if self.view3d is not None:
                     self.view3d.load_cfdx_mesh(path)
+                self.mesh_browser.set_catalog(catalog)
                 return True
-            except (OSError, ValueError) as exc:
+            except (OSError, RuntimeError, TypeError, ValueError, KeyError) as exc:
                 self._show_error("Open Mesh failed", str(exc))
                 return False
 
@@ -263,10 +316,24 @@ if QApplication is not None:
                 self.results_series.set_series(series)
                 if series.frames:
                     index = min(current_index, len(series.frames) - 1)
-                    self.results_series.slider.setValue(index)
-                    self._result_frame_changed(series.frames[index])
+                    # set_series reset the slider to 0 with signals
+                    # blocked; restoring a non-zero index unblocked would
+                    # emit frame_changed and load the frame (error modal
+                    # included) before the explicit load below does it a
+                    # second time on every watcher refresh.
+                    slider = self.results_series.slider
+                    blocked = slider.blockSignals(True)
+                    try:
+                        slider.setValue(index)
+                    finally:
+                        slider.blockSignals(blocked)
+                    self.results_series._update_status()
+                    self._result_frame_changed(
+                        series.frames[index], deduplicate_error=True
+                    )
                 else:
                     self._result_source = None
+                    self._reported_result_error = None
                     self.result_status.setText("No VTK result files found")
             except (OSError, ValueError) as exc:
                 self.result_status.setText(f"Results refresh failed: {exc}")
@@ -280,31 +347,60 @@ if QApplication is not None:
             if not directory:
                 return False
             try:
-                series = discover_result_series(Path(directory), inspect_fields=True)
+                series = discover_result_series(directory, inspect_fields=True)
                 self.results_series.set_series(series)
                 if series.frames:
                     self._result_frame_changed(series.frames[0])
                 else:
+                    # The empty series replaced the previous one, so the
+                    # source must not keep claiming the previous file
+                    # (a field change would resurrect it in the status),
+                    # mirroring the empty branch of _refresh_results.
+                    self._result_source = None
+                    self._reported_result_error = None
                     self.result_status.setText("No VTK result files found")
                 return True
             except (OSError, ValueError) as exc:
                 self._show_error("Open Results failed", str(exc))
                 return False
 
-        def _result_frame_changed(self, frame) -> None:
+        def _result_frame_changed(
+            self, frame, *, deduplicate_error: bool = False
+        ) -> None:
             if not frame.complete:
                 self._result_source = None
+                self._reported_result_error = None
                 self.result_status.setText(f"Incomplete result: {frame.path.name}")
                 return
             if self.view3d is None:
-                self.result_status.setText(str(frame.path))
+                # Nothing was rendered, so the status must not read like
+                # a successful load (the bare frame path) and no source
+                # may be claimed, mirroring the incomplete branch above.
+                self._result_source = None
+                self._reported_result_error = None
+                self.result_status.setText(f"{frame.path} (3D view unavailable)")
                 return
             try:
                 self.view3d.load(str(frame.path))
-                self._result_source = frame.path
-                self.result_status.setText(str(frame.path))
-            except (OSError, RuntimeError, ValueError) as exc:
-                self._show_error("Open 3D result failed", str(exc))
+            except (OSError, RuntimeError, TypeError, ValueError, KeyError) as exc:
+                # The selected frame did not load: the status and source
+                # must not keep claiming the previous frame.  A watcher
+                # refresh retries the load (so a repaired frame recovers)
+                # but must not re-open the modal for the same error on
+                # every unrelated file change; the status line keeps
+                # showing it.  Explicit selections always report.
+                self._result_source = None
+                self.result_status.setText(
+                    f"Result load failed: {frame.path.name}: {exc}"
+                )
+                error = (frame.path, str(exc))
+                if not deduplicate_error or error != self._reported_result_error:
+                    self._show_error("Open 3D result failed", str(exc))
+                self._reported_result_error = error
+                return
+            self._result_source = frame.path
+            self._reported_result_error = None
+            self.result_status.setText(str(frame.path))
 
         def _result_field_changed(self, field: str) -> None:
             if self.view3d is None or self._result_source is None:
@@ -332,7 +428,11 @@ if QApplication is not None:
 
         def _open_result(self) -> bool:
             if self.view3d is None:
-                self._show_error("3D view unavailable", self.result_status.text())
+                reason = self._view3d_unavailable_reason
+                self._show_error(
+                    "3D view unavailable",
+                    reason if reason is not None else self.result_status.text(),
+                )
                 return False
             path, _ = QFileDialog.getOpenFileName(
                 self,
@@ -345,10 +445,21 @@ if QApplication is not None:
             try:
                 self.view3d.load(path)
                 self._result_source = Path(path)
+                self._reported_result_error = None
                 self.result_status.setText(str(self._result_source))
                 return True
-            except (OSError, RuntimeError, ValueError) as exc:
+            except (OSError, RuntimeError, TypeError, ValueError, KeyError) as exc:
+                # Same contract as a failed series-frame load: the file
+                # the user just picked did not load, so the source and
+                # status must not keep claiming the previous result.
+                # This explicit selection always reports, and re-arms
+                # the watcher-refresh deduplication for the same error.
+                self._result_source = None
+                self.result_status.setText(
+                    f"Result load failed: {Path(path).name}: {exc}"
+                )
                 self._show_error("Open 3D result failed", str(exc))
+                self._reported_result_error = (Path(path), str(exc))
                 return False
 
         def _connect_controller(self) -> None:
@@ -384,20 +495,6 @@ if QApplication is not None:
                 )
             else:
                 command = [solver, str(self._case_path)]
-            if is_native_production_solver(solver):
-                output_dir = (
-                    self.session.case.execution.output_dir
-                    or self._case_path.parent / "results"
-                )
-                iterations = self.session.case.numerics.get("max_iterations", 500)
-                command = native_production_command(
-                    solver,
-                    self._case_path,
-                    output_dir=output_dir,
-                    max_iterations=iterations,
-                )
-            else:
-                command = [solver, str(self._case_path)]
             if self._restart_dat is not None:
                 restart_option = self.session.case.execution.restart_option
                 if not restart_option:
@@ -405,21 +502,30 @@ if QApplication is not None:
                         "A DAT restart is loaded but no solver restart option is configured"
                     )
                 command.extend([restart_option, str(self._restart_dat)])
-            if self.session.case.execution.mpi_ranks > 1:
-                command = [
-                    "mpiexec",
-                    "-n",
-                    str(self.session.case.execution.mpi_ranks),
-                    *command,
-                ]
+            mpi_ranks = validated_mpi_ranks(self.session.case.execution)
+            if mpi_ranks > 1:
+                command = ["mpiexec", "-n", str(mpi_ranks), *command]
             return command
 
         def _ensure_controller(self) -> ExecutionController:
-            if self.controller is None:
+            if self.controller is not None and self._controller_command is None:
+                # Injected controller: its command is the caller's contract.
+                return self.controller
+            # The runner command is frozen at construction, so a controller
+            # this window built must be rebuilt when the case path, solver,
+            # restart or MPI settings changed since (Save As, DAT load, ...),
+            # otherwise Run silently executes the previous command.
+            command = tuple(self._solver_command())
+            cwd = self._case_path.parent
+            if self.controller is None or (
+                not self.controller.runner.running
+                and self._controller_command != (command, cwd)
+            ):
                 self.controller = ExecutionController(
                     self.session,
-                    SolverRunner(self._solver_command(), cwd=self._case_path.parent),
+                    SolverRunner(list(command), cwd=cwd),
                 )
+                self._controller_command = (command, cwd)
                 self._connect_controller()
             return self.controller
 
@@ -432,7 +538,26 @@ if QApplication is not None:
             self._dirty = True
             self._refresh_file_status()
 
+        def _save_blocked(self) -> bool:
+            """Refuse saves while active, including via the Ctrl+S shortcut.
+
+            The menu actions are disabled in these states, but the shortcut
+            and close path call the save methods directly.
+            """
+            if self.session.state in {
+                SimulationState.RUNNING,
+                SimulationState.VALIDATING,
+            }:
+                self._show_error(
+                    "Save Case failed",
+                    "Cannot save the case while the solver is active.",
+                )
+                return True
+            return False
+
         def _save_case_as(self) -> bool:
+            if self._save_blocked():
+                return False
             path, _ = QFileDialog.getSaveFileName(
                 self,
                 "Save CFDX Case",
@@ -452,6 +577,8 @@ if QApplication is not None:
                 return False
 
         def _save_case(self) -> bool:
+            if self._save_blocked():
+                return False
             if self._case_path is None:
                 return self._save_case_as()
             try:
@@ -464,6 +591,8 @@ if QApplication is not None:
                 return False
 
         def _save_case_with_dat(self) -> bool:
+            if self._save_blocked():
+                return False
             if not self._ensure_case_path():
                 return False
             dat_path, _ = QFileDialog.getOpenFileName(
@@ -499,7 +628,7 @@ if QApplication is not None:
                 self._dirty = False
                 self._refresh_file_status()
                 return True
-            except (OSError, ValueError) as exc:
+            except (OSError, RuntimeError, TypeError, ValueError, KeyError) as exc:
                 self._show_error("Read Case failed", str(exc))
                 return False
 
@@ -529,21 +658,29 @@ if QApplication is not None:
                 loaded = read_dat_restart(dat_path)
                 with __import__("h5py").File(self._case_path, "r") as h5:
                     if "points" in h5:
+                        if "cell_offsets" not in h5:
+                            raise ValueError(
+                                "loaded case mesh has points but no cell_offsets"
+                            )
                         mesh_cells = len(h5["cell_offsets"]) - 1
                         if loaded.cells != mesh_cells:
                             raise ValueError(
                                 f"DAT cell count {loaded.cells} does not match loaded case mesh cell count {mesh_cells}"
                             )
-                if use_for_restart:
-                    self._restart_dat = dat_path
+                # Validate/render first: only a DAT that loaded successfully
+                # may become the restart checkpoint or the result source.
+                fields = None
                 if self.view3d is not None:
                     fields = self.view3d.load_cfdx_dat(
                         str(self._case_path), str(dat_path)
                     )
-                    self._result_source = dat_path
                     self.results_series.set_checkpoint_fields(
                         fields, loaded.iteration, loaded.time, dat_path.name
                     )
+                if use_for_restart:
+                    self._restart_dat = dat_path
+                if self.view3d is not None:
+                    self._result_source = dat_path
                 self.result_status.setText(
                     f"DAT result: {dat_path.name} | iteration={loaded.iteration} | "
                     f"time={loaded.time:g} | fields={len(loaded.fields)}"
@@ -551,7 +688,7 @@ if QApplication is not None:
                 )
                 self._refresh_file_status()
                 return True
-            except (OSError, ValueError) as exc:
+            except (OSError, RuntimeError, TypeError, ValueError, KeyError) as exc:
                 self._show_error("Read DAT failed", str(exc))
                 return False
 
@@ -589,14 +726,19 @@ if QApplication is not None:
                 return False
             try:
                 loaded, restart = read_case_with_dat(Path(path), Path(dat_path))
+                checkpoint = read_dat_restart(restart)
+                if self.controller is not None and self.controller.runner.running:
+                    raise RuntimeError("Cannot replace an active session")
+                # Render/validate the DAT before replacing the session: a
+                # failure here must leave the current case untouched rather
+                # than silently swapping it while reporting failure.
+                fields = None
+                if self.view3d is not None:
+                    fields = self.view3d.load_cfdx_dat(str(path), str(restart))
                 self._replace_session(loaded)
                 self._case_path = Path(path)
                 self._restart_dat = restart
-                checkpoint = read_dat_restart(restart)
                 if self.view3d is not None:
-                    fields = self.view3d.load_cfdx_dat(
-                        str(self._case_path), str(restart)
-                    )
                     self._result_source = restart
                     self.results_series.set_checkpoint_fields(
                         fields, checkpoint.iteration, checkpoint.time, restart.name
@@ -608,15 +750,19 @@ if QApplication is not None:
                     f"time={checkpoint.time:g} | fields={len(checkpoint.fields)}"
                 )
                 return True
-            except (OSError, ValueError) as exc:
+            except (OSError, RuntimeError, TypeError, ValueError, KeyError) as exc:
                 self._show_error("Read Case + DAT failed", str(exc))
                 return False
 
         def _replace_session(self, session: CFDXSession) -> None:
             if self.controller is not None and self.controller.runner.running:
                 raise RuntimeError("Cannot replace an active session")
+            # Resolve display values before swapping: a failure here must
+            # leave the current session (and its case path) untouched.
+            title = f"CFDX — {session.case.name}"
+            cfl_value = _cfl_display_value(session.case.numerics)
             self.session = session
-            self.setWindowTitle(f"CFDX — {self.session.case.name}")
+            self.setWindowTitle(title)
             self.setup_panel.set_case(self.session.case)
             try:
                 self.setup_panel.changed.disconnect(self._mark_dirty)
@@ -624,9 +770,18 @@ if QApplication is not None:
                 pass
             self.setup_panel.changed.connect(self._mark_dirty)
             self.cfl.blockSignals(True)
-            self.cfl.setValue(float(self.session.case.numerics.get("cfl", 1.0)))
-            self.cfl.blockSignals(False)
+            try:
+                self.cfl.setValue(cfl_value)
+            finally:
+                self.cfl.blockSignals(False)
+            if self.controller is not None:
+                # The dropped controller must not keep emitting into this
+                # window on behalf of the previous session.
+                for callback in ("on_output", "on_metrics", "on_complete"):
+                    if hasattr(self.controller, callback):
+                        setattr(self.controller, callback, None)
             self.controller = None
+            self._controller_command = None
             self._connect_controller()
             self.refresh()
 
@@ -708,13 +863,28 @@ if QApplication is not None:
                 and state not in {SimulationState.RUNNING, SimulationState.VALIDATING}
             )
 
+        def _reset_cfl_display(self) -> None:
+            self.cfl.blockSignals(True)
+            try:
+                self.cfl.setValue(_cfl_display_value(self.session.case.numerics))
+            finally:
+                self.cfl.blockSignals(False)
+
         def _set_cfl(self, value: float) -> None:
             if self.session.state in {
                 SimulationState.RUNNING,
                 SimulationState.VALIDATING,
             }:
+                # Reject the edit visibly: leaving the spin box on the new
+                # value would claim a CFL the case does not contain.
+                self._reset_cfl_display()
                 return
-            self.session.edit("cfl", value, ChangeImpact.HOT)
+            try:
+                self.session.edit("cfl", value, ChangeImpact.HOT)
+            except (RuntimeError, ValueError) as exc:
+                self._reset_cfl_display()
+                self._show_error("CFL edit failed", str(exc))
+                return
             self._mark_dirty()
 
         def _check_case(self) -> bool:
@@ -722,12 +892,6 @@ if QApplication is not None:
                 mesh = self.mesh_browser.catalog
                 report = validate_case(self.session.case, mesh)
                 if report.ok:
-                    solver = self.session.case.execution.solver
-                    if (
-                        is_native_production_solver(solver)
-                        and self._case_path is not None
-                    ):
-                        check_native_production_case(self._case_path)
                     solver = self.session.case.execution.solver
                     if (
                         is_native_production_solver(solver)
@@ -783,24 +947,36 @@ if QApplication is not None:
                 self.signals.state_changed.emit(self.session.state)
 
         def _pause(self) -> None:
+            # Never create a controller here: building one needs a solver and
+            # a saved case, and pausing a run that does not exist is an error
+            # to report, not a reason to construct execution state.
+            if self.controller is None:
+                self._show_error("Pause failed", "No solver run to pause.")
+                return
             try:
-                self._ensure_controller().pause()
+                self.controller.pause()
                 self.signals.state_changed.emit(self.session.state)
-            except (RuntimeError, NotImplementedError) as exc:
+            except (RuntimeError, NotImplementedError, ValueError) as exc:
                 self._show_error("Pause failed", str(exc))
 
         def _resume(self) -> None:
+            if self.controller is None:
+                self._show_error("Resume failed", "No solver run to resume.")
+                return
             try:
-                self._ensure_controller().resume()
+                self.controller.resume()
                 self.signals.state_changed.emit(self.session.state)
-            except (RuntimeError, NotImplementedError) as exc:
+            except (RuntimeError, NotImplementedError, ValueError) as exc:
                 self._show_error("Resume failed", str(exc))
 
         def _stop(self) -> None:
+            if self.controller is None:
+                self._show_error("Stop failed", "No solver run to stop.")
+                return
             try:
-                self._ensure_controller().stop()
+                self.controller.stop()
                 self.signals.state_changed.emit(self.session.state)
-            except RuntimeError as exc:
+            except (RuntimeError, NotImplementedError, ValueError) as exc:
                 self._show_error("Stop failed", str(exc))
 
         def _show_error(self, title: str, message: str) -> None:
@@ -819,9 +995,21 @@ if QApplication is not None:
             return TuiRenderer.render(self.session)
 
         def closeEvent(self, event) -> None:
-            if self._dirty and (
-                self.controller is None or not self.controller.runner.running
-            ):
+            if self.controller is not None and self.controller.runner.running:
+                choice = QMessageBox.question(
+                    self,
+                    "Solver still running",
+                    "The solver is still running. Stop it before closing?",
+                    QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No,
+                    QMessageBox.StandardButton.Yes,
+                )
+                if choice is QMessageBox.StandardButton.No:
+                    event.ignore()
+                    return
+                self._stop()
+            # Ask about unsaved changes even when a run had to be stopped
+            # first; previously that combination dropped them silently.
+            if self._dirty:
                 choice = QMessageBox.question(
                     self,
                     "Unsaved changes",
@@ -837,18 +1025,6 @@ if QApplication is not None:
                 if choice is QMessageBox.StandardButton.Save and not self._save_case():
                     event.ignore()
                     return
-            if self.controller is not None and self.controller.runner.running:
-                choice = QMessageBox.question(
-                    self,
-                    "Solver still running",
-                    "The solver is still running. Stop it before closing?",
-                    QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No,
-                    QMessageBox.StandardButton.Yes,
-                )
-                if choice is QMessageBox.StandardButton.No:
-                    event.ignore()
-                    return
-                self._stop()
             self._flush_timer.stop()
             if self._result_watcher is not None:
                 self._result_watcher.stop()

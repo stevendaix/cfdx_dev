@@ -16,12 +16,16 @@ def normalize_recent_projects(
     raw: object, *, require_existing: bool = True
 ) -> tuple[str, ...]:
     """Deduplicate, validate and bound settings entries without globbing."""
+    if type(require_existing) is not bool:
+        return ()
     # QSettings may hand back a lone string instead of a one-element list
     # (INI/native formats collapse single-element string lists), so a plain
-    # string is one candidate entry, still fully validated below.
-    if isinstance(raw, str):
+    # string is one candidate entry, still fully validated below. Exact
+    # types only: a subclass can override slicing/len/contains to raise
+    # (or lie), and malformed settings must never crash the recent menu.
+    if type(raw) is str:
         entries: tuple[object, ...] = (raw,)
-    elif isinstance(raw, (list, tuple)):
+    elif type(raw) in (list, tuple):
         entries = tuple(raw[:64])
     else:
         return ()
@@ -29,7 +33,7 @@ def normalize_recent_projects(
     seen: set[str] = set()
     for value in entries:
         if (
-            not isinstance(value, str)
+            type(value) is not str
             or not 0 < len(value) <= _MAX_PATH_LENGTH
             or "\x00" in value
         ):
@@ -48,7 +52,14 @@ def normalize_recent_projects(
             }:
                 continue
             # Never offer symlinks as reusable entry points to a case.
-            if candidate.is_symlink() or (require_existing and not candidate.is_file()):
+            # require_existing=False tolerates a missing file only: an
+            # existing directory/FIFO wearing a project suffix is never
+            # a reusable case, whichever mode the caller asked for.
+            if (
+                candidate.is_symlink()
+                or (candidate.exists() and not candidate.is_file())
+                or (require_existing and not candidate.is_file())
+            ):
                 continue
             normalized = str(candidate.resolve(strict=require_existing))
         except (OSError, RuntimeError, UnicodeEncodeError, ValueError):
@@ -67,7 +78,9 @@ def remember_recent_project(path: str | Path, previous: object) -> tuple[str, ..
     """Move a *confirmed* project to the front; ignore invalid targets."""
     try:
         candidate = normalize_recent_projects([str(Path(path))])
-    except (TypeError, ValueError):
+    except (TypeError, ValueError, RuntimeError, OSError):
+        # A hostile __fspath__ can raise beyond TypeError/ValueError;
+        # an unusable target preserves the previous list, never raises.
         candidate = ()
     if not candidate:
         return normalize_recent_projects(previous)

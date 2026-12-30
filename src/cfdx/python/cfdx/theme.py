@@ -6,10 +6,15 @@ an optional dependency for core CFDX users and command-line workflows.
 
 from __future__ import annotations
 
+from collections.abc import Mapping
+from types import MappingProxyType
+
 # Presentation colors are not scientific color maps or numerical settings.
 DEFAULT_THEME = "black"
-THEME_LABELS = {"black": "OLED Black", "graphite": "Graphite", "light": "Light"}
-THEMES: dict[str, dict[str, str]] = {
+THEME_LABELS: Mapping[str, str] = MappingProxyType(
+    {"black": "OLED Black", "graphite": "Graphite", "light": "Light"}
+)
+_THEME_TOKENS: dict[str, dict[str, str]] = {
     "black": {
         "surface.canvas": "#000000",
         "surface.panel": "#101114",
@@ -59,14 +64,34 @@ THEMES: dict[str, dict[str, str]] = {
         "status.info": "#2457A3",
     },
 }
-TOKENS: dict[str, str] = THEMES[DEFAULT_THEME]
+# Read-only views: a caller mutating returned tokens must not corrupt the
+# palettes shared by every window and by stylesheet compilation.
+THEMES: Mapping[str, Mapping[str, str]] = MappingProxyType(
+    {name: MappingProxyType(tokens) for name, tokens in _THEME_TOKENS.items()}
+)
+TOKENS: Mapping[str, str] = THEMES[DEFAULT_THEME]
 
 
-def theme_tokens(theme: str = DEFAULT_THEME) -> dict[str, str]:
+def theme_tokens(theme: str = DEFAULT_THEME) -> Mapping[str, str]:
     """Return tokens for an explicitly supported theme (never silent fallback)."""
-    if not isinstance(theme, str) or theme not in THEMES:
-        raise ValueError(f"unsupported CFDX theme: {theme!r}")
+    # Exact str only: a hostile subclass could raise from __hash__ during
+    # the mapping lookup or from __repr__ while formatting the error, and
+    # an unbounded name must not be echoed back in full.
+    if type(theme) is not str or theme not in THEMES:
+        shown = f": {theme!r}" if type(theme) is str and len(theme) <= 64 else ""
+        raise ValueError(f"unsupported CFDX theme{shown}")
     return THEMES[theme]
+
+
+def _read_callable(owner: object, attribute: str, label: str):
+    """Resolve one callable attribute, converting hostile access to TypeError."""
+    try:
+        value = getattr(owner, attribute, None)
+    except Exception:  # noqa: BLE001 - a hostile attribute is invalid input
+        raise TypeError(label) from None
+    if not callable(value):
+        raise TypeError(label)
+    return value
 
 
 _STYLE_TEMPLATE = """
@@ -340,6 +365,18 @@ def apply_workbench_theme(window: object, theme: str = DEFAULT_THEME) -> None:
     except ImportError as exc:  # pragma: no cover - depends on optional extra
         raise RuntimeError("PySide6 is required to apply the CFDX GUI theme") from exc
 
+    # Validate the target before mutating it: a widget missing one of the
+    # setters must not be left with a new palette and the old stylesheet.
+    # Resolve each setter once and call the resolved object, so a property
+    # that turns hostile on a later access cannot split the update.
+    setters = {
+        setter: _read_callable(
+            window, setter, f"theme target must provide a callable {setter}"
+        )
+        for setter in ("setPalette", "setStyleSheet", "setProperty")
+    }
+    stylesheet = workbench_stylesheet(theme)
+
     palette = QPalette()
     roles = {
         QPalette.ColorRole.Window: "surface.canvas",
@@ -366,17 +403,43 @@ def apply_workbench_theme(window: object, theme: str = DEFAULT_THEME) -> None:
             QPalette.ColorGroup.Disabled, role, QColor(tokens["text.muted"])
         )
 
-    window.setPalette(palette)
-    window.setStyleSheet(workbench_stylesheet(theme))
-    window.setProperty("cfdxTheme", theme)
+    setters["setPalette"](palette)
+    setters["setStyleSheet"](stylesheet)
+    setters["setProperty"]("cfdxTheme", theme)
 
 
 def style_scientific_plot(plot: object, theme: str = DEFAULT_THEME) -> None:
     """Style pyqtgraph axes/background only; do not touch data or scalings."""
     tokens = theme_tokens(theme)
-    plot.setBackground(tokens["surface.canvas"])
-    axes = plot.getPlotItem()
+    # Resolve and validate every axis before changing the background, so a
+    # malformed plot is not left half-styled. Each callable is resolved
+    # once and hostile attribute access becomes a labelled TypeError.
+    label = "plot must provide callable setBackground and getPlotItem"
+    set_background = _read_callable(plot, "setBackground", label)
+    get_plot_item = _read_callable(plot, "getPlotItem", label)
+    try:
+        axes_item = get_plot_item()
+    except Exception:  # noqa: BLE001 - a hostile plot item is invalid input
+        raise TypeError("plot getPlotItem must return a plot item") from None
+    get_axis = _read_callable(
+        axes_item, "getAxis", "plot item must provide a callable getAxis"
+    )
+    axes = []
     for direction in ("left", "bottom"):
-        axis = axes.getAxis(direction)
-        axis.setPen(tokens["border.subtle"])
-        axis.setTextPen(tokens["text.secondary"])
+        try:
+            axis = get_axis(direction)
+        except Exception:  # noqa: BLE001 - a hostile axis lookup is invalid
+            raise TypeError(f"plot getAxis must return the {direction} axis") from None
+        axis_label = (
+            f"plot {direction} axis must provide callable setPen and setTextPen"
+        )
+        axes.append(
+            (
+                _read_callable(axis, "setPen", axis_label),
+                _read_callable(axis, "setTextPen", axis_label),
+            )
+        )
+    set_background(tokens["surface.canvas"])
+    for set_pen, set_text_pen in axes:
+        set_pen(tokens["border.subtle"])
+        set_text_pen(tokens["text.secondary"])

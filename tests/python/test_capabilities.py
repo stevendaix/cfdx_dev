@@ -230,6 +230,30 @@ def test_file_and_workspace_commands_are_always_available() -> None:
         assert status.tip == ""
 
 
+def test_session_replacing_and_restart_actions_require_idle() -> None:
+    # New/Open replace the session, which the application refuses while a
+    # solver is active, and Open DAT Checkpoint arms a restart (the legacy
+    # GUI disables it while running too): offering them enabled only leads
+    # to a file dialog, a discard prompt whose Save bypasses the disabled
+    # Save action, then a refusal.  Open Mesh / Open DAT Result stay
+    # available: they only inspect data while the solver runs.
+    active = CapabilityContext(simulation_active=True)
+    for capability_id in (
+        "workbench.action.new_project",
+        "workbench.action.open",
+        "workbench.action.open_dat_checkpoint",
+    ):
+        status = evaluate_capability(capability_id, active)
+        assert not status.available
+        assert "no simulation currently running" in status.reason
+        assert evaluate_capability(capability_id, CapabilityContext()).available
+    for capability_id in (
+        "workbench.action.open_mesh",
+        "workbench.action.open_dat_result",
+    ):
+        assert evaluate_capability(capability_id, active).available
+
+
 def test_capability_labels_are_unique() -> None:
     labels = [capability.label for capability in CAPABILITIES.values()]
     assert len(labels) == len(set(labels))
@@ -306,3 +330,125 @@ def test_capability_registry_rejects_malformed_values() -> None:
         Capability("workbench.action.bad", "Bad", 0, ())
     with pytest.raises(TypeError):
         CAPABILITIES["workbench.action.run"] = run  # type: ignore[index]
+
+
+def test_capability_prerequisites_must_be_the_registered_ones() -> None:
+    from cfdx.capabilities import Prerequisite
+
+    # A known key with a rewritten description would make the clear-text
+    # tip lie about what the action actually requires.
+    fake = Prerequisite("renderer", "nothing at all, go ahead")
+    with pytest.raises(ValueError, match="registered prerequisites"):
+        Capability("workbench.action.fake", "Fake", 1, (fake,))
+    with pytest.raises(ValueError, match="unknown capability prerequisite"):
+        Capability(
+            "workbench.action.fake",
+            "Fake",
+            1,
+            (Prerequisite("nope", "a made-up requirement"),),
+        )
+    run = CAPABILITIES["workbench.action.run"]
+    idle = PREREQUISITES["idle"]
+    with pytest.raises(ValueError, match="must not repeat"):
+        CapabilityStatus(run, False, (idle, idle))
+
+
+def test_capability_text_rejects_format_characters_and_overflow() -> None:
+    # Bidi overrides / zero-width characters spoof labels and ids while
+    # plain control characters were already rejected.
+    with pytest.raises(ValueError):
+        Capability("workbench.action.fake", "Run\u202egnp", 1, ())
+    with pytest.raises(ValueError):
+        Capability("workbench.action.fake\u200b", "Fake", 1, ())
+    with pytest.raises(ValueError):
+        Capability("workbench.action.fake", "L" * 100_000, 1, ())
+
+
+def test_capability_lookup_survives_hostile_str_subclass() -> None:
+    class Evil(str):
+        def __hash__(self) -> int:
+            raise RuntimeError("boom")
+
+    assert get_capability(Evil("workbench.action.run")) is None  # type: ignore[arg-type]
+    with pytest.raises(KeyError, match="unknown capability"):
+        evaluate_capability(Evil("workbench.action.run"), CapabilityContext())  # type: ignore[arg-type]
+    with pytest.raises(KeyError) as excinfo:
+        evaluate_capability("x\x1b[31m" + "y" * 100_000, CapabilityContext())
+    assert "\x1b" not in str(excinfo.value)
+    assert len(str(excinfo.value)) < 200
+
+
+def test_capability_boundary_rejects_hostile_subclasses_and_separators() -> None:
+    from cfdx.capabilities import Prerequisite
+
+    class EvilStr(str):
+        def __hash__(self) -> int:
+            raise RuntimeError("hash boom")
+
+        def __eq__(self, other: object) -> bool:
+            raise RuntimeError("eq boom")
+
+    class EvilInt(int):
+        def __lt__(self, other: int) -> bool:
+            raise RuntimeError("lt boom")
+
+    class EvilPrerequisite(Prerequisite):
+        def __eq__(self, other: object) -> bool:
+            raise RuntimeError("prerequisite eq boom")
+
+        __hash__ = object.__hash__  # type: ignore[assignment]
+
+    class EvilContext(CapabilityContext):
+        armed = False
+
+        def __getattribute__(self, name: str) -> object:
+            if name == "simulation_active" and type(self).armed:
+                raise RuntimeError("context boom")
+            return super().__getattribute__(name)
+
+    # Line/paragraph separators spoof multiline labels/tips like the
+    # control/format characters already rejected.
+    for separator in ("\u2028", "\u2029"):
+        with pytest.raises(ValueError):
+            Capability("workbench.action.fake", f"Run{separator}now", 1, ())
+        with pytest.raises(ValueError):
+            Prerequisite("renderer", f"a renderer{separator}trust me")
+    # Exact str/int only: subclasses with hostile __hash__/__eq__/__lt__
+    # must fail as ValueError at construction, not crash later consumers.
+    with pytest.raises(ValueError):
+        Capability(EvilStr("workbench.action.fake"), "Fake", 1, ())  # type: ignore[arg-type]
+    with pytest.raises(ValueError):
+        Capability("workbench.action.fake", EvilStr("Fake"), 1, ())  # type: ignore[arg-type]
+    with pytest.raises(ValueError):
+        Capability("workbench.action.fake", "Fake", EvilInt(1), ())  # type: ignore[arg-type]
+    with pytest.raises(ValueError):
+        Capability("workbench.action.fake", "Fake", 10**100000, ())
+    idle = PREREQUISITES["idle"]
+    with pytest.raises(ValueError):
+        Capability(
+            "workbench.action.fake",
+            "Fake",
+            1,
+            (EvilPrerequisite(idle.key, idle.description),),
+        )
+    run = CAPABILITIES["workbench.action.run"]
+    with pytest.raises(ValueError):
+        CapabilityStatus(run, False, (EvilPrerequisite(idle.key, idle.description),))
+    evil_context = EvilContext()
+    EvilContext.armed = True
+    with pytest.raises(ValueError):
+        evaluate_capability("workbench.action.run", evil_context)
+    # Missing prerequisites keep the capability's canonical order, as
+    # evaluate_capability produces them.
+    contour = CAPABILITIES["workbench.action.contour"]
+    with pytest.raises(ValueError, match="canonical order"):
+        CapabilityStatus(
+            contour,
+            False,
+            (PREREQUISITES["dataset"], PREREQUISITES["renderer"]),
+        )
+    # The unknown-capability error stays bounded for hostile type names too.
+    huge_type = type("A" * 100_000, (), {})
+    with pytest.raises(KeyError) as excinfo:
+        evaluate_capability(huge_type(), CapabilityContext())  # type: ignore[arg-type]
+    assert len(str(excinfo.value)) < 200

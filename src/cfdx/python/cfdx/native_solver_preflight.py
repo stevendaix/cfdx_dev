@@ -10,6 +10,7 @@ from __future__ import annotations
 
 import json
 import os
+import unicodedata
 from pathlib import Path
 
 import h5py
@@ -21,13 +22,25 @@ _NATIVE_EXECUTABLES = {
 
 # The native CLI parses the iteration count as a C++ int.
 _MAX_ITERATIONS = 2_147_483_647
+_MAX_PATCH_NAME_CHARS = 256
+
+
+def _is_argv_text(text: object) -> bool:
+    """Text usable as one argv token (no NUL, UTF-8 encodable)."""
+    if not isinstance(text, str) or not text or "\x00" in text:
+        return False
+    try:
+        text.encode("utf-8")
+    except UnicodeEncodeError:
+        return False
+    return True
 
 
 def is_native_production_solver(executable: str | os.PathLike[str] | None) -> bool:
     if not isinstance(executable, (str, os.PathLike)):
         return False
     text = os.fspath(executable)
-    if not isinstance(text, str) or not text or "\x00" in text:
+    if not _is_argv_text(text):
         return False
     # A trailing separator names a directory, not the solver binary.
     if text.endswith(("/", "\\")):
@@ -79,6 +92,8 @@ def check_native_production_case(case_path: Path) -> None:
     """
     if not isinstance(case_path, (str, os.PathLike)) or isinstance(case_path, bytes):
         raise TypeError("le chemin du cas natif doit etre un chemin")
+    if not _is_argv_text(os.fspath(case_path)):
+        raise ValueError("le chemin du cas natif doit etre un chemin valide")
     path = Path(case_path)
     if not path.name.lower().endswith(".cfdx.h5"):
         raise ValueError("le solveur natif exige un cas .cfdx.h5")
@@ -108,7 +123,10 @@ def check_native_production_case(case_path: Path) -> None:
                 not isinstance(patch, str)
                 or not patch.strip()
                 or patch != patch.strip()
-                or any(ord(char) < 0x20 or ord(char) == 0x7F for char in patch)
+                or len(patch) > _MAX_PATCH_NAME_CHARS
+                or any(
+                    unicodedata.category(char) in {"Cc", "Cf", "Cs"} for char in patch
+                )
             ):
                 raise ValueError(
                     "case_setup_json contient une condition limite sans "
@@ -117,11 +135,14 @@ def check_native_production_case(case_path: Path) -> None:
             if patch in seen_patches:
                 raise ValueError(
                     "case_setup_json declare plusieurs conditions limites "
-                    f"pour le patch {patch}"
+                    "pour le meme patch"
                 )
             seen_patches.add(patch)
         if "case/config" in h5:
-            node = h5["case/config"]
+            try:
+                node = h5["case/config"]
+            except KeyError as exc:
+                raise ValueError("configuration GUI /case/config non reconnue") from exc
             if not isinstance(node, h5py.Dataset):
                 raise ValueError("configuration GUI /case/config non reconnue")
             gui_config = _strict_json(
@@ -160,16 +181,17 @@ def native_production_command(
         )
     try:
         iterations = max_iterations.__index__()
-    except AttributeError as exc:
+    except Exception as exc:
         raise ValueError(
             "max_iterations doit etre un entier strictement positif"
         ) from exc
-    if not 0 < iterations <= _MAX_ITERATIONS:
+    # A hostile __index__ must not smuggle True/3.5/"3" into the CLI argv.
+    if type(iterations) is not int or not 0 < iterations <= _MAX_ITERATIONS:
         raise ValueError("max_iterations doit etre un entier strictement positif")
     if not isinstance(output_dir, (str, os.PathLike)) or isinstance(output_dir, bytes):
         raise ValueError("output_dir du solveur natif est vide")  # noqa: TRY004
     output = os.fspath(output_dir)
-    if not isinstance(output, str) or not output.strip() or "\x00" in output:
+    if not _is_argv_text(output) or not output.strip():
         raise ValueError("output_dir du solveur natif est vide")
     check_native_production_case(case_path)
     return [

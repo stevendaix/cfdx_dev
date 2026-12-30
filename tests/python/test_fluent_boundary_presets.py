@@ -1,5 +1,7 @@
 """Physical BC presets should preserve the native C++ wire contract."""
 
+from array import array
+
 import pytest
 from cfdx.fluent_boundary_presets import (
     SIMPLE_BOUNDARY_CHOICES,
@@ -97,11 +99,26 @@ def test_kind_must_be_text_and_is_normalised():
 
 @pytest.mark.parametrize(
     "velocity",
-    [b"\x01\x02\x03", {1: 0, 2: 0, 3: 0}, {1.0, 2.0, 3.0}, (10**400, 0, 0), 5],
+    [
+        b"\x01\x02\x03",
+        memoryview(b"\x01\x02\x03"),
+        memoryview(bytearray(b"\x01\x02\x03")),
+        {1: 0, 2: 0, 3: 0},
+        {1.0, 2.0, 3.0},
+        (10**400, 0, 0),
+        5,
+    ],
 )
 def test_velocity_must_be_an_ordered_real_vector(velocity):
     with pytest.raises(ValueError, match="vitesse"):
         make_simple_boundary("in", "velocity-inlet", velocity=velocity)
+
+
+def test_velocity_accepts_a_numeric_memoryview():
+    spec = make_simple_boundary(
+        "in", "velocity-inlet", velocity=memoryview(array("d", [1.0, 0.0, 0.0]))
+    )
+    assert spec.velocity_vector == [1.0, 0.0, 0.0]
 
 
 @pytest.mark.parametrize("pressure", ["1", 1j, 10**400])

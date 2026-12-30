@@ -9,6 +9,7 @@ from __future__ import annotations
 
 import os
 import re
+import unicodedata
 from dataclasses import dataclass
 from pathlib import Path
 
@@ -346,15 +347,39 @@ def _read_region(name: str, h5: h5py.Group) -> MeshRegion:
     return MeshRegion(name, n_points, n_faces, n_cells, patches, ids)
 
 
-def read_mesh_catalog(path: Path) -> MeshCatalog:
+def _checked_mesh_path(value: object) -> Path:
+    """Validate a mesh path under the Project ValueError contract.
+
+    Only a bare ``""`` was rejected before: a PathLike resolving to ``""``
+    became ``"."`` (IsADirectoryError for the cwd), blank/NUL/surrogate
+    text reported a misleading FileNotFoundError, an over-long path a raw
+    OSError, and non-text/exotic PathLike results a TypeError where the
+    application facade already raises ValueError for the same argument.
+    Resolve ``os.fspath`` exactly once; exact ``str`` only, so a hostile
+    subclass cannot crash validation itself. The clean-text rules mirror
+    ``Project._checked_path``.
+    """
+    if isinstance(value, (str, os.PathLike)):
+        try:
+            raw = os.fspath(value)
+        except TypeError:
+            raise ValueError("mesh path must be a string or path") from None
+    else:
+        raise ValueError("mesh path must be a string or path")  # noqa: TRY004
+    if type(raw) is not str:
+        raise ValueError("mesh path must be a string or path")
+    if not raw.strip():
+        raise ValueError("mesh path must be a non-empty string path")
+    if len(raw) > 4096:
+        raise ValueError("mesh path is too long")
+    if any(unicodedata.category(char) in {"Cc", "Cf", "Cs"} for char in raw):
+        raise ValueError("mesh path must be clean text")
+    return Path(raw)
+
+
+def read_mesh_catalog(path: str | Path) -> MeshCatalog:
     """Read a real CFDX HDF5 mesh, including a multi-region catalog."""
-    if not isinstance(path, (str, os.PathLike)):
-        raise TypeError(
-            f"mesh path must be a string or path, not {type(path).__name__}"
-        )
-    if isinstance(path, str) and not path:
-        raise ValueError("mesh path must not be empty")
-    path = Path(path)
+    path = _checked_mesh_path(path)
     if path.is_dir():
         raise IsADirectoryError(path)
     if not path.is_file():

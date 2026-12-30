@@ -206,7 +206,16 @@ def run_suite(build_dir, name, executable, log_dir):
         "failed": failed,
         "summary_verified": summary_verified,
         "cases": pass_cases + ["FAIL: " + x for x in fail_cases],
-        "markers": MARKER_RE.findall(output) + REG_RE.findall(output),
+        # A marker without diagnostic content, or emitted after the final
+        # report, cannot prove that the declared native campaign ran.
+        "markers": [
+            m.group(0)
+            for regex in (MARKER_RE, REG_RE)
+            for m in regex.finditer(output)
+            if summaries
+            and m.end() <= summaries[0].start()
+            and m.group(0).partition(":")[2].strip()
+        ],
         "log": str(log),
     }
 

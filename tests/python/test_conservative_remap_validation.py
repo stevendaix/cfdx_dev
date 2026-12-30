@@ -131,3 +131,71 @@ def test_report_rejects_nonfinite_or_mistyped_values():
     ):
         with pytest.raises(ValueError, match="remap report"):
             ConservativeRemapReport(**{**base, **edit})
+
+
+def test_hostile_boundary_inputs_fail_closed(tmp_path):
+    import os
+
+    source = _make_case(tmp_path / "a.h5", [(0, 1)], [1])
+    target = _make_case(tmp_path / "b.h5", [(0, 1)], [1])
+
+    class HostileFspath(os.PathLike):
+        def __fspath__(self):
+            raise RuntimeError("boom")
+
+    class FlipFlop(os.PathLike):
+        def __init__(self):
+            self.calls = 0
+
+        def __fspath__(self):
+            self.calls += 1
+            return str(source) if self.calls == 1 else b"bytes"
+
+    class HostileStr(str):
+        def encode(self, *args, **kwargs):
+            raise RuntimeError("boom")
+
+        def startswith(self, *args, **kwargs):
+            raise RuntimeError("boom")
+
+        def strip(self, *args, **kwargs):
+            raise RuntimeError("boom")
+
+    with pytest.raises(IncompatibleSimulations, match="string path"):
+        conservative_box_remap(HostileFspath(), target, "/fields/scalar/T")
+    # Resolved exactly once: the validated value is the one opened.
+    mapped, _ = conservative_box_remap(FlipFlop(), target, "/fields/scalar/T")
+    assert mapped.tolist() == [1.0]
+    mapped, _ = conservative_box_remap(source, target, HostileStr("/fields/scalar/T"))
+    assert mapped.tolist() == [1.0]
+    for bad in ("x\x00y", "  ", "a\x01b", "a\u202eb"):
+        with pytest.raises(IncompatibleSimulations, match="clean string path"):
+            conservative_box_remap(bad, target, "/fields/scalar/T")
+    with pytest.raises(IncompatibleSimulations, match="/fields/"):
+        conservative_box_remap(source, target, "/fields/scalar/T/")
+
+    base = {
+        "field": "/fields/scalar/T",
+        "units": "K",
+        "source_cells": 1,
+        "target_cells": 1,
+        "method": "exact",
+        "physical_time": 1.0,
+        "source_integral": 1.0,
+        "target_integral": 1.0,
+        "mapped_integral": 1.0,
+        "relative_conservation_error": 0.0,
+        "l2_difference": 0.0,
+        "linf_difference": 0.0,
+    }
+    report = ConservativeRemapReport(**{**base, "units": HostileStr("K")})
+    assert type(report.units) is str
+
+    class HostileFloat:
+        def __float__(self):
+            raise RuntimeError("boom")
+
+    with pytest.raises(ValueError, match="remap report"):
+        ConservativeRemapReport(**{**base, "source_integral": HostileFloat()})
+    with pytest.raises(ValueError, match="remap report"):
+        ConservativeRemapReport(**{**base, "source_cells": 10**30})
