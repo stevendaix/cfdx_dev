@@ -48,6 +48,28 @@ class StrictProviderJsonTests(unittest.TestCase):
                 self.assertNotIn("reported_matches", result["sources"][2])
                 json.dumps(result, allow_nan=False)
 
+    def test_surrogate_escapes_are_rejected_in_keys_values_and_nested_content(self):
+        for body in (
+            rb'{"text":"\ud800"}',
+            rb'{"text":"\udfff"}',
+            rb'{"\ud800":"valid"}',
+            rb'{"text":[{"deep":"\udfff"}]}',
+            rb'{"text":"\udfff\ud800"}',
+            rb'{"text":"\ud800 valid"}',
+        ):
+            with (
+                self.subTest(body=body),
+                patch("search.get_bytes", return_value=body),
+                self.assertRaisesRegex(ValueError, "invalid Unicode"),
+            ):
+                get_json(BASE["openalex"], {})
+        with patch(
+            "search.get_bytes", return_value=rb'{"\ud83d\ude80":"\u00e9nergie"}'
+        ):
+            result = get_json(BASE["openalex"], {})
+        self.assertEqual(result, {"🚀": "énergie"})
+        json.dumps(result, ensure_ascii=False, allow_nan=False).encode("utf-8")
+
     def test_nesting_boundary_including_top_level_container(self):
         for depth in (1, 127, 128, 129, 256):
             with (

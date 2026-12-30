@@ -83,10 +83,23 @@ def unique_json_object(pairs):
 
 
 def check_json_nesting(value, depth=0):
-    if isinstance(value, (dict, list)):
+    if isinstance(value, str):
+        # JSON escaped lone surrogates decode as Python strings but cannot be
+        # represented in UTF-8 evidence output. Reject them before reporting
+        # provider coverage, while preserving valid combined surrogate pairs.
+        try:
+            value.encode("utf-8", errors="strict")
+        except UnicodeEncodeError as error:
+            raise ValueError("provider JSON contains invalid Unicode") from error
+    elif isinstance(value, (dict, list)):
         if depth >= MAX_JSON_NESTING:
             raise ValueError("provider JSON exceeds nesting limit")
-        children = value.values() if isinstance(value, dict) else value
+        if isinstance(value, dict):
+            for key in value:
+                check_json_nesting(key, depth + 1)
+            children = value.values()
+        else:
+            children = value
         for child in children:
             check_json_nesting(child, depth + 1)
 
