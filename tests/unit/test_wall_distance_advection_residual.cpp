@@ -139,6 +139,8 @@ int main() {
         if(budget==5) {
             WallDistanceAdvectionDiffusionDiagnostics dense;
             dense.dense_tail_sweeps=5;
+            const auto probe_id=budget_grid.index(13,4,4);
+            dense.probe_cells={probe_id};
             const auto dense_result=compute_wall_distance(
                 WallDistanceMethod::ADVECTION_DIFFUSION,finite_wall,budget_grid,budget,&dense);
             expect(dense_result.distance==exhausted.distance &&
@@ -147,13 +149,85 @@ int main() {
                    dense_result.converged==exhausted.converged,
                    "dense diagnostic changed the transport result");
             expect(dense.history.size()==5,"dense diagnostic omitted a sweep");
-            for(std::size_t i=0;i<dense.history.size();++i)
+            for(std::size_t i=0;i<dense.history.size();++i) {
                 expect(dense.history[i].iteration==i+1,"dense diagnostic sweep order incorrect");
+                expect(dense.history[i].probes.size()==1 &&
+                       dense.history[i].probes[0].cell==probe_id,"fixed probe missing or moved");
+                if(dense.history[i].probes.size()==1) {
+                    const auto separate=compute_wall_distance(
+                        WallDistanceMethod::ADVECTION_DIFFUSION,finite_wall,budget_grid,i+1);
+                    expect(dense.history[i].probes[0].centre==separate.distance[probe_id],
+                        "probe centre not measured after the stated sweep");
+                }
+            }
+            if(!dense.history.empty() && dense.history.back().probes.size()==1) {
+                const auto& p=dense.history.back().probes.front();
+                expect(p.centre==dense_result.distance[probe_id],"probe centre not from returned sweep");
+                const std::array<std::size_t,6> neighbours={{
+                    budget_grid.index(12,4,4),budget_grid.index(14,4,4),
+                    budget_grid.index(13,3,4),budget_grid.index(13,5,4),
+                    budget_grid.index(13,4,3),budget_grid.index(13,4,5)}};
+                for(std::size_t f=0;f<6;++f)
+                    expect(p.neighbour[f]==dense_result.distance[neighbours[f]],
+                        "probe neighbour not from returned sweep");
+            }
+            for(const auto invalid:{budget_grid.points.size(),budget_grid.index(0,0,0)}) {
+                WallDistanceAdvectionDiffusionDiagnostics bad;
+                bad.probe_cells={invalid};
+                bool rejected=false;
+                try {
+                    (void)compute_wall_distance(WallDistanceMethod::ADVECTION_DIFFUSION,
+                        finite_wall,budget_grid,1,&bad);
+                } catch(const std::invalid_argument&) { rejected=true; }
+                expect(rejected,"invalid or fixed AD probe accepted");
+            }
         }
         if(budget==0 && !trace.history.empty())
             expect(std::isinf(trace.history.back().max_change),
                 "a zero-sweep diagnostic must not invent a measured update");
 
+    }
+
+    // Native N128 short-run witness: sweep 36, cell 21121. The signed
+    // normalized AD equation is not a monotone scalar row: the same six
+    // neighbours admit three distinct roots. This documents the historical
+    // operator, not a desired accuracy property or a new convergence gate.
+    {
+        const double h=2.0/127.0;
+        const auto local=make_wall_distance_grid(3,3,3,{0,0,0},{h,h,h},
+            [](const WallDistanceVec3&){return false;});
+        const auto centre_id=local.index(1,1,1);
+        const std::array<std::size_t,6> ids={{
+            local.index(0,1,1),local.index(2,1,1),local.index(1,0,1),
+            local.index(1,2,1),local.index(1,1,0),local.index(1,1,2)}};
+        std::vector<double> field(local.points.size(),0.0);
+        std::vector<unsigned char> mask(field.size(),1);
+        mask[centre_id]=0;
+        const std::array<double,6> neighbour={{
+            .69606031994356499,.69654215926280594,.70986975491477056,
+            .71577899259395295,.69606031994356499,.69654215926280616}};
+        for(std::size_t f=0;f<6;++f) field[ids[f]]=neighbour[f];
+        const auto signed_residual=[&](double value) {
+            field[centre_id]=value;
+            WallDistanceAdvectionDiffusionResidualBreakdown row;
+            const auto abs_residual=wall_distance_pde_residual_inf(
+                WallDistanceMethod::ADVECTION_DIFFUSION,field,local,&mask,.08*h,nullptr,.25,&row);
+            expect(row.interior_samples==1 && row.max_residual_cell==centre_id &&
+                std::abs(abs_residual-std::abs(row.max_residual_lhs-1.0))<1e-13,
+                "N128 local witness residual provenance mismatch");
+            return row.max_residual_lhs-1.0;
+        };
+        const std::array<double,3> roots={{
+            .7058307992414128,.711122812391594,.7157588113105173}};
+        for(const auto root:roots) {
+            const auto f=signed_residual(root);
+            const auto left=signed_residual(root-1e-6*h);
+            const auto right=signed_residual(root+1e-6*h);
+            expect(std::abs(f)<1e-10 && left*right<0.0,
+                "N128 signed AD distinct root witness changed");
+            std::cout<<"N128 witness root="<<root<<" native_signed_residual="<<f
+                     <<" bracket_signs="<<left<<","<<right<<'\n';
+        }
     }
 
     // The old signed direction cancels at a symmetric ridge.

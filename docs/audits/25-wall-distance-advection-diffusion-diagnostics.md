@@ -106,3 +106,62 @@ The scalar row Newton solver now uses the prior cell value inside the unchanged 
 ### Late-cycle sampling
 
 The optional benchmark trace now measures every one of the final 24 budgeted sweeps and records the raw signed gradient, its norm and the normalized transport direction at the current worst residual row. Extra samples never participate in convergence acceptance; the original residual cadence and stopping gate remain unchanged. The unit test compares dense and ordinary tracing on the same initial state and checks ridge/cut gradient provenance. This is diagnostic only: a moving worst row is not a fixed spatial probe, and no global Jacobian or N128 repair is claimed.
+
+### Fixed spatial probes and short N128 multi-root witness (2026-12-30)
+
+The optional `probe_cells` records the centre and its six face neighbours
+(x-, x+, y-, y+, z-, z+) at each existing checkpoint, including dense-tail
+checks. It rejects fixed, out-of-range and non-interior/cut probe rows;
+it does not alter the update, residual or acceptance gates. The probes
+track a fixed stencil even when the location of the global maximum moves.
+
+A manual short diagnostic uses the same cube, Cartesian grid, initialisation
+and gamma as the native controlled benchmark, with a deliberately reduced
+diagnostic budget (not a qualification run):
+
+```sh
+g++ -O3 -std=c++17 -I src apps/verification/wall_distance_ad_short_probe.cpp -o /tmp/ad-short-probe
+/tmp/ad-short-probe 96 > /tmp/ad-short-probe.csv
+g++ -O2 -std=c++17 -I src tests/unit/test_wall_distance_advection_residual.cpp -o /tmp/ad-residual-test
+/tmp/ad-residual-test
+```
+
+Local GCC C++17 results on the diagnostic parent `dca74f47` plus probes:
+96 sweeps, global residual 1.19472173686855, non-converged, about 14.6 s
+(machine-specific). Sweep 4 matches the previously recorded native trace
+(0.3048065054). Two runs gave byte-identical probe CSVs (252 samples).
+A fixed-cell stencil at sweep 36, cell 21121, has centre 0.71394749462008444
+and neighbours [0.69606031994356499, 0.69654215926280594,
+0.70986975491477056, 0.71577899259395295, 0.69606031994356499,
+0.69654215926280616]. For these frozen neighbours the historical residual
+has three distinct, sign-changing roots:
+
+| Centre | Native signed residual |
+|---|---:|
+| 0.7058307992414128 | -1.18e-14 |
+| 0.7111228123915940 | -2.15e-14 |
+| 0.7157588113105173 | 5.77e-15 |
+
+The test replays the stencil using the native independent residual evaluator,
+checks one active interior row and checks opposite signs on either side of
+each root at distance 1e-6*h. In particular the middle root has a negative
+local slope. This removes the assumption of a unique monotone scalar root
+for the historical signed operator; it does not prove a global multiple-root
+solution or the cause of the terminal cycle.
+
+An uncommitted experimental point solve on active non-cut rows (frozen
+neighbours; safeguarded Newton/bisection, diffusion-only upper bound,
+same signed residual) gave 1.209865791310823 after 96 sweeps (~20.7 s),
+not converged. Do not integrate it as a numerical fix. The short results do
+not represent the 64,000-sweep qualification and do not justify changing
+thresholds or switching the gate to Godunov.
+
+Targeted local native unit test passed in Release-like GCC and ASan/UBSan
+(LeakSanitizer disabled because ptrace prevents it from running in the
+execution environment). The test additionally compares traced and untraced
+fields, residual, iteration count and convergence flag; verifies the
+snapshots against separate short solves and checks invalid probes. No
+full CMake/CI qualification is claimed. Next: branch-aware/globalized
+nonlinear continuation with independent original-residual and update
+certificates, then N64/N128 and geometry/monotonicity audit only if the
+short witnesses support it.
