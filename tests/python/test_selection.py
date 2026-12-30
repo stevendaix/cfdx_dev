@@ -130,3 +130,55 @@ def test_builders_reject_non_canonical_names() -> None:
         patch_selection_id("wall", region="fluid/solid")
     with pytest.raises(ValueError, match="invalid selection stable id"):
         region_selection_id("")
+
+
+@pytest.mark.parametrize(
+    "stable_id",
+    [
+        "patch:wa\nll",
+        "patch:wa\x00ll",
+        "patch:wa\ud800ll",
+        "region:default/patch:wall",
+        "region:default/patch:wall/face:0",
+        "patch:wall/face:" + "9" * 5000,
+        "patch:wall/face:" + str(2**64),
+    ],
+)
+def test_parse_selection_id_rejects_non_canonical_ids(stable_id) -> None:
+    from cfdx.selection import parse_selection_id
+
+    with pytest.raises(ValueError, match="invalid selection stable id"):
+        parse_selection_id(stable_id)
+
+
+def test_selection_builders_reject_control_and_non_string_names() -> None:
+    from cfdx.selection import face_selection_id, parse_selection_id, patch_selection_id
+
+    for bad_name in ("wa\nll", "wa\x7fll", "wa\ud800ll"):
+        with pytest.raises(ValueError, match="invalid selection stable id"):
+            patch_selection_id(bad_name)
+    for bad_value in (None, 17, b"wall"):
+        with pytest.raises(TypeError, match="invalid selection stable id"):
+            patch_selection_id(bad_value)
+        with pytest.raises(TypeError, match="invalid selection stable id"):
+            parse_selection_id(bad_value)
+    with pytest.raises(ValueError, match="invalid selection stable id"):
+        face_selection_id("patch:wall", 2**64)
+    assert face_selection_id("patch:wall", 2**64 - 1).endswith(str(2**64 - 1))
+
+
+def test_selection_label_rejects_inconsistent_targets() -> None:
+    from cfdx.selection import SelectionTarget, selection_label
+
+    inconsistent = [
+        SelectionTarget("face", "patch:wall/face:0", "wall"),
+        SelectionTarget("patch", "patch:", ""),
+        SelectionTarget("patch", "patch:wall", "wall", region=""),
+        SelectionTarget("patch", "patch:wall", "wall", region="default"),
+        SelectionTarget("region", "region:fluid", "fluid", face_index=0),
+    ]
+    for target in inconsistent:
+        with pytest.raises(ValueError, match="invalid selection stable id"):
+            selection_label(target)
+    with pytest.raises(TypeError, match="invalid selection stable id"):
+        selection_label("patch:wall")

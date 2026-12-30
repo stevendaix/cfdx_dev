@@ -89,8 +89,13 @@ _PRECONDITIONER_KEYS = {
 }
 
 
-def _normalise(value: str) -> str:
-    return " ".join(str(value).strip().lower().replace("-", "_").split())
+def _normalise(value: object) -> str:
+    # A non-string setting (only reachable by bypassing schema validation)
+    # normalises to empty so build emits nothing and validate reports it,
+    # instead of stringifying 123/None into a plausible-looking scheme.
+    if not isinstance(value, str):
+        return ""
+    return " ".join(value.strip().lower().replace("-", "_").split())
 
 
 def _add(
@@ -143,49 +148,71 @@ def validate_numerical_selection(numerics: NumericalScheme) -> list[str]:
     adapter-specific scheme name from disappearing into a default.
     """
     errors: list[str] = []
-    checks = (
+    recorded_unmapped = [
+        entry.strip()
+        for entry in numerics.unmapped_settings
+        if isinstance(entry, str) and entry.strip()
+    ]
+    # Families every converted case must select explicitly. An empty
+    # canonical field used to pass validation while build emitted no
+    # entry, so the solver silently fell back to its own default. The
+    # one legitimate empty case is convection left blank by an adapter
+    # that recorded the unmappable source value instead (SU2/JST).
+    required = (
         ("gradient", numerics.gradient_operator, _GRADIENT_KEYS),
         ("convection", numerics.momentum_scheme, _CONVECTION_KEYS),
         ("interpolation", numerics.momentum_interpolation, _INTERPOLATION_KEYS),
         ("pressure_velocity", numerics.coupled_solver, _PRESSURE_VELOCITY_KEYS),
-        ("schur", numerics.coupled_schur, _SCHUR_KEYS),
     )
-    for family, value, mapping in checks:
-        if str(value).strip() and _normalise(value) not in mapping:
+    for family, value, mapping in required:
+        if not isinstance(value, str):
+            errors.append(f"invalid numerical setting for {family}: {value!r}")
+        elif not value.strip():
+            if family == "convection" and any(
+                entry.lower().startswith("convection") for entry in recorded_unmapped
+            ):
+                continue
+            errors.append(f"missing numerical setting for {family}")
+        elif _normalise(value) not in mapping:
             errors.append(f"unmapped numerical setting for {family}: {value!r}")
+    schur = numerics.coupled_schur
+    if not isinstance(schur, str):
+        errors.append(f"invalid numerical setting for schur: {schur!r}")
+    elif schur.strip() and _normalise(schur) not in _SCHUR_KEYS:
+        errors.append(f"unmapped numerical setting for schur: {schur!r}")
 
     # A coupled production solve is incomplete without an explicit Schur
     # selection. The C++ production boundary already enforces this invariant;
     # keep the Python selection contract equally strict so a case cannot pass
     # adapter validation while remaining ambiguous at the solver boundary.
-    if (
-        _normalise(numerics.coupled_solver) == "coupled"
-        and not str(numerics.coupled_schur).strip()
+    if _normalise(numerics.coupled_solver) == "coupled" and not (
+        isinstance(numerics.coupled_schur, str) and numerics.coupled_schur.strip()
     ):
         errors.append(
             "coupled production solver requires an explicit Schur numerical selection"
         )
 
-    transient = _normalise(numerics.transient_scheme)
-    if transient not in ("", "steady") and transient not in _TEMPORAL_KEYS:
+    if not isinstance(numerics.transient_scheme, str):
         errors.append(
-            f"unmapped numerical setting for temporal: {numerics.transient_scheme!r}"
+            f"invalid numerical setting for temporal: {numerics.transient_scheme!r}"
         )
+    else:
+        transient = _normalise(numerics.transient_scheme)
+        if transient not in ("", "steady") and transient not in _TEMPORAL_KEYS:
+            errors.append(
+                f"unmapped numerical setting for temporal: {numerics.transient_scheme!r}"
+            )
 
-    if (
-        numerics.linear_solver
-        and _normalise(numerics.linear_solver) not in _LINEAR_SOLVER_KEYS
+    for family, value, mapping in (
+        ("linear_solver", numerics.linear_solver, _LINEAR_SOLVER_KEYS),
+        ("preconditioner", numerics.preconditioner, _PRECONDITIONER_KEYS),
     ):
-        errors.append(
-            f"unmapped numerical setting for linear_solver: {numerics.linear_solver!r}"
-        )
-    if (
-        numerics.preconditioner
-        and _normalise(numerics.preconditioner) not in _PRECONDITIONER_KEYS
-    ):
-        errors.append(
-            f"unmapped numerical setting for preconditioner: {numerics.preconditioner!r}"
-        )
-    for entry in numerics.unmapped_settings:
+        if not isinstance(value, str):
+            errors.append(f"invalid numerical setting for {family}: {value!r}")
+        elif value.strip() and _normalise(value) not in mapping:
+            errors.append(f"unmapped numerical setting for {family}: {value!r}")
+    # Blank recorded entries carry no source value to report; duplicates
+    # would otherwise repeat the same blocking gap.
+    for entry in dict.fromkeys(recorded_unmapped):
         errors.append(f"unmapped numerical setting for {entry}")
     return errors

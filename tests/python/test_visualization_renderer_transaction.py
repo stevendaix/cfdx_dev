@@ -90,3 +90,22 @@ def test_successful_filter_commits_pipeline_after_renderer_success():
     assert view._rendered_dataset is not view.data
     assert view._rendered_dataset.history[0][0] == "clip"
     assert view.plotter.clears == 1
+
+
+def test_pipeline_operations_are_normalized_and_strictly_indexed():
+    normal = [1.0, 0, 0]
+    operation = VisualizationOperation.slice(normal)
+    normal[0] = float("nan")
+    assert operation.normal == (1.0, 0.0, 0.0)
+    with pytest.raises(ValueError, match="plane normal"):
+        VisualizationOperation.slice({1.0: 0, 0.0: 0, 2.0: 0})
+    with pytest.raises(ValueError, match="does not take a field"):
+        VisualizationOperation(kind="slice", scalars="p")
+    pipeline = VisualizationPipeline(
+        [VisualizationOperation.slice(), VisualizationOperation.clip()]
+    )
+    assert isinstance(pipeline.operations, tuple)
+    with pytest.raises(TypeError, match="index must be an integer"):
+        pipeline.remove(True)
+    with pytest.raises(TypeError, match="VisualizationOperation"):
+        VisualizationPipeline(operations=("slice",))

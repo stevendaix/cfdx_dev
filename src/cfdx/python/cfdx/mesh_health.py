@@ -8,6 +8,8 @@ Cells without an internal face are unassessed rather than silently scored 0.
 from __future__ import annotations
 
 import math
+import os
+import unicodedata
 from dataclasses import dataclass
 from itertools import pairwise
 from pathlib import Path
@@ -81,28 +83,145 @@ class MeshHealthSummary:
         }
 
 
+def _exact_int(value: object) -> int | None:
+    if isinstance(value, bool):
+        return None
+    try:
+        # Direct call: operator.index would launder a bool result to 1.
+        result = value.__index__()  # type: ignore[union-attr]
+    except Exception:  # noqa: BLE001 - a hostile __index__ is invalid input
+        return None
+    # The __index__ result itself must be an exact int (not a bool).
+    return result if type(result) is int else None
+
+
 def _validated_signature(
     file_signature: tuple[int, int, int, int],
 ) -> tuple[int, int, int, int]:
+    # Exact container only: a subclass may lie about its length or
+    # raise from iteration instead of yielding the four components.
+    if type(file_signature) not in (tuple, list) or len(file_signature) != 4:
+        raise ValueError("invalid source signature")
+    values = tuple(_exact_int(v) for v in file_signature)
+    # st_dev/st_ino/st_size are non-negative, but st_mtime_ns is negative
+    # for a file timestamped before the epoch. All four are int64 stat
+    # fields (same bounds as the case-file panel signature contract).
+    limit = 2**63 - 1
     if (
-        not isinstance(file_signature, (tuple, list))
-        or len(file_signature) != 4
-        or any(
-            isinstance(v, bool) or not isinstance(v, (int, np.integer)) or v < 0
-            for v in file_signature
-        )
+        any(v is None for v in values)
+        or any(not 0 <= v <= limit for v in values[:3])  # type: ignore[operator]
+        or not -(2**63) <= values[3] <= limit  # type: ignore[operator]
     ):
         raise ValueError("invalid source signature")
-    return tuple(int(v) for v in file_signature)
+    return values  # type: ignore[return-value]
+
+
+def _validated_source(value: object) -> str:
+    """Text path identity that survives JSON/text rendering unchanged."""
+    try:
+        raw = os.fspath(value) if isinstance(value, (str, os.PathLike)) else None
+    except Exception:  # noqa: BLE001 - a hostile __fspath__ is invalid input
+        raise ValueError("source_file must be a non-empty path") from None
+    if not isinstance(raw, str):
+        raise ValueError("source_file must be a non-empty path")  # noqa: TRY004
+    try:
+        # Normalize to an exact str through the C encoder so a hostile
+        # str subclass cannot override strip/encode/iteration below.
+        text = str.encode(raw, "utf-8").decode("utf-8")
+    except UnicodeEncodeError:
+        raise ValueError("source_file must be a non-empty path") from None
+    if not text.strip() or any(
+        unicodedata.category(char) in {"Cc", "Cf", "Cs"} or char in "\u2028\u2029"
+        for char in text
+    ):
+        raise ValueError("source_file must be a non-empty path")
+    return text
+
+
+def _validated_limit(limit: object, name: str) -> float:
+    if isinstance(limit, bool) or not isinstance(
+        limit, (int, float, np.integer, np.floating)
+    ):
+        raise ValueError(  # noqa: TRY004
+            f"{name} alert threshold must be a positive finite number"
+        )
+    try:
+        # Bypass a hostile __float__/__int__ override on a subclass;
+        # NumPy scalars keep their own exact conversion.
+        if isinstance(limit, (np.integer, np.floating)):
+            value = float(limit)
+        elif isinstance(limit, float):
+            value = float.__float__(limit)
+        else:
+            value = float(int.__int__(limit))  # type: ignore[arg-type]
+    except Exception:  # noqa: BLE001 - hostile/overflowing limit is invalid
+        raise ValueError(
+            f"{name} alert threshold must be a positive finite number"
+        ) from None
+    if not math.isfinite(value) or value <= 0:
+        raise ValueError(f"{name} alert threshold must be a positive finite number")
+    return value
+
+
+def _reject_coerced_values(values: object, *, name: str, depth: int = 0) -> None:
+    """Reject inputs NumPy would silently read as plausible measurements.
+
+    A bool array is caught by the dtype check, but a bool mixed into a
+    list of floats is coerced to 1.0/0.0 before any dtype exists, and
+    bytearray/bytes-like memoryviews are read as their octet values.
+    """
+    if isinstance(values, (bool, np.bool_, bytes, bytearray)) or (
+        isinstance(values, memoryview) and values.format in (None, "B", "b", "c")
+    ):
+        raise ValueError(f"{name} must contain real numbers")
+    if depth > 8:
+        raise ValueError(f"{name} must contain real numbers")
+    if isinstance(values, (list, tuple)):
+        # Iterate the underlying storage so a subclass cannot hide a
+        # coerced entry behind a hostile __iter__.
+        items = (
+            list.__iter__(values)
+            if isinstance(values, list)
+            else tuple.__iter__(values)
+        )  # type: ignore[arg-type]
+        for item in items:
+            _reject_coerced_values(item, name=name, depth=depth + 1)
+    elif isinstance(values, np.ndarray) and values.dtype.kind in "bO":
+        for item in values.flat:
+            _reject_coerced_values(item, name=name, depth=depth + 1)
 
 
 def _metric_array(values: object, *, name: str) -> np.ndarray:
-    data = np.asarray(values)
+    _reject_coerced_values(values, name=name)
+    try:
+        data = np.asarray(values)
+    except Exception:  # noqa: BLE001 - hostile __array__/ragged is invalid
+        raise ValueError(f"{name} must contain real numbers") from None
     # Bool/complex/string arrays would silently coerce to plausible floats
     # (True -> 1.0, 0.5+2j -> 0.5); only real numeric measurements count.
     if data.dtype.kind not in "fiu":
         raise ValueError(f"{name} must contain real numbers")
-    return data.astype(float)
+    if data.dtype.kind == "f" and data.dtype.itemsize > 8:
+        # Wider floats (longdouble) must survive the float64 summary:
+        # a finite 1e4000 would become inf and 1e-4000 a silent 0.0.
+        with np.errstate(over="ignore", under="ignore"):
+            converted = data.astype(float)
+        unrepresentable = (
+            np.isfinite(data)
+            & (data != 0)
+            & ((converted == 0) | ~np.isfinite(converted))
+        )
+        if np.any(unrepresentable):
+            raise ValueError(f"{name} must be representable in float64")
+        return converted
+    if data.dtype.kind in "iu" and np.any((data > 2**53) | (data < -(2**53))):
+        # An integer metric beyond float64's exact range would be
+        # summarized as a different, rounded measurement.
+        raise ValueError(f"{name} must be representable in float64")
+    try:
+        return data.astype(float)
+    except Exception:  # noqa: BLE001 - hostile array subclass is invalid
+        raise ValueError(f"{name} must contain real numbers") from None
 
 
 def _distribution(
@@ -112,14 +231,9 @@ def _distribution(
     unit: str,
     limit: float,
     bins: tuple[float, ...],
+    maximum_value: float | None = None,
 ) -> MetricDistribution:
-    if (
-        not isinstance(limit, (int, float, np.integer, np.floating))
-        or isinstance(limit, bool)
-        or not math.isfinite(limit)
-        or limit <= 0
-    ):
-        raise ValueError(f"{name} alert threshold must be a positive finite number")
+    limit = _validated_limit(limit, name)
     data = _metric_array(values, name=name)
     if data.ndim != 1:
         raise ValueError(f"{name} must be one-dimensional")
@@ -129,6 +243,8 @@ def _distribution(
     valid = data[np.isfinite(data)]
     if np.any(valid < 0):
         raise ValueError(f"{name} contains negative values")
+    if maximum_value is not None and np.any(valid > maximum_value):
+        raise ValueError(f"{name} exceeds {maximum_value:g}")
     distribution = []
     for lower, upper in pairwise(bins):
         count = int(np.count_nonzero((valid >= lower) & (valid < upper)))
@@ -159,32 +275,28 @@ def summarize_mesh_health(
     top_n: int = 20,
 ) -> MeshHealthSummary:
     """Summarize only evaluated cells, preserving source identity and bounds."""
-    if (
-        isinstance(top_n, bool)
-        or not isinstance(top_n, (int, np.integer))
-        or not 1 <= top_n <= 100
-    ):
+    top = _exact_int(top_n)
+    if top is None or not 1 <= top <= 100:
         raise ValueError("top_n must be between 1 and 100")
-    top_n = int(top_n)
     signature = _validated_signature(file_signature)
-    if not isinstance(source_file, (str, Path)) or not str(source_file).strip():
-        raise ValueError("source_file must be a non-empty path")
-    face_count = report.internal_face_count
-    if (
-        isinstance(face_count, bool)
-        or not isinstance(face_count, (int, np.integer))
-        or face_count < 0
-    ):
+    source = _validated_source(source_file)
+    try:
+        face_count = _exact_int(report.internal_face_count)
+        raw_scores = report.cell_skewness
+        raw_angles = report.cell_non_orthogonality_deg
+    except Exception:  # noqa: BLE001 - hostile report attribute is invalid
+        raise ValueError("report must be a VolumeSkewnessReport") from None
+    if face_count is None or not 0 <= face_count <= 2**63 - 1:
         raise ValueError("internal_face_count must be a non-negative integer")
-    scores = _metric_array(
-        report.cell_skewness, name="cell maximum internal-face skewness"
-    )
+    scores = _metric_array(raw_scores, name="cell maximum internal-face skewness")
     angles = _metric_array(
-        report.cell_non_orthogonality_deg,
+        raw_angles,
         name="cell maximum face non-orthogonality",
     )
     if scores.shape != angles.shape:
         raise ValueError("mesh metrics must share the same cell index range")
+    if scores.ndim != 1 or scores.size == 0:
+        raise ValueError("mesh metrics must cover at least one cell")
     skew = _distribution(
         scores,
         name="cell maximum internal-face skewness",
@@ -198,9 +310,11 @@ def summarize_mesh_health(
         unit="deg",
         limit=non_orthogonality_alert_deg,
         bins=_ANGLE_BINS,
+        maximum_value=180.0,
     )
     evaluated = np.flatnonzero(np.isfinite(scores))
-    worst_order = evaluated[np.argsort(scores[evaluated], kind="stable")[::-1]][:top_n]
+    # Stable descending order: equal scores keep ascending cell ids.
+    worst_order = evaluated[np.argsort(-scores[evaluated], kind="stable")][:top]
     worst = tuple(
         (
             int(i),
@@ -215,7 +329,7 @@ def summarize_mesh_health(
         skewness=skew,
         non_orthogonality=angle,
         worst_cells=worst,
-        source_file=str(source_file),
+        source_file=source,
         file_signature=signature,
     )
 
@@ -228,7 +342,18 @@ def analyze_mesh_health_file(
     non_orthogonality_alert_deg: float = 70.0,
 ) -> MeshHealthSummary:
     """Run the existing guarded HDF5 loader; reject files modified mid-read."""
-    source = Path(path)
+    source = Path(_validated_source(path))
+    skewness_alert = _validated_limit(
+        skewness_alert, "cell maximum internal-face skewness"
+    )
+    non_orthogonality_alert_deg = _validated_limit(
+        non_orthogonality_alert_deg, "cell maximum face non-orthogonality"
+    )
+    expected = (
+        _validated_signature(expected_signature)
+        if expected_signature is not None
+        else None
+    )
     stat = source.stat()
     signature = (
         int(stat.st_dev),
@@ -236,9 +361,7 @@ def analyze_mesh_health_file(
         int(stat.st_size),
         int(stat.st_mtime_ns),
     )
-    if expected_signature is not None and (
-        _validated_signature(expected_signature) != signature
-    ):
+    if expected is not None and expected != signature:
         raise RuntimeError("mesh has changed since it was inspected")
     report = analyze_cfdx_volume_skewness(
         source,

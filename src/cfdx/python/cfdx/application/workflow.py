@@ -2,9 +2,10 @@
 
 from __future__ import annotations
 
-from collections.abc import Iterable
+from collections.abc import Iterable, Mapping
 from dataclasses import dataclass
 from enum import Enum
+from typing import Any
 
 from ..session import CFDXSession, SimulationState
 from .postprocessing import build_post_processing_registry
@@ -24,6 +25,18 @@ class WorkflowStatus(str, Enum):
     CONDITIONAL = "conditional"
 
 
+def _require_text(value: Any, what: str, *, allow_empty: bool = False) -> str:
+    if not isinstance(value, str) or (not allow_empty and not value.strip()):
+        raise ValueError(
+            f"{what} must be a {'string' if allow_empty else 'non-empty string'}"
+        )
+    try:
+        value.encode("utf-8")
+    except UnicodeEncodeError as exc:
+        raise ValueError(f"{what} must be encodable as UTF-8") from exc
+    return value
+
+
 @dataclass(frozen=True)
 class WorkflowStepState:
     id: str
@@ -32,6 +45,17 @@ class WorkflowStepState:
     status: WorkflowStatus
     parent: str | None = None
     message: str | None = None
+
+    def __post_init__(self) -> None:
+        _require_text(self.id, "workflow step id")
+        _require_text(self.label, "workflow step label")
+        _require_text(self.kind, "workflow step kind")
+        if not isinstance(self.status, WorkflowStatus):
+            raise TypeError("workflow step status must be a WorkflowStatus")
+        if self.parent is not None:
+            _require_text(self.parent, "workflow step parent")
+        if self.message is not None:
+            _require_text(self.message, "workflow step message", allow_empty=True)
 
 
 _WORKFLOW_GROUPS = {
@@ -80,18 +104,22 @@ _NODE_LABELS = {
     "probes": "Probes",
     "reports": "Reports",
 }
+_NODE_IDS = frozenset(_NODE_LABELS)
+_GROUP_ID_SET = frozenset(_GROUP_IDS.values())
+# Diagnostic severity ranking: a node keeps its most severe diagnostic, so a
+# later warning can never mask an earlier error on the same node.
+_SEVERITY_RANK = {"info": 0, "warning": 1, "error": 2, "critical": 2}
 
 
 def diagnostic_node_id(path: str) -> str | None:
     """Map shared validation paths to stable workflow nodes."""
+    if not isinstance(path, str):
+        raise TypeError("diagnostic path must be a string")
     root = path.split(".", 1)[0] if path else ""
+    if root in _NODE_IDS:
+        return root
     return {
         "name": "geometry",
-        "mesh": "mesh",
-        "physics": "physics",
-        "materials": "materials",
-        "boundaries": "boundaries",
-        "numerics": "numerics",
         "execution": "solver",
     }.get(root)
 
@@ -143,35 +171,104 @@ def _post_processing_availability() -> dict[str, WorkflowStatus]:
     return mapping
 
 
+def _diagnostic_field(diagnostic: Any, name: str) -> Any:
+    if isinstance(diagnostic, Mapping):
+        return diagnostic.get(name)
+    return getattr(diagnostic, name, None)
+
+
+def _collect_diagnostics(
+    diagnostics: Iterable[object],
+) -> dict[str, tuple[WorkflowStatus, str]]:
+    if diagnostics is None or isinstance(diagnostics, (str, bytes, Mapping)):
+        raise TypeError("diagnostics must be an iterable of diagnostic objects")
+    by_node: dict[str, tuple[int, WorkflowStatus, str]] = {}
+    for diagnostic in diagnostics:
+        raw_node = _diagnostic_field(diagnostic, "node_id")
+        if raw_node is None or raw_node == "":
+            path = _diagnostic_field(diagnostic, "path")
+            node_id = diagnostic_node_id("" if path is None else path)
+            if node_id is None:
+                # A diagnostic whose path names no workflow node stays in
+                # ApplicationState.diagnostics; it simply has no node here.
+                continue
+        else:
+            node_id = _require_text(raw_node, "diagnostic node_id")
+            if node_id not in _NODE_IDS and node_id not in _GROUP_ID_SET:
+                raise ValueError(f"unknown diagnostic node_id: {node_id!r}")
+        severity = _diagnostic_field(diagnostic, "severity")
+        if severity is None:
+            severity = "warning"
+        if (
+            not isinstance(severity, str)
+            or severity.strip().lower() not in _SEVERITY_RANK
+        ):
+            raise ValueError(f"unknown diagnostic severity: {severity!r}")
+        rank = _SEVERITY_RANK[severity.strip().lower()]
+        if rank == 0:
+            # Info is not a problem: it must not paint the node warning.
+            continue
+        message = _diagnostic_field(diagnostic, "message")
+        if message is None:
+            message = ""
+        _require_text(message, "diagnostic message", allow_empty=True)
+        status = WorkflowStatus.ERROR if rank == 2 else WorkflowStatus.WARNING
+        previous = by_node.get(node_id)
+        if previous is None or rank > previous[0]:
+            by_node[node_id] = (rank, status, message)
+    return {node: (status, message) for node, (_, status, message) in by_node.items()}
+
+
+def _configured_mapping(case: Any, name: str) -> bool:
+    value = getattr(case, name, None)
+    if not isinstance(value, dict):
+        raise TypeError(f"case.{name} must be a mapping")
+    return bool(value)
+
+
+def _configured_text(value: Any, what: str) -> bool:
+    if value is None:
+        return False
+    if not isinstance(value, str):
+        raise TypeError(f"{what} must be a string or None")
+    return bool(value.strip())
+
+
+def _run_status(state: SimulationState) -> WorkflowStatus:
+    if state is SimulationState.FAILED:
+        return WorkflowStatus.ERROR
+    if state in {
+        SimulationState.RUNNING,
+        SimulationState.PAUSED,
+        SimulationState.STOPPED,
+        SimulationState.CONVERGED,
+    }:
+        return WorkflowStatus.COMPLETE
+    # CREATED / VALIDATING / READY: the solver has not run yet, so the Run
+    # node must not render complete.
+    return WorkflowStatus.NOT_CONFIGURED
+
+
 def build_workflow_state(
     session: CFDXSession,
     *,
     diagnostics: Iterable[object] = (),
 ) -> tuple[WorkflowStepState, ...]:
-    diagnostic_by_node: dict[str, tuple[WorkflowStatus, str]] = {}
-    for diagnostic in diagnostics:
-        node_id = getattr(diagnostic, "node_id", None) or diagnostic_node_id(
-            getattr(diagnostic, "path", "")
-        )
-        message = getattr(diagnostic, "message", None)
-        severity = str(getattr(diagnostic, "severity", "warning")).lower()
-        if node_id is None:
-            continue
-        status = (
-            WorkflowStatus.ERROR
-            if severity in {"error", "critical"}
-            else WorkflowStatus.WARNING
-        )
-        diagnostic_by_node[str(node_id)] = (status, str(message or ""))
+    if not isinstance(session, CFDXSession):
+        raise TypeError("session must be a CFDXSession")
+    if not isinstance(session.state, SimulationState):
+        raise TypeError("session state must be a SimulationState")
+    diagnostic_by_node = _collect_diagnostics(diagnostics)
 
+    case = session.case
     configured = {
         "geometry": False,
-        "mesh": False,
-        "physics": bool(session.case.physics),
-        "materials": bool(session.case.materials),
-        "boundaries": bool(session.case.boundaries),
-        "numerics": bool(session.case.numerics),
-        "solver": bool(session.case.execution.solver),
+        "mesh": _configured_text(case.execution.mesh, "case.execution.mesh"),
+        "physics": _configured_mapping(case, "physics"),
+        "materials": _configured_mapping(case, "materials"),
+        "boundaries": _configured_mapping(case, "boundaries"),
+        "numerics": _configured_mapping(case, "numerics"),
+        "solver": _configured_text(case.execution.solver, "case.execution.solver"),
     }
     availability = _post_processing_availability()
     steps: list[WorkflowStepState] = []
@@ -186,11 +283,7 @@ def build_workflow_state(
             if node_id in {"check", "initialize", "monitor", "checkpoint"}:
                 status = WorkflowStatus.NOT_CONFIGURED
             elif node_id == "run":
-                status = (
-                    WorkflowStatus.COMPLETE
-                    if session.state is not SimulationState.CREATED
-                    else WorkflowStatus.NOT_CONFIGURED
-                )
+                status = _run_status(session.state)
             elif node_id in availability:
                 status = availability[node_id]
             else:
@@ -223,8 +316,18 @@ def build_workflow_state(
             group_status = WorkflowStatus.COMPLETE
         else:
             group_status = WorkflowStatus.NOT_CONFIGURED
+        group_message = None
+        if group_id in diagnostic_by_node:
+            diag_status, group_message = diagnostic_by_node[group_id]
+            # A diagnostic aimed at the group itself is honoured unless a
+            # child already reports something at least as severe.
+            rank = {WorkflowStatus.WARNING: 1, WorkflowStatus.ERROR: 2}
+            if rank.get(diag_status, 0) >= rank.get(group_status, 0):
+                group_status = diag_status
+            else:
+                group_message = None
         steps[-len(node_ids) - 1] = WorkflowStepState(
-            group_id, _GROUP_LABELS[group], group, group_status
+            group_id, _GROUP_LABELS[group], group, group_status, None, group_message
         )
     return tuple(steps)
 
@@ -232,4 +335,11 @@ def build_workflow_state(
 def workflow_children(
     state: Iterable[WorkflowStepState], parent: str | None
 ) -> tuple[WorkflowStepState, ...]:
-    return tuple(step for step in state if step.parent == parent)
+    if parent is not None:
+        _require_text(parent, "workflow parent")
+    if state is None or isinstance(state, (str, bytes, Mapping)):
+        raise TypeError("state must be an iterable of WorkflowStepState")
+    steps = tuple(state)
+    if not all(isinstance(step, WorkflowStepState) for step in steps):
+        raise TypeError("state must contain only WorkflowStepState")
+    return tuple(step for step in steps if step.parent == parent)

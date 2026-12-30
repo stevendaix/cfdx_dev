@@ -8,6 +8,8 @@ The sampled-face fraction and original face IDs remain explicit.
 from __future__ import annotations
 
 import math
+import operator
+import os
 from dataclasses import dataclass
 from pathlib import Path
 
@@ -27,6 +29,8 @@ class SurfacePreview:
 
     @property
     def coverage(self) -> float:
+        if self.n_boundary_faces <= 0:
+            return 0.0
         return float(len(self.original_face_ids)) / self.n_boundary_faces
 
 
@@ -57,8 +61,27 @@ def read_surface_preview(
     are bounded by max_faces/max_vertices. Never use the returned face order
     as a CFDX cell index; only original_face_ids are stable.
     """
-    if not 1 <= max_faces <= 20000 or not 3 <= max_vertices <= 100000:
-        raise ValueError("unsafe surface preview budget")
+    # Normalize through __index__ before applying the caps: comparing or
+    # int()-converting the raw object would let a registered Integral with
+    # lying comparisons / a divergent __int__ widen the documented budgets.
+    budgets = []
+    for value, low, high in ((max_faces, 1, 20000), (max_vertices, 3, 100000)):
+        if isinstance(value, bool):
+            raise ValueError("unsafe surface preview budget")  # noqa: TRY004
+        try:
+            normalized = operator.index(value)
+        except Exception as exc:
+            raise ValueError("unsafe surface preview budget") from exc
+        if type(normalized) is not int or not low <= normalized <= high:
+            raise ValueError("unsafe surface preview budget")
+        budgets.append(normalized)
+    max_faces, max_vertices = budgets
+    if (
+        not isinstance(path, (str, os.PathLike))
+        or not isinstance(os.fspath(path), str)
+        or not os.fspath(path)
+    ):
+        raise ValueError("surface preview path must be a non-empty path")
     path = Path(path)
     if path.is_symlink():
         raise ValueError("surface preview refuses a symbolic-link input")
@@ -77,6 +100,9 @@ def read_surface_preview(
             or np.any(np.diff(patch_offsets) < 0)
             or offsets.size < 2
         ):
+            raise ValueError("broken patch/face offsets")
+        face_endpoints = np.asarray(offsets[[0, -1]], dtype=np.int64)
+        if face_endpoints[0] != 0 or face_endpoints[1] != vertices.size:
             raise ValueError("broken patch/face offsets")
         count = int(bfaces.size)
         if count < 1:
@@ -106,6 +132,8 @@ def read_surface_preview(
         polys = [
             np.asarray(vertices[a:b], dtype=np.int64) for a, b in zip(starts, stops)
         ]
+        if any(len(np.unique(polygon)) != len(polygon) for polygon in polys):
+            raise ValueError("boundary polygon has repeated vertices")
         polygons = [polys[index] for index in inv]
         all_ids = np.concatenate(polygons)
         unique_ids, map_back = np.unique(all_ids, return_inverse=True)

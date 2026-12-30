@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import importlib.util
 import json
 
 import h5py
@@ -11,6 +12,13 @@ from cfdx.convex_polyhedral_remap import conservative_convex_remap
 from cfdx.simulation_compare import IncompatibleSimulations
 from cfdx.volume_partitions import read_volume_partition
 from test_workbench_lot9_industrial import make_cartesian_case
+
+# SciPy is the optional cfdx[remap] extra (pyproject.toml), not a core
+# dependency: without it the convex remap refuses explicitly, so its tests
+# skip like the PyVista/PySide6/VTK ones below instead of failing.
+requires_scipy = pytest.mark.skipif(
+    importlib.util.find_spec("scipy") is None, reason="SciPy optional (cfdx[remap])"
+)
 
 
 def _sheared(path):
@@ -56,6 +64,7 @@ def _tetra_case(path, vertices, cells, values):
     return path
 
 
+@requires_scipy
 def test_convex_remap_affine_sheared_hexahedra(tmp_path):
     a = _sheared(
         make_cartesian_case(
@@ -76,6 +85,7 @@ def test_convex_remap_affine_sheared_hexahedra(tmp_path):
         conservative_box_remap(a, b, "/fields/scalar/T")
 
 
+@requires_scipy
 def test_skewed_tetrahedron_to_four_tetrahedra_conserves_mass(tmp_path):
     verts = [[0.0, 0.0, 0.0], [2.0, 0.0, 0.2], [0.0, 1.0, 0.1], [0.1, 0.1, 1.5]]
     inner = np.mean(verts, axis=0).tolist()
@@ -94,6 +104,7 @@ def test_skewed_tetrahedron_to_four_tetrahedra_conserves_mass(tmp_path):
     assert backwards.relative_conservation_error < 1e-8
 
 
+@requires_scipy
 def test_rejects_incomplete_convex_domain(tmp_path):
     a = make_cartesian_case(tmp_path / "a.h5", [(0, 0.5), (0.5, 1)], [1.0, 2.0])
     b = make_cartesian_case(tmp_path / "b.h5", [(0, 0.5), (0.6, 1)], [1.0, 2.0])
@@ -103,6 +114,7 @@ def test_rejects_incomplete_convex_domain(tmp_path):
         conservative_convex_remap(a, b, "/fields/scalar/T")
 
 
+@requires_scipy
 def test_rejects_invalid_open_polyhedral_cell(tmp_path):
     path = make_cartesian_case(tmp_path / "bad.h5", [(0, 1)], [1.0])
     other = make_cartesian_case(tmp_path / "good.h5", [(0, 1)], [1.0])
@@ -113,6 +125,7 @@ def test_rejects_invalid_open_polyhedral_cell(tmp_path):
         conservative_convex_remap(path, other, "/fields/scalar/T")
 
 
+@requires_scipy
 def test_convex_rejects_nonplanar_and_symlink(tmp_path):
     a = make_cartesian_case(tmp_path / "a.h5", [(0, 1)], [1.0])
     b = make_cartesian_case(tmp_path / "b.h5", [(0, 1)], [1.0])
@@ -195,7 +208,7 @@ def test_volume_partition_reconstructs_native_vtk_polyhedron(tmp_path):
 @pytest.mark.skipif(
     __import__("importlib").util.find_spec("PySide6") is None, reason="Qt optional"
 )
-def test_volume_tile_editor_emits_real_request_without_starting_solver():
+def test_volume_tile_editor_emits_real_request_without_starting_solver(tmp_path):
     from cfdx.industrial_tools_panel import IndustrialToolsPanel
     from PySide6.QtWidgets import QApplication
 
@@ -203,12 +216,22 @@ def test_volume_tile_editor_emits_real_request_without_starting_solver():
     panel = IndustrialToolsPanel()
     sent = []
     panel.volume_partition_requested.connect(lambda *args: sent.append(args))
-    panel.volume_file.setText("/tmp/test.cfdx.h5")
+    panel.volume_file.setText(str(tmp_path / "missing.cfdx.h5"))
     panel.volume_start.setValue(12)
     panel.volume_count.setValue(48)
     panel.volume_scalar.setText("/fields/scalar/T")
     panel.request_volume_partition()
-    assert sent == [("/tmp/test.cfdx.h5", 12, 48, "/fields/scalar/T")]
+    assert sent == []
+    assert "existing regular HDF5 file" in panel.volume_note.text()
+    source = make_cartesian_case(
+        tmp_path / "volume.cfdx.h5",
+        [(i, i + 1) for i in range(60)],
+        list(range(60)),
+    )
+    panel.volume_file.setText(str(source))
+    panel.request_volume_partition()
+    assert sent == [(str(source), 12, 48, "/fields/scalar/T")]
+    assert "Requested volume tile 12-59" in panel.volume_note.text()
     panel.close()
     app.processEvents()
 
@@ -258,3 +281,148 @@ def test_actual_polyhedron_tile_is_accepted_by_native_vtk(tmp_path):
     assert cell.GetCellType() == vtk.VTK_POLYHEDRON
     assert cell.GetNumberOfEdges() == 12
     assert cell.GetBounds() == pytest.approx((0, 1, 0, 1, 0, 1))
+
+
+def _scaled(path, scale):
+    with h5py.File(path, "r+") as h5:
+        points = h5["points"][:] * scale
+        del h5["points"]
+        h5.create_dataset("points", data=points)
+    return path
+
+
+@requires_scipy
+@pytest.mark.parametrize("scale", [1e-30, 1e-9, 1e30, 1e100])
+def test_convex_remap_is_coordinate_scale_invariant(tmp_path, scale):
+    """The same mesh in nanometres or gigametres must remap identically.
+
+    Absolute tolerance floors used to reject small-scale meshes outright
+    (and Qhull overflowed at large scales), although the transfer only
+    depends on volume ratios.
+    """
+    a = _scaled(
+        make_cartesian_case(tmp_path / "a.h5", [(0, 0.5), (0.5, 1)], [1.0, 3.0]),
+        scale,
+    )
+    b = _scaled(make_cartesian_case(tmp_path / "b.h5", [(0, 1)], [2.0]), scale)
+    mapped, report = conservative_convex_remap(a, b, "/fields/scalar/T")
+    np.testing.assert_allclose(mapped, [2.0], rtol=1e-9)
+    assert report.source_integral == pytest.approx(2.0 * scale**3, rel=1e-9)
+    assert report.relative_conservation_error < 1e-9
+
+
+@requires_scipy
+def test_convex_remap_rejects_unrepresentable_domain_volume(tmp_path):
+    a = _scaled(
+        make_cartesian_case(tmp_path / "a.h5", [(0, 0.5), (0.5, 1)], [1.0, 3.0]),
+        1e-150,
+    )
+    b = _scaled(make_cartesian_case(tmp_path / "b.h5", [(0, 1)], [2.0]), 1e-150)
+    with pytest.raises(IncompatibleSimulations, match="not representable"):
+        conservative_convex_remap(a, b, "/fields/scalar/T")
+
+
+@requires_scipy
+def test_convex_remap_rejects_shifted_domain_at_small_scale(tmp_path):
+    a = _scaled(make_cartesian_case(tmp_path / "a.h5", [(0, 1)], [1.0]), 1e-9)
+    b = _scaled(make_cartesian_case(tmp_path / "b.h5", [(0.5, 1.5)], [1.0]), 1e-9)
+    with pytest.raises(IncompatibleSimulations, match="not fully covered"):
+        conservative_convex_remap(a, b, "/fields/scalar/T")
+
+
+def test_convex_remap_rejects_non_string_paths(tmp_path):
+    good = make_cartesian_case(tmp_path / "good.h5", [(0, 1)], [1.0])
+    for bad in (123, None, str(good).encode(), "\ud800bad.h5"):
+        with pytest.raises(IncompatibleSimulations, match="string path|UTF-8"):
+            conservative_convex_remap(bad, good, "/fields/scalar/T")
+        with pytest.raises(IncompatibleSimulations, match="string path|UTF-8"):
+            conservative_convex_remap(good, bad, "/fields/scalar/T")
+
+
+def test_convex_remap_rejects_hostile_boundary_inputs(tmp_path):
+    """Hostile path/field objects refuse as IncompatibleSimulations.
+
+    A hostile ``__fspath__``, a flip-flopping PathLike (valid during
+    validation, bytes/NUL when ``Path(...)`` resolves it again), a hostile
+    ``str`` subclass and NUL/blank/control path text previously escaped
+    as raw RuntimeError/TypeError/ValueError/FileNotFoundError; a
+    non-text or hostile-subclass field escaped ``_field`` likewise.
+    """
+    import os
+
+    good = make_cartesian_case(tmp_path / "good.h5", [(0, 1)], [1.0])
+
+    class HostilePath(os.PathLike):
+        def __fspath__(self):
+            raise RuntimeError("boom")
+
+    class FlipPath(os.PathLike):
+        def __init__(self, values):
+            self.values = list(values)
+
+        def __fspath__(self):
+            return self.values.pop(0) if len(self.values) > 1 else self.values[0]
+
+    class HostileStr(str):
+        def encode(self, *args, **kwargs):
+            raise RuntimeError("boom")
+
+        def split(self, *args, **kwargs):
+            raise RuntimeError("boom")
+
+    # Factories: a flip-flopping PathLike is stateful, so each position
+    # needs a fresh instance.
+    bad_path_factories = (
+        HostilePath,
+        lambda: FlipPath([b"/tmp/x.h5", str(good)]),
+        lambda: FlipPath(["a\x00b.h5", str(good)]),
+        lambda: "a\x00b.h5",
+        lambda: "",
+        lambda: "   ",
+        lambda: "a\nb.h5",
+        lambda: "a\u202eb.h5",
+    )
+    for make_bad in bad_path_factories:
+        with pytest.raises(IncompatibleSimulations, match="string path|UTF-8"):
+            conservative_convex_remap(make_bad(), good, "/fields/scalar/T")
+        with pytest.raises(IncompatibleSimulations, match="string path|UTF-8"):
+            conservative_convex_remap(good, make_bad(), "/fields/scalar/T")
+    for bad_field in (123, None, b"/fields/scalar/T"):
+        with pytest.raises(IncompatibleSimulations, match="field must be"):
+            conservative_convex_remap(good, good, bad_field)
+    # The single resolved value is the one opened: a PathLike that
+    # would flip to bytes/NUL on a second resolution, and a hostile
+    # str subclass naming the good file, are normalized and accepted
+    # (they may still refuse later without SciPy, but never with the
+    # string-path message).
+    for legit in (
+        FlipPath([str(good), b"/tmp/x.h5"]),
+        FlipPath([str(good), "a\x00b.h5"]),
+        HostileStr(str(good)),
+    ):
+        try:
+            conservative_convex_remap(legit, good, "/fields/scalar/T")
+        except IncompatibleSimulations as exc:
+            assert "string path" not in str(exc)
+    try:
+        conservative_convex_remap(good, good, HostileStr("/fields/scalar/T"))
+    except IncompatibleSimulations as exc:
+        assert "field must be" not in str(exc)
+
+
+@requires_scipy
+def test_convex_remap_rejects_unrepresentable_field_difference(tmp_path):
+    """Extreme opposite finite fields overflow the float64 difference.
+
+    This must refuse as unrepresentable (like an unrepresentable
+    integral), without a numpy overflow warning or the report's plain
+    ValueError.
+    """
+    import warnings
+
+    hot = make_cartesian_case(tmp_path / "hot.h5", [(0, 1)], [1.7e308])
+    cold = make_cartesian_case(tmp_path / "cold.h5", [(0, 1)], [-1.7e308])
+    with warnings.catch_warnings():
+        warnings.simplefilter("error")
+        with pytest.raises(IncompatibleSimulations, match="not representable"):
+            conservative_convex_remap(hot, cold, "/fields/scalar/T")

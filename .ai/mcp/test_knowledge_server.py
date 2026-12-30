@@ -7,6 +7,7 @@ from unittest.mock import patch
 from knowledge_server import HF_DATASETS, create_server
 from mcp import Client
 from search import BASE, search
+from test_archive_coverage import BAD, PAGE
 from test_search import framed_response
 
 
@@ -156,7 +157,32 @@ async def exercise_archive_transport_contract():
         }
 
 
+async def exercise_archive_coverage():
+    args = {
+        "query": "finite volume",
+        "dataset": HF_DATASETS[0],
+        "public_query": True,
+        "limit": 2,
+    }
+    splits = json.dumps({"splits": [{"config": "default", "split": "train"}]}).encode()
+    async with Client(create_server(True)) as client:
+        for i, page in enumerate([*BAD, PAGE]):
+            with patch("search.urllib.request.build_opener") as opener:
+                opener.return_value.open.side_effect = [
+                    framed_response(splits),
+                    framed_response(json.dumps(page).encode()),
+                ]
+                result = await client.call_tool("knowledge.search_archive", args)
+            assert result.structured_content["ok"] is (i == len(BAD)), (
+                i,
+                result.structured_content,
+            )
+            assert opener.return_value.open.call_count == 2
+        print(f"{len(BAD)} malformed pages rejected; valid page accepted via MCP 2.3.0")
+
+
 if __name__ == "__main__":
     asyncio.run(exercise())
     asyncio.run(exercise_provider_contract())
     asyncio.run(exercise_archive_transport_contract())
+    asyncio.run(exercise_archive_coverage())

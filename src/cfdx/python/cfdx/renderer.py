@@ -1,8 +1,10 @@
 """Backend-independent rendering contracts for CFDX post-processing."""
+
 from __future__ import annotations
 
+from collections.abc import Sequence
 from dataclasses import dataclass
-from typing import Protocol, Sequence
+from typing import Protocol
 
 
 @dataclass(frozen=True)
@@ -11,6 +13,16 @@ class RenderObject:
 
     object_id: str
     label: str
+
+    def __post_init__(self) -> None:
+        if not isinstance(self.object_id, str):
+            raise TypeError(
+                f"render object_id must be a string, got {self.object_id!r}"
+            )
+        if not self.object_id.strip():
+            raise ValueError("render object_id must not be empty")
+        if not isinstance(self.label, str):
+            raise TypeError(f"render label must be a string, got {self.label!r}")
 
 
 class Renderer(Protocol):
@@ -34,6 +46,8 @@ class NullRenderer:
         self.selected: str | None = None
 
     def load(self, source: str) -> tuple[RenderObject, ...]:
+        if not isinstance(source, str):
+            raise TypeError(f"renderer source must be a string, got {source!r}")
         if not source.strip():
             raise ValueError("renderer source must not be empty")
         self.objects = (RenderObject("dataset", source),)

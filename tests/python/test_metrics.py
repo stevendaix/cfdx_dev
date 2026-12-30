@@ -98,3 +98,97 @@ def test_parser_unnamed_residual_is_not_misparsed():
     # "res" inside "residual" used to capture the name "idual".
     assert parser.parse("residual: 1e-5") is None
     assert parser.parse("residual(p)=1e-5").residuals == (("p", 1e-05),)
+
+
+def test_parser_huge_iteration_does_not_crash():
+    parser = SolverMetricsParser()
+    assert parser.parse("Iteration " + "9" * 5000) is None
+    assert parser.parse("iter=" + "9" * 5000) is None
+
+
+def test_parser_fortran_d_exponent_not_truncated():
+    metrics = SolverMetricsParser().parse("Iteration 5 residual(p)=1.0D-03 time=2.5d-1")
+    assert metrics is not None
+    assert metrics.residual("p") == 1.0e-3
+    assert metrics.time == 0.25
+
+
+def test_parser_fractional_iteration_not_truncated():
+    assert SolverMetricsParser().parse("Iteration 5.5") is None
+
+
+def test_parser_run_duration_is_not_physical_time():
+    parser = SolverMetricsParser()
+    assert parser.parse("wall time = 12.3") is None
+    assert parser.parse("cpu time: 4") is None
+    assert parser.parse("elapsed time=3") is None
+    metrics = parser.parse("wall time = 12.3 time=0.5")
+    assert metrics is not None
+    assert metrics.time == 0.5
+
+
+def test_parser_duplicate_residual_last_wins():
+    metrics = SolverMetricsParser().parse(
+        "residual(p)=1e-3 residual(p)=2e-3 continuity_normalized=1 "
+        "continuity_normalized=2"
+    )
+    assert metrics is not None
+    assert metrics.residuals == (("p", 2e-3), ("continuity_normalized", 2.0))
+    assert metrics.residual("p") == 2e-3
+
+
+def test_parser_production_key_not_matched_as_suffix():
+    assert SolverMetricsParser().parse("xcontinuity_normalized=1") is None
+
+
+def test_parser_rejects_non_string_line():
+    import pytest
+
+    with pytest.raises(TypeError):
+        SolverMetricsParser().parse(None)  # type: ignore[arg-type]
+
+
+def test_solver_metrics_rejects_hostile_and_unclean_forms() -> None:
+    import pytest
+    from cfdx.metrics import SolverMetrics
+
+    class BadStr(str):
+        def strip(self, *args):  # type: ignore[override]
+            raise RuntimeError("boom")
+
+    class BadFloat(float):
+        def __float__(self):  # type: ignore[override]
+            raise RuntimeError("boom")
+
+    class BadIndex:
+        def __index__(self):
+            raise RuntimeError("boom")
+
+    class BadTuple(tuple):
+        def __iter__(self):  # type: ignore[override]
+            raise RuntimeError("boom")
+
+    for kwargs in (
+        {"residuals": (("p\u200b", 1.0),)},  # ZWSP format character
+        {"residuals": (("p\u202e", 1.0),)},  # bidi control
+        {"residuals": (("p" * 1025, 1.0),)},
+        {"residuals": ((BadStr("p"), 1.0),)},
+        {"time": BadFloat(1.0)},
+        {"residuals": (("p", BadFloat(1.0)),)},
+        {"iteration": BadIndex()},
+        {"iteration": 2**64},
+        {"residuals": BadTuple((("p", 1.0),))},
+        {"residuals": (BadTuple(("p", 1.0)),)},
+    ):
+        with pytest.raises(ValueError):
+            SolverMetrics(**kwargs)
+    metrics = SolverMetrics(iteration=3, residuals=(("p", 1.0),))
+    assert metrics.residual(BadStr("p")) is None  # type: ignore[arg-type]
+    assert metrics.residual("p") == 1.0
+
+
+def test_parser_underscore_suffix_is_not_truncated() -> None:
+    parser = SolverMetricsParser()
+    assert parser.parse("CFL=0.5_foo") is None
+    assert parser.parse("time=1_000") is None
+    assert parser.parse("CFL=0.5") is not None

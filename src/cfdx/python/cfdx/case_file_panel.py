@@ -2,6 +2,14 @@
 
 from __future__ import annotations
 
+import contextlib
+import json
+import os
+import tempfile
+from contextlib import suppress
+from math import isfinite
+from pathlib import Path
+
 from PySide6.QtCore import QObject, QRunnable, Qt, QThreadPool, Signal
 from PySide6.QtWidgets import (
     QApplication,
@@ -19,6 +27,7 @@ from PySide6.QtWidgets import (
 
 from .case_inspector import (
     CaseFileSummary,
+    Hdf5DatasetInfo,
     read_hdf5_dataset_sample,
     read_hdf5_dataset_statistics,
 )
@@ -50,8 +59,12 @@ class _QualityTask(QRunnable):
                 self.path,
                 expected_signature=self.signature,
             )
-        except (OSError, RuntimeError, ValueError, TypeError, KeyError) as exc:
-            self.signals.ready.emit(self.job_id, None, str(exc))
+        except Exception as exc:  # noqa: BLE001 - the panel must always hear back
+            # Any failure must reach the panel; a silent worker death would
+            # leave the action disabled and the task registered forever.
+            self.signals.ready.emit(
+                self.job_id, None, str(exc) or exc.__class__.__name__
+            )
         else:
             self.signals.ready.emit(self.job_id, result, None)
 
@@ -133,7 +146,34 @@ class CaseFilePanel(QWidget):
         self.volume_health_button.clicked.connect(self.compute_volume_health)
         self.mesh_health_export.clicked.connect(self.export_mesh_health)
 
+    def _close_volume_dialog(self) -> None:
+        dialog = self._volume_quality_dialog
+        self._volume_quality_dialog = None
+        if dialog is not None:
+            with suppress(Exception):  # teardown must not fail the panel
+                dialog.close()
+
+    def _selected_dataset_path(self) -> str | None:
+        item = self.tree.currentItem()
+        if item is None or item.isHidden():
+            return None
+        dataset_path = item.data(0, Qt.ItemDataRole.UserRole)
+        return dataset_path if isinstance(dataset_path, str) and dataset_path else None
+
+    @staticmethod
+    def _inspected_file_changed(summary: CaseFileSummary) -> bool:
+        """True when the file on disk no longer matches the inspected one."""
+        if summary.file_signature is None:
+            return False
+        try:
+            stat = summary.path.stat()
+        except OSError:
+            return True
+        identity = (stat.st_dev, stat.st_ino, stat.st_size, stat.st_mtime_ns)
+        return identity != tuple(summary.file_signature)
+
     def clear(self) -> None:
+        self._close_volume_dialog()
         self.summary = None
         self.filter_input.clear()
         self.tree.clear()
@@ -150,9 +190,15 @@ class CaseFilePanel(QWidget):
 
     def _filter_tree(self, text: str) -> None:
         """Filter the metadata tree while retaining matching ancestor nodes."""
+        if not isinstance(text, str):
+            return
         query = text.strip().casefold()
         for index in range(self.tree.topLevelItemCount()):
             self._filter_item(self.tree.topLevelItem(index), query)
+        current = self.tree.currentItem()
+        if current is not None and current.isHidden():
+            self.preview.setPlainText("Select a dataset to inspect a bounded sample.")
+        self._update_selection_actions()
 
     def _filter_item(self, item: QTreeWidgetItem, query: str) -> bool:
         own_match = not query or any(
@@ -173,28 +219,38 @@ class CaseFilePanel(QWidget):
             self._preview_dataset(current, 0)
 
     def _update_selection_actions(self) -> None:
-        item = self.tree.currentItem()
-        dataset_path = (
-            item.data(0, Qt.ItemDataRole.UserRole) if item is not None else None
-        )
-        self.copy_path_button.setEnabled(bool(dataset_path))
-        self.statistics_button.setEnabled(bool(dataset_path))
+        selected = self._selected_dataset_path() is not None
+        self.copy_path_button.setEnabled(selected)
+        self.statistics_button.setEnabled(selected)
+
+    @staticmethod
+    def _display_number(value: float | None) -> str:
+        if value is None:
+            return "n/a"
+        if isinstance(value, bool) or not isinstance(value, (int, float)):
+            return str(value)
+        return repr(float(value)) if isinstance(value, float) else str(value)
 
     def compute_selected_statistics(self) -> None:
         """Compute bounded streaming statistics for the selected dataset."""
-        item = self.tree.currentItem()
-        dataset_path = (
-            item.data(0, Qt.ItemDataRole.UserRole) if item is not None else None
-        )
-        if not dataset_path or self.summary is None:
+        dataset_path = self._selected_dataset_path()
+        summary = self.summary
+        if dataset_path is None or summary is None:
+            return
+        if self._inspected_file_changed(summary):
+            self.preview.setPlainText(
+                "Unable to compute dataset statistics: inspected file has "
+                "changed since inspection; re-inspect it first"
+            )
             return
         try:
-            statistics = read_hdf5_dataset_statistics(
-                self.summary.path, str(dataset_path)
-            )
+            statistics = read_hdf5_dataset_statistics(summary.path, dataset_path)
+            if self._inspected_file_changed(summary):
+                raise RuntimeError(
+                    "inspected file has changed since inspection; re-inspect it first"
+                )
 
-            def display(value: float | None) -> str:
-                return "n/a" if value is None else f"{value:.8g}"
+            display = self._display_number
 
             report = (
                 f"{statistics.path} — streaming statistics\n"
@@ -215,7 +271,11 @@ class CaseFilePanel(QWidget):
 
     def compute_surface_quality(self) -> None:
         """Run explicit, bounded geometric diagnostics on the inspected surface."""
-        if self.summary is None or not self.summary.preview_supported:
+        if (
+            self.summary is None
+            or not self.summary.preview_supported
+            or not self.mesh_quality_button.isEnabled()
+        ):
             return
         try:
             report = analyze_cfdx_surface_file(
@@ -223,8 +283,7 @@ class CaseFilePanel(QWidget):
                 expected_signature=self.summary.file_signature,
             )
 
-            def display(value: float | None) -> str:
-                return "n/a" if value is None else f"{value:.8g}"
+            display = self._display_number
 
             worst_faces = (
                 ", ".join(str(face_id) for face_id in report.worst_warpage_face_ids)
@@ -253,18 +312,31 @@ class CaseFilePanel(QWidget):
 
     def open_volume_skewness(self) -> None:
         """Open the interactive cut-plane view for bounded volume topology."""
-        if self.summary is None or not self.summary.preview_supported:
+        if (
+            self.summary is None
+            or not self.summary.preview_supported
+            or not self.volume_quality_button.isEnabled()
+        ):
             return
+        previous = self._volume_quality_dialog
+        dialog = None
         try:
             dialog = VolumeSkewnessDialog(
                 self.summary.path,
                 expected_signature=self.summary.file_signature,
                 parent=self,
             )
-            self._volume_quality_dialog = dialog
             dialog.show()
         except (OSError, RuntimeError, TypeError, ValueError, KeyError) as exc:
+            if dialog is not None:
+                with contextlib.suppress(Exception):
+                    dialog.close()
             self.preview.setPlainText(f"Unable to open volume skewness view: {exc}")
+            return
+        self._volume_quality_dialog = dialog
+        if previous is not None and previous is not dialog:
+            with contextlib.suppress(Exception):
+                previous.close()
 
     def compute_volume_health(self) -> None:
         """Opt-in, bounded computation with stale-selection protection."""
@@ -279,8 +351,15 @@ class CaseFilePanel(QWidget):
         self.preview.setPlainText("Computing bounded volume quality in a worker…")
         task = _QualityTask(job_id, summary.path, summary.file_signature)
         self._quality_tasks[job_id] = task
-        task.signals.ready.connect(self._volume_health_ready)
-        QThreadPool.globalInstance().start(task)
+        try:
+            task.signals.ready.connect(self._volume_health_ready)
+            QThreadPool.globalInstance().start(task)
+        except Exception as exc:  # noqa: BLE001 - restore the GUI state
+            self._quality_tasks.pop(job_id, None)
+            self.volume_health_button.setEnabled(self.volume_quality_button.isEnabled())
+            self.preview.setPlainText(
+                f"Mesh health analysis failed: {exc or type(exc).__name__}"
+            )
 
     def _volume_health_ready(self, job_id: int, snapshot, error) -> None:
         self._quality_tasks.pop(job_id, None)
@@ -290,9 +369,25 @@ class CaseFilePanel(QWidget):
         if error is not None:
             self.preview.setPlainText(f"Mesh health analysis failed: {error}")
             return
+        if snapshot is None or not hasattr(snapshot, "source_file"):
+            self.preview.setPlainText(
+                "Mesh health analysis failed: no result was produced"
+            )
+            return
+        if (
+            not isinstance(getattr(snapshot, "source_file", None), str)
+            or not hasattr(snapshot, "file_signature")
+            or not callable(getattr(snapshot, "to_dict", None))
+        ):
+            self._mesh_health_snapshot = None
+            self.mesh_health_export.setEnabled(False)
+            self.preview.setPlainText(
+                "Mesh health analysis failed: invalid worker result"
+            )
+            return
         if (
             snapshot.source_file != str(self.summary.path)
-            or snapshot.file_signature != self.summary.file_signature
+            or getattr(snapshot, "file_signature", None) != self.summary.file_signature
         ):
             self.preview.setPlainText(
                 "Mesh health result ignored: inspected file changed"
@@ -304,18 +399,22 @@ class CaseFilePanel(QWidget):
 
     def export_mesh_health(self) -> None:
         snapshot = self._mesh_health_snapshot
-        if snapshot is None or self.summary is None:
+        summary = self.summary
+        if snapshot is None or summary is None:
             return
-        try:
-            source = self.summary.path
-            stat = source.stat()
-            identity = (stat.st_dev, stat.st_ino, stat.st_size, stat.st_mtime_ns)
-            if identity != snapshot.file_signature:
-                raise RuntimeError(
-                    "source mesh has changed; recalculate the quality report"
-                )
-        except (OSError, RuntimeError) as exc:
-            self.preview.setPlainText(f"Mesh audit export rejected: {exc}")
+
+        def source_changed() -> bool:
+            if summary.file_signature is None:
+                return True
+            if getattr(snapshot, "file_signature", None) != summary.file_signature:
+                return True
+            return self._inspected_file_changed(summary)
+
+        if source_changed():
+            self.preview.setPlainText(
+                "Mesh audit export rejected: source mesh has changed; "
+                "recalculate the quality report"
+            )
             self.mesh_health_export.setEnabled(False)
             return
         path, _ = QFileDialog.getSaveFileName(
@@ -326,40 +425,131 @@ class CaseFilePanel(QWidget):
         )
         if not path:
             return
-        try:
-            import json
-            from pathlib import Path
+        destination = Path(path)
 
-            Path(path).write_text(
+        def destination_is_source() -> bool:
+            try:
+                if destination.resolve() == summary.path.resolve():
+                    return True
+            except OSError:
+                pass
+            try:
+                if destination.exists() and summary.path.exists():
+                    return os.path.samefile(destination, summary.path)
+            except OSError:
+                pass
+            try:
+                dest_stat = destination.stat()
+                source_stat = summary.path.stat()
+            except OSError:
+                return False
+            return (dest_stat.st_dev, dest_stat.st_ino) == (
+                source_stat.st_dev,
+                source_stat.st_ino,
+            )
+
+        # The source may have changed while the dialog was open, and the
+        # destination must never be the inspected mesh itself.
+        if source_changed():
+            self.preview.setPlainText(
+                "Mesh audit export rejected: source mesh has changed; "
+                "recalculate the quality report"
+            )
+            self.mesh_health_export.setEnabled(False)
+            return
+        if destination.is_dir() or not destination.parent.is_dir():
+            self.preview.setPlainText(
+                "Mesh audit export rejected: export destination must be a "
+                "file in an existing folder"
+            )
+            return
+        if destination_is_source():
+            self.preview.setPlainText(
+                "Mesh audit export rejected: destination is the inspected source file"
+            )
+            return
+        temporary: Path | None = None
+        try:
+            payload = (
                 json.dumps(
                     snapshot.to_dict(), indent=2, sort_keys=True, allow_nan=False
                 )
-                + "\n",
-                encoding="utf-8",
+                + "\n"
             )
+        except (OSError, RuntimeError, ValueError, TypeError) as exc:
+            self.preview.setPlainText(f"Mesh audit export rejected: {exc}")
+            return
+        try:
+            # Serialize first (above), then write a sibling temporary file
+            # and replace atomically: a failed export leaves any previous
+            # export untouched.
+            with tempfile.NamedTemporaryFile(
+                mode="w",
+                encoding="utf-8",
+                prefix=f".{destination.name}.",
+                suffix=".tmp",
+                dir=destination.parent,
+                delete=False,
+            ) as handle:
+                temporary = Path(handle.name)
+                handle.write(payload)
+                handle.flush()
+                os.fsync(handle.fileno())
+            # The save dialog may have stayed open while the source changed.
+            if source_changed():
+                self.preview.setPlainText(
+                    "Mesh audit export rejected: source mesh has changed; "
+                    "recalculate the quality report"
+                )
+                self.mesh_health_export.setEnabled(False)
+                return
+            if destination_is_source():
+                self.preview.setPlainText(
+                    "Mesh audit export rejected: destination is the inspected "
+                    "source file"
+                )
+                return
+            os.replace(temporary, destination)
+            temporary = None
+            self.preview.setPlainText(f"Mesh audit exported to {destination}")
         except (OSError, ValueError, TypeError) as exc:
             self.preview.setPlainText(f"Mesh audit export failed: {exc}")
+        finally:
+            if temporary is not None:
+                try:
+                    temporary.unlink()
+                except OSError:
+                    pass
 
     def copy_selected_dataset_path(self) -> None:
         """Copy the selected HDF5 dataset path without reading its payload."""
-        item = self.tree.currentItem()
-        dataset_path = (
-            item.data(0, Qt.ItemDataRole.UserRole) if item is not None else None
-        )
-        if dataset_path:
-            QApplication.clipboard().setText(str(dataset_path))
+        dataset_path = self._selected_dataset_path()
+        clipboard = QApplication.clipboard()
+        if dataset_path is not None and clipboard is not None:
+            clipboard.setText(dataset_path)
 
     def _preview_dataset(self, item: QTreeWidgetItem, _column: int) -> None:
         """Display a bounded sample only when a dataset row is selected."""
-        dataset_path = item.data(0, Qt.ItemDataRole.UserRole)
-        if not dataset_path or self.summary is None:
+        dataset_path = (
+            item.data(0, Qt.ItemDataRole.UserRole) if item is not None else None
+        )
+        summary = self.summary
+        if not isinstance(dataset_path, str) or not dataset_path or summary is None:
             self.preview.setPlainText("Select a dataset to inspect a bounded sample.")
             self._update_selection_actions()
             return
-        try:
-            sample = read_hdf5_dataset_sample(
-                self.summary.path, dataset_path, max_values=32
+        if self._inspected_file_changed(summary):
+            self.preview.setPlainText(
+                "Unable to read dataset sample: inspected file has changed "
+                "since inspection; re-inspect it first"
             )
+            return
+        try:
+            sample = read_hdf5_dataset_sample(summary.path, dataset_path, max_values=32)
+            if self._inspected_file_changed(summary):
+                raise RuntimeError(
+                    "inspected file has changed since inspection; re-inspect it first"
+                )
             values = ", ".join(sample.values) or "(empty dataset)"
             if len(values) > 4000:
                 values = values[:3997] + "..."
@@ -376,7 +566,138 @@ class CaseFilePanel(QWidget):
             preview = f"Unable to read dataset sample: {exc}"
         self.preview.setPlainText(preview)
 
+    @staticmethod
+    def _validate_summary(summary: CaseFileSummary) -> None:
+        """Reject a malformed summary before it replaces the displayed one."""
+        if not isinstance(summary, CaseFileSummary):
+            raise TypeError(
+                f"summary must be a CaseFileSummary, got {type(summary).__name__}"
+            )
+        limit = 2**63 - 1
+
+        def count(value: object, name: str) -> None:
+            if value is not None and (
+                isinstance(value, bool)
+                or not isinstance(value, int)
+                or not 0 <= value <= limit
+            ):
+                raise ValueError(f"{name} must be a non-negative count or None")
+
+        def text_tuple(values: object, name: str) -> None:
+            if (
+                not isinstance(values, tuple)
+                or any(not isinstance(value, str) for value in values)
+                or len(set(values)) != len(values)
+            ):
+                raise ValueError(f"{name} must be a tuple of unique names")
+
+        if not isinstance(summary.path, Path):
+            raise ValueError("summary path must be a Path")  # noqa: TRY004
+        for name in ("format", "schema_version", "case_name", "preview_block_reason"):
+            value = getattr(summary, name)
+            if value is not None and not isinstance(value, str):
+                raise ValueError(f"{name} must be text or None")
+        for name in (
+            "is_cfdx",
+            "has_case_config",
+            "has_project_config",
+            "has_mesh",
+            "mesh_counts_complete",
+            "preview_supported",
+            "datasets_truncated",
+            "tree_truncated",
+            "attributes_truncated",
+            "regions_truncated",
+            "scalar_fields_truncated",
+            "vector_fields_truncated",
+        ):
+            if not isinstance(getattr(summary, name), bool):
+                raise ValueError(f"{name} must be true or false")  # noqa: TRY004
+        for name in ("n_points", "n_faces", "n_cells"):
+            count(getattr(summary, name), name)
+        for name in (
+            "regions",
+            "scalar_fields",
+            "vector_fields",
+            "physics",
+            "numerics",
+            "boundaries",
+        ):
+            text_tuple(getattr(summary, name), name)
+        if not isinstance(summary.attributes, tuple) or any(
+            not isinstance(pair, tuple)
+            or len(pair) != 2
+            or any(not isinstance(part, str) for part in pair)
+            for pair in summary.attributes
+        ):
+            raise ValueError("attributes must be pairs of text")
+        if summary.file_signature is not None:
+            signature = summary.file_signature
+            # st_dev/st_ino/st_size are non-negative, but st_mtime_ns is
+            # negative for a file timestamped before the epoch (same
+            # contract as mesh_health/volume_mesh_quality signatures).
+            if (
+                not isinstance(signature, tuple)
+                or len(signature) != 4
+                or any(
+                    isinstance(part, bool) or not isinstance(part, int)
+                    for part in signature
+                )
+                or any(not 0 <= part <= limit for part in signature[:3])
+                or not -(2**63) <= signature[3] <= limit
+            ):
+                raise ValueError(
+                    "file signature must be (dev, ino, size, mtime_ns) integers "
+                    "with non-negative dev/ino/size"
+                )
+        if not isinstance(summary.datasets, tuple):
+            raise ValueError("datasets must be a tuple")  # noqa: TRY004
+        seen_paths: set[str] = set()
+        for dataset in summary.datasets:
+            if not isinstance(dataset, Hdf5DatasetInfo):
+                raise ValueError("datasets must be Hdf5DatasetInfo records")  # noqa: TRY004
+            if (
+                not isinstance(dataset.path, str)
+                or not dataset.path.startswith("/")
+                or dataset.path == "/"
+                or dataset.path.endswith("/")
+                or "//" in dataset.path
+                or dataset.path in seen_paths
+            ):
+                raise ValueError(f"invalid or duplicate dataset path: {dataset.path!r}")
+            seen_paths.add(dataset.path)
+            if not isinstance(dataset.shape, tuple) or any(
+                isinstance(size, bool)
+                or not isinstance(size, int)
+                or not 0 <= size <= limit
+                for size in dataset.shape
+            ):
+                raise ValueError(f"invalid dataset shape: {dataset.path}")
+            if not isinstance(dataset.dtype, str) or not dataset.dtype:
+                raise ValueError(f"invalid dataset dtype: {dataset.path}")
+            count(dataset.size_bytes, "size_bytes")
+            count(dataset.storage_bytes, "storage_bytes")
+            if dataset.chunks is not None and (
+                not isinstance(dataset.chunks, tuple)
+                or any(
+                    isinstance(size, bool)
+                    or not isinstance(size, int)
+                    or not 0 < size <= limit
+                    for size in dataset.chunks
+                )
+            ):
+                raise ValueError(f"invalid dataset chunks: {dataset.path}")
+            if dataset.compression is not None and not isinstance(
+                dataset.compression, str
+            ):
+                raise ValueError(f"invalid dataset compression: {dataset.path}")
+            ratio = dataset.storage_ratio
+            if ratio is not None and not isfinite(ratio):
+                raise ValueError(f"invalid dataset storage ratio: {dataset.path}")
+
     def set_summary(self, summary: CaseFileSummary) -> None:
+        self._validate_summary(summary)
+        self._close_volume_dialog()
         self.summary = summary
         self._quality_job_id += 1
         self._mesh_health_snapshot = None
@@ -435,7 +756,10 @@ class CaseFilePanel(QWidget):
                 ("Points", summary.n_points),
                 ("Faces", summary.n_faces),
                 ("Cells", summary.n_cells),
-                ("Regions", len(summary.regions) if summary.regions else 1),
+                (
+                    "Regions",
+                    len(summary.regions) if summary.regions else "not declared",
+                ),
             ):
                 display_value = str(value) if value is not None else "not declared"
                 if (

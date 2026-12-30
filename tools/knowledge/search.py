@@ -238,11 +238,23 @@ def hf_search(query, limit, dataset, fetch=get_json):
         }
         for row in provider_rows(data["rows"], limit)
     ]
+    # Missing metadata remains unknown. Reject contradictory or lossy coverage
+    # rather than returning duplicated evidence or a misleading success.
+    partial = data.get("partial")
+    reported_matches = data.get("num_rows_total")
+    if partial is not None and type(partial) is not bool:
+        raise ValueError("invalid archive partial indicator")
+    if reported_matches is not None and (
+        type(reported_matches) is not int or reported_matches < len(records)
+    ):
+        raise ValueError("invalid archive reported match count")
+    if len({record["id"] for record in records}) != len(records):
+        raise ValueError("duplicate archive row index")
     return records, {
         "config": provider_identifier(split["config"]),
         "split": provider_identifier(split["split"]),
-        "partial": data.get("partial"),
-        "reported_matches": data.get("num_rows_total"),
+        "partial": partial,
+        "reported_matches": reported_matches,
         "scope": "first_listed_split_first_page",
     }
 

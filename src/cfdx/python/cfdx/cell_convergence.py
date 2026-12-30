@@ -9,9 +9,13 @@ None of these diagnostics is a convergence or independent V&V certificate.
 from __future__ import annotations
 
 import argparse
+import hashlib
 import json
 import math
+import operator
+import os
 import stat
+import unicodedata
 from dataclasses import dataclass
 from pathlib import Path
 
@@ -23,6 +27,48 @@ class CellConvergenceError(ValueError):
     """Malformed, oversized, stale or incompatible trace."""
 
 
+def _exact_text(value: object) -> str | None:
+    """Exact ``str`` via the C encoder, or None for non-text/hostile input.
+
+    A hostile ``str`` subclass could override ``__hash__``/``__eq__``/
+    ``__iter__`` and escape validation as a raw ``RuntimeError`` (or
+    validate one value and store/display another); normalising through
+    ``str.encode`` first means every later check and the stored value
+    use the same exact text. Mirrors progressive_fields.
+    """
+    if not isinstance(value, str):
+        return None
+    try:
+        return str.encode(value, "utf-8").decode("utf-8")
+    except UnicodeEncodeError:
+        return None
+
+
+def _is_clean(text: str) -> bool:
+    return not any(
+        unicodedata.category(char) in {"Cc", "Cf", "Cs"} or char in "\u2028\u2029"
+        for char in text
+    )
+
+
+def _exact_sequence(value: object, max_length: int) -> tuple | None:
+    """Bounded exact tuple snapshot of a list/tuple via the C slots.
+
+    A hostile list/tuple subclass could override ``__len__``/``__iter__``
+    and raise (or diverge) during validation; reading through the base
+    class slots snapshots the real items exactly once.
+    """
+    if isinstance(value, list):
+        length, getitem = list.__len__(value), list.__getitem__
+    elif isinstance(value, tuple):
+        length, getitem = tuple.__len__(value), tuple.__getitem__
+    else:
+        return None
+    if length > max_length:
+        return None
+    return tuple(getitem(value, index) for index in range(length))
+
+
 def cell_trace_metric_name(metric: str) -> str:
     """Human-readable scalar name used by the UI and exports."""
     names = {
@@ -30,9 +76,10 @@ def cell_trace_metric_name(metric: str) -> str:
         "mass": "|mass defect|",
         "persistence": "Non-decrease streak",
     }
-    if not isinstance(metric, str) or metric not in names:
+    exact = _exact_text(metric)
+    if exact is None or exact not in names:
         raise ValueError("metric must be momentum, mass, or persistence")
-    return names[metric]
+    return names[exact]
 
 
 def sampled_cell_scalar_map(
@@ -44,32 +91,54 @@ def sampled_cell_scalar_map(
     callers can render them in a neutral color instead of inventing a value.
     """
     title = cell_trace_metric_name(metric)
-    if (
-        isinstance(trace.n_cells, bool)
-        or not isinstance(trace.n_cells, int)
-        or trace.n_cells < 1
-    ):
+    metric = _exact_text(metric)  # type: ignore[assignment]
+    if not isinstance(trace, CellTrace) or not isinstance(frame, CellFrame):
+        raise ValueError("scalar map requires a CellTrace and a CellFrame")  # noqa: TRY004
+    n_cells = _index(trace.n_cells)
+    if n_cells is None or not 1 <= n_cells <= 5_000_000:
         raise ValueError("trace cell count must be a positive integer")
-    values = [math.nan] * trace.n_cells
+    values = [math.nan] * n_cells
     field = {
         "momentum": "momentum_scaled",
         "mass": "mass_imbalance_abs",
         "persistence": "nondecrease_streak",
     }[metric]
+    cells = _exact_sequence(frame.cells, MAX_CELLS_PER_FRAME)
+    if cells is None:
+        raise ValueError("frame cells exceed the bounded top-K budget")
     seen: set[int] = set()
-    for cell in frame.cells:
+    for cell in cells:
         # A negative ID would silently wrap onto the last cell, attributing
         # the hotspot to the wrong cell in the overlay.
-        if (
-            isinstance(cell.cell_id, bool)
-            or not isinstance(cell.cell_id, int)
-            or not 0 <= cell.cell_id < trace.n_cells
-            or cell.cell_id in seen
-        ):
+        cell_id = _index(cell.cell_id)
+        if cell_id is None or not 0 <= cell_id < n_cells or cell_id in seen:
             raise ValueError("frame cell ID duplicate or outside the trace mesh")
-        seen.add(cell.cell_id)
-        values[cell.cell_id] = float(getattr(cell, field))
+        seen.add(cell_id)
+        value = getattr(cell, field)
+        if isinstance(value, bool) or not isinstance(value, (int, float)):
+            raise ValueError("frame cell metric must be a finite number")  # noqa: TRY004
+        try:
+            # C slots: a hostile int/float subclass cannot override this.
+            value = (
+                float.__float__(value)
+                if isinstance(value, float)
+                else float(int.__int__(value))
+            )
+        except OverflowError:
+            raise ValueError("frame cell metric must be a finite number") from None
+        if not math.isfinite(value) or value < 0:
+            raise ValueError("frame cell metric must be finite and nonnegative")
+        values[cell_id] = value
     return title, tuple(values)
+
+
+def _index(value: object) -> int | None:
+    if isinstance(value, bool):
+        return None
+    try:
+        return operator.index(value)  # type: ignore[arg-type]
+    except Exception:  # noqa: BLE001 - a hostile __index__ is invalid input
+        return None
 
 
 def _unique_pairs(pairs: list[tuple[str, object]]) -> dict[str, object]:
@@ -86,16 +155,26 @@ def _nonfinite(value: str) -> object:
 
 
 def _integer(value: object, name: str, *, min_value: int = 0) -> int:
-    if isinstance(value, bool) or not isinstance(value, int) or value < min_value:
+    if isinstance(value, bool) or not isinstance(value, int):
         raise CellConvergenceError(f"{name} must be an integer >= {min_value}")
-    return value
+    # Exact int via the C slot: a hostile int subclass could otherwise
+    # raise from __lt__/__gt__ or lie about its bounds and be stored.
+    exact = int.__int__(value)
+    if exact < min_value or exact > 2**64 - 1:
+        raise CellConvergenceError(f"{name} must be an integer >= {min_value}")
+    return exact
 
 
 def _number(value: object, name: str, *, nonnegative: bool = True) -> float:
     if isinstance(value, bool) or not isinstance(value, (int, float)):
         raise CellConvergenceError(f"{name} must be numeric")
     try:
-        result = float(value)
+        # C slots: a hostile int/float subclass cannot override conversion.
+        result = (
+            float.__float__(value)
+            if isinstance(value, float)
+            else float(int.__int__(value))
+        )
     except OverflowError as exc:
         # A JSON integer with hundreds of digits is numeric in form but not
         # representable; report it like any other malformed trace value.
@@ -110,9 +189,39 @@ def _number(value: object, name: str, *, nonnegative: bool = True) -> float:
 def _triple(
     value: object, name: str, *, nonnegative: bool = False
 ) -> tuple[float, float, float]:
-    if not isinstance(value, list) or len(value) != 3:
+    parts = _exact_sequence(value, 3) if isinstance(value, list) else None
+    if parts is None or len(parts) != 3:
         raise CellConvergenceError(f"{name} must contain three components")
-    return tuple(_number(part, name, nonnegative=nonnegative) for part in value)  # type: ignore[return-value]
+    return tuple(_number(part, name, nonnegative=nonnegative) for part in parts)  # type: ignore[return-value]
+
+
+def _validated_triple(
+    value: object, name: str, *, nonnegative: bool = False, positive: bool = False
+) -> tuple[float, float, float]:
+    """Triple for direct dataclass construction (list or tuple, no coercion)."""
+    parts = _exact_sequence(value, 3)
+    if parts is None or len(parts) != 3:
+        raise CellConvergenceError(f"{name} must contain three components")
+    result = tuple(
+        _number(part, name, nonnegative=nonnegative or positive) for part in parts
+    )
+    if positive and any(part <= 0 for part in result):
+        raise CellConvergenceError(f"{name} components must be positive")
+    return result  # type: ignore[return-value]
+
+
+def _validated_text(value: object, name: str, *, max_length: int = 4096) -> str:
+    # Exact clean text: control/format/bidi/separator characters would
+    # spoof the displayed source path; blank text names no source.
+    text = _exact_text(value)
+    if (
+        text is None
+        or not text.strip()
+        or len(text) > max_length
+        or not _is_clean(text)
+    ):
+        raise CellConvergenceError(f"{name} must be clean non-empty text")
+    return text
 
 
 @dataclass(frozen=True, slots=True)
@@ -123,6 +232,35 @@ class CellSample:
     momentum_scaled: float
     mass_imbalance_abs: float
     nondecrease_streak: int
+
+    def __post_init__(self) -> None:
+        # Direct construction must obey the same contract as the trace
+        # reader: a NaN/negative hotspot would otherwise rank first, render
+        # as a real scalar, or be exported as if it were solver evidence.
+        object.__setattr__(self, "cell_id", _integer(self.cell_id, "cell_id"))
+        object.__setattr__(self, "center", _validated_triple(self.center, "center"))
+        object.__setattr__(
+            self,
+            "momentum_abs",
+            _validated_triple(self.momentum_abs, "momentum_abs", nonnegative=True),
+        )
+        object.__setattr__(
+            self, "momentum_scaled", _number(self.momentum_scaled, "momentum_scaled")
+        )
+        object.__setattr__(
+            self,
+            "mass_imbalance_abs",
+            _number(self.mass_imbalance_abs, "mass_imbalance_abs"),
+        )
+        object.__setattr__(
+            self,
+            "nondecrease_streak",
+            _integer(self.nondecrease_streak, "nondecrease_streak"),
+        )
+        if self.nondecrease_streak > 65535:
+            raise CellConvergenceError(
+                "nondecrease_streak exceeds the recorder uint16 cap"
+            )
 
     @property
     def stagnant(self) -> bool:
@@ -153,21 +291,107 @@ class CellFrame:
     rhs_scale: tuple[float, float, float]
     cells: tuple[CellSample, ...]
 
+    def __post_init__(self) -> None:
+        object.__setattr__(
+            self,
+            "iteration",
+            _integer(self.iteration, "frame.iteration", min_value=1),
+        )
+        for name in (
+            "assessed",
+            "nonfinite",
+            "momentum_above_reference",
+            "persistent_momentum_cells",
+        ):
+            object.__setattr__(
+                self, name, _integer(getattr(self, name), f"frame.{name}")
+            )
+        if (
+            self.momentum_above_reference > self.assessed
+            or self.persistent_momentum_cells > self.momentum_above_reference
+        ):
+            raise CellConvergenceError("invalid frame cell counts")
+        if not isinstance(self.operator_comparable, bool):
+            raise CellConvergenceError("operator comparability flag must be boolean")
+        if self.persistent_momentum_cells and (
+            not self.operator_comparable or self.iteration < 4
+        ):
+            raise CellConvergenceError(
+                "persistent cells disagree with operator comparability or iteration"
+            )
+        object.__setattr__(
+            self,
+            "rhs_scale",
+            _validated_triple(self.rhs_scale, "rhs_scale", positive=True),
+        )
+        cells = _exact_sequence(self.cells, MAX_CELLS_PER_FRAME)
+        if cells is None:
+            raise CellConvergenceError("frame cells exceed the bounded top-K budget")
+        seen: set[int] = set()
+        for cell in cells:
+            if not isinstance(cell, CellSample):
+                raise CellConvergenceError("frame cells must be CellSample records")
+            if cell.cell_id in seen:
+                raise CellConvergenceError("duplicate cell ID in frame")
+            seen.add(cell.cell_id)
+            if cell.nondecrease_streak > self.iteration - 1 or (
+                cell.nondecrease_streak and not self.operator_comparable
+            ):
+                raise CellConvergenceError(
+                    "persistence cannot exceed accepted transitions"
+                )
+        if sum(cell.stagnant for cell in cells) > self.persistent_momentum_cells:
+            raise CellConvergenceError(
+                "sampled persistent cells exceed the frame count"
+            )
+        object.__setattr__(self, "cells", cells)
+
     def ranked(self, by: str = "momentum", limit: int = 30) -> tuple[CellSample, ...]:
         cell_trace_metric_name(by)
-        if (
-            isinstance(limit, bool)
-            or not isinstance(limit, int)
-            or not 1 <= limit <= 192
-        ):
+        by = _exact_text(by)  # type: ignore[assignment]
+        limit = _index(limit)  # type: ignore[assignment]
+        if limit is None or not 1 <= limit <= 192:
             raise ValueError("limit must be within 1..192")
-        if by == "momentum":
-            key = lambda c: (c.momentum_scaled, c.nondecrease_streak)
-        elif by == "mass":
-            key = lambda c: (c.mass_imbalance_abs, c.momentum_scaled)
-        else:
-            key = lambda c: (c.nondecrease_streak, c.momentum_scaled)
-        return tuple(sorted(self.cells, key=key, reverse=True)[:limit])
+        cells = _exact_sequence(self.cells, MAX_CELLS_PER_FRAME)
+        if cells is None:
+            raise ValueError("frame cells exceed the bounded top-K budget")
+        scored: list[tuple[tuple, CellSample]] = []
+        for cell in cells:
+            # A sample mutated after construction must not rank: NaN scores
+            # would sort arbitrarily instead of ranking hotspots. Keys are
+            # exact values read once, so sorting cannot re-enter hostile
+            # subclass comparisons.
+            metrics: list[float] = []
+            for value in (cell.momentum_scaled, cell.mass_imbalance_abs):
+                if isinstance(value, bool) or not isinstance(value, (int, float)):
+                    raise ValueError(  # noqa: TRY004
+                        "cell metrics must be finite and nonnegative"
+                    )
+                try:
+                    exact = (
+                        float.__float__(value)
+                        if isinstance(value, float)
+                        else float(int.__int__(value))
+                    )
+                except OverflowError:
+                    raise ValueError(
+                        "cell metrics must be finite and nonnegative"
+                    ) from None
+                if not math.isfinite(exact) or exact < 0:
+                    raise ValueError("cell metrics must be finite and nonnegative")
+                metrics.append(exact)
+            streak = _index(cell.nondecrease_streak)
+            if streak is None or streak < 0:
+                raise ValueError("cell streak must be a nonnegative integer")
+            if by == "momentum":
+                key = (metrics[0], streak)
+            elif by == "mass":
+                key = (metrics[1], metrics[0])
+            else:
+                key = (streak, metrics[0])
+            scored.append((key, cell))
+        scored.sort(key=lambda item: item[0], reverse=True)
+        return tuple(cell for _key, cell in scored[:limit])
 
 
 @dataclass(frozen=True, slots=True)
@@ -183,6 +407,72 @@ class CellTrace:
     sha256: str  # integrity of bytes read, NOT a solver/mesh certification
     file_path: str
 
+    def __post_init__(self) -> None:
+        object.__setattr__(
+            self, "mesh_source", _validated_text(self.mesh_source, "mesh_source")
+        )
+        for name in ("n_cells", "n_faces", "every", "top_k"):
+            object.__setattr__(
+                self, name, _integer(getattr(self, name), name, min_value=1)
+            )
+        if self.n_cells > 5_000_000 or self.top_k > 64 or self.every > 100_000:
+            raise CellConvergenceError("diagnostic exceeds native recorder limits")
+        frames = _exact_sequence(self.frames, 100_000)
+        if frames is None:
+            raise CellConvergenceError("trace frames exceed the frame budget")
+        previous_iteration = 0
+        fixed_rhs_scale: tuple[float, float, float] | None = None
+        for frame in frames:
+            if not isinstance(frame, CellFrame):
+                raise CellConvergenceError("trace frames must be CellFrame records")
+            if frame.iteration <= previous_iteration:
+                raise CellConvergenceError("frame iterations must increase strictly")
+            previous_iteration = frame.iteration
+            if frame.assessed + frame.nonfinite != self.n_cells:
+                raise CellConvergenceError("invalid frame cell counts")
+            if len(frame.cells) > min(self.n_cells, frame.assessed, 3 * self.top_k):
+                raise CellConvergenceError(
+                    "trace frame exceeds bounded top-K collection"
+                )
+            if any(cell.cell_id >= self.n_cells for cell in frame.cells):
+                raise CellConvergenceError("cell ID outside the trace mesh")
+            if fixed_rhs_scale is None:
+                fixed_rhs_scale = frame.rhs_scale
+            elif frame.rhs_scale != fixed_rhs_scale:
+                raise CellConvergenceError("RHS scale changed between frames")
+        object.__setattr__(self, "frames", frames)
+        if not isinstance(self.complete, bool):
+            raise CellConvergenceError("trace complete flag must be boolean")
+        if self.complete:
+            object.__setattr__(
+                self,
+                "accepted_iterations",
+                _integer(self.accepted_iterations, "accepted_iterations"),
+            )
+            if (
+                self.accepted_iterations < previous_iteration
+                or (self.accepted_iterations > 0 and not frames)
+                or (self.accepted_iterations == 0 and frames)
+            ):
+                raise CellConvergenceError(
+                    "end marker disagrees with sampled accepted iterations"
+                )
+        elif self.accepted_iterations is not None:
+            raise CellConvergenceError(
+                "an incomplete trace has no accepted iteration count"
+            )
+        digest = _exact_text(self.sha256)
+        if (
+            digest is None
+            or len(digest) != 64
+            or any(char not in "0123456789abcdef" for char in digest)
+        ):
+            raise CellConvergenceError("trace sha256 must be a lowercase hex digest")
+        object.__setattr__(self, "sha256", digest)
+        object.__setattr__(
+            self, "file_path", _validated_text(self.file_path, "file_path")
+        )
+
     @property
     def latest(self) -> CellFrame | None:
         return self.frames[-1] if self.frames else None
@@ -193,18 +483,24 @@ class CellTrace:
         The solver itself maintains per-cell streaks on *all* accepted steps.
         Missing snapshots are unknown, never interpolated or assigned zero.
         """
-        if (
-            not isinstance(cell_id, int)
-            or isinstance(cell_id, bool)
-            or not 0 <= cell_id < self.n_cells
-        ):
+        cell_id = _index(cell_id)  # type: ignore[assignment]
+        n_cells = _index(self.n_cells)
+        if cell_id is None or n_cells is None or not 0 <= cell_id < n_cells:
             raise ValueError("cell ID outside the originating mesh")
-        return tuple(
-            (frame.iteration, sample)
-            for frame in self.frames
-            for sample in frame.cells
-            if sample.cell_id == cell_id
-        )
+        frames = _exact_sequence(self.frames, 100_000)
+        if frames is None:
+            raise ValueError("trace frames exceed the frame budget")
+        history: list[tuple[int, CellSample]] = []
+        for frame in frames:
+            cells = _exact_sequence(frame.cells, MAX_CELLS_PER_FRAME)
+            if cells is None:
+                raise ValueError("frame cells exceed the bounded top-K budget")
+            history.extend(
+                (frame.iteration, sample)
+                for sample in cells
+                if _index(sample.cell_id) == cell_id
+            )
+        return tuple(history)
 
     def to_dict(self) -> dict[str, object]:
         frame = self.latest
@@ -231,15 +527,36 @@ class CellTrace:
         }
 
 
-def _read_bounded_file(path: Path, max_bytes: int) -> bytes:
-    import os
+def _validated_path(path: str | Path) -> str:
+    """Resolve a trace path exactly once, as clean exact text.
 
-    if (
-        isinstance(max_bytes, bool)
-        or not isinstance(max_bytes, int)
-        or max_bytes < 1024
-        or max_bytes > 512 * 1024 * 1024
-    ):
+    A hostile ``__fspath__`` previously escaped as a raw ``RuntimeError``
+    (or ``TypeError`` for bytes), a NUL as a raw ``ValueError`` from
+    ``os.open``, and blank/control/format/oversized text as a misleading
+    raw ``OSError``. Mirrors volume_partitions.
+    """
+    if not isinstance(path, (str, os.PathLike)):
+        raise CellConvergenceError("trace path must be a string or path")
+    try:
+        raw = os.fspath(path)
+    except Exception:  # noqa: BLE001 - a hostile __fspath__ is invalid input
+        raise CellConvergenceError("trace path must be a string or path") from None
+    text = _exact_text(raw)
+    if text is None or not text.strip() or len(text) > 4096 or not _is_clean(text):
+        raise CellConvergenceError(
+            "trace path must not be blank or contain "
+            "control/format characters or exceed 4096 characters"
+        )
+    return text
+
+
+def _read_bounded_file(path: Path, max_bytes: int) -> bytes:
+    if isinstance(max_bytes, bool) or not isinstance(max_bytes, int):
+        raise ValueError(  # noqa: TRY004
+            "trace read budget outside supported bounds"
+        )
+    max_bytes = int.__int__(max_bytes)
+    if max_bytes < 1024 or max_bytes > 512 * 1024 * 1024:
         raise ValueError("trace read budget outside supported bounds")
     # No symlink or special-file reads: a FIFO could hang the GUI forever.
     flags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_NONBLOCK", 0)
@@ -274,12 +591,7 @@ def _read_bounded_file(path: Path, max_bytes: int) -> bytes:
 
 def read_cell_trace(path: str | Path, *, max_bytes: int = MAX_TRACE_BYTES) -> CellTrace:
     """Read live JSONL or finished output. Ignore *only* a trailing partial line."""
-    import hashlib
-    import os
-
-    if not isinstance(path, (str, os.PathLike)):
-        raise CellConvergenceError("trace path must be a string or path")
-    source = Path(path)
+    source = Path(_validated_path(path))
     raw = _read_bounded_file(source, max_bytes)
     if not raw:
         raise CellConvergenceError("empty diagnostic stream")
@@ -320,9 +632,10 @@ def read_cell_trace(path: str | Path, *, max_bytes: int = MAX_TRACE_BYTES) -> Ce
         or schema_version != 1
     ):
         raise CellConvergenceError("not a supported CFDX cell convergence trace")
-    mesh_source = header.get("mesh_source")
-    if not isinstance(mesh_source, str) or not mesh_source or len(mesh_source) > 4096:
-        raise CellConvergenceError("missing or invalid mesh source")
+    try:
+        mesh_source = _validated_text(header.get("mesh_source"), "mesh_source")
+    except CellConvergenceError:
+        raise CellConvergenceError("missing or invalid mesh source") from None
     n_cells = _integer(header.get("n_cells"), "n_cells", min_value=1)
     n_faces = _integer(header.get("n_faces"), "n_faces", min_value=1)
     every = _integer(header.get("every"), "every", min_value=1)
