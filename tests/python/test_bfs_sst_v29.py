@@ -20,13 +20,22 @@ def trace(
     target="1e-8",
     stall="0.82",
 ):
+    if active == "0":
+        reason, shifted, wall_skip = "disabled", "0", "0"
+        candidate, l2 = "inf", "inf"
+    elif available == "1":
+        reason, shifted, wall_skip = "dual_descending", "1355", "69"
+    else:
+        reason, shifted, wall_skip = "V29", "1355", "69"
+        candidate, l2 = "inf", "inf"
     return (
         f"SST_JFNK_V22 iteration=10 v29_active={active} "
         f"v29_probe={active} v29_available={available} "
-        "v29_reason=dual_descending v29_cfl_before=0.5 "
-        f"v29_cfl_after={cfl_after} v29_shifted=1355 v29_wall_skip=69 "
+        f"v29_reason={reason} v29_cfl_before=0.5 "
+        f"v29_cfl_after={cfl_after} v29_shifted={shifted} "
+        f"v29_wall_skip={wall_skip} "
         f"v29_linf={candidate} v29_l2={l2} "
-        f"v26_l2_before=0.178 old_merit={old} new_merit={new} "
+        f"v26_l2_before=0.178 alpha=1 old_merit={old} new_merit={new} "
         f"selected={selected} accepted=1 qualified={qualified}\n"
         "SST_FP64_PRECISION_STALL_V14 iteration=27 identical_steps=3 "
         f"k_local_relative={stall} target={target} accepted=0 qualified=0\n"
