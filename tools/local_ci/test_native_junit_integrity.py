@@ -74,3 +74,23 @@ class NativeJUnitIntegrity(unittest.TestCase):
                     )
                     evidence = native_evidence(path)
                     self.assertGreater(evidence["invalid"], 0, evidence)
+
+    def test_selected_inventory_requires_every_name_even_disabled(self):
+        cases = (
+            '<testcase name="a" status="run"/><testcase name="b" status="disabled"/>'
+        )
+        expected = {"a", "b"}
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp) / "ctest.xml"
+            for label, content, valid in (
+                ("complete", cases, True),
+                ("missing-disabled", cases.split('<testcase name="b"')[0], False),
+                ("unexpected", cases.replace('name="b"', 'name="c"'), False),
+                ("extra", cases + '<testcase name="c" status="run"/>', False),
+            ):
+                with self.subTest(label=label):
+                    path.write_text(
+                        "<testsuite>" + content + "</testsuite>", encoding="utf-8"
+                    )
+                    result = native_evidence(path, expected)
+                    self.assertEqual(result["invalid"] == 0, valid, result)

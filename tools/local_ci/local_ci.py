@@ -196,14 +196,14 @@ def snapshot(root):
     )
 
 
-def execute(root, commands, timeout):
+def execute(root, commands, timeout, inventory=None):
     # CPython can reuse ignored bytecode across clean commits with identical
     # source size and mtime. A per-run prefix isolates reads as well as writes.
     with tempfile.TemporaryDirectory(prefix="cfdx-local-ci-") as pycache:
-        return _execute(root, commands, timeout, pycache)
+        return _execute(root, commands, timeout, pycache, inventory)
 
 
-def _execute(root, commands, timeout, pycache):
+def _execute(root, commands, timeout, pycache, inventory=None):
     results = []
     env = dict(
         os.environ,
@@ -215,6 +215,9 @@ def _execute(root, commands, timeout, pycache):
         started = time.monotonic()
         print("+", repr(cmd), flush=True)
         try:
+            if inventory is not None and cmd[0] == "ctest" and "--output-junit" in cmd:
+                build, profile, selection_path = inventory
+                native_inventory(root, build, profile, timeout, selection_path)
             with subprocess.Popen(
                 cmd, cwd=root, env=env, start_new_session=True
             ) as proc:
@@ -230,6 +233,10 @@ def _execute(root, commands, timeout, pycache):
                     raise
         except OSError:
             code = 127
+        except subprocess.TimeoutExpired:
+            code = 124
+        except (ValueError, subprocess.SubprocessError):
+            code = 1
         results.append(
             {
                 "command": cmd,
@@ -242,7 +249,40 @@ def _execute(root, commands, timeout, pycache):
     return results
 
 
-def native_evidence(path):
+def native_inventory(root, build, profile, timeout, path):
+    """Record the exact CTest selection, including disabled/skipped cases."""
+    excluded = (
+        "long" if profile == "release" else "long|benchmark|campaign|sanitizer-slow"
+    )
+    result = subprocess.run(
+        ["ctest", "--test-dir", str(build), "-LE", excluded, "--show-only=json-v1"],
+        cwd=root,
+        capture_output=True,
+        check=True,
+        timeout=timeout,
+    )
+    names = inventory_names(result.stdout)
+    path.write_bytes(result.stdout)
+    return names
+
+
+def inventory_names(content):
+    document = json.loads(content)
+    if not isinstance(document, dict) or document.get("kind") != "ctestInfo":
+        raise ValueError("unexpected CTest inventory")
+    tests = document.get("tests")
+    if not isinstance(tests, list) or not tests:
+        raise ValueError("missing CTest selection")
+    names = set()
+    for test in tests:
+        name = test.get("name") if isinstance(test, dict) else None
+        if not isinstance(name, str) or not name.strip() or name in names:
+            raise ValueError("invalid or duplicate CTest inventory name")
+        names.add(name)
+    return names
+
+
+def native_evidence(path, expected_names=None):
     """Count executed CTest cases only from structurally consistent evidence."""
     try:
         root = ET.parse(path).getroot()
@@ -327,6 +367,15 @@ def native_evidence(path):
         check_counts(root, totals)
         if not elapsed_valid(root):
             counts["invalid"] += 1
+    if expected_names is not None:
+        missing = expected_names - names
+        extra = names - expected_names
+        counts.update(
+            inventory_count=len(expected_names),
+            missing_count=len(missing),
+            extra_count=len(extra),
+        )
+        counts["invalid"] += len(missing) + len(extra)
     return counts
 
 
@@ -415,7 +464,13 @@ def main():
                 "\n".join(args.test) + "\n", encoding="utf-8"
             )
         report = work / (run_id + ".json")
-        results = execute(root, commands, args.timeout)
+        selection_path = artifact_dir / "ctest-selection.json"
+        inventory = (
+            (build, args.profile, selection_path)
+            if args.profile in ("release", "sanitizers")
+            else None
+        )
+        results = execute(root, commands, args.timeout, inventory)
         unchanged = snapshot(root) == (head, "")
         passed = (
             unchanged
@@ -424,8 +479,21 @@ def main():
         )
         native = None
         if args.profile in ("release", "sanitizers"):
-            native = native_evidence(artifact_dir / "ctest.xml")
-            passed = passed and native.get("passed", 0) > 0 and not native["invalid"]
+            if passed:
+                try:
+                    names = inventory_names(selection_path.read_bytes())
+                    native = native_evidence(artifact_dir / "ctest.xml", names)
+                except (OSError, ValueError, subprocess.SubprocessError) as error:
+                    native = {"error": type(error).__name__, "inventory_valid": False}
+                unchanged = snapshot(root) == (head, "")
+            else:
+                native = native_evidence(artifact_dir / "ctest.xml")
+            passed = (
+                passed
+                and unchanged
+                and native.get("passed", 0) > 0
+                and not native["invalid"]
+            )
         evidence = {
             "schema": 1,
             "kind": "local_preflight_only",
