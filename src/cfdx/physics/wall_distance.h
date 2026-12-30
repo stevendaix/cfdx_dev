@@ -143,18 +143,28 @@ struct WallDistanceAdvectionDiffusionResidualBreakdown {
     std::size_t active_wall_adjacent_samples{0};
 };
 
+// Interior non-cut stencil snapshot taken after an entire sweep.
+struct WallDistanceAdvectionDiffusionProbe {
+    std::size_t cell{0};
+    double centre{0.0};
+    std::array<double,6> neighbour{}; // x-, x+, y-, y+, z-, z+
+};
+
 struct WallDistanceAdvectionDiffusionIteration {
     std::size_t iteration{0};
     double max_change{0.0};
     std::size_t max_change_cell{std::numeric_limits<std::size_t>::max()};
     double residual_inf{std::numeric_limits<double>::infinity()};
     WallDistanceAdvectionDiffusionResidualBreakdown residual;
+    std::vector<WallDistanceAdvectionDiffusionProbe> probes;
 };
 
 struct WallDistanceAdvectionDiffusionDiagnostics {
     std::vector<WallDistanceAdvectionDiffusionIteration> history;
     // Diagnostic-only sampling of the last requested sweeps; never changes the acceptance cadence.
     std::size_t dense_tail_sweeps{0};
+    // Optional fixed spatial probes; only active interior non-cut rows are supported.
+    std::vector<std::size_t> probe_cells;
 };
 
 enum class WallDistanceMethod {
@@ -2248,6 +2258,22 @@ inline std::vector<double> advection_diffusion_distance(const WallSurface& s,con
             if(cut_x || cut_y || cut_z) ++active_wall_adjacent_samples;
         }
     }
+    std::vector<std::array<std::size_t,6>> probe_neighbours;
+    if(diagnostics_out) {
+        for(const auto id:diagnostics_out->probe_cells) {
+            if(id>=d.size() || g.solid[id] || fixed[id])
+                throw std::invalid_argument("AD probe must name an active fluid cell");
+            const auto k=id/(g.nx*g.ny), rem=id%(g.nx*g.ny), j=rem/g.nx, i=rem%g.nx;
+            if(i==0 || i+1==g.nx || j==0 || j+1==g.ny || k==0 || k+1==g.nz)
+                throw std::invalid_argument("AD probe must be interior");
+            const std::array<std::size_t,6> neighbours={{
+                g.index(i-1,j,k),g.index(i+1,j,k),g.index(i,j-1,k),
+                g.index(i,j+1,k),g.index(i,j,k-1),g.index(i,j,k+1)}};
+            for(const auto q:neighbours)
+                if(g.solid[q]) throw std::invalid_argument("AD probe must not touch a cut face");
+            probe_neighbours.push_back(neighbours);
+        }
+    }
     std::size_t used=max_iter;
     bool converged=false;
     const auto measure_residual=[&](std::size_t state_iteration, double max_change,
@@ -2260,8 +2286,16 @@ inline std::vector<double> advection_diffusion_distance(const WallSurface& s,con
             breakdown.fixed_wall_seed_samples=seeds.size();
             breakdown.fixed_outer_boundary_samples=fixed_outer_boundary_samples;
             breakdown.active_wall_adjacent_samples=active_wall_adjacent_samples;
-            diagnostics_out->history.push_back(
-                {state_iteration,max_change,max_change_cell,residual,breakdown});
+            WallDistanceAdvectionDiffusionIteration sample{
+                state_iteration,max_change,max_change_cell,residual,breakdown,{}};
+            for(std::size_t p=0;p<probe_neighbours.size();++p) {
+                WallDistanceAdvectionDiffusionProbe probe;
+                probe.cell=diagnostics_out->probe_cells[p];
+                probe.centre=d[probe.cell];
+                for(std::size_t f=0;f<6;++f) probe.neighbour[f]=d[probe_neighbours[p][f]];
+                sample.probes.push_back(probe);
+            }
+            diagnostics_out->history.push_back(std::move(sample));
         }
         return residual;
     };
