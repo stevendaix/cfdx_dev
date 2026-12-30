@@ -219,3 +219,98 @@ def test_command_bounds_iterations(tmp_path):
             output_dir="x",
             max_iterations=10**30,
         )
+
+
+class _Index:
+    def __init__(self, value):
+        self.value = value
+
+    def __index__(self):
+        return self.value
+
+
+@pytest.mark.parametrize("value", [True, 3.5, "3", None])
+def test_command_rejects_non_int_index_result(tmp_path, value):
+    path = _native_case(
+        tmp_path,
+        setup=json.dumps({"boundary_conditions": [{"patch_name": "in"}]}),
+    )
+    with pytest.raises(ValueError, match="max_iterations"):
+        native_production_command(
+            "cfdx_production_solver",
+            path,
+            output_dir="x",
+            max_iterations=_Index(value),
+        )
+
+
+def test_command_rejects_raising_index_and_accepts_int_index(tmp_path):
+    path = _native_case(
+        tmp_path,
+        setup=json.dumps({"boundary_conditions": [{"patch_name": "in"}]}),
+    )
+
+    class Boom:
+        def __index__(self):
+            raise RuntimeError("boom")
+
+    with pytest.raises(ValueError, match="max_iterations"):
+        native_production_command(
+            "cfdx_production_solver", path, output_dir="x", max_iterations=Boom()
+        )
+    command = native_production_command(
+        "cfdx_production_solver", path, output_dir="x", max_iterations=_Index(7)
+    )
+    assert command[-1] == "7"
+
+
+@pytest.mark.parametrize("patch", ["in\ud800", "in\u202elet", "in\u200blet", "x" * 257])
+def test_native_patch_name_rejects_format_surrogate_and_huge(tmp_path, patch):
+    path = _native_case(
+        tmp_path, setup=json.dumps({"boundary_conditions": [{"patch_name": patch}]})
+    )
+    with pytest.raises(ValueError, match="patch_name valide"):
+        check_native_production_case(path)
+
+
+def test_duplicate_patch_error_is_bounded(tmp_path):
+    patch = "x" * 256
+    path = _native_case(
+        tmp_path,
+        setup=json.dumps(
+            {"boundary_conditions": [{"patch_name": patch}, {"patch_name": patch}]}
+        ),
+    )
+    with pytest.raises(ValueError, match="plusieurs conditions") as excinfo:
+        check_native_production_case(path)
+    assert len(str(excinfo.value)) < 300
+
+
+def test_command_rejects_surrogate_argv_text(tmp_path):
+    path = _native_case(
+        tmp_path,
+        setup=json.dumps({"boundary_conditions": [{"patch_name": "in"}]}),
+    )
+    assert not is_native_production_solver("/tmp/\ud800/cfdx_production_solver")
+    with pytest.raises(ValueError, match="output_dir"):
+        native_production_command(
+            "cfdx_production_solver",
+            path,
+            output_dir="out\ud800",
+            max_iterations=3,
+        )
+    with pytest.raises(ValueError, match="chemin"):
+        check_native_production_case("a\x00.cfdx.h5")
+    with pytest.raises(ValueError, match="chemin"):
+        check_native_production_case("a\ud800.cfdx.h5")
+
+
+def test_broken_gui_config_link_is_rejected_cleanly(tmp_path):
+    path = tmp_path / "link.cfdx.h5"
+    with h5py.File(path, "w") as h5:
+        h5.attrs["case_setup_json"] = json.dumps(
+            {"boundary_conditions": [{"patch_name": "in"}]}
+        )
+        h5["case/config"] = h5py.SoftLink("/nonexistent")
+    with pytest.raises(ValueError, match="non reconnue"):
+        check_native_production_case(path)

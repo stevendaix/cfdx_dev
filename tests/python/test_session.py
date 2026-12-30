@@ -140,3 +140,37 @@ def test_edit_rejects_invalid_key_and_impact() -> None:
             session.edit(key, 1, impact)  # type: ignore[arg-type]
     assert session.case_revision == 0
     assert not session.requires_restart
+
+
+def test_validate_hostile_execution_fails_closed_not_stuck() -> None:
+    class HostileExecution:
+        @property
+        def mpi_ranks(self) -> int:
+            raise RuntimeError("boom")
+
+    session = CFDXSession()
+    session.case.execution = HostileExecution()  # type: ignore[assignment]
+    with pytest.raises(ValueError, match="mpi_ranks must be a positive integer"):
+        session.validate()
+    assert session.state is SimulationState.FAILED
+
+    # Not stuck in VALIDATING: fixing the configuration lets validate run.
+    from cfdx.case import ExecutionConfig
+
+    session.case.execution = ExecutionConfig()
+    session.validate()
+    assert session.state is SimulationState.READY
+
+
+def test_advance_rejects_hostile_float_without_mutating() -> None:
+    class HostileFloat(float):
+        def __float__(self) -> float:
+            raise RuntimeError("boom")
+
+    session = CFDXSession()
+    session.validate()
+    session.run()
+    with pytest.raises(ValueError, match="dt"):
+        session.advance(iterations=1, dt=HostileFloat(0.5))
+    assert session.iteration == 0
+    assert session.time == 0.0

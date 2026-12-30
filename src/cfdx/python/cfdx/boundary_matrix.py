@@ -8,6 +8,7 @@ as blocked; no silent projection to Fluent/OpenFOAM-specific BC semantics.
 
 from __future__ import annotations
 
+import unicodedata
 from collections.abc import Mapping
 from dataclasses import dataclass
 from math import isfinite
@@ -31,12 +32,33 @@ _SCALAR_MODES = frozenset(("FIXED_VALUE", "ZERO_GRADIENT", "FIXED_GRADIENT"))
 _VELOCITY_MODES = frozenset(("FIXED_VALUE", "ZERO_GRADIENT"))
 
 
-def _clean_name(value: object) -> bool:
+_MAX_PATCH_NAME_CHARS = 256
+_MAX_ROW_VALUE_CHARS = 128
+_MAX_RUNTIME_NOTE_CHARS = 512
+_MAX_MESH_PATCH_NAMES = 100_000
+
+
+def _is_clean_text(value: object, max_chars: int) -> bool:
     return (
-        isinstance(value, str)
-        and bool(value.strip())
-        and all(ord(char) >= 0x20 and ord(char) != 0x7F for char in value)
-        and not any(0xD800 <= ord(char) <= 0xDFFF for char in value)
+        type(value) is str
+        and bool(value)
+        and len(value) <= max_chars
+        and not any(
+            unicodedata.category(char) in {"Cc", "Cf", "Cs"}
+            or char in {"\u2028", "\u2029"}
+            for char in value
+        )
+    )
+
+
+def _clean_name(value: object) -> bool:
+    # Exact str only: a subclass may carry a hostile __hash__ into the
+    # sorted/set lookups below, and padded/format-char names would not
+    # match the mesh patch they claim to configure.
+    return (
+        _is_clean_text(value, _MAX_PATCH_NAME_CHARS)
+        and bool(value.strip())  # type: ignore[union-attr]
+        and value == value.strip()  # type: ignore[union-attr]
     )
 
 
@@ -44,18 +66,96 @@ def _finite(value: object) -> float | None:
     if isinstance(value, bool) or not isinstance(value, (int, float)):
         return None
     try:
-        number = float(value)
-    except OverflowError:
+        # C slots: a hostile subclass __float__ must not leak a raw
+        # RuntimeError/TypeError, and a legitimate subclass (numpy
+        # float64 included) keeps its exact stored value.
+        number = (
+            float.__float__(value) if isinstance(value, float) else int.__float__(value)
+        )
+    except (OverflowError, ValueError):
         return None
     return number if isfinite(number) else None
 
 
-def _valid_fields(fields: object) -> bool:
-    return (
-        isinstance(fields, list)
-        and all(isinstance(name, str) and name in FIELD_SPECS for name in fields)
-        and len(fields) == len(set(fields))
-    )
+def _snapshot_sequence(value: object) -> list[object] | None:
+    """Exact list copy of a list/tuple, bypassing hostile subclass hooks."""
+    if isinstance(value, list):
+        return [list.__getitem__(value, i) for i in range(list.__len__(value))]
+    if isinstance(value, tuple):
+        return [tuple.__getitem__(value, i) for i in range(tuple.__len__(value))]
+    return None
+
+
+def _field_list(fields: object) -> list[str] | None:
+    if not isinstance(fields, list):
+        return None
+    snapshot = _snapshot_sequence(fields)
+    if snapshot is None or not all(
+        type(name) is str and name in FIELD_SPECS for name in snapshot
+    ):
+        return None
+    if len(snapshot) != len(set(snapshot)):
+        return None
+    return snapshot  # type: ignore[return-value]
+
+
+def _snapshot_mapping(value: object) -> dict[object, object] | None:
+    """Exact dict copy of a mapping, or None if it cannot be read safely.
+
+    Dict subclasses are read through the C slots so hostile
+    __iter__/__getitem__ overrides never run; other mappings are read
+    once and any failure (including a hostile key hash) is a clean
+    rejection instead of a raw exception.
+    """
+    if isinstance(value, dict):
+        try:
+            return {key: dict.__getitem__(value, key) for key in dict.__iter__(value)}
+        except Exception:  # noqa: BLE001 - hostile key hash/eq
+            return None
+    if not isinstance(value, Mapping):
+        return None
+    try:
+        return {key: value[key] for key in value}
+    except Exception:  # noqa: BLE001 - hostile mapping hooks
+        return None
+
+
+def _snapshot_condition(value: object) -> object:
+    snapshot = _snapshot_mapping(value)
+    if snapshot is None:
+        return value
+    vector = snapshot.get("velocity_value")
+    copied = _snapshot_sequence(vector)
+    if copied is not None:
+        snapshot["velocity_value"] = copied
+    return snapshot
+
+
+def _snapshot_boundary(boundary: object) -> dict[object, object] | None:
+    """Snapshot a boundary so downstream helpers only see exact containers."""
+    snapshot = _snapshot_mapping(boundary)
+    if snapshot is None:
+        return None
+    vector = snapshot.get("velocity_value")
+    copied = _snapshot_sequence(vector)
+    if copied is not None:
+        snapshot["velocity_value"] = copied
+    declared = snapshot.get("fields")
+    if isinstance(declared, list):
+        snapshot["fields"] = _snapshot_sequence(declared)
+    staged = snapshot.get("field_conditions")
+    staged_snapshot = _snapshot_mapping(staged)
+    if staged_snapshot is not None:
+        snapshot["field_conditions"] = {
+            name: _snapshot_condition(entry) for name, entry in staged_snapshot.items()
+        }
+    return snapshot
+
+
+def _condition_keys(field: str) -> set[str]:
+    if field == "velocity":
+        return {"velocity_type", "velocity_value"}
+    return {"scalar_type", "value", "gradient"}
 
 
 def _allowed_modes(field: str) -> frozenset[str]:
@@ -82,18 +182,37 @@ class PatchFieldRow:
     native_supported: bool
     runtime_note: str
 
+    def __post_init__(self) -> None:
+        if (
+            not _clean_name(self.patch)
+            or type(self.patch_type) is not str
+            or self.patch_type not in BOUNDARY_FIELD_SPECS
+            or type(self.field) is not str
+            or self.field not in FIELD_SPECS
+            or type(self.mode) is not str
+            or self.mode not in _allowed_modes(self.field)
+            or not _is_clean_text(self.value, _MAX_ROW_VALUE_CHARS)
+            or type(self.units) is not str
+            or self.units != FIELD_UNITS[self.field]
+            or type(self.native_supported) is not bool
+            or not _is_clean_text(self.runtime_note, _MAX_RUNTIME_NOTE_CHARS)
+        ):
+            raise ValueError("invalid patch field row")
+
 
 def field_rows(patch: str, boundary: Mapping[str, object]) -> tuple[PatchFieldRow, ...]:
     """Return one row per explicitly configured field, never inferred values."""
     if not _clean_name(patch):
         raise ValueError("patch name must be provided")
-    if not isinstance(boundary, Mapping):
-        raise ValueError("boundary definition must be a mapping")  # noqa: TRY004
+    snapshot = _snapshot_boundary(boundary)
+    if snapshot is None:
+        raise ValueError("boundary definition must be a mapping")
+    boundary = snapshot  # type: ignore[assignment]
     kind = boundary.get("type")
-    if not isinstance(kind, str) or kind not in BOUNDARY_FIELD_SPECS:
+    if type(kind) is not str or kind not in BOUNDARY_FIELD_SPECS:
         raise ValueError("invalid patch type")
-    fields = boundary.get("fields", [])
-    if not _valid_fields(fields):
+    fields = _field_list(boundary.get("fields", []))
+    if fields is None:
         raise ValueError("invalid or duplicate boundary field names")
     if kind in _GEOMETRIC and fields:
         raise ValueError(f"{kind} must not declare field conditions")
@@ -102,11 +221,11 @@ def field_rows(patch: str, boundary: Mapping[str, object]) -> tuple[PatchFieldRo
     for field in fields:
         data = condition_for_field(boundary, field)
         mode = data.get("velocity_type" if field == "velocity" else "scalar_type")
-        if not isinstance(mode, str) or mode not in _allowed_modes(field):
+        if type(mode) is not str or mode not in _allowed_modes(field):
             raise ValueError(f"unsupported {field} boundary condition type: {mode!r}")
         if field == "velocity":
-            vec = data.get("velocity_value")
-            if not isinstance(vec, (list, tuple)) or len(vec) != 3:
+            vec = _snapshot_sequence(data.get("velocity_value"))
+            if vec is None or len(vec) != 3:
                 raise ValueError("velocity boundary must contain XYZ")
             components = [_finite(component) for component in vec]
             if any(component is None for component in components):
@@ -143,11 +262,37 @@ def remove_field_condition(
     No mutation occurs before the new definition has been validated.
     Other patch metadata and remaining field values are preserved.
     """
-    if not isinstance(boundary, Mapping):
-        raise ValueError("boundary definition must be a mapping")  # noqa: TRY004
-    fields = boundary.get("fields", [])
-    if not _valid_fields(fields) or field not in fields:
+    snapshot = _snapshot_boundary(boundary)
+    if snapshot is None:
+        raise ValueError("boundary definition must be a mapping")
+    boundary = snapshot  # type: ignore[assignment]
+    kind = boundary.get("type")
+    if type(kind) is not str or kind not in BOUNDARY_FIELD_SPECS:
+        raise ValueError("invalid patch type")
+    fields = _field_list(boundary.get("fields", []))
+    if fields is None or type(field) is not str or field not in fields:
         raise ValueError("field is not configured on this patch")
+    # Condition-bearing data that is neither the removed field nor a
+    # remaining declared field must not vanish in the collapse. The
+    # matrix only displays declared fields, so an orphan staged entry
+    # or stray legacy keys are invisible to whoever confirms removing
+    # one field; dropping them would also launder a boundary that
+    # validate/runtime reject into an apparently valid one. Legacy
+    # keys are only the removed field's own condition in the canonical
+    # single-field shape with no staged entry duplicating it.
+    staged = boundary.get("field_conditions", {})
+    if not isinstance(staged, Mapping):
+        raise ValueError("staged field conditions must be a mapping")  # noqa: TRY004
+    for name in staged:
+        if type(name) is not str or name not in fields:
+            raise ValueError(f"staged condition for undeclared field: {name!r}")
+    legacy = {key for key in _LEGACY if key in boundary}
+    if legacy and not (
+        len(fields) == 1 and not staged and legacy <= _condition_keys(fields[0])
+    ):
+        raise ValueError(
+            "legacy boundary condition keys are inconsistent with the declared fields"
+        )
     remaining = [name for name in fields if name != field]
     values = {name: condition_for_field(boundary, name) for name in remaining}
     if any(not values[name] for name in remaining):
@@ -163,20 +308,29 @@ def remove_field_condition(
         result.update(values[remaining[0]])
     elif len(remaining) > 1:
         result["field_conditions"] = values
+    # The collapsed/staged definition must itself be displayable: an
+    # incomplete or garbage remaining condition (or stray keys smuggled
+    # into the legacy wire shape) must not be certified by the removal.
+    for name in remaining:
+        if any(type(key) is not str for key in values[name]) or not set(
+            values[name]
+        ) <= _condition_keys(name):
+            raise ValueError(f"invalid {name} boundary condition keys")
+    if remaining:
+        field_rows("patch", result)
     return result
 
 
 def boundary_matrix(boundaries: Mapping[str, object]) -> tuple[PatchFieldRow, ...]:
-    if not isinstance(boundaries, Mapping) or any(
-        not _clean_name(name) for name in boundaries
-    ):
+    snapshot = _snapshot_mapping(boundaries)
+    if snapshot is None or any(not _clean_name(name) for name in snapshot):
         raise ValueError("patch names must be non-empty strings")
     result = []
-    for name in sorted(boundaries):
-        data = boundaries[name]
+    for name in sorted(snapshot):
+        data = snapshot[name]
         if not isinstance(data, Mapping):
             raise ValueError(f"invalid patch definition: {name}")  # noqa: TRY004
-        result.extend(field_rows(name, data))
+        result.extend(field_rows(name, data))  # type: ignore[arg-type]
     return tuple(result)
 
 
@@ -187,17 +341,27 @@ def setup_advice(
     messages = []
     if isinstance(mesh_patch_names, (str, bytes, Mapping)) or mesh_patch_names is None:
         raise ValueError("mesh patch names must be non-empty strings")
-    try:
-        mesh_names = list(mesh_patch_names)
-    except TypeError as exc:
-        raise ValueError("mesh patch names must be non-empty strings") from exc
+    mesh_names = _snapshot_sequence(mesh_patch_names)
+    if mesh_names is None:
+        try:
+            mesh_names = []
+            for name in mesh_patch_names:
+                mesh_names.append(name)
+                if len(mesh_names) > _MAX_MESH_PATCH_NAMES:
+                    raise ValueError("mesh patch names must be non-empty strings")
+        except ValueError:
+            raise
+        except Exception as exc:
+            raise ValueError("mesh patch names must be non-empty strings") from exc
     if any(not _clean_name(name) for name in mesh_names):
         raise ValueError("mesh patch names must be non-empty strings")
     known = set(mesh_names)
-    if not isinstance(boundaries, Mapping) or any(
-        not _clean_name(name) for name in boundaries
+    boundaries_snapshot = _snapshot_mapping(boundaries)
+    if boundaries_snapshot is None or any(
+        not _clean_name(name) for name in boundaries_snapshot
     ):
         raise ValueError("patch names must be non-empty strings")
+    boundaries = boundaries_snapshot  # type: ignore[assignment]
     if known:
         unknown = set(boundaries) - known
         missing = known - set(boundaries)
@@ -211,18 +375,19 @@ def setup_advice(
                 + ", ".join(sorted(missing))
             )
     pressure_refs = []
-    for name, boundary in boundaries.items():
-        if not isinstance(boundary, Mapping):
+    for name, raw_boundary in boundaries.items():
+        boundary = _snapshot_boundary(raw_boundary)
+        if boundary is None:
             messages.append(f"{name}: invalid boundary object")
             continue
         kind = boundary.get("type")
-        if not isinstance(kind, str) or kind not in BOUNDARY_FIELD_SPECS:
+        if type(kind) is not str or kind not in BOUNDARY_FIELD_SPECS:
             messages.append(f"{name}: invalid patch type")
             continue
         if kind in _GEOMETRIC:
             continue
-        fields = boundary.get("fields", [])
-        if not _valid_fields(fields):
+        fields = _field_list(boundary.get("fields", []))
+        if fields is None:
             messages.append(f"{name}: invalid boundary field list")
             fields = []
         elif not fields:

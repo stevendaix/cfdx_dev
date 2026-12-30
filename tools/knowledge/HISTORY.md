@@ -31,3 +31,12 @@ split, not a stable paper identifier. Searches are literal Unicode case-insensit
 substring matches (equivalent Unicode spellings match; accents are retained) over query, title and DOI, newest first; not BM25 or vector
 retrieval. Full-text rights, retrieval ranking, cache eviction, shared storage,
 and durable reviewed solution dossiers remain separate work.
+
+The CLI rejects duplicate JSON keys, non-finite numbers and excessive nesting
+before opening the history database. The dedicated SQLite file is initialized
+only when its version is zero and its schema empty; version 1 must match the
+canonical history schema. Unknown objects, triggers or missing indexes are
+rejected, not repaired. Schema creation and the appended run are one atomic
+transaction; a failed write cannot leave a partial schema or run. Read-only
+commands also reject incompatible schemas. Do not select an unrelated SQLite
+file, or customize the history schema in place.

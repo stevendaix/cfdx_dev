@@ -1,8 +1,13 @@
 """Offline tests of the cumulative metadata history."""
 
+import json
 import sqlite3
+import subprocess
+import sys
+import tempfile
 import unittest
 from contextlib import closing
+from pathlib import Path
 
 from history import history, ingest, lookup
 
@@ -304,6 +309,176 @@ class HistoryTests(unittest.TestCase):
             db.execute("PRAGMA user_version=9")
             with self.assertRaises(ValueError):
                 ingest(db, fixture())
+
+
+class StrictReportCLITests(unittest.TestCase):
+    def test_malformed_reports_do_not_touch_history_file(self):
+        body = json.dumps(fixture())
+        cases = [
+            body.replace('"schema": 1', '"schema": 2, "schema": 1'),
+            body.replace(
+                '"status": "unverified_candidates"',
+                '"status": "verified", "status": "unverified_candidates"',
+            ),
+            body.replace(
+                '"source": "openalex"', '"source": "other", "source": "openalex"'
+            ),
+            body.replace('"id": "W1"', '"id": "W2", "id": "W1"'),
+            body.replace('"count": 1', '"count": 0, "count": 1'),
+            body.replace(
+                '"text": "DO NOT STORE"', '"text": "other", "text": "DO NOT STORE"'
+            ),
+            *(
+                body.replace('"abstract": "DO NOT STORE"', '"abstract": ' + value)
+                for value in ("NaN", "Infinity", "-Infinity", "1e309", "-1e309")
+            ),
+        ]
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp)
+            db = path / "history.db"
+            report = path / "report.json"
+            cmd = [
+                sys.executable,
+                str(Path(__file__).with_name("history.py")),
+                "--db",
+                str(db),
+                "ingest",
+                str(report),
+                "--public-metadata",
+            ]
+            report.write_text(body, encoding="utf-8")
+            self.assertEqual(
+                subprocess.run(cmd, capture_output=True, check=False).returncode, 0
+            )
+            valid = body.replace(
+                "Pressure interpolation", "Équation de pression"
+            ).replace('"abstract": "DO NOT STORE"', '"abstract": 1.25')
+            report.write_text(valid, encoding="utf-8")
+            self.assertEqual(
+                subprocess.run(cmd, capture_output=True, check=False).returncode, 0
+            )
+            baseline = db.read_bytes()
+            for i, malformed in enumerate(cases):
+                with self.subTest(case=i):
+                    report.write_text(malformed, encoding="utf-8")
+                    result = subprocess.run(cmd, capture_output=True, check=False)
+                    self.assertNotEqual(result.returncode, 0)
+                    self.assertEqual(db.read_bytes(), baseline)
+            db.unlink()
+            result = subprocess.run(cmd, capture_output=True, check=False)
+            self.assertNotEqual(result.returncode, 0)
+            self.assertFalse(db.exists())
+
+
+class AtomicSchemaTests(unittest.TestCase):
+    def test_incompatible_or_unrelated_database_never_modified(self):
+        cases = (
+            (0, "CREATE TABLE unrelated(secret TEXT)"),
+            (0, "CREATE TABLE research_run(id INTEGER PRIMARY KEY)"),
+            (0, "CREATE TABLE candidate(doi TEXT)"),
+            (1, "CREATE TABLE unrelated(secret TEXT)"),
+            (1, "CREATE TABLE candidate(doi TEXT)"),
+            (1, "CREATE VIEW research_run AS SELECT 1 AS id"),
+        )
+        for version, ddl in cases:
+            with (
+                self.subTest(version=version, ddl=ddl),
+                tempfile.TemporaryDirectory() as td,
+            ):
+                path = Path(td) / "history.sqlite"
+                with closing(sqlite3.connect(path)) as db:
+                    db.execute(ddl)
+                    db.execute(f"PRAGMA user_version={version}")
+                    db.commit()
+                before = path.read_bytes()
+                with (
+                    closing(sqlite3.connect(path)) as db,
+                    self.assertRaises((ValueError, sqlite3.DatabaseError)),
+                ):
+                    ingest(db, fixture())
+                self.assertEqual(path.read_bytes(), before)
+
+    def test_rogue_trigger_and_version_one_missing_index_rejected(self):
+        for ddl in (
+            "CREATE TRIGGER obscure AFTER INSERT ON candidate BEGIN DELETE FROM candidate; END",
+            "DROP INDEX candidate_doi",
+            "CREATE TABLE unrelated(secret TEXT)",
+        ):
+            with self.subTest(ddl=ddl), tempfile.TemporaryDirectory() as td:
+                path = Path(td) / "history.sqlite"
+                with closing(sqlite3.connect(path)) as db:
+                    ingest(db, fixture())
+                    db.execute(ddl)
+                    db.commit()
+                before = path.read_bytes()
+                with (
+                    closing(sqlite3.connect(path)) as db,
+                    self.assertRaises(ValueError),
+                ):
+                    ingest(db, fixture())
+                self.assertEqual(path.read_bytes(), before)
+
+    def test_failing_first_insert_rolls_back_schema_and_version(self):
+        with closing(sqlite3.connect(":memory:")) as db:
+            report = fixture()
+            report["query"] = "\ud800"
+            with self.assertRaises(UnicodeEncodeError):
+                ingest(db, report)
+            self.assertEqual(db.execute("PRAGMA user_version").fetchone()[0], 0)
+            self.assertEqual(
+                db.execute("SELECT name FROM sqlite_master").fetchall(), []
+            )
+            self.assertEqual(ingest(db, fixture())["candidates"], 1)
+
+    def test_existing_transaction_not_committed(self):
+        with closing(sqlite3.connect(":memory:")) as db:
+            db.execute("CREATE TABLE unrelated(secret TEXT)")
+            db.execute("INSERT INTO unrelated VALUES('uncommitted')")
+            with self.assertRaises(ValueError):
+                ingest(db, fixture())
+            self.assertTrue(db.in_transaction)
+            db.rollback()
+            self.assertEqual(db.execute("SELECT * FROM unrelated").fetchall(), [])
+
+    def test_canonical_database_reopens_and_appends(self):
+        with tempfile.TemporaryDirectory() as td:
+            path = Path(td) / "history.sqlite"
+            for i in range(1, 4):
+                with closing(sqlite3.connect(path)) as db:
+                    self.assertEqual(ingest(db, fixture())["run_id"], i)
+                    self.assertEqual(len(history(db)), i)
+                    self.assertEqual(len(lookup(db)), i)
+
+    def test_temporary_shadow_and_read_only_malformed_schema(self):
+        with closing(sqlite3.connect(":memory:")) as db:
+            ingest(db, fixture())
+            db.execute("CREATE TEMP TABLE candidate(doi TEXT)")
+            with self.assertRaises(ValueError):
+                ingest(db, fixture())
+            self.assertEqual(
+                db.execute("SELECT count(*) FROM main.candidate").fetchone()[0], 1
+            )
+        with tempfile.TemporaryDirectory() as td:
+            path = Path(td) / "history.sqlite"
+            with closing(sqlite3.connect(path)) as db:
+                ingest(db, fixture())
+                db.execute("DROP INDEX candidate_doi")
+                db.commit()
+            before = path.read_bytes()
+            for args in (("history",), ("find", "pressure")):
+                result = subprocess.run(
+                    [
+                        sys.executable,
+                        str(Path(__file__).with_name("history.py")),
+                        "--db",
+                        str(path),
+                        *args,
+                    ],
+                    capture_output=True,
+                    check=False,
+                )
+                self.assertNotEqual(result.returncode, 0)
+                self.assertEqual(path.read_bytes(), before)
 
 
 if __name__ == "__main__":

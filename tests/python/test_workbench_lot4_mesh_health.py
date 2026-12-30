@@ -176,3 +176,115 @@ def test_mesh_health_worst_cell_ties_keep_ascending_ids():
         report, source_file="mesh", file_signature=(1, 2, 3, 4), top_n=3
     )
     assert [cell for cell, _, _ in snapshot.worst_cells] == [0, 1, 2]
+
+
+def test_coerced_metrics_are_not_silently_read_as_measurements():
+    # bytearray/memoryview octets and a bool mixed into a float list used
+    # to bypass the dtype check and be read as plausible skewness values.
+    for values in [
+        bytearray(b"\x01\x02\x03\x04"),
+        memoryview(b"\x01\x02\x03\x04"),
+        [True, 0.5, 0.2, 0.1],
+        [np.bool_(True), 0.5, 0.2, 0.1],
+    ]:
+        report = replace(_report(), cell_skewness=values)
+        with pytest.raises(ValueError, match="real numbers"):
+            summarize_mesh_health(
+                report, source_file="mesh", file_signature=(1, 2, 3, 4)
+            )
+
+
+def test_pre_epoch_mtime_signature_is_accepted():
+    # st_mtime_ns is negative for a file timestamped before the epoch;
+    # only dev/ino/size are inherently non-negative.
+    snapshot = summarize_mesh_health(
+        _report(), source_file="mesh", file_signature=(1, 2, 3, -1_000_000)
+    )
+    assert snapshot.file_signature == (1, 2, 3, -1_000_000)
+    with pytest.raises(ValueError, match="signature"):
+        summarize_mesh_health(
+            _report(), source_file="mesh", file_signature=(1, 2, -3, -4)
+        )
+
+
+@pytest.mark.skipif(
+    np.dtype(np.longdouble).itemsize <= 8, reason="longdouble is float64 here"
+)
+def test_unrepresentable_longdouble_metrics_are_rejected():
+    for value in ["1e4000", "1e-4000"]:
+        report = replace(
+            _report(),
+            cell_skewness=np.array([np.longdouble(value)] * 4),
+        )
+        with pytest.raises(ValueError, match="representable in float64"):
+            summarize_mesh_health(
+                report, source_file="mesh", file_signature=(1, 2, 3, 4)
+            )
+
+
+def test_hostile_boundary_inputs_fail_as_value_errors():
+    # Hostile __index__/__float__/__fspath__/__array__ overrides used to
+    # escape as raw RuntimeError, a bool __index__ result was laundered
+    # to 1, and unbounded counts/signatures were stored verbatim.
+    class HostileIndex:
+        def __index__(self):
+            raise RuntimeError("hostile index")
+
+    class BoolIndex:
+        def __index__(self):
+            return True  # noqa: PLE0305 - bool result must be rejected
+
+    class HostileFloat(float):
+        def __float__(self):
+            raise RuntimeError("hostile float")
+
+    class HostilePath:
+        def __fspath__(self):
+            raise RuntimeError("hostile fspath")
+
+    class HostileList(list):
+        def __iter__(self):
+            raise RuntimeError("hostile iter")
+
+    class HostileArray:
+        def __array__(self, *args, **kwargs):
+            raise RuntimeError("hostile array")
+
+    def summarize(**kwargs):
+        kwargs.setdefault("source_file", "mesh")
+        kwargs.setdefault("file_signature", (1, 2, 3, 4))
+        return summarize_mesh_health(kwargs.pop("report", _report()), **kwargs)
+
+    with pytest.raises(ValueError, match="top_n"):
+        summarize(top_n=HostileIndex())
+    with pytest.raises(ValueError, match="top_n"):
+        summarize(top_n=BoolIndex())
+    with pytest.raises(ValueError, match="internal_face_count"):
+        summarize(report=replace(_report(), internal_face_count=10**30))
+    for signature in [
+        HostileList([1, 2, 3, 4]),
+        (1, 2, 3, HostileIndex()),
+        (2**63, 2, 3, 4),
+        (1, 2, 3, 2**63),
+    ]:
+        with pytest.raises(ValueError, match="signature"):
+            summarize(file_signature=signature)
+    # A hostile float subclass keeps its underlying value; a hostile
+    # path and format-character source are rejected cleanly.
+    snapshot = summarize(skewness_alert=HostileFloat(0.5))
+    assert snapshot.skewness.alert_limit == 0.5
+    for source in [HostilePath(), "a\x85b", "a\u202eb"]:
+        with pytest.raises(ValueError, match="source_file"):
+            summarize(source_file=source)
+    with pytest.raises(ValueError, match="real numbers"):
+        summarize(report=replace(_report(), cell_skewness=HostileArray()))
+    with pytest.raises(ValueError, match="representable in float64"):
+        summarize(
+            report=replace(
+                _report(),
+                cell_skewness=np.array([2**64 - 1, 0, 0, 0], dtype=np.uint64),
+            )
+        )
+    # NumPy scalar counts/limits remain accepted.
+    snapshot = summarize(top_n=np.int64(2), skewness_alert=np.float64(0.5))
+    assert len(snapshot.worst_cells) == 2

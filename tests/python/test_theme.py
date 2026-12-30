@@ -252,3 +252,121 @@ def test_plot_styling_changes_only_background_and_axis_chrome() -> None:
 def test_theme_rejects_non_string_choices(bad_theme) -> None:
     with pytest.raises(ValueError, match="unsupported CFDX theme"):
         theme_tokens(bad_theme)
+
+
+class _HostileThemeName(str):
+    def __hash__(self):  # type: ignore[override]
+        raise RuntimeError("hash boom")
+
+    def __repr__(self):
+        raise RuntimeError("repr boom")
+
+
+@pytest.mark.parametrize(
+    "bad_theme",
+    [_HostileThemeName("black"), _HostileThemeName("nope")],
+)
+def test_theme_tokens_rejects_str_subclasses_without_touching_them(bad_theme) -> None:
+    # A hostile str subclass must not reach the mapping lookup (its
+    # __hash__ raises) nor the error formatting (its __repr__ raises):
+    # the rejection is the labelled ValueError, never a raw RuntimeError.
+    with pytest.raises(ValueError, match="unsupported CFDX theme"):
+        theme_tokens(bad_theme)
+
+
+def test_theme_tokens_error_does_not_echo_unbounded_names() -> None:
+    with pytest.raises(ValueError, match="unsupported CFDX theme") as excinfo:
+        theme_tokens("x" * 200_000)
+    assert len(str(excinfo.value)) < 200
+
+
+def test_style_scientific_plot_rejects_hostile_attributes_before_mutating() -> None:
+    class HostilePlot:
+        @property
+        def setBackground(self):
+            raise RuntimeError("attr boom")
+
+    with pytest.raises(TypeError, match="setBackground"):
+        style_scientific_plot(HostilePlot())
+
+    class HostileGetAxis:
+        def __init__(self) -> None:
+            self.background = None
+
+        def setBackground(self, color) -> None:
+            self.background = color
+
+        def getPlotItem(self):
+            return self
+
+        def getAxis(self, _direction):
+            raise RuntimeError("getAxis boom")
+
+    plot = HostileGetAxis()
+    with pytest.raises(TypeError, match="getAxis"):
+        style_scientific_plot(plot)
+    assert plot.background is None
+
+
+def test_apply_workbench_theme_resolves_setters_once_before_mutating(
+    monkeypatch,
+) -> None:
+    # A property that turns hostile on second access must not leave the
+    # window with a new palette and the old stylesheet: every setter is
+    # resolved (and checked callable) before any of them is called.
+    import enum
+    import sys
+    import types
+
+    class _ColorRole(enum.Enum):
+        Window = 1
+        WindowText = 2
+        Base = 3
+        AlternateBase = 4
+        Text = 5
+        Button = 6
+        ButtonText = 7
+        Highlight = 8
+        HighlightedText = 9
+        ToolTipBase = 10
+        ToolTipText = 11
+        PlaceholderText = 12
+
+    class _ColorGroup(enum.Enum):
+        Disabled = 1
+
+    class _FakePalette:
+        ColorRole = _ColorRole
+        ColorGroup = _ColorGroup
+
+        def setColor(self, *_args) -> None:
+            pass
+
+    fake_gui = types.ModuleType("PySide6.QtGui")
+    fake_gui.QColor = lambda value: value  # type: ignore[attr-defined]
+    fake_gui.QPalette = _FakePalette  # type: ignore[attr-defined]
+    fake_package = types.ModuleType("PySide6")
+    monkeypatch.setitem(sys.modules, "PySide6", fake_package)
+    monkeypatch.setitem(sys.modules, "PySide6.QtGui", fake_gui)
+
+    class FlakyWindow:
+        def __init__(self) -> None:
+            self.palette_set = False
+            self._stylesheet_reads = 0
+
+        def setPalette(self, _palette) -> None:
+            self.palette_set = True
+
+        @property
+        def setStyleSheet(self):
+            self._stylesheet_reads += 1
+            if self._stylesheet_reads > 1:
+                raise RuntimeError("second access boom")
+            return lambda _css: None
+
+        def setProperty(self, _name, _value) -> None:
+            pass
+
+    window = FlakyWindow()
+    apply_workbench_theme(window)
+    assert window.palette_set is True

@@ -110,3 +110,20 @@ def test_probe_stream_sample_rejects_invalid_values(args) -> None:
 def test_probe_stream_sample_rejects_invalid_types(args) -> None:
     with pytest.raises(TypeError):
         ProbeStreamSample(*args)
+
+
+def test_probe_stream_sample_name_limit_is_utf8_bytes_not_chars() -> None:
+    # The wire encoding caps the name at 4096 UTF-8 bytes; direct
+    # construction must apply the same bound, not 4096 characters.
+    assert ProbeStreamSample("α" * 2048, "p", "Pa", 1, 0.0, 1.0).name
+    with pytest.raises(ValueError, match="too long"):
+        ProbeStreamSample("α" * 2049, "p", "Pa", 1, 0.0, 1.0)
+
+
+def test_probe_stream_sample_hostile_index_raises_type_error() -> None:
+    class BoomIndex:
+        def __index__(self):
+            raise RuntimeError("boom")
+
+    with pytest.raises(TypeError, match="must be an integer"):
+        ProbeStreamSample("p", "p", "Pa", BoomIndex(), 0.0, 1.0)

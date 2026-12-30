@@ -10,6 +10,7 @@ from __future__ import annotations
 
 import math
 import os
+import unicodedata
 from dataclasses import asdict, dataclass
 from pathlib import Path
 
@@ -51,20 +52,34 @@ class ConservativeRemapReport:
             ("units", self.units),
             ("method", self.method),
         ):
-            if not isinstance(value, str) or not value.strip():
-                raise ValueError(f"remap report {label} must be nonempty text")
+            if not isinstance(value, str):
+                raise ValueError(f"remap report {label} must be nonempty text")  # noqa: TRY004
             try:
-                value.encode("utf-8")
+                # Normalize through the C encoder so a hostile str subclass
+                # cannot override encode/strip during validation or later.
+                text = str.encode(value, "utf-8").decode("utf-8")
             except UnicodeEncodeError:
                 raise ValueError(
                     f"remap report {label} must be valid UTF-8 text"
                 ) from None
+            if not text.strip() or any(
+                unicodedata.category(char) in {"Cc", "Cf", "Cs"}
+                or char in "\u2028\u2029"
+                for char in text
+            ):
+                raise ValueError(f"remap report {label} must be nonempty clean text")
+            object.__setattr__(self, label, text)
         for label, value in (
             ("source_cells", self.source_cells),
             ("target_cells", self.target_cells),
         ):
-            if isinstance(value, bool) or not isinstance(value, int) or value < 1:
+            if isinstance(value, bool) or not isinstance(value, int):
+                raise ValueError(f"remap report {label} must be a positive integer")  # noqa: TRY004
+            # Exact int via the C slot: a hostile subclass cannot override it.
+            count = int.__int__(value)
+            if count < 1 or count > 2**63 - 1:
                 raise ValueError(f"remap report {label} must be a positive integer")
+            object.__setattr__(self, label, count)
         if self.physical_time is not None:
             object.__setattr__(
                 self,
@@ -95,15 +110,18 @@ class ConservativeRemapReport:
 
 
 def _finite_float(value: object, label: str) -> float:
-    if isinstance(value, bool) or not isinstance(value, (int, float)):
-        # numpy scalars expose __float__ but are not int/float subclasses
-        try:
-            value = value.__float__()  # type: ignore[union-attr]
-        except AttributeError:
-            raise ValueError(f"remap report {label} must be a finite number") from None
+    if isinstance(value, bool):
+        raise ValueError(f"remap report {label} must be a finite number")  # noqa: TRY004
     try:
-        result = float(value)  # type: ignore[arg-type]
-    except (OverflowError, TypeError, ValueError):
+        if isinstance(value, float):
+            # C slot: a hostile float subclass cannot override __float__.
+            result = float.__float__(value)
+        elif isinstance(value, int):
+            result = float(int.__int__(value))
+        else:
+            # numpy scalars expose __float__ but are not int/float subclasses
+            result = float(value.__float__())  # type: ignore[union-attr]
+    except Exception:  # noqa: BLE001 - a hostile __float__ is invalid input
         raise ValueError(f"remap report {label} must be a finite number") from None
     if not math.isfinite(result):
         raise ValueError(f"remap report {label} must be a finite number")
@@ -279,6 +297,68 @@ def _unit_and_time(a: h5py.File, b: h5py.File, da, db) -> tuple[str, float | Non
     return u1, times[0]
 
 
+def _checked_path(value: object, label: str) -> Path:
+    """Resolve a remap input path exactly once, as clean exact text.
+
+    Calling ``os.fspath`` separately for validation and for ``Path(...)``
+    let a flip-flopping PathLike validate one value and open another
+    (bytes/NUL results then crashed with raw TypeError/ValueError), and a
+    hostile ``__fspath__`` or ``str`` subclass escaped as RuntimeError.
+    Blank text silently became ``"."`` and NUL/control text reported a
+    misleading raw OSError/ValueError instead of the refusal contract.
+    Mirrors the convex remap entry point.
+    """
+    if not isinstance(value, (str, os.PathLike)):
+        raise IncompatibleSimulations(
+            f"conservative remap {label} must be a string path"
+        )
+    try:
+        raw = os.fspath(value)
+    except Exception:  # noqa: BLE001 - a hostile __fspath__ is invalid input
+        raise IncompatibleSimulations(
+            f"conservative remap {label} must be a string path"
+        ) from None
+    if not isinstance(raw, str):
+        raise IncompatibleSimulations(
+            f"conservative remap {label} must be a string path"
+        )
+    try:
+        text = str.encode(raw, "utf-8").decode("utf-8")
+    except UnicodeEncodeError:
+        raise IncompatibleSimulations(
+            f"conservative remap {label} must be valid UTF-8 text"
+        ) from None
+    if (
+        not text.strip()
+        or len(text) > 4096
+        or any(
+            unicodedata.category(char) in {"Cc", "Cf", "Cs"} or char in "\u2028\u2029"
+            for char in text
+        )
+    ):
+        raise IncompatibleSimulations(
+            f"conservative remap {label} must be a non-empty clean string path"
+        )
+    return Path(text)
+
+
+def _checked_field(value: object) -> str:
+    """Field name as exact text, under the same refusal contract."""
+    if not isinstance(value, str):
+        raise IncompatibleSimulations(
+            "field must be an absolute /fields/... HDF5 dataset path"
+        )
+    try:
+        text = str.encode(value, "utf-8").decode("utf-8")
+    except UnicodeEncodeError:
+        raise IncompatibleSimulations("field must be valid UTF-8 text") from None
+    if not text.startswith("/fields/") or ".." in Path(text).parts:
+        raise IncompatibleSimulations(
+            "field must be an absolute /fields/... HDF5 dataset path"
+        )
+    return text
+
+
 def conservative_box_remap(
     source: str | Path, target: str | Path, field: str
 ) -> tuple[np.ndarray, ConservativeRemapReport]:
@@ -288,32 +368,9 @@ def conservative_box_remap(
     the target's existing field (same name/units/time). Both meshes must cover
     the same domain and be non-overlapping Cartesian box partitions.
     """
-    for label, value in (("source", source), ("target", target)):
-        if not isinstance(value, (str, os.PathLike)) or not isinstance(
-            os.fspath(value), str
-        ):
-            raise IncompatibleSimulations(
-                f"conservative remap {label} must be a string path"
-            )
-        try:
-            os.fspath(value).encode("utf-8")
-        except UnicodeEncodeError:
-            raise IncompatibleSimulations(
-                f"conservative remap {label} must be valid UTF-8 text"
-            ) from None
-    if (
-        not isinstance(field, str)
-        or not field.startswith("/fields/")
-        or ".." in Path(field).parts
-    ):
-        raise IncompatibleSimulations(
-            "field must be an absolute /fields/... HDF5 dataset path"
-        )
-    try:
-        field.encode("utf-8")
-    except UnicodeEncodeError:
-        raise IncompatibleSimulations("field must be valid UTF-8 text") from None
-    source, target = Path(source), Path(target)
+    source = _checked_path(source, "source")
+    target = _checked_path(target, "target")
+    field = _checked_field(field)
     if source.is_symlink() or target.is_symlink():
         raise IncompatibleSimulations("conservative remap refuses symbolic-link files")
 
@@ -334,7 +391,13 @@ def conservative_box_remap(
             raise IncompatibleSimulations(
                 "conservative remapping pair-count budget exceeded"
             )
-        fa, fb = _field(a, field), _field(b, field)
+        try:
+            fa, fb = _field(a, field), _field(b, field)
+        except ValueError as exc:
+            # _field raises plain ValueError; this entry point refuses
+            # incompatible inputs as IncompatibleSimulations (a subclass,
+            # so ValueError callers are unaffected).
+            raise IncompatibleSimulations(str(exc)) from None
         if fa.size != n or fb.size != m:
             raise IncompatibleSimulations("scalar size does not match mesh cells")
         units, time = _unit_and_time(a, b, fa, fb)

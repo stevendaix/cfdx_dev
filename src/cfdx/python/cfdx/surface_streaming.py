@@ -8,9 +8,9 @@ The sampled-face fraction and original face IDs remain explicit.
 from __future__ import annotations
 
 import math
+import operator
 import os
 from dataclasses import dataclass
-from numbers import Integral
 from pathlib import Path
 
 import h5py
@@ -61,16 +61,21 @@ def read_surface_preview(
     are bounded by max_faces/max_vertices. Never use the returned face order
     as a CFDX cell index; only original_face_ids are stable.
     """
-    if (
-        isinstance(max_faces, bool)
-        or not isinstance(max_faces, Integral)
-        or isinstance(max_vertices, bool)
-        or not isinstance(max_vertices, Integral)
-        or not 1 <= max_faces <= 20000
-        or not 3 <= max_vertices <= 100000
-    ):
-        raise ValueError("unsafe surface preview budget")
-    max_faces, max_vertices = int(max_faces), int(max_vertices)
+    # Normalize through __index__ before applying the caps: comparing or
+    # int()-converting the raw object would let a registered Integral with
+    # lying comparisons / a divergent __int__ widen the documented budgets.
+    budgets = []
+    for value, low, high in ((max_faces, 1, 20000), (max_vertices, 3, 100000)):
+        if isinstance(value, bool):
+            raise ValueError("unsafe surface preview budget")  # noqa: TRY004
+        try:
+            normalized = operator.index(value)
+        except Exception as exc:
+            raise ValueError("unsafe surface preview budget") from exc
+        if type(normalized) is not int or not low <= normalized <= high:
+            raise ValueError("unsafe surface preview budget")
+        budgets.append(normalized)
+    max_faces, max_vertices = budgets
     if (
         not isinstance(path, (str, os.PathLike))
         or not isinstance(os.fspath(path), str)

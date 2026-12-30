@@ -2,6 +2,7 @@
 
 import argparse
 import json
+import math
 import sqlite3
 import unicodedata
 from collections import Counter
@@ -93,13 +94,37 @@ def split_locator(item):
     return locator
 
 
+def schema_objects(db):
+    return db.execute(
+        "SELECT type,name,tbl_name,sql FROM main.sqlite_schema ORDER BY type,name"
+    ).fetchall()
+
+
+def verify_schema(db):
+    """Accept only the dedicated, canonical schema; never repair unknown files."""
+    with closing(sqlite3.connect(":memory:")) as reference:
+        reference.executescript(DDL)
+        expected = schema_objects(reference)
+    if schema_objects(db) != expected:
+        raise ValueError("incompatible knowledge database objects")
+    if db.execute("SELECT 1 FROM temp.sqlite_schema LIMIT 1").fetchone():
+        raise ValueError("temporary schema shadows knowledge database")
+
+
 def initialize(db):
-    version = db.execute("PRAGMA user_version").fetchone()[0]
-    if version not in (0, 1):
+    # Called under the same explicit transaction as the first insert.
+    version = db.execute("PRAGMA main.user_version").fetchone()[0]
+    if version == 0:
+        if schema_objects(db):
+            raise ValueError("refusing to initialize a nonempty database")
+        # executescript would implicitly commit the caller's transaction.
+        for statement in DDL.split(";"):
+            if statement.strip():
+                db.execute(statement)
+        db.execute("PRAGMA main.user_version = 1")
+    elif version != 1:
         raise ValueError("unsupported knowledge database schema")
-    db.execute("PRAGMA foreign_keys = ON")
-    db.executescript(DDL)
-    db.execute("PRAGMA user_version = 1")
+    verify_schema(db)
 
 
 def ingest(db, report):
@@ -169,8 +194,14 @@ def ingest(db, report):
     for item in statuses:
         if item["status"] == "ok" and counts[item["name"]] != item["count"]:
             raise ValueError("provider count does not match candidate records")
-    initialize(db)
+    if db.in_transaction:
+        raise ValueError("history ingest requires its own transaction")
+    db.execute("PRAGMA foreign_keys = ON")
+    if db.execute("PRAGMA foreign_keys").fetchone()[0] != 1:
+        raise ValueError("foreign key enforcement unavailable")
     with db:
+        db.execute("BEGIN IMMEDIATE")
+        initialize(db)
         cursor = db.execute(
             "INSERT INTO research_run(observed_at,query,sources_json) VALUES(?,?,?)",
             (
@@ -261,6 +292,37 @@ def history(db, limit=20):
     ]
 
 
+def decode_report(body):
+    """Reject ambiguous JSON before touching even an existing history file."""
+
+    def unique_object(pairs):
+        result = {}
+        for key, value in pairs:
+            if key in result:
+                raise ValueError("duplicate key in retrieval report")
+            result[key] = value
+        return result
+
+    def finite_float(value):
+        result = float(value)
+        if not math.isfinite(result):
+            raise ValueError("nonfinite number in retrieval report")
+        return result
+
+    def reject_constant(_value):
+        raise ValueError("nonfinite number in retrieval report")
+
+    try:
+        return json.loads(
+            body,
+            object_pairs_hook=unique_object,
+            parse_float=finite_float,
+            parse_constant=reject_constant,
+        )
+    except RecursionError as exc:
+        raise ValueError("retrieval report nesting too deep") from exc
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--db", required=True, type=Path)
@@ -279,13 +341,15 @@ def main():
             body = file.read(MAX_INPUT + 1)
         if len(body) > MAX_INPUT:
             parser.error("report exceeds input size limit")
+        report = decode_report(body)
         with closing(sqlite3.connect(args.db)) as db:
-            result = ingest(db, json.loads(body))
+            result = ingest(db, report)
     else:
         uri = args.db.resolve().as_uri() + "?mode=ro"
         with closing(sqlite3.connect(uri, uri=True)) as db:
             if db.execute("PRAGMA user_version").fetchone()[0] != 1:
                 parser.error("unsupported knowledge database schema")
+            verify_schema(db)
             if args.command == "find":
                 result = lookup(db, args.term, args.limit)
             else:

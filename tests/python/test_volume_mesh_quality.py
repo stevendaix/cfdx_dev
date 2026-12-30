@@ -121,6 +121,116 @@ def test_volume_skewness_rejects_malformed_threshold_limits_and_points():
             analyze_volume_skewness(*arrays)
 
 
+def test_volume_skewness_rejects_coerced_bytes_and_mixed_bools():
+    # bytearray/bytes-like memoryviews were read as octet values and a
+    # bool mixed into a numeric list was coerced to 1/0 before any
+    # dtype check could see it.
+    for index in (1, 2, 3, 4, 5, 6):
+        arrays = list(two_tetrahedra())
+        arrays[index] = bytearray(arrays[index].astype(np.uint8).tobytes())
+        with pytest.raises(ValueError, match="one-dimensional integer"):
+            analyze_volume_skewness(*arrays)
+        arrays = list(two_tetrahedra())
+        arrays[index] = memoryview(arrays[index].astype(np.uint8).tobytes())
+        with pytest.raises(ValueError, match="one-dimensional integer"):
+            analyze_volume_skewness(*arrays)
+    arrays = list(two_tetrahedra())
+    owner = arrays[3].tolist()
+    owner[0] = False
+    arrays[3] = owner
+    with pytest.raises(ValueError, match="one-dimensional integer"):
+        analyze_volume_skewness(*arrays)
+    arrays = list(two_tetrahedra())
+    points = arrays[0].tolist()
+    points[1][0] = True
+    arrays[0] = points
+    with pytest.raises(ValueError, match="points must be finite"):
+        analyze_volume_skewness(*arrays)
+    arrays = list(two_tetrahedra())
+    arrays[0] = [
+        bytearray([0, 0, 0]),
+        bytearray([1, 0, 0]),
+        bytearray([0, 1, 0]),
+        bytearray([0, 0, 1]),
+        bytearray([1, 1, 2]),
+    ]
+    with pytest.raises(ValueError, match="points must be finite"):
+        analyze_volume_skewness(*arrays)
+    # A numeric memoryview stays accepted.
+    arrays = list(two_tetrahedra())
+    arrays[3] = memoryview(arrays[3].astype(np.int64).tobytes()).cast("q")
+    assert analyze_volume_skewness(*arrays).internal_face_count == 1
+
+
+@pytest.mark.skipif(
+    np.finfo(np.longdouble).max <= np.finfo(np.float64).max,
+    reason="longdouble is float64 on this platform",
+)
+def test_volume_skewness_rejects_unrepresentable_longdouble_points():
+    for value in ("1e4000", "1e-4000"):
+        arrays = list(two_tetrahedra())
+        points = arrays[0].astype(np.longdouble)
+        points[4, 2] = np.longdouble(value)
+        arrays[0] = points
+        with pytest.raises(ValueError, match="representable in float64"):
+            analyze_volume_skewness(*arrays)
+
+
+def test_volume_skewness_worst_ties_keep_ascending_cell_ids():
+    # Both cells share the internal face score; bad_cell_ids is
+    # ascending, so worst_cell_ids must not reverse the tie.
+    report = analyze_volume_skewness(*two_tetrahedra(), threshold=0.01)
+    assert report.worst_cell_ids == (0, 1)
+    assert report.bad_cell_ids == (0, 1)
+
+
+def test_volume_skewness_rejects_overflowing_threshold_and_bad_limit():
+    from fractions import Fraction
+
+    with pytest.raises(ValueError, match="threshold must be finite"):
+        analyze_volume_skewness(*two_tetrahedra(), threshold=Fraction(10**400))
+    with pytest.raises(ValueError, match="threshold must be finite"):
+        analyze_volume_skewness(*two_tetrahedra(), threshold=10**400)
+
+    class BadIndex:
+        def __index__(self):
+            raise TypeError("nope")
+
+    with pytest.raises(ValueError, match="max_cells must be an integer"):
+        analyze_volume_skewness(*two_tetrahedra(), max_cells=BadIndex())
+
+
+def test_hdf5_volume_rejects_malformed_path_and_signature(tmp_path):
+    path = tmp_path / "two-tets.cfdx.h5"
+    names = (
+        "points",
+        "face_vertices",
+        "face_offsets",
+        "owner",
+        "neighbour",
+        "cell_faces",
+        "cell_offsets",
+    )
+    with h5py.File(path, "w") as h5:
+        for name, values in zip(names, two_tetrahedra(), strict=True):
+            h5.create_dataset(name, data=values)
+    for bad_path in (123, b"two-tets.cfdx.h5", None, ""):
+        with pytest.raises(ValueError, match="non-empty string path"):
+            analyze_cfdx_volume_skewness(bad_path)
+    stat = path.stat()
+    signature = (stat.st_dev, stat.st_ino, stat.st_size, stat.st_mtime_ns)
+    # A list signature with the correct values is the same signature,
+    # not a changed file.
+    report = analyze_cfdx_volume_skewness(path, expected_signature=list(signature))
+    assert report.internal_face_count == 1
+    for bad_signature in ("abc", (True,) * 4, signature[:-1], (1, 2, 3, 4.5)):
+        with pytest.raises(ValueError, match="invalid expected signature"):
+            analyze_cfdx_volume_skewness(path, expected_signature=bad_signature)
+    # A pre-epoch mtime is a valid signature component.
+    with pytest.raises(RuntimeError, match="changed since metadata"):
+        analyze_cfdx_volume_skewness(path, expected_signature=signature[:-1] + (-1000,))
+
+
 def test_volume_skewness_rejects_invalid_owner_neighbour_indices():
     arrays = list(two_tetrahedra())
     arrays[3] = np.asarray([4, 0, 0, 0, 1, 1, 1])
@@ -278,3 +388,297 @@ def test_volume_skewness_dialog_moves_cut_and_slices_local_neighbours(tmp_path):
     dialog.close()
     app.processEvents()
     app.quit()
+
+
+def _volume_skewness_view_doubles():
+    """Fresh Qt/PyVista doubles so the view logic runs without a GUI stack."""
+    import contextlib
+    import importlib.util
+    import sys
+    import types
+    from pathlib import Path
+
+    class Signal:
+        def connect(self, slot):
+            self.slot = slot
+
+    class Widget:
+        def __init__(self, *args, **kwargs):
+            self._text = ""
+            self._items = []
+            self._index = 0
+            self._value = 0.0
+            self._cells = {}
+            self.clicked = Signal()
+            self.valueChanged = Signal()
+            self.currentIndexChanged = Signal()
+            self.currentTextChanged = Signal()
+
+        def __getattr__(self, name):
+            if name.startswith("_"):
+                raise AttributeError(name)
+            return lambda *args, **kwargs: None
+
+        def setText(self, text):
+            self._text = text
+
+        def text(self):
+            return self._text
+
+        def addItems(self, items):
+            for item in items:
+                self.addItem(item)
+
+        def addItem(self, text, data=None):
+            self._items.append((text, data))
+
+        def clear(self):
+            self._items.clear()
+            self._index = 0
+
+        def setCurrentIndex(self, index):
+            self._index = index
+
+        def currentData(self):
+            return self._items[self._index][1] if self._items else None
+
+        def setCurrentText(self, text):
+            for index, (label, _data) in enumerate(self._items):
+                if label == text:
+                    self._index = index
+
+        def currentText(self):
+            return self._items[self._index][0] if self._items else ""
+
+        def setValue(self, value):
+            self._value = value
+
+        def value(self):
+            return self._value
+
+        def blockSignals(self, _blocked):
+            return False
+
+        def horizontalHeader(self):
+            return Widget()
+
+        def setItem(self, row, col, item):
+            self._cells[(row, col)] = item.text()
+
+    class QDialog(Widget):
+        def closeEvent(self, event):
+            self._closed = True
+
+    class QTableWidgetItem:
+        def __init__(self, text):
+            self._text = text
+
+        def text(self):
+            return self._text
+
+    core = types.ModuleType("PySide6.QtCore")
+    core.Qt = types.SimpleNamespace(Orientation=types.SimpleNamespace(Horizontal=1))
+    widgets = types.ModuleType("PySide6.QtWidgets")
+    for name in (
+        "QComboBox",
+        "QDoubleSpinBox",
+        "QLabel",
+        "QPushButton",
+        "QSlider",
+        "QTableWidget",
+    ):
+        setattr(widgets, name, type(name, (Widget,), {}))
+    widgets.QDialog = QDialog
+    widgets.QHBoxLayout = Widget
+    widgets.QVBoxLayout = Widget
+    widgets.QTableWidgetItem = QTableWidgetItem
+    package = types.ModuleType("PySide6")
+    package.QtCore = core
+    package.QtWidgets = widgets
+
+    pv = types.ModuleType("pyvista")
+
+    class Grid:
+        def __init__(self, cells=None, cell_types=None, points=None):
+            self.cell_data = {}
+            self.points = (
+                np.asarray(points, dtype=float) if points is not None else None
+            )
+            self.n_cells = 0 if cell_types is None else len(cell_types)
+
+        @property
+        def center(self):
+            return tuple(self.points.mean(axis=0))
+
+        @property
+        def bounds(self):
+            low = self.points.min(axis=0)
+            high = self.points.max(axis=0)
+            return (low[0], high[0], low[1], high[1], low[2], high[2])
+
+        def slice(self, normal=None, origin=None):
+            cut = Grid()
+            cut.n_cells = self.n_cells
+            return cut
+
+        def threshold(self, value, scalars=None, invert=False):
+            cut = Grid()
+            cut.n_cells = self.n_cells
+            return cut
+
+        def extract_cells(self, ids):
+            sub = Grid()
+            sub.n_cells = len(list(ids))
+            return sub
+
+    pv.UnstructuredGrid = Grid
+    pv.CellType = types.SimpleNamespace(POLYHEDRON=42)
+    pvqt = types.ModuleType("pyvistaqt")
+
+    class QtInteractor(Widget):
+        def __init__(self, *args, **kwargs):
+            super().__init__(*args, **kwargs)
+            self.camera_position = "camera"
+            self.closed = False
+
+        def close(self):
+            self.closed = True
+
+    pvqt.QtInteractor = QtInteractor
+    fakes = {
+        "PySide6": package,
+        "PySide6.QtCore": core,
+        "PySide6.QtWidgets": widgets,
+        "pyvista": pv,
+        "pyvistaqt": pvqt,
+    }
+
+    @contextlib.contextmanager
+    def installed():
+        saved = {key: sys.modules.get(key) for key in fakes}
+        sys.modules.update(fakes)
+        try:
+            yield
+        finally:
+            for key, value in saved.items():
+                if value is None:
+                    sys.modules.pop(key, None)
+                else:
+                    sys.modules[key] = value
+
+    source = (
+        Path(__file__).resolve().parents[2]
+        / "src/cfdx/python/cfdx/volume_skewness_view.py"
+    )
+    spec = importlib.util.spec_from_file_location(
+        "cfdx.volume_skewness_view_validation_fresh", source
+    )
+    module = importlib.util.module_from_spec(spec)
+    module.__package__ = "cfdx"
+    with installed():
+        spec.loader.exec_module(module)
+    return module, installed
+
+
+def _write_two_tetrahedra(path):
+    names = (
+        "points",
+        "face_vertices",
+        "face_offsets",
+        "owner",
+        "neighbour",
+        "cell_faces",
+        "cell_offsets",
+    )
+    with h5py.File(path, "w") as h5:
+        for name, values in zip(names, two_tetrahedra(), strict=True):
+            h5.create_dataset(name, data=values)
+    stat = path.stat()
+    return (stat.st_dev, stat.st_ino, stat.st_size, stat.st_mtime_ns)
+
+
+def test_volume_skewness_view_normalizes_signature_and_validates_path(tmp_path):
+    import os
+
+    view, installed = _volume_skewness_view_doubles()
+    path = tmp_path / "two-tets.cfdx.h5"
+    signature = _write_two_tetrahedra(path)
+    with installed():
+        # A list (or NumPy-integer) signature with the correct values is
+        # the same signature, not a changed file.
+        dialog = view.VolumeSkewnessDialog(path, expected_signature=list(signature))
+        assert [data for _text, data in dialog._cell_selector._items] == [0, 1]
+        view.VolumeSkewnessDialog(
+            path, expected_signature=[np.int64(value) for value in signature]
+        )
+        # A pre-epoch mtime is a legitimate negative signature component.
+        os.utime(path, ns=(-1_000_000_000, -1_000_000_000))
+        stat = path.stat()
+        old_signature = (stat.st_dev, stat.st_ino, stat.st_size, stat.st_mtime_ns)
+        assert old_signature[3] < 0
+        view.VolumeSkewnessDialog(path, expected_signature=list(old_signature))
+        for malformed in (
+            (True, *signature[1:]),
+            tuple(float(value) for value in signature),
+            signature[:3],
+            (-1, *signature[1:]),
+            "signature",
+        ):
+            with pytest.raises(ValueError, match="invalid expected signature"):
+                view.VolumeSkewnessDialog(path, expected_signature=malformed)
+
+        class BytesPath(os.PathLike):
+            def __fspath__(self):
+                return b"mesh.h5"
+
+        for malformed_path in (123, b"mesh.h5", "", BytesPath()):
+            with pytest.raises(ValueError, match="non-empty string path"):
+                view.VolumeSkewnessDialog(malformed_path)
+
+
+def test_volume_skewness_view_rejects_change_after_analysis(tmp_path):
+    view, installed = _volume_skewness_view_doubles()
+    path = tmp_path / "race.cfdx.h5"
+    _write_two_tetrahedra(path)
+    real_analyze = view.analyze_cfdx_volume_skewness
+
+    def analyze_then_modify(source, expected_signature=None):
+        report = real_analyze(source, expected_signature=expected_signature)
+        with open(source, "ab") as handle:
+            handle.write(b"x")
+        return report
+
+    view.analyze_cfdx_volume_skewness = analyze_then_modify
+    try:
+        with installed(), pytest.raises(RuntimeError, match="changed before"):
+            # Without a caller signature the view must still render the
+            # exact file the report was computed from.
+            view.VolumeSkewnessDialog(path)
+    finally:
+        view.analyze_cfdx_volume_skewness = real_analyze
+
+
+def test_volume_skewness_view_ties_and_threshold_validation(tmp_path):
+    view, installed = _volume_skewness_view_doubles()
+    path = tmp_path / "two-tets.cfdx.h5"
+    signature = _write_two_tetrahedra(path)
+    with installed():
+        dialog = view.VolumeSkewnessDialog(path, expected_signature=signature)
+        # Equal scores keep ascending cell ids in selector and table.
+        assert [data for _text, data in dialog._cell_selector._items] == [0, 1]
+        assert dialog._worst_table._cells[(0, 0)] == "0"
+        assert dialog._worst_table._cells[(1, 0)] == "1"
+        threshold = dialog._threshold
+        bad = dialog._grid.cell_data["bad"].copy()
+        for invalid in (float("nan"), float("inf"), 0.0, True, "0.7"):
+            with pytest.raises(ValueError, match="positive finite"):
+                dialog._update_threshold(invalid)
+            assert dialog._threshold == threshold
+            assert np.array_equal(dialog._grid.cell_data["bad"], bad)
+        with pytest.raises(ValueError, match="unsupported mesh quality metric"):
+            dialog._switch_metric(["skewness"])
+        assert dialog._quality_metric == "skewness"
+        # A dialog whose construction failed before the plotter existed
+        # must still close cleanly.
+        bare = object.__new__(view.VolumeSkewnessDialog)
+        bare.closeEvent(None)
