@@ -7,6 +7,15 @@ Ce fichier donne la photographie et l’ordre de travail, pas un deuxième backl
 
 
 
+## Jalon vérifié le 31 décembre 2026 à 05 h 30 Paris
+
+Master `93c78d16034bf3a69edf8019c15c4283a86c5fda` désormais requalifié : Release et DebugSanitizers [CI 52887233993](https://github.com/stevendaix/cfdx_dev/actions/runs/52887233993) succès, six workflows exact master verts. File de 27 PR, deux fusions vérifiées cette nuit (#1277, #1273).
+
+- [#1275](https://github.com/stevendaix/cfdx_dev/pull/1275) synchronisée sans force au HEAD `fa4edefac5af91b269ff7a49c615e4f344eeb8fe`, ancien HEAD + master exact en parents ; arbre candidat 2377/2377 chemins vérifiés, neuf fichiers tests/outillage seulement, 25/25 contrôles ciblés, six rapports CI réels rejoués. [CI 52901616010](https://github.com/stevendaix/cfdx_dev/actions/runs/52901616010), autres contrôles ordinaires en cours ; brouillon conservé, pas de fusion prématurée. [Journal](https://github.com/stevendaix/cfdx_dev/issues/1271#issuecomment-8244200256).
+- #1326 : correction de huit modes exécutables validée par les hooks réels, arbre candidat préparé mais ref non modifiée ; attendre la campagne #1275.
+- #1290 : blocage collectif MPI reproduit et éliminé sur 3 rangs, 8 modes / 24 contrôles de rang dans les builds Release/UBSan, tests checkpoint sur 2 rangs. Qualification complète MPI encore requise.
+- Lean : [7 théorèmes compilés](https://github.com/stevendaix/cfdx_dev/issues/1216#issuecomment-8244095192) et 17 323 920 contrôles cube dans chaque build. Certificat conditionnel Godunov monotone : pour défaut relatif e < 1, ancres compatibles et solution réelle existante, erreur bornée par e v/(1-e), sans facteur exponentiel du chemin. N128 à 32 balayages : résidu 0,0204880, borne conditionnelle 0,0178542. Seuil 1e-8 non atteint, #946 signé toujours distinct et non qualifié.
+
 ## Jalon vérifié le 31 décembre 2026 à 03 h 35 Paris
 
 **Master `93c78d16034bf3a69edf8019c15c4283a86c5fda` ; 27 PR ouvertes (17 brouillons).** Deux fusions réalisées par consolidation cette nuit, sans contournement : [#1277](https://github.com/stevendaix/cfdx_dev/pull/1277) à 01 h 08 et [#1273](https://github.com/stevendaix/cfdx_dev/pull/1273) à 03 h 33. Pour #1273, [CI exacte](https://github.com/stevendaix/cfdx_dev/actions/runs/52875733079) Release et DebugSanitizers verts, GUI verte après reprise ciblée, neuf workflows ordinaires success, 21 tests locaux et contrat MCP réel. Arbre fusionné `932ef212671df74b4eda4abade4e4cd08ba0e915` identique au HEAD vérifié (2368 chemins). [CI master](https://github.com/stevendaix/cfdx_dev/actions/runs/52887233993) en cours. Voir [journal #1271](https://github.com/stevendaix/cfdx_dev/issues/1271#issuecomment-8241965281).
