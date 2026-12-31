@@ -52,7 +52,7 @@ class TestBfsReferenceGateV78(unittest.TestCase):
             root = Path(tmp)
             log = root / "native.log"
             e = root / "execution.json"
-            line = "CFDX nonlinear iteration 1 rejected; retry=1 reason=solve_steady_incompressible: pressure-correction solve did not converge (status=1, iterations=1000, residual=1e-12, relative=5e-10)"
+            line = "CFDX nonlinear iteration 1 rejected; retry=1 alpha_u=0.7 alpha_p=0.3 reason=solve_steady_incompressible: pressure-correction solve did not converge (status=1, iterations=1000, residual=1e-12, relative=5e-10)"
             log.write_text(
                 line
                 + "\n"
