@@ -142,11 +142,61 @@ def _read_rhs(data: bytes, rows: int) -> np.ndarray:
     return np.asarray(values, dtype=float)
 
 
-def _scaled_norm(values: np.ndarray) -> float:
+def _scaled_norm_parts(values: np.ndarray) -> tuple[float, float]:
     scale = float(np.max(np.abs(values))) if values.size else 0.0
+    if not math.isfinite(scale):
+        raise ValueError("norm scale is nonfinite")
     if scale == 0.0:
+        return 0.0, 0.0
+    return scale, float(np.linalg.norm(values / scale))
+
+
+def _scaled_relative_norm(residual: np.ndarray, rhs: np.ndarray) -> float:
+    # Keep both norms factored: a finite vector can have an overflowing norm.
+    # frexp splits subnormal as well as normal scales; ldexp combines only
+    # after forming the normalized quotient, avoiding inf/inf and finite/inf.
+    rhs_scale, rhs_unit = _scaled_norm_parts(rhs)
+    if rhs_scale == 0.0:
+        raise ValueError("zero RHS is not a pressure benchmark")
+    r_scale, r_unit = _scaled_norm_parts(residual)
+    if r_scale == 0.0:
         return 0.0
-    return scale * float(np.linalg.norm(values / scale))
+    r_mantissa, r_exponent = math.frexp(r_scale)
+    rhs_mantissa, rhs_exponent = math.frexp(rhs_scale)
+    try:
+        ratio = math.ldexp(
+            (r_mantissa / rhs_mantissa) * (r_unit / rhs_unit),
+            r_exponent - rhs_exponent,
+        )
+    except OverflowError:
+        raise ValueError("relative residual is nonfinite") from None
+    if not math.isfinite(ratio) or ratio <= 0.0:
+        raise ValueError("relative residual is not representable")
+    return ratio
+
+
+def _binary64_squared_units(values: np.ndarray) -> int:
+    # Each finite binary64 value is an integer multiple of 2**-1074.
+    # Square the short numerator first; shift into the common squared units.
+    total = 0
+    for value in values:
+        numerator, denominator = float(value).as_integer_ratio()
+        if numerator:
+            total += numerator * numerator << (2 * (1075 - denominator.bit_length()))
+    return total
+
+
+def _norm_within_target(residual: np.ndarray, rhs: np.ndarray, target: float) -> bool:
+    # Exact comparison of squared norms of the *stored* FP64 vectors.
+    # This avoids a rounded quotient deciding a boundary case. It does not
+    # claim exact arithmetic for the preceding sparse matrix-vector product.
+    if not np.any(residual):
+        return True
+    numerator, denominator = target.as_integer_ratio()
+    return (
+        _binary64_squared_units(residual) * denominator * denominator
+        <= _binary64_squared_units(rhs) * numerator * numerator
+    )
 
 
 def _finite_or_none(value: float) -> float | None:
@@ -171,12 +221,7 @@ def analyse(prefix: Path, target: float = 1e-11) -> dict:
     residual = matrix @ correction - rhs
     if not np.all(np.isfinite(residual)):
         raise ValueError("direct solver residual is nonfinite")
-    rhs_norm = _scaled_norm(rhs)
-    if rhs_norm == 0:
-        raise ValueError("zero RHS is not a pressure benchmark")
-    physical_rel = float(_scaled_norm(residual) / rhs_norm)
-    if not math.isfinite(physical_rel):
-        raise ValueError("relative residual is nonfinite")
+    physical_rel = _scaled_relative_norm(residual, rhs)
     # Condition estimate is invariant under a scalar matrix scaling; scale
     # first so extreme entries cannot overflow the norm products.
     entry_scale = float(np.max(np.abs(matrix.data))) if matrix.nnz else 0.0
@@ -234,9 +279,11 @@ def analyse(prefix: Path, target: float = 1e-11) -> dict:
         "direct_solver_backward_error": backward_error,
         "requested_true_relative_tolerance": target,
         "status": "LINEAR_CERTIFIED"
-        if physical_rel <= target
+        if _norm_within_target(residual, rhs, target)
         else "LINEAR_NOT_CERTIFIED",
-        "note": "Physical benchmark qualification still requires nonlinear conservation, y+, wall stress, and three-grid convergence",
+        "note": (
+            "Linear status compares squared norms of stored binary64 residual and RHS exactly; reported ratio is rounded. Physical benchmark qualification still requires nonlinear conservation, y+, wall stress, and three-grid convergence"
+        ),
     }
 
 

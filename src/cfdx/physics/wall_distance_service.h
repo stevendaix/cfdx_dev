@@ -198,7 +198,13 @@ inline WallDistanceServiceResult assess(
     if (q.fluid_nodes==0)
         throw std::invalid_argument("wall-distance service requires fluid nodes");
 
-    q.solver_actually_exercised=!traits.needs_active_pde_nodes || q.active_pde_nodes!=0;
+    // Active equations and exact wall seeds are disjoint subsets of fluid
+    // nodes. Check before subtraction to avoid size_t overflow. Outer-boundary
+    // counts may overlap wall seeds and are deliberately not summed here.
+    const bool pde_coverage_consistent=q.active_pde_nodes<=q.fluid_nodes &&
+        out.raw.exact_wall_seed_samples<=q.fluid_nodes-q.active_pde_nodes;
+    q.solver_actually_exercised=!traits.needs_active_pde_nodes ||
+        (q.active_pde_nodes!=0 && pde_coverage_consistent);
     q.algorithm_qualified=q.solver_converged && q.solver_actually_exercised &&
         q.invalid_fluid_nodes==0 && traits.euclidean_distance_target;
 
@@ -256,6 +262,10 @@ inline WallDistanceServiceResult assess(
         q.relative_l2_error_checked=0.0;
         q.absolute_linf_error_checked=0.0;
     }
+
+    // A direct geometric algorithm's claim is bound to the exact field;
+    // a within-tolerance discrepancy cannot certify the direct method itself.
+    if (direct && !exact_match) q.algorithm_qualified=false;
 
     if (direct && exact_match && q.geometry_within_tolerance && out.raw.converged) {
         q.decision=WallDistanceDecision::EXACT_TRIANGULATED_SURFACE;

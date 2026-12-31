@@ -62,6 +62,8 @@ int main() {
             require(ok.quality.decision==WallDistanceDecision::EXACT_TRIANGULATED_SURFACE,
                     "fresh direct field not exact");
             const auto stale=assess_wall_distance_field(before,direct,moved,grid,opts);
+            require(!stale.quality.algorithm_qualified,
+                    "stale direct field called algorithm-qualified");
             require(!stale.quality.approved_for_euclidean_wall_distance,
                     "stale direct field certified on new surface");
             require(stale.quality.geometry_tolerance_violations>0 &&
@@ -72,6 +74,8 @@ int main() {
         auto altered=before;
         altered.distance[0]=std::nextafter(altered.distance[0],1.0);
         const auto near=assess_wall_distance_field(altered,direct,surface,grid,opts);
+        require(!near.quality.algorithm_qualified,
+                "nonexact direct field called algorithm-qualified");
         require(near.quality.geometry_within_tolerance &&
                 !near.quality.approved_for_euclidean_wall_distance,
                 "one ulp is within tolerance but not exact");
@@ -219,6 +223,42 @@ int main() {
     require(nonfinite.quality.invalid_fluid_nodes==1,"non-finite node was overlooked");
     require(nonfinite.quality.decision==WallDistanceDecision::REJECTED_INVALID_FIELD,
             "non-finite unsampled node was accepted");
+
+    // An offline claim cannot contain more active PDE or seeded nodes
+    // than exist in the fluid domain. Geometry agreement is not a defense
+    // against contradictory solver-coverage metadata.
+    for (const auto method:{WallDistanceMethod::POISSON, WallDistanceMethod::EIKONAL,
+            WallDistanceMethod::EIKONAL_SECOND_ORDER, WallDistanceMethod::HAMILTON_JACOBI,
+            WallDistanceMethod::ADVECTION_DIFFUSION,
+            WallDistanceMethod::ADVECTION_DIFFUSION_GODUNOV,
+            WallDistanceMethod::HYBRID_POISSON_EIKONAL}) {
+        WallDistanceServiceOptions opts;
+        opts.method=method;
+        auto raw=safe.raw;
+        raw.method=wall_distance_method_name(method);
+        raw.geometrically_exact_on_input_mesh=false;
+        raw.converged=true;
+        const auto fluid=safe.quality.fluid_nodes;
+        for (const auto counts:{std::array<std::size_t,2>{fluid+1,0},
+                 {std::numeric_limits<std::size_t>::max(),0},
+                 {1,fluid+1},{1,fluid},{fluid,1},
+                 {fluid,std::numeric_limits<std::size_t>::max()}}) {
+            raw.active_pde_samples=counts[0];
+            raw.exact_wall_seed_samples=counts[1];
+            const auto checked=assess_wall_distance_field(raw,method,surface,grid,opts);
+            require(checked.quality.geometry_within_tolerance &&
+                    !checked.quality.solver_actually_exercised &&
+                    !checked.quality.algorithm_qualified &&
+                    !checked.quality.approved_for_euclidean_wall_distance &&
+                    checked.quality.decision==WallDistanceDecision::REJECTED_NUMERICAL_FAILURE,
+                    "impossible PDE coverage certified by geometric agreement");
+        }
+        raw.active_pde_samples=fluid;
+        raw.exact_wall_seed_samples=0;
+        const auto boundary=assess_wall_distance_field(raw,method,surface,grid,opts);
+        require(boundary.quality.solver_actually_exercised,
+                "valid count boundary incorrectly rejected");
+    }
 
     // Explicitly unsupported inputs must fail closed, not turn into an oracle.
     auto invalid=eik;
