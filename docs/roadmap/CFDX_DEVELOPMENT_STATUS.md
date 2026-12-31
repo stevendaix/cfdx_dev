@@ -7,6 +7,19 @@ Ce fichier donne la photographie et l’ordre de travail, pas un deuxième backl
 
 
 
+## Jalon vérifié le 31 décembre 2026 à 03 h 35 Paris
+
+**Master `93c78d16034bf3a69edf8019c15c4283a86c5fda` ; 27 PR ouvertes (17 brouillons).** Deux fusions réalisées par consolidation cette nuit, sans contournement : [#1277](https://github.com/stevendaix/cfdx_dev/pull/1277) à 01 h 08 et [#1273](https://github.com/stevendaix/cfdx_dev/pull/1273) à 03 h 33. Pour #1273, [CI exacte](https://github.com/stevendaix/cfdx_dev/actions/runs/52875733079) Release et DebugSanitizers verts, GUI verte après reprise ciblée, neuf workflows ordinaires success, 21 tests locaux et contrat MCP réel. Arbre fusionné `932ef212671df74b4eda4abade4e4cd08ba0e915` identique au HEAD vérifié (2368 chemins). [CI master](https://github.com/stevendaix/cfdx_dev/actions/runs/52887233993) en cours. Voir [journal #1271](https://github.com/stevendaix/cfdx_dev/issues/1271#issuecomment-8241965281).
+
+| Lot | Témoin et décision |
+|---|---|
+| Qualification par périmètre | Arbitrage Steven du 31/12 00 h 18 : indépendance technique et contrôles ordinaires applicables verts, revue effective et arbre exact ; validation totale non applicable seulement pour corrections non numériques. La qualification physique reste requise pour solveur, modèle, maillage, discrétisation, assembleur et preuves sensibles. N128 signé reste non qualifié ; aucun seuil modifié. |
+| #1275 — préflight/cache | HEAD exact `9bb93a9fc56ab6dc888ce6d4a44ffe63b20f37b4`, neuf chemins candidats indépendants. 25/25 tests locaux, six vrais projets CMake/CTest, deux hooks pre-commit et six historiques CI rejoués. Drapeaux Git masquant des chemins et statistiques contradictoires refusés. Cinq builds Debug : 1666/2335 appels manqués, 1582 nettoyages, 5/5 caches saturés à 1 Go, médiane 3984 s. Pas de hausse de quota, aucun speedup revendiqué ; préparer synchronisation séquentielle lorsque master est requalifié. |
+| Godunov / N128 | [Journal Lean #1216](https://github.com/stevendaix/cfdx_dev/issues/1216#issuecomment-8241741752) : six théorèmes compilés (comparaison globale et unicité sous hypothèses de graphe ancré). Oracle natif 2 299 260/2 299 260 contrôles Release et ASan/UBSan, 24 877 427/24 877 427 contrôles de topologie N16/N64/N128. N128 : 1 712 880 cellules libres, 10 277 280 arêtes positives, tous les 2 097 152 points atteignables depuis les ancres en parcours inverse. Variante Godunov uniquement ; ni campagne complète, ni preuve de convergence itérative, ni résolution du transport signé. |
+| File corrective | #1326 : correction locale des huit modes exécutables validée, mais lot de preuves scientifiques 142 fichiers, qualification adaptée stricte. #1325 : correction Ruff préparée, oracles numériques inchangés. Aucun push concurrent ni nouveau PR redondante. |
+
+Prochaine décision : vérifier le master exact et la file de CI, synchroniser puis qualifier #1275 ; poursuivre indépendamment la recherche N128, MPI et SST si la CI reste occupée.
+
 ## Jalon vérifié le 24 décembre 2026 à 21 h 30 Paris
 
 Master `4dc0586c98d8316ce8920e59454752add6244054`, 27 PR (15 drafts). #1291 HEAD `c616264f4b076a210f4c584a8e5b9afc54d6e55d` [CI native](https://github.com/stevendaix/cfdx_dev/actions/runs/51653124185) in_progress, CI master et #1313 actives. Aucun nouveau push, fusion ou déclenchement dans cette mission.
