@@ -6,7 +6,7 @@ import pytest
 sys.path.insert(0, str(Path(__file__).resolve().parents[2] / "scripts"))
 from qualify_bfs_committed_v13 import parse
 
-TRIAL = "GLOBAL_NONLINEAR_V8 iteration=1 U=0.5 p_continuity=0.002 k=0.0001 omega=0.001 nut_closure=0 merit=0.5 accepted=0 qualified=0"
+TRIAL = "GLOBAL_NONLINEAR_V8 iteration=1 schur=pcd method=5 U=0.5 p_continuity=0.002 k=0.0001 omega=0.001 nut_closure=0 merit=0.5 accepted=0 v83_progress_only=0 qualified=0"
 COMMIT = "GLOBAL_NONLINEAR_COMMITTED_V13 iteration=1 U=0.5 p_continuity=0.002 k=0.0001 omega=0.001 nut_closure=0 merit=0.5 converged=0 qualified=0"
 
 
@@ -25,7 +25,7 @@ def test_commit_counted_and_not_a_physics_pass():
 def test_rejected_and_retried_trial_not_counted():
     v = parse(
         TRIAL
-        + "\nCFDX nonlinear iteration 1 rejected; retry=1\n"
+        + "\nCFDX nonlinear iteration 1 rejected; retry=1 alpha_u=0.35 alpha_p=0.15 reason=retry\n"
         + TRIAL
         + "\n"
         + COMMIT
