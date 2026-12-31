@@ -15,8 +15,8 @@ def fake_log(merit: float, *, block: bool, selected: str = "picard") -> str:
             (
                 "SST_JFNK_V22 iteration=10 proposed=1 linear_true_relative=0.1 "
                 f"block_probe={int(block)} block_proposed={int(block)} "
-                f"block_linear_true_relative=0.22 coupled_blocks={712 if block else 0} "
-                f"selected={selected}"
+                f"block_linear_true_relative={0.22 if block else 'inf'} "
+                f"coupled_blocks={712 if block else 0} selected={selected} qualified=0"
             ),
             (
                 "SST_TRANSPORT_DIAGNOSTIC iteration=10 "
@@ -25,7 +25,7 @@ def fake_log(merit: float, *, block: bool, selected: str = "picard") -> str:
             ),
             (
                 "SST_ACCEPTANCE_GATES iteration=10 tolerance=1e-8 "
-                "outer_update_ok=0 returned_equations_ok=0"
+                "outer_update_ok=0 returned_equations_ok=0 qualified_bfs=0"
             ),
         ]
     )

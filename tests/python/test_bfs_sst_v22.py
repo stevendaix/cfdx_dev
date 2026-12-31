@@ -1,11 +1,13 @@
 from __future__ import annotations
 
 import importlib.util
+import sys
 from pathlib import Path
 
 import pytest
 
 ROOT = Path(__file__).resolve().parents[2]
+sys.path.insert(0, str(ROOT / "scripts"))
 MOD = ROOT / "scripts" / "diagnose_bfs_sst_v22.py"
 SPEC = importlib.util.spec_from_file_location("diagnose_bfs_sst_v22", MOD)
 assert SPEC and SPEC.loader
@@ -22,8 +24,9 @@ def _line(label, iteration=1):
             "omega_local_relative=0.4"
         )
     return (
-        f"{label} iteration={iteration} finite=1 outer_update_ok=0 "
-        "returned_equations_ok=0"
+        f"{label} iteration={iteration} inner_converged=0 line_accepted=1 "
+        "finite=1 outer_update_ok=0 returned_equations_ok=0 "
+        "tolerance=1e-8 qualified_bfs=0"
     )
 
 
@@ -31,7 +34,10 @@ def test_v22_diagnostic_exposes_failure_not_certification():
     log = "\n".join(
         [
             _line("SST_TRANSPORT_DIAGNOSTIC"),
-            "SST_JFNK_V22 iteration=1 accepted=1 selected=picard",
+            (
+                "SST_JFNK_V22 iteration=1 proposed=0 linear_true_relative=inf "
+                "accepted=1 selected=picard qualified=0"
+            ),
             _line("SST_ACCEPTANCE_GATES"),
             "Converged NO Iterations 1",
         ]
@@ -48,7 +54,10 @@ def test_v22_diagnostic_exposes_failure_not_certification():
 
 def test_v22_diagnostic_requires_real_samples():
     with pytest.raises(ValueError, match="no complete SST"):
-        module.parse_run("SST_JFNK_V22 iteration=1 accepted=1")
+        module.parse_run(
+            "SST_JFNK_V22 iteration=1 proposed=0 "
+            "linear_true_relative=inf accepted=1 selected=picard qualified=0"
+        )
 
 
 def test_v22_diagnostic_rejects_nan_and_negative():
@@ -83,8 +92,14 @@ def test_v22_trace_distinguishes_picard_from_actual_newton_step():
     log = "\n".join(
         [
             _line("SST_TRANSPORT_DIAGNOSTIC", 1),
-            "SST_JFNK_V22 iteration=1 accepted=1 proposed=0 selected=picard",
-            "SST_JFNK_V22 iteration=10 accepted=1 proposed=1 selected=jfnk",
+            (
+                "SST_JFNK_V22 iteration=1 proposed=0 linear_true_relative=inf "
+                "accepted=1 selected=picard qualified=0"
+            ),
+            (
+                "SST_JFNK_V22 iteration=10 proposed=1 linear_true_relative=0.24 "
+                "accepted=1 selected=jfnk qualified=0"
+            ),
             _line("SST_TRANSPORT_DIAGNOSTIC", 10),
         ]
     )
