@@ -15,7 +15,7 @@ def test_budget_and_committed_parsed_without_physical_qualification():
     )
     state = (
         "GLOBAL_NONLINEAR_COMMITTED_V13 iteration=1 U=0.5 p_continuity=0.01 "
-        "k=1e-12 omega=1e-12 merit=0.5 converged=0 qualified=0"
+        "k=1e-12 omega=1e-12 nut_closure=0 merit=0.5 converged=0 qualified=0"
     )
     out = analyze(line + "\n" + state)
     assert out["row_budgets"][0]["cell"] == 77

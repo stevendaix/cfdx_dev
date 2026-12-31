@@ -18,7 +18,9 @@ from qualify_bfs_driver_seegmiller_v10 import cf_and_reattachment, make_report
 def test_linear_failure_is_specific_and_uses_true_relative():
     message = (
         "BFS_PHASE_V10 iteration=1 phase=COUPLED_LINEAR_BEGIN\n"
-        "BFS_PHASE_V10 iteration=1 phase=COUPLED_LINEAR_END status=2 iterations=52 true_relative=0.0106\n"
+        "BFS_PHASE_V10 iteration=1 phase=COUPLED_LINEAR_END status=2 iterations=52 "
+        "true_relative=0.0106 actual_krylov=fgmres actual_preconditioner=pcd "
+        "resolved_schur=pcd\n"
         "CFDX nonlinear iteration 1 rejected; retry=1 reason=solve_steady_incompressible: "
         "coupled momentum-continuity solve did not converge "
         "(status=2, iterations=52, residual=1.248193e-02, relative=1.055851e-02)"
@@ -33,16 +35,28 @@ def test_linear_failure_is_specific_and_uses_true_relative():
 
 
 @pytest.mark.parametrize(
-    "phase, expected",
+    "line, expected",
     [
-        ("PRESSURE_LINEAR_BEGIN", "PRESSURE_RUNNING_TIMEOUT"),
-        ("COUPLED_LINEAR_BEGIN", "KRYLOV_SCHUR_RUNNING_TIMEOUT"),
-        ("SST_TRANSPORT_BEGIN", "SST_RUNNING_TIMEOUT"),
+        (
+            "BFS_PHASE_V10 iteration=1 corrector=0 phase=PRESSURE_LINEAR_BEGIN",
+            "PRESSURE_RUNNING_TIMEOUT",
+        ),
+        (
+            "BFS_PHASE_V10 iteration=1 phase=COUPLED_LINEAR_BEGIN",
+            "KRYLOV_SCHUR_RUNNING_TIMEOUT",
+        ),
+        (
+            (
+                "BFS_PHASE_V10 iteration=1 phase=SST_TRANSPORT_BEGIN budget=100 "
+                "target=1e-06"
+            ),
+            "SST_RUNNING_TIMEOUT",
+        ),
     ],
 )
-def test_timeout_only_reports_phase_not_divergence(phase, expected):
+def test_timeout_only_reports_phase_not_divergence(line, expected):
     record = classify_log(
-        f"BFS_PHASE_V10 iteration=1 phase={phase}\n",
+        line + "\n",
         execution="TIMEOUT_INCOMPLETE",
         exit_code=None,
     )
@@ -53,9 +67,11 @@ def test_timeout_only_reports_phase_not_divergence(phase, expected):
 def test_first_failure_before_later_retry():
     log = (
         "solve_steady_incompressible: pressure-correction solve did not converge "
-        "(status=1, iterations=100, residual=1.0e-13, relative=4.0e-11)\n"
+        "(status=1, iterations=100, residual=1.0000000000000000e-13, "
+        "relative=4.0000000000000000e-11)\n"
         "solve_steady_incompressible: pressure-correction solve did not converge "
-        "(status=3, iterations=110, residual=0.9e-13, relative=3.0e-11)"
+        "(status=3, iterations=110, residual=9.0000000000000000e-14, "
+        "relative=3.0000000000000000e-11)"
     )
     r = classify_log(log, execution="FAILED", exit_code=2)
     assert r["first_blocker"] == "PRESSURE"

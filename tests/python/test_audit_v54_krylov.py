@@ -14,12 +14,15 @@ SAMPLE = (
     "FPHYS_JFNK_V52 iteration=1 step=0 v54_frozen_amat=1 "
     "v54_jacobian_evaluations=24 v54_basis_audits=1 "
     "v54_centered_columns=12 v54_one_sided_columns=0 "
-    "v54_fidelity=7.9e-2 v54_halving=6e-5 "
-    "v54_sided_nonsmooth=4.4e-1 v54_fidelity_ok=0 "
+    "v54_fidelity=7.900000000000e-02 v54_halving=6.000000000000e-05 "
+    "v54_sided_nonsmooth=4.400000000000e-01 "
+    "v54_fidelity_blocks=(0,0,0,0,0,0) v54_sided_blocks=(0,0,0,0,0,0) "
+    "v54_fidelity_ok=0 "
     "linear_true_relative=inf arnoldi_relative=inf "
     "private_accepted=0 production_committed=0 qualified=0 "
     "common_state_fingerprint=18386539465314058853 "
-    "reason=V54_frozen_Amat_fails_independent_Fphys_Krylov_basis_fidelity\n"
+    "reason=V54 physical derivative fidelity failed for at least one "
+    "Krylov direction\n"
 )
 
 
@@ -40,15 +43,15 @@ class TestAuditV54(unittest.TestCase):
             ("production_committed=0", "production_committed=1"),
             ("qualified=0", "qualified=1"),
             ("v54_fidelity_ok=0", "v54_fidelity_ok=1"),
-            ("v54_halving=6e-5", "v54_halving=nan"),
-            ("v54_sided_nonsmooth=4.4e-1", "v54_sided_nonsmooth=-1"),
+            ("v54_halving=6.000000000000e-05", "v54_halving=nan"),
+            ("v54_sided_nonsmooth=4.400000000000e-01", "v54_sided_nonsmooth=-1"),
             (
                 "common_state_fingerprint=18386539465314058853",
                 "common_state_fingerprint=0",
             ),
             (
-                "reason=V54_frozen_Amat_fails_independent_Fphys_Krylov_basis_fidelity",
-                "reason=Arnoldi_passed",
+                "reason=V54 physical derivative fidelity failed",
+                "reason=Arnoldi passed",
             ),
         )
         for before, after in changes:
@@ -59,9 +62,19 @@ class TestAuditV54(unittest.TestCase):
 
     def test_consistent_fidelity_proof_is_not_a_convergence_certificate(self):
         stable = (
-            SAMPLE.replace("v54_fidelity=7.9e-2", "v54_fidelity=1e-8")
-            .replace("v54_sided_nonsmooth=4.4e-1", "v54_sided_nonsmooth=1e-7")
+            SAMPLE.replace(
+                "v54_fidelity=7.900000000000e-02", "v54_fidelity=1.000000000000e-08"
+            )
+            .replace(
+                "v54_sided_nonsmooth=4.400000000000e-01",
+                "v54_sided_nonsmooth=1.000000000000e-07",
+            )
             .replace("v54_fidelity_ok=0", "v54_fidelity_ok=1")
+            .replace(
+                "reason=V54 physical derivative fidelity failed for at "
+                "least one Krylov direction",
+                "reason=unqualified true Jv-Krylov residual",
+            )
         )
         data = audit(stable, expected_cells=2)
         self.assertEqual(data["status"], "JACOBIAN_FIDELITY_ONLY")
