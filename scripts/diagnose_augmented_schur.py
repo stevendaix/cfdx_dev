@@ -1,4 +1,3 @@
-#!/usr/bin/env python3
 """Small dense, matrix-level diagnostic for a C-aware augmented Schur update.
 
 Input JSON keys (all matrices are row-major arrays): A, D, G, H, W, C, gamma.

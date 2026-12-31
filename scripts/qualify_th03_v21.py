@@ -1,4 +1,3 @@
-#!/usr/bin/env python3
 """Independent, fail-closed TH-03 VTK postprocessor (diagnostic, not certification).
 
 Reads CFDX ASCII .vtu outputs WITHOUT CFDX solver internals or VTK bindings.

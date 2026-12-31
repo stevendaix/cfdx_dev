@@ -1,4 +1,3 @@
-#!/usr/bin/env python3
 """Reproducible, fail-closed TH-03 pressure and nonlinear SST diagnostic.
 
 Never upgrades physical qualification: a pressure direct solution only audits

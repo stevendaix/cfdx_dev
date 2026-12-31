@@ -1,4 +1,3 @@
-#!/usr/bin/env python3
 """V15 SST non-convergence audit: matrix residual arithmetic, wall and step merit.
 
 Observational only. Never infers TH-03 physical qualification from inner solver

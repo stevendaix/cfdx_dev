@@ -1,4 +1,3 @@
-#!/usr/bin/env python3
 """Experimental 1-D *fully developed channel* SST-2003 precursor for TH-03.
 
 Solves finite-volume balances for U, k and omega at fixed bulk flow.

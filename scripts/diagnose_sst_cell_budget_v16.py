@@ -1,4 +1,3 @@
-#!/usr/bin/env python3
 """Audit *signed* SST row balances on returned iterates (not a convergence certificate).
 
 Rejects incomplete/non-finite samples and checks that convection + diffusion

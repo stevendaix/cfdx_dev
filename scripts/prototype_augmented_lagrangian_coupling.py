@@ -1,4 +1,3 @@
-#!/usr/bin/env python3
 """Experimental dense GMRES prototype for augmented-Lagrangian coupling.
 
 For K=[A G; D C] and residual rhs=(f,g), apply the invertible row operation

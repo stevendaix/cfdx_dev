@@ -1,4 +1,3 @@
-#!/usr/bin/env python3
 """Independent V22 TH-03 failure analysis. Never certifies an unconverged state.
 
 This script measures spatial resolution, momentum hot spots, a sampled
