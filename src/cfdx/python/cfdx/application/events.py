@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import types
 from collections.abc import Callable
 from dataclasses import dataclass
 from typing import TypeVar
@@ -9,14 +10,29 @@ from typing import TypeVar
 from ..probe_stream import ProbeStreamSample
 from .state import ApplicationState
 
+_MAX_SUBSCRIBERS = 4096
+
+
+def _require_state(state: object) -> ApplicationState:
+    # Exact type only: a subclass can override a field with a hostile
+    # property that raises inside every panel refreshing from the event.
+    if type(state) is not ApplicationState:
+        raise TypeError("event state must be an ApplicationState")
+    return state
+
+
+def _require_sample(sample: object) -> ProbeStreamSample:
+    if type(sample) is not ProbeStreamSample:
+        raise TypeError("probe sample must be a ProbeStreamSample")
+    return sample
+
 
 @dataclass(frozen=True)
 class ApplicationEvent:
     state: ApplicationState
 
     def __post_init__(self) -> None:
-        if not isinstance(self.state, ApplicationState):
-            raise TypeError("event state must be an ApplicationState")
+        _require_state(self.state)
 
 
 @dataclass(frozen=True)
@@ -62,19 +78,46 @@ class ProbeSampleReceived(ApplicationEvent):
 
     def __post_init__(self) -> None:
         super().__post_init__()
-        if not isinstance(self.sample, ProbeStreamSample):
-            raise TypeError("probe sample must be a ProbeStreamSample")
+        _require_sample(self.sample)
 
 
 EventT = TypeVar("EventT", bound=ApplicationEvent)
 Subscriber = Callable[[EventT], None]
 
 
+def _is_event_type(event_type: object) -> bool:
+    # Exact metaclass only: a hostile metaclass can lie to issubclass /
+    # isinstance and to the MRO walk in publish.
+    return type(event_type) is type and issubclass(event_type, ApplicationEvent)
+
+
 def _validate_subscription(event_type: object, callback: object) -> None:
-    if not (isinstance(event_type, type) and issubclass(event_type, ApplicationEvent)):
+    if not _is_event_type(event_type):
         raise TypeError("event_type must be an ApplicationEvent subclass")
     if not callable(callback):
         raise TypeError("callback must be callable")
+
+
+def _same_callback(left: object, right: object) -> bool:
+    """Identity, plus equality only where it is safe and needed.
+
+    Re-subscribing a panel handler must dedupe even though each attribute
+    access builds a new bound/builtin method object, so those two kinds
+    may compare equal. Any other callable is matched by identity only: a
+    hostile ``__eq__`` previously crashed subscribe/unsubscribe with a raw
+    error, or claimed equality with everything and silently blocked every
+    later subscription for that event type.
+    """
+    if left is right:
+        return True
+    if type(left) is not type(right):
+        return False
+    if not isinstance(left, (types.MethodType, types.BuiltinFunctionType)):
+        return False
+    try:
+        return (left == right) is True
+    except Exception:  # noqa: BLE001 - a hostile comparison means "different"
+        return False
 
 
 class EventBus:
@@ -92,32 +135,77 @@ class EventBus:
     def __init__(self) -> None:
         self._subscribers: dict[type[ApplicationEvent], list[Subscriber]] = {}
 
+    def _require_subscribers(
+        self,
+    ) -> tuple[dict[type[ApplicationEvent], list[Subscriber]], int]:
+        """Validate the registry before trusting it.
+
+        The registry is a plain public-by-convention attribute, so a
+        corrupt value (hostile dict subclass, non-list bucket, non-callable
+        entry, unbounded growth) must fail closed with a clean error
+        instead of leaking raw errors from its internals at publish time,
+        when panels are mid-refresh.
+        """
+        subscribers = self._subscribers
+        if type(subscribers) is not dict or len(subscribers) > _MAX_SUBSCRIBERS:
+            raise TypeError("event bus subscribers are corrupt")
+        total = 0
+        for event_type, callbacks in subscribers.items():
+            if not _is_event_type(event_type) or type(callbacks) is not list:
+                raise TypeError("event bus subscribers are corrupt")
+            total += len(callbacks)
+            if total > _MAX_SUBSCRIBERS or not all(
+                callable(callback) for callback in callbacks
+            ):
+                raise TypeError("event bus subscribers are corrupt")
+        return subscribers, total
+
     def subscribe(self, event_type: type[EventT], callback: Subscriber[EventT]) -> None:
         _validate_subscription(event_type, callback)
-        callbacks = self._subscribers.setdefault(event_type, [])
+        subscribers, total = self._require_subscribers()
+        callbacks = subscribers.setdefault(event_type, [])
         # Re-subscribing the same callback (e.g. a panel rebuilt on every
         # refresh) must not multiply deliveries.
-        if callback not in callbacks:
-            callbacks.append(callback)
+        if any(_same_callback(existing, callback) for existing in callbacks):
+            return
+        if total >= _MAX_SUBSCRIBERS:
+            raise ValueError("too many event subscribers")
+        callbacks.append(callback)
 
     def unsubscribe(
         self, event_type: type[EventT], callback: Subscriber[EventT]
     ) -> None:
         _validate_subscription(event_type, callback)
-        callbacks = self._subscribers.get(event_type, [])
-        if callback in callbacks:
-            callbacks.remove(callback)
+        subscribers, _total = self._require_subscribers()
+        callbacks = subscribers.get(event_type)
+        if callbacks is None:
+            return
+        callbacks[:] = [
+            existing for existing in callbacks if not _same_callback(existing, callback)
+        ]
 
     def publish(self, event: EventT) -> None:
-        if not isinstance(event, ApplicationEvent):
+        if not isinstance(event, ApplicationEvent) or not _is_event_type(type(event)):
             raise TypeError("event must be an ApplicationEvent")
+        # Revalidate: frozen fields can still be tampered with through
+        # object.__setattr__ after construction, and a corrupt event must
+        # be rejected before any panel sees it.
+        try:
+            _require_state(event.state)
+            if isinstance(event, ProbeSampleReceived):
+                _require_sample(event.sample)
+        except TypeError:
+            raise
+        except Exception as exc:
+            raise TypeError("event must be an ApplicationEvent") from exc
+        subscribers, _total = self._require_subscribers()
         callbacks: list[Subscriber] = []
         for event_class in type(event).__mro__:
-            callbacks.extend(self._subscribers.get(event_class, ()))
+            callbacks.extend(subscribers.get(event_class, ()))
             if event_class is ApplicationEvent:
                 break
         if not isinstance(event, (ApplicationStateChanged, ProbeSampleReceived)):
-            callbacks.extend(self._subscribers.get(ApplicationStateChanged, ()))
+            callbacks.extend(subscribers.get(ApplicationStateChanged, ()))
         first_failure: Exception | None = None
         for callback in callbacks:
             try:

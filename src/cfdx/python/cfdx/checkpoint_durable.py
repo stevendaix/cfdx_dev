@@ -5,7 +5,7 @@ from __future__ import annotations
 import os
 from pathlib import Path
 
-from .checkpoint import save_checkpoint, validate_checkpoint_path
+from .checkpoint import _validated_checkpoint, save_checkpoint, validate_checkpoint_path
 from .session import Checkpoint
 
 
@@ -23,8 +23,10 @@ def save_checkpoint_durable(checkpoint: Checkpoint, path: Path) -> None:
     """
     if os.name != "posix" or not hasattr(os, "O_DIRECTORY"):
         raise NotImplementedError("directory sync is unavailable on this platform")
-    if not isinstance(checkpoint, Checkpoint):
-        raise TypeError("checkpoint must be a Checkpoint")
+    # Validate the checkpoint itself before opening the directory, so
+    # an invalid checkpoint fails the same way whether or not the
+    # parent directory already exists.
+    _validated_checkpoint(checkpoint)
     path = validate_checkpoint_path(path)
     directory_fd = os.open(path.parent, os.O_RDONLY | os.O_DIRECTORY)
     try:

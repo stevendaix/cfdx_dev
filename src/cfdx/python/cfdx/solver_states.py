@@ -19,16 +19,27 @@ from types import MappingProxyType
 
 _TOKEN_RE = re.compile(r"^[a-z][a-z0-9_]*(\.[a-z][a-z0-9_]*)+$")
 _MAX_UNKNOWN_LENGTH = 128
+_MAX_TOKEN_LENGTH = 256
+# Categories that can corrupt or spoof a one-line GUI label.
+_UNSAFE_CATEGORIES = frozenset({"Cc", "Cf", "Cs", "Zl", "Zp"})
+
+
+def _exact_text(value: object) -> str | None:
+    """Stored text of a str (subclass) value, ignoring overridden methods."""
+    if not isinstance(value, str):
+        return None
+    return str.__str__(value)
 
 
 def _clean_text(value: object, name: str, limit: int) -> str:
-    if not isinstance(value, str) or not value.strip() or value != value.strip():
+    exact = _exact_text(value)
+    if exact is None or not exact.strip() or exact != exact.strip():
         raise ValueError(f"solver state {name} must be a non-empty string")
-    if len(value) > limit:
+    if len(exact) > limit:
         raise ValueError(f"solver state {name} is too long")
-    if any(unicodedata.category(char) in {"Cc", "Cf", "Cs"} for char in value):
+    if any(unicodedata.category(char) in _UNSAFE_CATEGORIES for char in exact):
         raise ValueError(f"solver state {name} must not contain control characters")
-    return value
+    return exact
 
 
 @dataclass(frozen=True)
@@ -46,9 +57,17 @@ class SolverStateView:
             ("label", 256),
             ("marker", 4),
         ):
-            _clean_text(getattr(self, name), name, limit)
-        if not isinstance(self.token, str) or not _TOKEN_RE.fullmatch(self.token):
+            object.__setattr__(
+                self, name, _clean_text(getattr(self, name), name, limit)
+            )
+        token = _exact_text(self.token)
+        if (
+            token is None
+            or len(token) > _MAX_TOKEN_LENGTH
+            or not _TOKEN_RE.fullmatch(token)
+        ):
             raise ValueError("solver state token must be a dotted theme token name")
+        object.__setattr__(self, "token", token)
         for name, value in (
             ("converged", self.converged),
             ("terminal", self.terminal),
@@ -134,23 +153,30 @@ def convergence_status_view(value: object) -> SolverStateView:
 def unknown_state_view(value: object) -> SolverStateView:
     """Surface an unrecognized solver value instead of guessing a state.
 
-    The text is shown as received, except that control/format/surrogate
-    characters (which could corrupt or spoof the GUI label) are replaced,
+    The text is shown as received, except that control, format, surrogate
+    and line/paragraph separator characters (which could corrupt or spoof
+    the GUI label) are replaced,
     overlong values are truncated, and non-string values never crash the
     lookup; an unrecognized state is never converged.
     """
-    if isinstance(value, str):
-        text = value
+    exact = _exact_text(value)
+    if exact is not None:
+        text = exact
     else:
         try:
-            text = str(value)
+            # __str__ may return a str subclass; judge its stored text.
+            text = str.__str__(str(value))
         except Exception:  # noqa: BLE001 -- a broken __str__ must not crash the GUI
-            text = f"<{type(value).__name__}>"
+            try:
+                name = _exact_text(type(value).__name__)
+            except Exception:  # noqa: BLE001 -- nor may a broken type name
+                name = None
+            text = f"<{name or 'unknown'}>"
     # Only the displayed prefix is ever shown, so scan just past it
     # instead of walking an arbitrarily long unrecognized value.
     text = text.strip()[: _MAX_UNKNOWN_LENGTH + 1]
     cleaned = "".join(
-        "\ufffd" if unicodedata.category(char) in {"Cc", "Cf", "Cs"} else char
+        "\ufffd" if unicodedata.category(char) in _UNSAFE_CATEGORIES else char
         for char in text
     )
     if len(cleaned) > _MAX_UNKNOWN_LENGTH:

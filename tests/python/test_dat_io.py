@@ -336,16 +336,18 @@ def test_hdf5_checkpoint_persists_global_cell_ids_and_remaps(tmp_path: Path) -> 
 
 
 def test_dat_checkpoint_rejects_duplicate_global_cell_ids(tmp_path: Path) -> None:
-    restart = DatRestart(
-        version=2,
-        cells=2,
-        iteration=0,
-        time=0.0,
-        fields={"p": DatField("p", 1, [1.0, 2.0])},
-        cell_ids=(5, 5),
-    )
     with pytest.raises(ValueError, match="duplicate cell ids"):
-        write_dat_hdf5(tmp_path / "bad.h5", restart)
+        write_dat_hdf5(
+            tmp_path / "bad.h5",
+            DatRestart(
+                version=2,
+                cells=2,
+                iteration=0,
+                time=0.0,
+                fields={"p": DatField("p", 1, [1.0, 2.0])},
+                cell_ids=(5, 5),
+            ),
+        )
 
 
 def test_hdf5_dat_rejects_face_fields_with_wrong_face_count(tmp_path: Path) -> None:
@@ -523,23 +525,24 @@ def _restart(**overrides) -> DatRestart:
 
 
 @pytest.mark.parametrize(
-    "restart",
+    "make_restart",
     [
-        _restart(version=True),
-        _restart(time=-1.0),
-        _restart(time="1"),
-        _restart(fields={"p": DatField("q", 1, [1.0])}),
-        _restart(fields={"a/b": DatField("a/b", 1, [1.0])}),
-        _restart(fields={"p": DatField("p", 1, [True])}),
-        _restart(fields={"p": DatField("p", 1, ["1.0"])}),
-        _restart(cell_ids=(2**64,)),
-        _restart(cell_ids=(True,)),
-        _restart(mesh_identity=(8, 6, 1, 42)),
+        lambda: _restart(version=True),
+        lambda: _restart(time=-1.0),
+        lambda: _restart(time="1"),
+        lambda: _restart(fields={"p": DatField("q", 1, [1.0])}),
+        lambda: _restart(fields={"a/b": DatField("a/b", 1, [1.0])}),
+        lambda: _restart(fields={"p": DatField("p", 1, [True])}),
+        lambda: _restart(fields={"p": DatField("p", 1, ["1.0"])}),
+        lambda: _restart(cell_ids=(2**64,)),
+        lambda: _restart(cell_ids=(True,)),
+        lambda: _restart(mesh_identity=(8, 6, 1, 42)),
     ],
 )
-def test_write_dat_rejects_invalid_restart(tmp_path: Path, restart) -> None:
+def test_write_dat_rejects_invalid_restart(tmp_path: Path, make_restart) -> None:
+    # Invalid restarts are rejected at construction, before any write.
     with pytest.raises(ValueError):
-        write_dat_hdf5(tmp_path / "bad.h5", restart)
+        write_dat_hdf5(tmp_path / "bad.h5", make_restart())
 
 
 def test_write_dat_attributes_cannot_overwrite_or_destroy(tmp_path: Path) -> None:
@@ -611,18 +614,18 @@ def test_dat_rejects_numpy_bool_and_complex64_scalars(tmp_path: Path) -> None:
     # np.bool_ is not a Python bool and np.complex64 is not a Python complex,
     # so both used to slip past _finite_real: booleans became 1.0/0.0 and the
     # imaginary part of a complex64 value/time was silently discarded.
-    for restart in (
-        _restart(time=np.bool_(True)),
-        _restart(time=np.complex64(0.5 + 9.0j)),
-        _restart(fields={"p": DatField("p", 1, [np.bool_(True)])}),
-        _restart(fields={"p": DatField("p", 1, np.array([True]))}),
-        _restart(fields={"p": DatField("p", 1, [np.complex64(1.0 + 2.0j)])}),
-        _restart(
+    for make_restart in (
+        lambda: _restart(time=np.bool_(True)),
+        lambda: _restart(time=np.complex64(0.5 + 9.0j)),
+        lambda: _restart(fields={"p": DatField("p", 1, [np.bool_(True)])}),
+        lambda: _restart(fields={"p": DatField("p", 1, np.array([True]))}),
+        lambda: _restart(fields={"p": DatField("p", 1, [np.complex64(1.0 + 2.0j)])}),
+        lambda: _restart(
             fields={"p": DatField("p", 1, np.array([1.0 + 2.0j], dtype="complex64"))}
         ),
     ):
         with pytest.raises(ValueError, match="finite"):
-            write_dat_hdf5(tmp_path / "bad.h5", restart)
+            write_dat_hdf5(tmp_path / "bad.h5", make_restart())
 
     # The same applies to a boolean time attribute read back from HDF5.
     path = tmp_path / "bool-time.h5"
@@ -653,3 +656,255 @@ def test_dat_pathlike_returning_non_text_uses_value_error_contract(
             read_dat_restart(bad)
         with pytest.raises(ValueError, match="string or path"):
             write_dat_hdf5(bad, _restart())
+
+
+def test_dat_construction_and_write_fail_closed(tmp_path: Path) -> None:
+    # DatField/DatRestart used to store anything: a poisoned field entered
+    # CFDXSession unchecked (dimension/values never inspected there), bidi
+    # or 100k-char names and 5000 fields were written to disk and only
+    # rejected later by the session contract, and a Decimal/Fraction time
+    # or __index__ version passed validation, then raised a raw TypeError
+    # from h5py after the existing checkpoint had been truncated.
+    import math
+    from decimal import Decimal
+    from fractions import Fraction
+
+    for make in (
+        lambda: DatField("p", "3", [1.0]),
+        lambda: DatField("U", 2, "abcd"),
+        lambda: DatField("p\u202e", 1, [1.0]),
+        lambda: DatField("p" * 100_000, 1, [1.0]),
+        lambda: DatField("p", 1, [float("nan")]),
+        lambda: DatField("p", 0, []),
+        lambda: _restart(
+            fields={f"f{i}": DatField(f"f{i}", 1, [0.0]) for i in range(4097)}
+        ),
+        lambda: _restart(time=-0.5),
+    ):
+        with pytest.raises(ValueError):
+            make()
+    with pytest.raises(ValueError) as excinfo:
+        DatField("a/" + "x" * 100_000, 1, [1.0])
+    assert len(str(excinfo.value)) < 200
+
+    # A signed-zero time is normalized and the values list is copied,
+    # not aliased (field values themselves keep their sign bit).
+    values = [1.0]
+    field = DatField("p", 1, values)
+    values[0] = float("nan")
+    assert field.values == [1.0]
+    assert math.copysign(1.0, _restart(time=-0.0).time) == 1.0
+
+    # Hostile hooks and container subclasses fail as ValueError, not raw.
+    class EvilIndex:
+        def __index__(self):
+            raise RuntimeError("boom")
+
+    class EvilFloat:
+        def __float__(self):
+            raise RuntimeError("boom")
+
+    class EvilDict(dict):
+        def items(self):
+            raise RuntimeError("boom")
+
+    class EvilList(list):
+        def __iter__(self):
+            raise RuntimeError("boom")
+
+    for make in (
+        lambda: _restart(version=EvilIndex()),
+        lambda: _restart(time=EvilFloat()),
+        lambda: _restart(fields=EvilDict(p=DatField("p", 1, [1.0]))),
+        lambda: DatField("p", 1, EvilList([1.0])),
+    ):
+        with pytest.raises(ValueError):
+            make()
+
+    # Scalars validation accepts are normalized before the file is opened:
+    # the write succeeds and the checkpoint stays readable.
+    path = tmp_path / "checkpoint.h5"
+    write_dat_hdf5(path, _restart())
+
+    class IndexVersion:
+        def __index__(self):
+            return 2
+
+    write_dat_hdf5(path, _restart(version=IndexVersion(), time=Decimal("0.5")))
+    loaded = read_dat_restart(path)
+    assert loaded.version == 2 and type(loaded.version) is int
+    assert loaded.time == 0.5 and type(loaded.time) is float
+    write_dat_hdf5(path, _restart(time=Fraction(1, 4)))
+    assert read_dat_restart(path).time == 0.25
+
+    # Rejected attributes never destroy the existing checkpoint.
+    for attributes in (
+        {"rev\u202e": 1},
+        {"r" * 100_000: 1},
+        EvilDict(revision=1),
+        {f"a{i}": i for i in range(4097)},
+    ):
+        with pytest.raises(ValueError):
+            write_dat_hdf5(path, _restart(), attributes)
+    assert read_dat_restart(path).cells == 1
+
+    # Directory / empty write targets are ValueError, like the read side.
+    for bad_path in (tmp_path, ""):
+        with pytest.raises(ValueError):
+            write_dat_hdf5(bad_path, _restart())
+
+    # Bidi field names are rejected on both read representations, and a
+    # non-scalar HDF5 format attribute is a ValueError, not a raw TypeError.
+    text_path = tmp_path / "bidi.dat"
+    text_path.write_text(
+        "CFDX-DAT 2\ncells 1\niteration 0\ntime 0\nfield p\u202e 1\n1\n",
+        encoding="utf-8",
+    )
+    with pytest.raises(ValueError):
+        read_dat_restart(text_path)
+    import numpy as np
+
+    h5_path = tmp_path / "format.h5"
+    with h5py.File(h5_path, "w") as h5:
+        h5.attrs.update(
+            format=np.array([b"CFDX-DAT"]), version=2, cells=1, iteration=0, time=0.0
+        )
+        h5.create_group("fields")["p"] = [1.0]
+    with pytest.raises(ValueError):
+        read_dat_restart(h5_path)
+
+
+def test_dat_v6_links_atomic_write_and_mutated_field_fail_closed(
+    tmp_path: Path, monkeypatch
+) -> None:
+    # The native writer emits DAT version 6 (identity + topology checksum +
+    # p_low + face flux) for the split-pressure checkpoint; the Python
+    # reader used to reject it outright, so such a checkpoint could not be
+    # loaded or canonicalized from the GUI/case layer at all.
+    text_path = tmp_path / "split-v6.dat"
+    text_path.write_text(
+        "CFDX-DAT 6\n"
+        "cells 2\n"
+        "iteration 5\n"
+        "time 0\n"
+        "identity 8 6 2 42\n"
+        "topology 18446744073709551615\n"
+        "field U 3\n"
+        "1 2 3 4 5 6\n"
+        "field p 1\n"
+        "1000000 1000001\n"
+        "optional_fields\n"
+        "field p_low 1\n"
+        "1e-11 2e-11\n"
+        "face_fields 6\n"
+        "field mdot 1\n"
+        "0.1 0.2 0.3 0.4 0.5 0.6\n",
+        encoding="utf-8",
+    )
+    restart = read_dat_restart(text_path)
+    assert restart.version == 6
+    assert restart.topology_checksum == 2**64 - 1
+    assert restart.fields["p_low"].values == [1e-11, 2e-11]
+    assert restart.face_fields is not None
+    assert restart.face_fields["mdot"].values[-1] == 0.6
+
+    # Canonicalizing to HDF5 preserves version, identity and topology, and
+    # a caller attribute cannot overwrite the topology binding.
+    h5_path = tmp_path / "split-v6.h5"
+    write_dat_hdf5(h5_path, restart)
+    assert read_dat_restart(h5_path) == restart
+    with pytest.raises(ValueError, match="reserved"):
+        write_dat_hdf5(h5_path, restart, {"topology_checksum": 1})
+    assert read_dat_restart(h5_path) == restart
+
+    # A v6 restart without its topology identity is not a v6 checkpoint,
+    # and topology on an older version is rejected instead of dropped.
+    with pytest.raises(ValueError, match="topology"):
+        DatRestart(
+            6,
+            1,
+            0,
+            0.0,
+            {"p": DatField("p", 1, [1.0])},
+            mesh_identity=(8, 6, 1, 42),
+        )
+    with pytest.raises(ValueError, match="topology"):
+        _restart(topology_checksum=7)
+
+    # Remapping reorders cells, so the ordered topology identity (like the
+    # mesh identity and face flux) cannot be forwarded: the result is no
+    # longer a v6 checkpoint.
+    remapped = remap_dat_restart(
+        DatRestart(
+            6,
+            2,
+            5,
+            0.0,
+            {"p": DatField("p", 1, [10.0, 20.0])},
+            (10, 20),
+            (8, 6, 2, 42),
+            {"mdot": DatField("mdot", 1, [0.1] * 6)},
+            topology_checksum=99,
+        ),
+        [20, 10],
+    )
+    assert remapped.version == 5
+    assert remapped.topology_checksum is None
+    assert remapped.fields["p"].values == [20.0, 10.0]
+
+    # HDF5 soft/external links are not checkpoint data: an external link
+    # silently read another file, and a soft-link cycle raised a raw
+    # RuntimeError instead of the ValueError contract.
+    external = tmp_path / "external.h5"
+    with h5py.File(external, "w") as h5:
+        h5["secret"] = [42.0]
+    for name, link in (
+        ("external-link.h5", h5py.ExternalLink(str(external), "secret")),
+        ("soft-link.h5", h5py.SoftLink("/elsewhere")),
+        ("cycle.h5", h5py.SoftLink("/fields/p")),
+    ):
+        linked = tmp_path / name
+        with h5py.File(linked, "w") as h5:
+            h5.attrs.update(
+                format="CFDX-DAT", version=2, cells=1, iteration=0, time=0.0
+            )
+            h5["elsewhere"] = [7.0]
+            h5.create_group("fields")["p"] = link
+        with pytest.raises(ValueError):
+            read_dat_restart(linked)
+
+    # A failed write must not destroy the existing checkpoint: the write
+    # is published by atomic replacement, like the native text writer.
+    keep = tmp_path / "keep.h5"
+    write_dat_hdf5(keep, _restart())
+    from cfdx import dat_io
+
+    def failing_fields(*args):
+        raise OSError("disk full")
+
+    monkeypatch.setattr(dat_io, "_write_hdf5_fields", failing_fields)
+    with pytest.raises(OSError, match="disk full"):
+        write_dat_hdf5(keep, _restart(iteration=9))
+    monkeypatch.undo()
+    assert read_dat_restart(keep).iteration == 0
+    assert not list(tmp_path.glob(".keep.h5.*.tmp"))
+
+    # A symlink loop is a ValueError on both sides, not a raw OSError or a
+    # misleading FileNotFoundError.
+    loop = tmp_path / "loop.h5"
+    loop.symlink_to(loop)
+    with pytest.raises(ValueError, match="resolved"):
+        read_dat_restart(loop)
+    with pytest.raises(ValueError, match="resolved"):
+        write_dat_hdf5(loop, _restart())
+
+    # A field mutated after construction is revalidated before use: a
+    # truncated values list used to return a short component silently and
+    # a negative dimension reported is_vector False.
+    field = DatField("U", 3, [1.0, 2.0, 3.0, 4.0, 5.0, 6.0])
+    field.values.pop()
+    with pytest.raises(ValueError):
+        field.component(2)
+    object.__setattr__(field, "dimension", -3)
+    with pytest.raises(ValueError):
+        _ = field.is_vector

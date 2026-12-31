@@ -23,23 +23,40 @@ _NATIVE_EXECUTABLES = {
 # The native CLI parses the iteration count as a C++ int.
 _MAX_ITERATIONS = 2_147_483_647
 _MAX_PATCH_NAME_CHARS = 256
+_MAX_BOUNDARIES = 4096
+_MAX_PATH_CHARS = 4096
+_MAX_JSON_CHARS = 16 * 1024 * 1024
+_UNCLEAN_CATEGORIES = {"Cc", "Cf", "Cs", "Zl", "Zp"}
 
 
 def _is_argv_text(text: object) -> bool:
-    """Text usable as one argv token (no NUL, UTF-8 encodable)."""
-    if not isinstance(text, str) or not text or "\x00" in text:
+    """Exact clean bounded text usable as one argv token."""
+    if type(text) is not str or not text or len(text) > _MAX_PATH_CHARS:
         return False
-    try:
-        text.encode("utf-8")
-    except UnicodeEncodeError:
-        return False
-    return True
+    return not any(unicodedata.category(char) in _UNCLEAN_CATEGORIES for char in text)
+
+
+def _resolve_path_text(value: object) -> str | None:
+    """Resolve a path exactly once to exact text, or return None.
+
+    Calling os.fspath repeatedly would let a flip-flopping PathLike
+    validate one executable/case and hand another to the solver argv,
+    and a hostile str subclass must never run its own methods here.
+    """
+    if type(value) is str:
+        return value
+    if isinstance(value, os.PathLike):
+        try:
+            resolved = os.fspath(value)
+        except Exception:  # noqa: BLE001 - hostile __fspath__
+            return None
+        if type(resolved) is str:
+            return resolved
+    return None
 
 
 def is_native_production_solver(executable: str | os.PathLike[str] | None) -> bool:
-    if not isinstance(executable, (str, os.PathLike)):
-        return False
-    text = os.fspath(executable)
+    text = _resolve_path_text(executable)
     if not _is_argv_text(text):
         return False
     # A trailing separator names a directory, not the solver binary.
@@ -56,13 +73,15 @@ def _strict_json(raw: object, message: str) -> object:
     followed by an empty list), and the non-JSON constants NaN/Infinity
     are not accepted.
     """
-    if isinstance(raw, bytes):
+    if type(raw) is bytes:
+        if len(raw) > _MAX_JSON_CHARS:
+            raise ValueError(message)
         try:
             raw = raw.decode("utf-8")
         except UnicodeDecodeError as exc:
             raise ValueError(message) from exc
-    if not isinstance(raw, str):
-        raise ValueError(message)  # noqa: TRY004
+    if type(raw) is not str or len(raw) > _MAX_JSON_CHARS:
+        raise ValueError(message)
 
     def no_duplicates(pairs: list[tuple[str, object]]) -> dict[str, object]:
         result: dict[str, object] = {}
@@ -92,77 +111,93 @@ def check_native_production_case(case_path: Path) -> None:
     """
     if not isinstance(case_path, (str, os.PathLike)) or isinstance(case_path, bytes):
         raise TypeError("le chemin du cas natif doit etre un chemin")
-    if not _is_argv_text(os.fspath(case_path)):
+    text = _resolve_path_text(case_path)
+    if not _is_argv_text(text):
         raise ValueError("le chemin du cas natif doit etre un chemin valide")
-    path = Path(case_path)
+    path = Path(text)
     if not path.name.lower().endswith(".cfdx.h5"):
         raise ValueError("le solveur natif exige un cas .cfdx.h5")
-    with h5py.File(path, "r") as h5:
-        raw = h5.attrs.get("case_setup_json")
-        if raw is None:
-            raise ValueError(
-                "case_setup_json absent : la sauvegarde GUI /case/config "
-                "ne renseigne pas les conditions limites du solveur natif. "
-                "Exporter un cas de production au schema natif avant Run."
-            )
-        setup = _strict_json(raw, "case_setup_json du solveur natif est invalide")
-        if not isinstance(setup, dict) or not isinstance(
-            setup.get("boundary_conditions"), list
-        ):
-            raise ValueError("case_setup_json doit declarer boundary_conditions")  # noqa: TRY004
-        boundaries = setup["boundary_conditions"]
-        if not boundaries:
-            raise ValueError("case_setup_json ne contient aucune condition limite")
-        # The native reader silently skips non-object entries and looks
-        # boundaries up by patch name, so anything else would not reach
-        # the runtime as declared.
-        seen_patches: set[str] = set()
-        for boundary in boundaries:
-            patch = boundary.get("patch_name") if isinstance(boundary, dict) else None
-            if (
-                not isinstance(patch, str)
-                or not patch.strip()
-                or patch != patch.strip()
-                or len(patch) > _MAX_PATCH_NAME_CHARS
-                or any(
-                    unicodedata.category(char) in {"Cc", "Cf", "Cs"} for char in patch
+    try:
+        with h5py.File(path, "r") as h5:
+            raw = h5.attrs.get("case_setup_json")
+            if raw is None:
+                raise ValueError(
+                    "case_setup_json absent : la sauvegarde GUI /case/config "
+                    "ne renseigne pas les conditions limites du solveur natif. "
+                    "Exporter un cas de production au schema natif avant Run."
                 )
+            setup = _strict_json(raw, "case_setup_json du solveur natif est invalide")
+            if not isinstance(setup, dict) or not isinstance(
+                setup.get("boundary_conditions"), list
             ):
-                raise ValueError(
-                    "case_setup_json contient une condition limite sans "
-                    "patch_name valide"
+                raise ValueError("case_setup_json doit declarer boundary_conditions")  # noqa: TRY004
+            boundaries = setup["boundary_conditions"]
+            if not boundaries:
+                raise ValueError("case_setup_json ne contient aucune condition limite")
+            if len(boundaries) > _MAX_BOUNDARIES:
+                raise ValueError("case_setup_json contient trop de conditions limites")
+            # The native reader silently skips non-object entries and looks
+            # boundaries up by patch name, so anything else would not reach
+            # the runtime as declared.
+            seen_patches: set[str] = set()
+            for boundary in boundaries:
+                patch = (
+                    boundary.get("patch_name") if isinstance(boundary, dict) else None
                 )
-            if patch in seen_patches:
-                raise ValueError(
-                    "case_setup_json declare plusieurs conditions limites "
-                    "pour le meme patch"
+                if (
+                    not isinstance(patch, str)
+                    or not patch.strip()
+                    or patch != patch.strip()
+                    or len(patch) > _MAX_PATCH_NAME_CHARS
+                    or any(
+                        unicodedata.category(char) in _UNCLEAN_CATEGORIES
+                        for char in patch
+                    )
+                ):
+                    raise ValueError(
+                        "case_setup_json contient une condition limite sans "
+                        "patch_name valide"
+                    )
+                if patch in seen_patches:
+                    raise ValueError(
+                        "case_setup_json declare plusieurs conditions limites "
+                        "pour le meme patch"
+                    )
+                seen_patches.add(patch)
+            if "case/config" in h5:
+                try:
+                    node = h5["case/config"]
+                except KeyError as exc:
+                    raise ValueError(
+                        "configuration GUI /case/config non reconnue"
+                    ) from exc
+                if (
+                    not isinstance(node, h5py.Dataset)
+                    or node.shape != ()
+                    or node.dtype.kind not in "OSU"
+                    or node.nbytes > _MAX_JSON_CHARS
+                ):
+                    raise ValueError("configuration GUI /case/config non reconnue")
+                gui_config = _strict_json(
+                    node[()], "configuration GUI /case/config invalide"
                 )
-            seen_patches.add(patch)
-        if "case/config" in h5:
-            try:
-                node = h5["case/config"]
-            except KeyError as exc:
-                raise ValueError("configuration GUI /case/config non reconnue") from exc
-            if not isinstance(node, h5py.Dataset):
-                raise ValueError("configuration GUI /case/config non reconnue")
-            gui_config = _strict_json(
-                node[()], "configuration GUI /case/config invalide"
-            )
-            if not isinstance(gui_config, dict):
-                raise ValueError("configuration GUI /case/config non reconnue")
-            # The GUI stores boundaries as a name -> spec mapping; a list
-            # form is also recognised so it cannot slip past the check.
-            gui_boundaries = gui_config.get("boundaries")
-            if gui_boundaries is not None and not isinstance(
-                gui_boundaries, (dict, list)
-            ):
-                raise ValueError("configuration GUI /case/config non reconnue")
-            if gui_boundaries:
-                raise ValueError(
-                    "conditions limites GUI et natives coexistent sans "
-                    "synchronisation prouvee : une modification dans le GUI "
-                    "pourrait ne pas atteindre le solveur. Export natif requis."
-                )
+                if not isinstance(gui_config, dict):
+                    raise ValueError("configuration GUI /case/config non reconnue")
+                # The GUI stores boundaries as a name -> spec mapping; a list
+                # form is also recognised so it cannot slip past the check.
+                gui_boundaries = gui_config.get("boundaries")
+                if gui_boundaries is not None and not isinstance(
+                    gui_boundaries, (dict, list)
+                ):
+                    raise ValueError("configuration GUI /case/config non reconnue")
+                if gui_boundaries:
+                    raise ValueError(
+                        "conditions limites GUI et natives coexistent sans "
+                        "synchronisation prouvee : une modification dans le GUI "
+                        "pourrait ne pas atteindre le solveur. Export natif requis."
+                    )
+    except OSError as exc:
+        raise ValueError("cas natif illisible ou absent") from exc
 
 
 def native_production_command(
@@ -173,8 +208,12 @@ def native_production_command(
     max_iterations: int,
 ) -> list[str]:
     """Use the actual native C++ CLI, never a positional GUI case argument."""
-    if not is_native_production_solver(executable):
+    executable_text = _resolve_path_text(executable)
+    if not is_native_production_solver(executable_text):
         raise ValueError("executable different de cfdx_production_solver")
+    case_text = _resolve_path_text(case_path)
+    if not _is_argv_text(case_text):
+        raise ValueError("le chemin du cas natif doit etre un chemin valide")
     if isinstance(max_iterations, bool):
         raise ValueError(  # noqa: TRY004
             "max_iterations doit etre un entier strictement positif"
@@ -188,16 +227,14 @@ def native_production_command(
     # A hostile __index__ must not smuggle True/3.5/"3" into the CLI argv.
     if type(iterations) is not int or not 0 < iterations <= _MAX_ITERATIONS:
         raise ValueError("max_iterations doit etre un entier strictement positif")
-    if not isinstance(output_dir, (str, os.PathLike)) or isinstance(output_dir, bytes):
-        raise ValueError("output_dir du solveur natif est vide")  # noqa: TRY004
-    output = os.fspath(output_dir)
+    output = _resolve_path_text(output_dir)
     if not _is_argv_text(output) or not output.strip():
         raise ValueError("output_dir du solveur natif est vide")
-    check_native_production_case(case_path)
+    check_native_production_case(case_text)
     return [
-        os.fspath(executable),
+        executable_text,
         "--mesh",
-        str(case_path),
+        case_text,
         "--output-dir",
         output,
         "--iterations",

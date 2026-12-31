@@ -50,6 +50,18 @@ class Prerequisite:
         _text(self.description, "prerequisite description", 256)
 
 
+def _validated_prerequisite(value: object) -> Prerequisite:
+    # Frozen dataclasses can be mutated through object.__setattr__, so
+    # boundaries reconstruct prerequisites instead of trusting the
+    # construction-time checks (a mutated key/description must not make
+    # a clear-text tip lie, and a hostile key must not crash hashing).
+    if type(value) is not Prerequisite:
+        raise ValueError("prerequisite must be a Prerequisite")
+    return Prerequisite(
+        getattr(value, "key", None), getattr(value, "description", None)
+    )
+
+
 PREREQUISITES: Mapping[str, Prerequisite] = MappingProxyType(
     {
         "renderer": Prerequisite("renderer", "a 3D renderer"),
@@ -102,14 +114,15 @@ class Capability:
         # and an unbounded lot makes reprs/logs unbounded.
         if type(self.lot) is not int or not 1 <= self.lot <= 10_000:
             raise ValueError("capability lot must be a bounded positive integer")
-        if type(self.prerequisites) is not tuple or any(
-            type(item) is not Prerequisite for item in self.prerequisites
-        ):
+        if type(self.prerequisites) is not tuple:
             raise ValueError("capability prerequisites must be Prerequisite values")
-        keys = [item.key for item in self.prerequisites]
+        prerequisites = tuple(
+            _validated_prerequisite(item) for item in self.prerequisites
+        )
+        keys = [item.key for item in prerequisites]
         if len(keys) != len(set(keys)):
             raise ValueError("capability prerequisites must not repeat")
-        for item in self.prerequisites:
+        for item in prerequisites:
             registered = PREREQUISITES.get(item.key)
             if registered is None:
                 raise ValueError(f"unknown capability prerequisite: {item.key}")
@@ -123,10 +136,37 @@ class Capability:
 
     @property
     def prerequisites_tip(self) -> str:
-        if not self.prerequisites:
+        prerequisites = _validated_capability(self).prerequisites
+        if not prerequisites:
             return ""
-        names = " and ".join(p.description for p in self.prerequisites)
+        names = " and ".join(p.description for p in prerequisites)
         return f"Requires: {names}"
+
+
+def _validated_capability(value: object) -> Capability:
+    if type(value) is not Capability:
+        raise ValueError("capability must be a Capability")
+    prerequisites = getattr(value, "prerequisites", None)
+    if type(prerequisites) is tuple:
+        prerequisites = tuple(_validated_prerequisite(item) for item in prerequisites)
+    return Capability(
+        getattr(value, "id", None),
+        getattr(value, "label", None),
+        getattr(value, "lot", None),
+        prerequisites,
+    )
+
+
+def _validated_context(value: object) -> CapabilityContext:
+    if type(value) is not CapabilityContext:
+        raise ValueError("capability context must be a CapabilityContext")
+    return CapabilityContext(
+        renderer_ready=getattr(value, "renderer_ready", None),
+        dataset_loaded=getattr(value, "dataset_loaded", None),
+        simulation_active=getattr(value, "simulation_active", None),
+        undo_available=getattr(value, "undo_available", None),
+        redo_available=getattr(value, "redo_available", None),
+    )
 
 
 @dataclass(frozen=True)
@@ -136,40 +176,50 @@ class CapabilityStatus:
     missing: tuple[Prerequisite, ...]
 
     def __post_init__(self) -> None:
-        if type(self.capability) is not Capability:
-            raise ValueError("status capability must be a Capability")
+        capability = _validated_capability(self.capability)
         if not isinstance(self.available, bool):
             raise ValueError("status availability must be a boolean")  # noqa: TRY004
-        if type(self.missing) is not tuple or any(
-            type(item) is not Prerequisite for item in self.missing
-        ):
+        if type(self.missing) is not tuple:
             raise ValueError("status missing prerequisites must be Prerequisite values")
-        missing_keys = [item.key for item in self.missing]
+        missing = tuple(_validated_prerequisite(item) for item in self.missing)
+        missing_keys = [item.key for item in missing]
         if len(missing_keys) != len(set(missing_keys)):
             raise ValueError("status missing prerequisites must not repeat")
-        if any(item not in self.capability.prerequisites for item in self.missing):
+        if any(item not in capability.prerequisites for item in missing):
             raise ValueError(
                 "status missing prerequisites must belong to the capability"
             )
-        positions = [self.capability.prerequisites.index(item) for item in self.missing]
+        positions = [capability.prerequisites.index(item) for item in missing]
         if positions != sorted(positions):
             raise ValueError("status missing prerequisites must be in canonical order")
-        if self.available != (not self.missing):
+        if self.available != (not missing):
             raise ValueError("status availability must match its missing prerequisites")
+
+    def _validated_missing(self) -> tuple[Prerequisite, ...]:
+        # Reconstructing the status revalidates capability, availability
+        # and missing prerequisites mutated after construction.
+        status = CapabilityStatus(
+            getattr(self, "capability", None),
+            getattr(self, "available", None),
+            getattr(self, "missing", None),
+        )
+        return tuple(_validated_prerequisite(item) for item in status.missing)
 
     @property
     def reason(self) -> str:
-        if not self.missing:
+        missing = self._validated_missing()
+        if not missing:
             return ""
-        names = " and ".join(p.description for p in self.missing)
+        names = " and ".join(p.description for p in missing)
         return f"requires {names}"
 
     @property
     def tip(self) -> str:
         """Clear-text tip naming only the currently missing prerequisites."""
-        if self.available:
+        missing = self._validated_missing()
+        if not missing:
             return ""
-        names = " and ".join(p.description for p in self.missing)
+        names = " and ".join(p.description for p in missing)
         return f"Requires: {names}"
 
 
@@ -254,14 +304,22 @@ def get_capability(capability_id: str) -> Capability | None:
     # and must not crash (or spoof) the registry lookup.
     if type(capability_id) is not str:
         return None
-    return CAPABILITIES.get(capability_id)
+    capability = CAPABILITIES.get(capability_id)
+    if capability is None:
+        return None
+    try:
+        validated = _validated_capability(capability)
+    except ValueError:
+        return None
+    # A registry entry mutated after import must not answer under a
+    # different identifier than the one it now claims.
+    return capability if validated.id == capability_id else None
 
 
 def evaluate_capability(
     capability_id: str, context: CapabilityContext
 ) -> CapabilityStatus:
-    if type(context) is not CapabilityContext:
-        raise ValueError("capability context must be a CapabilityContext")
+    context = _validated_context(context)
     capability = get_capability(capability_id)
     if capability is None:
         if type(capability_id) is str:

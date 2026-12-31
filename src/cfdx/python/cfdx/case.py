@@ -3,6 +3,7 @@ from __future__ import annotations
 import copy
 import os
 import subprocess
+import unicodedata
 from collections.abc import Mapping
 from dataclasses import dataclass, field
 from pathlib import Path
@@ -22,15 +23,127 @@ class ExecutionConfig:
     restart_option: str | None = "--restart"
 
 
+def _exact_text(value: object) -> str | None:
+    """Exact ``str`` copy of a string, read through the C slot.
+
+    A subclass may carry hostile ``strip``/``__iter__``/``encode``/
+    ``__hash__`` hooks; the stored text is what counts, so legitimate
+    subclasses keep their content and hostile hooks never run (same
+    boundary rule as validation/setup_model).
+    """
+    if not isinstance(value, str):
+        return None
+    return str.__str__(value)
+
+
+def _is_clean_text(value: object) -> bool:
+    """Non-blank text free of control/format characters and surrogates."""
+    exact = _exact_text(value)
+    if exact is None or not exact.strip():
+        return False
+    return not any(
+        unicodedata.category(char) in {"Cc", "Cf", "Cs"} or char in {"\u2028", "\u2029"}
+        for char in exact
+    )
+
+
 def _is_argv_text(value: object) -> bool:
-    """Non-blank text usable as one argv token (no NUL/surrogate)."""
-    if not isinstance(value, str) or not value.strip() or "\x00" in value:
-        return False
+    """Clean non-blank text usable as one argv token.
+
+    Same clean-text rule as validation: a solver/path token carrying a
+    control or bidi/format character is rejected here instead of
+    reaching the solver argv.
+    """
+    return _is_clean_text(value)
+
+
+def _snapshot_mapping(value: object) -> dict[Any, Any] | None:
+    """Exact dict copy of a dict, read through the C slots.
+
+    String keys are normalized to exact ``str`` so later lookups never
+    run subclass hooks; a hostile key hash/eq is a clean rejection.
+    """
+    if not isinstance(value, dict):
+        return None
     try:
-        value.encode("utf-8")
-    except UnicodeEncodeError:
-        return False
-    return True
+        snapshot: dict[Any, Any] = {}
+        for key in dict.__iter__(value):
+            exact_key = _exact_text(key)
+            snapshot[exact_key if exact_key is not None else key] = dict.__getitem__(
+                value, key
+            )
+        return snapshot
+    except Exception:  # noqa: BLE001 - hostile key hash/eq
+        return None
+
+
+def _deepcopy_exact(value: Any, memo: dict[int, Any] | None = None) -> Any:
+    """Deep copy of JSON-like sections without running subclass hooks.
+
+    ``copy.deepcopy`` on a dict/list subclass runs its ``__deepcopy__``/
+    ``items`` hooks; containers are snapshotted through the C slots
+    instead (string keys normalized, cycles preserved). Non-container
+    values keep the historical deepcopy behavior.
+    """
+    if memo is None:
+        memo = {}
+    if isinstance(value, dict):
+        if id(value) in memo:
+            return memo[id(value)]
+        snapshot = _snapshot_mapping(value)
+        if snapshot is None:
+            raise ValueError("case section must be a mapping")
+        result: dict[Any, Any] = {}
+        memo[id(value)] = result
+        for key, item in snapshot.items():
+            result[key] = _deepcopy_exact(item, memo)
+        return result
+    if isinstance(value, (list, tuple)):
+        if id(value) in memo:
+            return memo[id(value)]
+        if isinstance(value, list):
+            items = [list.__getitem__(value, i) for i in range(list.__len__(value))]
+            result_list: list[Any] = []
+            memo[id(value)] = result_list
+            result_list.extend(_deepcopy_exact(item, memo) for item in items)
+            return result_list
+        items = [tuple.__getitem__(value, i) for i in range(tuple.__len__(value))]
+        result_tuple = tuple(_deepcopy_exact(item, memo) for item in items)
+        memo[id(value)] = result_tuple
+        return result_tuple
+    if isinstance(value, (set, frozenset)):
+        try:
+            iterator = (
+                set.__iter__(value)
+                if isinstance(value, set)
+                else frozenset.__iter__(value)
+            )
+            items = list(iterator)
+        except Exception:  # noqa: BLE001 - hostile element hash/eq
+            raise ValueError("case section must be a mapping") from None
+        copied = [_deepcopy_exact(item, memo) for item in items]
+        return set(copied) if isinstance(value, set) else frozenset(copied)
+    exact = _exact_text(value)
+    if exact is not None:
+        return exact
+    return copy.deepcopy(value, memo)
+
+
+def _section(case: Case, attribute: str) -> dict[Any, Any]:
+    """Live exact-dict section of ``case``, or ValueError.
+
+    An exact dict is mutated in place (callers may hold a reference);
+    a dict subclass is replaced by its exact snapshot first, so its
+    hooks never run and the stored contents are what gets mutated.
+    """
+    value = getattr(case, attribute, None)
+    if type(value) is dict:
+        return value
+    snapshot = _snapshot_mapping(value)
+    if snapshot is None:
+        raise ValueError(f"case {attribute} must be a mapping")
+    setattr(case, attribute, snapshot)
+    return snapshot
 
 
 def validated_mpi_ranks(execution: object) -> int:
@@ -67,23 +180,28 @@ class Case:
     probes: list[Probe] = field(default_factory=list)
 
     def enable(self, model: str) -> Case:
-        if not isinstance(model, str) or not model.strip():
+        exact_model = _exact_text(model)
+        if exact_model is None or not _is_clean_text(exact_model):
             raise ValueError("physics model name must be non-blank text")
-        if not isinstance(self.physics, dict):
-            raise ValueError("case physics must be a mapping")  # noqa: TRY004
-        existing = self.physics.get(model)
-        if existing is None and model not in self.physics:
-            self.physics[model] = {"enabled": True}
-        elif isinstance(existing, dict):
+        physics = _section(self, "physics")
+        if exact_model not in physics:
+            physics[exact_model] = {"enabled": True}
+            return self
+        existing = physics[exact_model]
+        if type(existing) is dict:
             # Preserve parameters already configured for the model;
             # replacing the mapping silently discarded them.
             existing["enabled"] = True
-        else:
-            raise ValueError(f"physics definition for {model!r} must be a mapping")
+            return self
+        snapshot = _snapshot_mapping(existing)
+        if snapshot is None:
+            raise ValueError("physics definition must be a mapping")
+        snapshot["enabled"] = True
+        physics[exact_model] = snapshot
         return self
 
     def set_numerics(self, **values: Any) -> Case:
-        self.numerics.update(values)
+        _section(self, "numerics").update(values)
         return self
 
     def set_boundary(
@@ -101,58 +219,119 @@ class Case:
         """
         if len(boundary) > 1:
             raise TypeError("set_boundary takes at most one boundary mapping")
+        exact_name = _exact_text(name)
+        if exact_name is None or not _is_clean_text(exact_name):
+            raise ValueError("boundary name must be non-blank text")
         merged: dict[Any, Any] = {}
         if boundary:
-            if not isinstance(boundary[0], Mapping):
+            snapshot = _snapshot_mapping(boundary[0])
+            if snapshot is not None:
+                merged.update(snapshot)
+            elif isinstance(boundary[0], Mapping):
+                try:
+                    merged.update(dict(boundary[0]))
+                except Exception:  # noqa: BLE001 - hostile generic mapping
+                    raise TypeError("boundary definition must be a mapping") from None
+            else:
                 raise TypeError("boundary definition must be a mapping")
-            merged.update(boundary[0])
         merged.update(values)
-        self.boundaries[name] = merged
+        _section(self, "boundaries")[exact_name] = merged
         return self
 
     def as_dict(self) -> dict[str, Any]:
-        # Deep copies: mutating the returned document (e.g. while
-        # preparing a save) must not mutate the live case sections.
+        # Deep copies of exact snapshots: mutating the returned document
+        # (e.g. while preparing a save) must not mutate the live case
+        # sections, and subclass hooks never run while reading them.
+        sections: dict[str, dict[Any, Any]] = {}
+        for attribute in ("physics", "numerics", "boundaries", "materials"):
+            snapshot = _snapshot_mapping(getattr(self, attribute, None))
+            if snapshot is None:
+                raise ValueError(f"case {attribute} must be a mapping")
+            sections[attribute] = _deepcopy_exact(snapshot)
+        probes = self.probes
+        if isinstance(probes, list):
+            probe_items = [
+                list.__getitem__(probes, i) for i in range(list.__len__(probes))
+            ]
+        elif isinstance(probes, tuple):
+            probe_items = [
+                tuple.__getitem__(probes, i) for i in range(tuple.__len__(probes))
+            ]
+        else:
+            raise ValueError("case probes must be a list")  # noqa: TRY004
+        execution = self.execution
+
+        def _text(attribute: str) -> str | None:
+            value = getattr(execution, attribute, None)
+            exact = _exact_text(value)
+            return exact if exact is not None else value
+
         return {
-            "name": self.name,
-            "physics": copy.deepcopy(self.physics),
-            "numerics": copy.deepcopy(self.numerics),
-            "boundaries": copy.deepcopy(self.boundaries),
-            "materials": copy.deepcopy(self.materials),
-            "probes": [probe.to_dict() for probe in self.probes],
+            "name": _exact_text(self.name) if isinstance(self.name, str) else self.name,
+            "physics": sections["physics"],
+            "numerics": sections["numerics"],
+            "boundaries": sections["boundaries"],
+            "materials": sections["materials"],
+            "probes": [probe.to_dict() for probe in probe_items],
             "execution": {
-                "policy": self.execution.policy,
-                "solver": self.execution.solver,
-                "mesh": self.execution.mesh,
-                "output_dir": self.execution.output_dir,
-                "mpi_ranks": self.execution.mpi_ranks,
-                "deterministic": self.execution.deterministic,
-                "restart_option": self.execution.restart_option,
+                "policy": _text("policy"),
+                "solver": _text("solver"),
+                "mesh": _text("mesh"),
+                "output_dir": _text("output_dir"),
+                "mpi_ranks": getattr(execution, "mpi_ranks", None),
+                "deterministic": getattr(execution, "deterministic", None),
+                "restart_option": _text("restart_option"),
             },
         }
 
     def run(self, case_file: Path, extra_args: list[str] | None = None) -> int:
         execution = self.execution
-        solver = getattr(execution, "solver", None)
-        if solver is None or (isinstance(solver, str) and not solver.strip()):
+        solver = _exact_text(getattr(execution, "solver", None))
+        # A non-text solver keeps the historical distinction below:
+        # only None/blank is "must be set", the rest "must be a
+        # non-blank string".
+        if (solver is None and getattr(execution, "solver", None) is None) or (
+            solver is not None and not solver.strip()
+        ):
             raise ValueError("execution.solver must be set before run()")
-        if not _is_argv_text(solver):
+        if solver is None or not _is_argv_text(solver):
             raise ValueError("execution.solver must be a non-blank string")
         if isinstance(case_file, bytes) or not isinstance(
             case_file, (str, os.PathLike)
         ):
             raise ValueError("case_file must be a path")  # noqa: TRY004
-        case_path = os.fspath(case_file)
-        if not _is_argv_text(case_path):
+        try:
+            raw_path = os.fspath(case_file)
+        except Exception:  # noqa: BLE001 - hostile __fspath__
+            raise ValueError("case_file must be a path") from None
+        case_path = _exact_text(raw_path)
+        if case_path is None or not _is_argv_text(case_path):
             raise ValueError("case_file must be a non-blank path")
         if extra_args is None:
             extra: list[str] = []
-        elif isinstance(extra_args, (list, tuple)) and all(
-            _is_argv_text(arg) or arg == "" for arg in extra_args
-        ):
-            # A bare string here was extended character by character
-            # into the solver argv ("--fast" -> "-", "-", "f", ...).
-            extra = list(extra_args)
+        elif isinstance(extra_args, (list, tuple)):
+            # Snapshot through the C slots: a hostile list/tuple subclass
+            # must not leak, and a bare string (rejected below) was
+            # extended character by character into the solver argv
+            # ("--fast" -> "-", "-", "f", ...).
+            if isinstance(extra_args, list):
+                items = [
+                    list.__getitem__(extra_args, i)
+                    for i in range(list.__len__(extra_args))
+                ]
+            else:
+                items = [
+                    tuple.__getitem__(extra_args, i)
+                    for i in range(tuple.__len__(extra_args))
+                ]
+            extra = []
+            for arg in items:
+                exact_arg = _exact_text(arg)
+                if exact_arg is None or not (
+                    exact_arg == "" or _is_argv_text(exact_arg)
+                ):
+                    raise ValueError("extra_args must be a list of strings")
+                extra.append(exact_arg)
         else:
             raise ValueError("extra_args must be a list of strings")
         mpi_ranks = validated_mpi_ranks(execution)
@@ -163,13 +342,19 @@ class Case:
         )
 
         if is_native_production_solver(solver):
-            if not isinstance(self.numerics, dict):
+            numerics = _snapshot_mapping(self.numerics)
+            if numerics is None:
                 raise ValueError("case numerics must be a mapping")
+            output_dir = _exact_text(getattr(execution, "output_dir", None))
+            if getattr(execution, "output_dir", None) is not None and (
+                output_dir is None or not _is_argv_text(output_dir)
+            ):
+                raise ValueError("execution.output_dir must be non-blank text or None")
             command = native_production_command(
                 solver,
                 Path(case_path),
-                output_dir=execution.output_dir or Path(case_path).parent / "results",
-                max_iterations=self.numerics.get("max_iterations", 500),
+                output_dir=output_dir or Path(case_path).parent / "results",
+                max_iterations=numerics.get("max_iterations", 500),
             )
         else:
             command = [solver, case_path]

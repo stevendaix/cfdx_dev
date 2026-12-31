@@ -288,3 +288,42 @@ def test_hostile_boundary_inputs_fail_as_value_errors():
     # NumPy scalar counts/limits remain accepted.
     snapshot = summarize(top_n=np.int64(2), skewness_alert=np.float64(0.5))
     assert len(snapshot.worst_cells) == 2
+
+
+def test_metric_inputs_are_snapshotted_once_and_bounded():
+    # A list subclass presenting clean values to the rejection scan and
+    # a bool to np.asarray, a masked array (mask silently dropped by
+    # np.asarray), and a custom __array__ object all used to be read as
+    # plausible measurements; a broadcast view's logical size was
+    # unbounded and drove the float64 conversion allocation.
+    class FlipList(list):
+        def __iter__(self):
+            yield from [True, 0.6, 0.2, 0.1]
+
+    class ArrayObject:
+        def __array__(self, *args, **kwargs):
+            return np.array([0.1, 0.6, 0.2, 1.2])
+
+    def summarize(values):
+        return summarize_mesh_health(
+            replace(_report(), cell_skewness=values),
+            source_file="mesh",
+            file_signature=(1, 2, 3, 4),
+        )
+
+    for values in [
+        FlipList([0.1, 0.6, 0.2, 1.2]),
+        np.ma.masked_array([0.1, 0.6, 0.2, 1.2], mask=[0, 0, 1, 0]),
+        ArrayObject(),
+    ]:
+        with pytest.raises(ValueError, match="real numbers"):
+            summarize(values)
+    with pytest.raises(ValueError, match="safety budget"):
+        summarize(np.broadcast_to(np.array([0.5]), (100_000_001,)))
+    # Legitimate plain forms remain accepted.
+    for values in [
+        (0.1, 0.6, np.nan, 1.2),
+        [np.float64(0.1), 0.6, np.nan, 1.2],
+        memoryview(np.array([0.1, 0.6, np.nan, 1.2])),
+    ]:
+        assert summarize(values).cell_count == 4

@@ -47,9 +47,13 @@ def _valid_time_limit(value: str) -> bool:
         numbers.insert(0, int(days))
     if not any(numbers):
         return False
-    # Trailing fields are minutes/seconds in every colon form; a lone
+    # Trailing fields are minutes/seconds in every colon form and the
+    # hours field in the days form, with or without minutes after it
+    # ("1-99" must not pass where "1-99:00" is rejected); a lone
     # minutes count may exceed 59.
-    return all(number < 60 for number in numbers[1:]) if len(fields) > 1 else True
+    if rest or len(fields) > 1:
+        return all(number < 60 for number in numbers[1:])
+    return True
 
 
 def _validate_count(value: int, name: str) -> int:
@@ -85,25 +89,32 @@ class SlurmConfig:
         # its rendering between validation and the sbatch argv.
         object.__setattr__(self, "nodes", _validate_count(self.nodes, "nodes"))
         object.__setattr__(self, "tasks", _validate_count(self.tasks, "tasks"))
-        if self.partition is not None and (
-            not isinstance(self.partition, str)
-            or len(self.partition) > 255
-            or _PARTITION.fullmatch(self.partition) is None
-        ):
-            raise ValueError("partition must be a Slurm partition name")
-        if self.time_limit is not None and (
-            not isinstance(self.time_limit, str)
-            or _TIME_LIMIT.fullmatch(self.time_limit) is None
-            or not _valid_time_limit(self.time_limit)
-        ):
-            raise ValueError(
-                "time_limit must be a Slurm duration "
-                "(minutes, HH:MM:SS, D-HH:MM:SS, or UNLIMITED)"
-            )
+        # Normalize to exact str *before* validating: len(), hash-based
+        # membership and partition()/split() on a hostile subclass can
+        # lie or raise, letting the stored text sbatch receives escape
+        # the checks (over-long partition, zero/out-of-range duration).
         if self.partition is not None:
-            object.__setattr__(self, "partition", str.__str__(self.partition))
+            if not isinstance(self.partition, str):
+                raise ValueError("partition must be a Slurm partition name")
+            partition = str.__str__(self.partition)
+            if len(partition) > 255 or _PARTITION.fullmatch(partition) is None:
+                raise ValueError("partition must be a Slurm partition name")
+            object.__setattr__(self, "partition", partition)
         if self.time_limit is not None:
-            object.__setattr__(self, "time_limit", str.__str__(self.time_limit))
+            if not isinstance(self.time_limit, str):
+                raise ValueError(
+                    "time_limit must be a Slurm duration "
+                    "(minutes, HH:MM:SS, D-HH:MM:SS, or UNLIMITED)"
+                )
+            time_limit = str.__str__(self.time_limit)
+            if _TIME_LIMIT.fullmatch(time_limit) is None or not _valid_time_limit(
+                time_limit
+            ):
+                raise ValueError(
+                    "time_limit must be a Slurm duration "
+                    "(minutes, HH:MM:SS, D-HH:MM:SS, or UNLIMITED)"
+                )
+            object.__setattr__(self, "time_limit", time_limit)
 
 
 def slurm_command(command: Sequence[str], config: SlurmConfig) -> tuple[str, ...]:

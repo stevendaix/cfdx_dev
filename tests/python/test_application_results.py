@@ -388,3 +388,93 @@ def test_results_contracts_reject_hostile_str_subclasses() -> None:
         )
     with pytest.raises(ValueError):
         DisplayObject("s", _EvilStr("surface"), "d")  # type: ignore[arg-type]
+
+
+def test_results_contracts_use_clean_bounded_names_and_exact_numbers() -> None:
+    # results_series/results_series_panel already reject format/line-separator
+    # characters in displayed names, cap field names at 1024 chars / 4096
+    # fields and bound iteration to the native UInt64. These application
+    # contracts accepted the same values verbatim (bidi field, 100k-char id,
+    # 50k fields, iteration 2**64), leaked OverflowError for a huge int time
+    # and RuntimeError from hostile int/float/list subclasses, and embedded
+    # an unbounded kind/unknown-key repr in error messages.
+    from cfdx.application import ResultFrameState, ResultsState
+
+    for bad_name in ("p\u202e", "p\u2028", "p\u2029", "x" * 1025):
+        with pytest.raises(ValueError):
+            ResultDataset("d", "result:0", "a.vtu", (bad_name,))
+        with pytest.raises(ValueError):
+            ResultDataset(bad_name, "result:0", "a.vtu", ("p",))
+        with pytest.raises(ValueError):
+            DisplayObject("s", "contour", "d", field=bad_name)
+    with pytest.raises(ValueError):
+        ResultDataset("d", "result:0", "a.vtu", tuple(f"f{i}" for i in range(4097)))
+    with pytest.raises(ValueError):
+        ResultDataset("d", "result:0", "a\u2028.vtu", ("p",))
+    with pytest.raises(ValueError):
+        ResultDataset("d", "result:0", "a.vtu", ("p",), iteration=2**64)
+    with pytest.raises(ValueError):
+        ResultDataset("d", "result:0", "a.vtu", ("p",), time=10**5000)
+    dataset = ResultDataset("d", "result:0", "a.vtu", ("p",), time=-0.0)
+    assert dataset.time == 0.0
+    assert str(dataset.time) == "0.0"
+
+    class _EvilInt(int):
+        def __lt__(self, other: object) -> bool:  # type: ignore[override]
+            raise RuntimeError("evil lt")
+
+    class _EvilFloat(float):
+        def __float__(self) -> float:  # type: ignore[override]
+            raise RuntimeError("evil float")
+
+    class _EvilList(list):
+        def __iter__(self):  # type: ignore[override]
+            raise RuntimeError("evil iter")
+
+    class _EvilRepr:
+        def __repr__(self) -> str:
+            raise RuntimeError("evil repr")
+
+    with pytest.raises(ValueError):
+        ResultDataset("d", "result:0", "a.vtu", ("p",), iteration=_EvilInt(3))  # type: ignore[arg-type]
+    with pytest.raises(ValueError):
+        ResultDataset("d", "result:0", "a.vtu", ("p",), time=_EvilFloat(1.5))  # type: ignore[arg-type]
+    with pytest.raises(ValueError):
+        ResultDataset("d", "result:0", "a.vtu", _EvilList(["p"]))  # type: ignore[arg-type]
+    with pytest.raises(ValueError):
+        ResultsState(frames=_EvilList([]))  # type: ignore[arg-type]
+    with pytest.raises(ValueError, match="unsupported display object kind"):
+        DisplayObject("s", _EvilRepr(), "d")  # type: ignore[arg-type]
+    with pytest.raises(ValueError) as kind_error:
+        DisplayObject("s", "x" * 100000, "d")
+    assert len(str(kind_error.value)) < 200
+    with pytest.raises(ValueError) as key_error:
+        DisplayObject.from_dict(
+            {"stable_id": "s", "kind": "contour", "dataset_id": "d", "x" * 100000: 1}
+        )
+    assert len(str(key_error.value)) < 200
+    with pytest.raises(ValueError):
+        DisplayObject("s", "contour", "d", parameters=(("a", "\u202e" + "x" * 5000),))
+    with pytest.raises(ValueError):
+        DisplayObject(
+            "s",
+            "contour",
+            "d",
+            parameters=tuple((f"k{i}", "v") for i in range(4097)),
+        )
+    # The field-name union feeds the panel combo box: bound it like the
+    # series panel does instead of materialising an unbounded union.
+    frames = tuple(
+        ResultFrameState(
+            f"result:{i}",
+            f"a{i}.vtu",
+            i,
+            None,
+            None,
+            True,
+            tuple(f"f{i}_{j}" for j in range(100)),
+        )
+        for i in range(50)
+    )
+    with pytest.raises(ValueError):
+        ResultsState(frames=frames)

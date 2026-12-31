@@ -10,6 +10,7 @@ and anything the parser rejects can never reach the renderer.
 from __future__ import annotations
 
 import re
+import unicodedata
 from dataclasses import dataclass
 
 PATCH_KIND = "patch"
@@ -17,6 +18,7 @@ FACE_KIND = "face"
 REGION_KIND = "region"
 
 _INVALID_ID = "invalid selection stable id"
+_UNCLEAN_CATEGORIES = frozenset({"Cc", "Cf", "Cs", "Zl", "Zp"})
 _DEFAULT_REGION = "default"
 # Face indices cross into the native (size_t) mesh layer.
 _MAX_FACE_INDEX = 2**64 - 1
@@ -48,24 +50,25 @@ class SelectionTarget:
     face_index: int | None = None
 
 
-def _canonical_name(value: str) -> str:
-    """Reject names that would break the canonical id syntax."""
+def _exact_text(value: str) -> str:
+    """Return the exact stored text, ignoring str-subclass behaviour."""
     if not isinstance(value, str):
         raise TypeError(_INVALID_ID)
+    return str.__str__(value)
+
+
+def _canonical_name(value: str) -> str:
+    """Reject names that would break the canonical id syntax."""
+    exact = _exact_text(value)
     if (
-        not value
-        or value != value.strip()
-        or "/" in value
-        or ":" in value
-        or any(
-            ord(char) < 0x20
-            or 0x7F <= ord(char) < 0xA0
-            or 0xD800 <= ord(char) <= 0xDFFF
-            for char in value
-        )
+        not exact
+        or exact != exact.strip()
+        or "/" in exact
+        or ":" in exact
+        or any(unicodedata.category(char) in _UNCLEAN_CATEGORIES for char in exact)
     ):
         raise ValueError(_INVALID_ID)
-    return value
+    return exact
 
 
 def _scoped_region(region: str | None) -> str | None:
@@ -81,15 +84,16 @@ def _scoped_region(region: str | None) -> str | None:
 def _face_index(value: object) -> int:
     if isinstance(value, bool) or not isinstance(value, int):
         raise TypeError(_INVALID_ID)
-    if value < 0 or value > _MAX_FACE_INDEX:
+    # Judge and return the exact stored integer, not subclass behaviour.
+    exact = int.__int__(value)
+    if exact < 0 or exact > _MAX_FACE_INDEX:
         raise ValueError(_INVALID_ID)
-    return value
+    return exact
 
 
 def parse_selection_id(stable_id: str) -> SelectionTarget:
     """Parse one canonical selection id or raise ``ValueError``."""
-    if not isinstance(stable_id, str):
-        raise TypeError(_INVALID_ID)
+    stable_id = _exact_text(stable_id)
     match = _FACE_RE.match(stable_id)
     if match is not None:
         digits = match.group("face_index")
@@ -121,9 +125,12 @@ def parse_selection_id(stable_id: str) -> SelectionTarget:
 def patch_selection_id(name: str, region: str | None = None) -> str:
     """Build the canonical patch id; the default region adds no prefix."""
     canonical = _canonical_name(name)
-    if region is None or region == _DEFAULT_REGION:
+    if region is None:
         return f"patch:{canonical}"
-    return f"region:{_canonical_name(region)}/patch:{canonical}"
+    canonical_region = _canonical_name(region)
+    if canonical_region == _DEFAULT_REGION:
+        return f"patch:{canonical}"
+    return f"region:{canonical_region}/patch:{canonical}"
 
 
 def region_selection_id(name: str) -> str:
@@ -133,9 +140,10 @@ def region_selection_id(name: str) -> str:
 
 def face_selection_id(patch_id: str, face_index: int) -> str:
     """Build the canonical zero-based face id for a loaded patch id."""
-    if parse_selection_id(patch_id).kind != PATCH_KIND:
+    target = parse_selection_id(patch_id)
+    if target.kind != PATCH_KIND:
         raise ValueError(_INVALID_ID)
-    return f"{patch_id}/face:{_face_index(face_index)}"
+    return f"{target.stable_id}/face:{_face_index(face_index)}"
 
 
 def selection_label(target: SelectionTarget) -> str:
@@ -144,8 +152,25 @@ def selection_label(target: SelectionTarget) -> str:
         raise TypeError(_INVALID_ID)
     # A hand-built target must still be the canonical target its id parses to,
     # so a label can never describe a selection the renderer would reject.
-    if parse_selection_id(target.stable_id) != target:
+    # Fields are judged on their exact stored values, and the label is built
+    # from the parsed target, never from subclass behaviour.
+    parsed = parse_selection_id(target.stable_id)
+    try:
+        exact_region = None if target.region is None else _exact_text(target.region)
+        exact_face = (
+            None if target.face_index is None else _face_index(target.face_index)
+        )
+        matches = (
+            _exact_text(target.kind) == parsed.kind
+            and _exact_text(target.name) == parsed.name
+            and exact_region == parsed.region
+            and exact_face == parsed.face_index
+        )
+    except (TypeError, ValueError):
+        raise ValueError(_INVALID_ID) from None
+    if not matches:
         raise ValueError(_INVALID_ID)
+    target = parsed
     if target.kind == REGION_KIND:
         return f"Region {target.name}"
     if target.kind == FACE_KIND:

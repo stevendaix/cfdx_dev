@@ -323,3 +323,85 @@ def test_surface_file_rejects_malformed_path_and_signature(tmp_path):
             path,
             expected_signature=(stat.st_dev, stat.st_ino, stat.st_size, -1),
         )
+
+
+def test_surface_quality_snapshots_inputs_and_bounds_logical_size():
+    # Same contract as mesh_topology: a list subclass must not present
+    # clean values to the coercion scan and bools to np.asarray, a
+    # masked array's mask must not be silently dropped, __array__
+    # objects are not coerced, and a tiny broadcast view must not drive
+    # scans/allocations proportional to its logical size.
+    points = [[0.0, 0.0, 0.0], [1.0, 0.0, 0.0], [1.0, 1.0, 0.0], [0.0, 1.0, 0.0]]
+
+    class FlipList(list):
+        def __init__(self):
+            super().__init__([0, 1, 2, 3])
+            self.calls = 0
+
+        def __iter__(self):
+            self.calls += 1
+            return iter([0, 1, 2, 3] if self.calls == 1 else [False, 1, 2, 3])
+
+    with pytest.raises(ValueError, match="integer array"):
+        analyze_surface_quality(points, FlipList(), [0, 4])
+
+    masked = np.ma.masked_array(
+        points, mask=[[0, 0, 0], [0, 0, 0], [0, 0, 1], [0, 0, 0]]
+    )
+    with pytest.raises(ValueError, match="real numeric"):
+        analyze_surface_quality(masked, [0, 1, 2, 3], [0, 4])
+
+    class ArrayLike:
+        def __array__(self, dtype=None, copy=None):
+            return np.asarray([0, 1, 2, 3])
+
+    with pytest.raises(ValueError, match="integer array"):
+        analyze_surface_quality(points, ArrayLike(), [0, 4])
+
+    broadcast_points = np.broadcast_to(np.zeros((1, 3)), (40_000_000, 3))
+    with pytest.raises(ValueError, match="safety budget"):
+        analyze_surface_quality(broadcast_points, [0, 0, 0], [0, 3])
+    # Raised caller limits must not re-open the logical-size hole for
+    # connectivity/offsets either.
+    broadcast_vertices = np.broadcast_to(np.asarray([0]), (100_000_001,))
+    with pytest.raises(ValueError, match="safety budget"):
+        analyze_surface_quality(
+            points,
+            broadcast_vertices,
+            [0, 100_000_001],
+            max_connectivity_entries=2**62,
+        )
+
+
+def test_surface_quality_limits_signature_and_path_are_exact_and_bounded(tmp_path):
+    points = [[0.0, 0.0, 0.0], [1.0, 0.0, 0.0], [0.0, 1.0, 0.0]]
+
+    class BoolIndex:
+        def __index__(self):
+            return True  # noqa: PLE0305 - hostile bool result
+
+    # operator.index would launder a bool __index__ result to 1, and an
+    # unbounded limit can drive unbounded message formatting / scans.
+    for bad_limit in [BoolIndex(), 10**5000]:
+        with pytest.raises(ValueError, match="must be an integer"):
+            analyze_surface_quality(points, [0, 1, 2], [0, 3], max_faces=bad_limit)
+
+    path = tmp_path / "surface.cfdx.h5"
+    with h5py.File(path, "w") as h5:
+        h5.create_dataset("points", data=points)
+        h5.create_dataset("face_vertices", data=[0, 1, 2])
+        h5.create_dataset("face_offsets", data=[0, 3])
+    # Signature components are int64 stat fields (panel/mesh_health
+    # contract); a huge component is malformed, not merely "changed".
+    with pytest.raises(ValueError, match="expected signature"):
+        analyze_cfdx_surface_file(path, expected_signature=(10**5000, 0, 0, 0))
+
+    import os
+
+    class HostilePath(os.PathLike):
+        def __fspath__(self):
+            raise RuntimeError("boom")
+
+    for bad_path in [HostilePath(), "a\nb.h5", "a\ud800b.h5", "   "]:
+        with pytest.raises(ValueError, match="string path"):
+            analyze_cfdx_surface_file(bad_path)

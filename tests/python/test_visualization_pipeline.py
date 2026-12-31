@@ -232,3 +232,110 @@ def test_invalid_filter_cannot_mutate_original_pipeline_or_source():
         bad.evaluate(source)
     assert source.history == ()
     assert good.evaluate(source).history[0][0] == "clip"
+
+
+def test_visualization_pipeline_fails_closed_on_hostile_or_tampered_values():
+    class HostileText(str):
+        def strip(self, *args):
+            raise RuntimeError("hostile strip")
+
+        def __hash__(self):
+            raise RuntimeError("hostile hash")
+
+    class LyingText(str):
+        def __eq__(self, other):
+            return True
+
+        def __hash__(self):
+            return hash("contour")
+
+    class HostileFloat(float):
+        def __float__(self):
+            raise RuntimeError("hostile float")
+
+    class HostileIndex:
+        def __index__(self):
+            raise RuntimeError("hostile index")
+
+    class HostileRepr:
+        def __repr__(self):
+            raise RuntimeError("hostile repr")
+
+    class LyingVector(list):
+        def __len__(self):
+            return 3
+
+        def __iter__(self):
+            return iter((1.0, 0.0, 0.0, 999.0))
+
+    class HostileOperations(tuple):
+        def __iter__(self):
+            raise RuntimeError("hostile operations")
+
+    class SubOperation(VisualizationOperation):
+        pass
+
+    # Field names follow the clean-text contract of the rest of the app:
+    # no format/bidi/separator characters, and bounded length.
+    for name in ("p\u202e", "p\u200b", "a\u2028b", "x" * 4097):
+        with pytest.raises(ValueError, match="field name"):
+            VisualizationOperation.contour(name)
+    # Hostile subclasses with a valid exact value are judged and stored
+    # as exact text, so their behaviour can never run later.
+    assert type(VisualizationOperation.contour(HostileText("p")).scalars) is str
+    assert type(VisualizationOperation(kind=HostileText("slice")).kind) is str
+    with pytest.raises(ValueError, match="unsupported"):
+        VisualizationOperation(kind=LyingText("warp"), scalars="p")
+    with pytest.raises(ValueError, match="unsupported"):
+        VisualizationOperation(kind=HostileRepr())
+
+    # Valid subclasses are stored as exact text, never as the subclass.
+    operation = VisualizationOperation(
+        kind=LyingText("contour"), scalars=LyingText("p")
+    )
+    assert type(operation.kind) is str
+    assert type(operation.scalars) is str
+
+    with pytest.raises(ValueError, match="finite"):
+        VisualizationOperation.glyph("U", HostileFloat(1.0))
+    with pytest.raises(ValueError, match="isosurfaces"):
+        VisualizationOperation.contour("p", HostileIndex())
+    with pytest.raises(ValueError, match="three finite"):
+        VisualizationOperation.slice(LyingVector((1.0, 0.0)))
+    with pytest.raises(TypeError, match="index"):
+        VisualizationPipeline((VisualizationOperation.slice(),)).remove(HostileIndex())
+    with pytest.raises(TypeError, match="operation must"):
+        VisualizationPipeline((VisualizationOperation.slice(),)).replace(
+            0, HostileRepr()
+        )
+    with pytest.raises(TypeError, match="operations must"):
+        VisualizationPipeline(HostileOperations((VisualizationOperation.slice(),)))
+    with pytest.raises(TypeError, match="operations must"):
+        VisualizationPipeline((VisualizationOperation.slice(),) * 4097)
+
+    # A frozen operation tampered after construction is revalidated before
+    # it can enter a pipeline or reach the dataset: an unknown kind must
+    # not fall through to the glyph branch.
+    source = FakeDataset()
+    tampered = VisualizationOperation.contour("p")
+    object.__setattr__(tampered, "kind", "warp")
+    with pytest.raises(ValueError, match="unsupported"):
+        tampered.apply(source)
+    with pytest.raises(ValueError, match="unsupported"):
+        VisualizationPipeline().append(tampered)
+    assert source.history == ()
+
+    zero_normal = VisualizationOperation.slice()
+    object.__setattr__(zero_normal, "normal", (0.0, 0.0, 0.0))
+    with pytest.raises(ValueError, match="non-zero"):
+        VisualizationPipeline().append(zero_normal)
+
+    with pytest.raises(TypeError, match="operation must"):
+        VisualizationPipeline().append(SubOperation.slice())
+
+    pipeline = VisualizationPipeline((VisualizationOperation.slice(),))
+    object.__setattr__(pipeline, "operations", "abc")
+    with pytest.raises(TypeError, match="operations must"):
+        pipeline.evaluate(source)
+    with pytest.raises(TypeError, match="operations must"):
+        pipeline.append(VisualizationOperation.slice())

@@ -168,3 +168,102 @@ def test_result_watcher_rejects_overlong_directory(tmp_path: Path) -> None:
         ResultWatcher("/tmp/" + "x" * 5000, lambda: None)
     # A merely missing directory stays accepted: it may appear later.
     ResultWatcher(tmp_path / "missing", lambda: None)
+
+
+def test_result_watcher_rejects_hostile_subclasses(tmp_path: Path) -> None:
+    import os
+
+    import pytest
+
+    class HostileFloat(float):
+        def __float__(self) -> float:
+            raise RuntimeError("hostile float")
+
+    class HostilePath(os.PathLike):
+        def __fspath__(self) -> str:
+            raise RuntimeError("hostile fspath")
+
+    class HostileStr(str):
+        def encode(self, *args: object, **kwargs: object) -> bytes:
+            raise RuntimeError("hostile encode")
+
+    # Hostile subclass hooks must not leak raw RuntimeError past the
+    # watcher's documented ValueError/TypeError boundary.
+    with pytest.raises(ValueError, match="interval"):
+        ResultWatcher(tmp_path, lambda: None, interval=HostileFloat(0.5))
+    with pytest.raises(TypeError, match="directory"):
+        ResultWatcher(HostilePath(), lambda: None)  # type: ignore[arg-type]
+    # A str subclass is judged on its stored text, not its hooks.
+    watcher = ResultWatcher(HostileStr(str(tmp_path)), lambda: None)
+    assert watcher.directory == tmp_path
+    with pytest.raises(ValueError, match="timeout"):
+        watcher.stop(timeout=HostileFloat(1.0))
+    # A denormal interval is a busy loop rescanning the tree, not polling.
+    with pytest.raises(ValueError, match="interval"):
+        ResultWatcher(tmp_path, lambda: None, interval=5e-324)
+
+
+def test_result_watcher_ignores_public_attribute_mutation(tmp_path: Path) -> None:
+    events = []
+    watcher = ResultWatcher(tmp_path, lambda: events.append("changed"), interval=0.01)
+    watcher.start()
+    try:
+        # The validated construction-time values drive the thread;
+        # mutating the public attributes must not kill or retarget it.
+        watcher.interval = "bad"  # type: ignore[assignment]
+        watcher.callback = None  # type: ignore[assignment]
+        watcher.directory = tmp_path / "elsewhere"
+        (tmp_path / "result.vtu").write_text("data", encoding="utf-8")
+        deadline = time.monotonic() + 1.0
+        while not events and time.monotonic() < deadline:
+            time.sleep(0.01)
+        assert events == ["changed"]
+    finally:
+        watcher.stop()
+
+
+import pytest
+
+
+@pytest.mark.filterwarnings("ignore::pytest.PytestUnhandledThreadExceptionWarning")
+def test_result_watcher_recovers_from_callback_system_exit(tmp_path: Path) -> None:
+    calls = []
+
+    def callback() -> None:
+        calls.append("changed")
+        if len(calls) == 1:
+            raise SystemExit(1)
+
+    watcher = ResultWatcher(tmp_path, callback, interval=0.01)
+    watcher.start()
+    try:
+        (tmp_path / "a.vtu").write_text("a", encoding="utf-8")
+        deadline = time.monotonic() + 1.0
+        while not calls and time.monotonic() < deadline:
+            time.sleep(0.01)
+        assert calls == ["changed"]
+        # The thread died on SystemExit but watching was never stopped:
+        # the next change must still be reported.
+        (tmp_path / "b.vtu").write_text("b", encoding="utf-8")
+        while len(calls) < 2 and time.monotonic() < deadline:
+            time.sleep(0.01)
+        assert calls == ["changed", "changed"]
+    finally:
+        watcher.stop()
+
+
+def test_result_watcher_signature_is_bounded(tmp_path: Path, monkeypatch) -> None:  # type: ignore[no-untyped-def]
+    import cfdx.watcher as watcher_module
+
+    monkeypatch.setattr(watcher_module, "_MAX_SIGNATURE_PATHS", 3)
+    for index in range(5):
+        (tmp_path / f"frame{index}.vtu").write_text("data", encoding="utf-8")
+    watcher = ResultWatcher(tmp_path, lambda: None)
+    # Beyond the cap the signature degrades to a constant sentinel
+    # instead of materialising an unbounded tree listing every poll.
+    assert watcher._signature_for() == watcher_module._TRUNCATED_SIGNATURE
+    for index in range(3):
+        (tmp_path / f"frame{index}.vtu").unlink()
+    signature = watcher._signature_for()
+    assert len(signature) == 2
+    assert signature != watcher_module._TRUNCATED_SIGNATURE

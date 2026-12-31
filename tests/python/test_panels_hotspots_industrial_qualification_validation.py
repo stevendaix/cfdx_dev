@@ -802,6 +802,132 @@ def test_industrial_volume_partition_validates_before_emitting(tmp_path):
     assert panel.volume_note.text().startswith("Requested")
 
 
+def test_industrial_hostile_inputs_results_and_state_fail_closed(tmp_path):
+    class EvilInt(int):
+        def __le__(self, other):
+            raise RuntimeError("evil comparison")
+
+    class HostileError(Exception):
+        def __str__(self):
+            raise RuntimeError("evil stringification")
+
+    # Bidi/format or oversized inputs and degenerate field paths launch
+    # no job, matching the downstream path/field validators.
+    for left, field in (
+        ("left\u202e.h5", "/fields/scalar/p"),
+        ("x" * 100_000, "/fields/scalar/p"),
+        ("left.h5", "/fields//"),
+        ("left.h5", "/fields/./p/"),
+        ("left.h5", "/fields/scalar/p\u2028evil"),
+    ):
+        module = _load_panel("industrial_tools_panel")
+        panel = module.IndustrialToolsPanel()
+        panel.left_file.setText(left)
+        panel.right_file.setText("right.h5")
+        panel.compare_field.setText(field)
+        panel.compare()
+        assert _Pool.instance.jobs == []
+
+    # A worker failure whose __str__ raises still completes the job and
+    # clears the in-flight state instead of leaking both.
+    module = _load_panel("industrial_tools_panel")
+    panel = module.IndustrialToolsPanel()
+    panel.left_file.setText("left.h5")
+    panel.right_file.setText("right.h5")
+    panel.compare_field.setText("/fields/scalar/p")
+
+    def boom(left, right, field):
+        raise HostileError()
+
+    module.compare_scalar_fields = boom
+    panel.compare()
+    _Pool.instance.jobs.pop(0).run()
+    assert "rejected" in panel.compare_text.toPlainText().lower()
+    assert panel._comparison_in_flight is False
+    assert panel._jobs == []
+
+    # Error and result display text is bounded and format-free.
+    module = _load_panel("industrial_tools_panel")
+    panel = module.IndustrialToolsPanel()
+    panel.source_file.setText("field.h5")
+    module.stream_field_statistics = lambda path, field: (_ for _ in ()).throw(
+        RuntimeError("x" * 200_000 + "\u202e")
+    )
+    panel.inspect()
+    _Pool.instance.jobs.pop(0).run()
+    shown = panel.stats_text.toPlainText()
+    assert len(shown) <= 4_200
+    assert "\u202e" not in shown
+
+    module, panel = _industrial_compared(tmp_path)
+    module.compare_scalar_fields = lambda left, right, field: types.SimpleNamespace(
+        to_dict=lambda: {"cells": 1, "blob": "y" * 200_000}
+    )
+    panel.compare()
+    _Pool.instance.jobs.pop(0).run()
+    shown = panel.compare_text.toPlainText()
+    assert len(shown) <= 65_700
+    assert "truncated" in shown.lower()
+
+    # A deeply nested result is a rejection, not a GUI-slot crash that
+    # leaves the comparison marked in flight forever.
+    nested = current = {}
+    for _ in range(5_000):
+        current["a"] = {}
+        current = current["a"]
+    nested["cells"] = 1
+    module.compare_scalar_fields = lambda left, right, field: types.SimpleNamespace(
+        to_dict=lambda: nested
+    )
+    panel.compare()
+    _Pool.instance.jobs.pop(0).run()
+    assert "rejected" in panel.compare_text.toPlainText().lower()
+    assert panel._comparison_in_flight is False
+
+    # Mutated compared state is revalidated with exact types; the
+    # difference slot itself enforces the cell bound and in-flight gate.
+    module, panel = _industrial_compared(tmp_path)
+    emitted = []
+    panel.show_difference.connect(lambda *args: emitted.append(args))
+    for cells in (True, -5, 999_999):
+        panel._compared_cells = cells
+        panel._update_difference_button()
+        assert panel.difference_button.isEnabled() is False
+        panel._emit_difference()
+    assert emitted == []
+    panel._compared_cells = EvilInt(10)
+    panel._update_difference_button()
+    assert panel.difference_button.isEnabled() is True
+    panel._comparison_in_flight = True
+    panel._update_difference_button()
+    assert panel.difference_button.isEnabled() is False
+    panel._emit_difference()
+    assert emitted == []
+
+    # Volume requests reject bidi paths and degenerate fields before
+    # emitting; a hostile int subclass spin value is exact-copied.
+    module = _load_panel("industrial_tools_panel")
+    panel = module.IndustrialToolsPanel()
+    emitted = []
+    panel.volume_partition_requested.connect(lambda *args: emitted.append(args))
+    bidi_mesh = tmp_path / "mesh\u202e.h5"
+    bidi_mesh.write_bytes(b"hdf5")
+    panel.volume_file.setText(str(bidi_mesh))
+    panel.request_volume_partition()
+    assert emitted == []
+    mesh = tmp_path / "mesh.h5"
+    mesh.write_bytes(b"hdf5")
+    panel.volume_file.setText(str(mesh))
+    panel.volume_scalar.setText("/fields//")
+    panel.request_volume_partition()
+    assert emitted == []
+    panel.volume_scalar.setText("")
+    panel.volume_start._value = EvilInt(0)
+    panel.request_volume_partition()
+    assert emitted == [(str(mesh), 0, 128, None)]
+    assert type(emitted[0][1]) is int
+
+
 # ----------------------------------------------------------- qualification
 
 
@@ -944,3 +1070,126 @@ def test_qualification_empty_panel_and_load_messages_are_honest(tmp_path):
     panel.table.setItem(0, 0, item)
     panel.table._current = 0
     assert panel.selected_case_id() is None
+
+
+def test_qualification_panel_rejects_forged_evidence_and_tampered_state(tmp_path):
+    _module, panel = _qualification_panel(tmp_path)
+    panel.load_registry(_registry_file(tmp_path / "a.json"))
+    panel.load_evidence_manifest(
+        _evidence_file(tmp_path / "good.json", _valid_evidence())
+    )
+    assert _proof_for(panel, "EXT-NACA0012") == "PASS_EVIDENCED"
+
+    # The producer emits exact counts and a fixed schema: a manifest whose
+    # counters, keys or declared status disagree with its own cases (or
+    # with the registry) must not be displayed as CI proof.
+    forged = [
+        {**_valid_evidence(), "physically_evidenced": 99, "total": 99},
+        {**_valid_evidence(), "physically_evidenced": 0},
+        {
+            key: value
+            for key, value in _valid_evidence().items()
+            if key not in ("physically_evidenced", "total")
+        },
+        {**_valid_evidence(), "surprise": 1},
+        {
+            **_valid_evidence(),
+            "cases": [
+                {
+                    "case_id": "EXT-NACA0012",
+                    "proof_status": "PASS_EVIDENCED",
+                    "surprise": 1,
+                }
+            ],
+        },
+        {
+            **_valid_evidence(),
+            "cases": [
+                {
+                    "case_id": "EXT-NACA0012",
+                    "declared_status": "PASS",
+                    "proof_status": "PASS_EVIDENCED",
+                }
+            ],
+        },
+        {
+            **_valid_evidence(),
+            "cases": [
+                {
+                    "case_id": "EXT-NACA0012",
+                    "proof_status": "PASS_EVIDENCED",
+                    "evidence_sha256": "not-a-hash",
+                }
+            ],
+        },
+        "[" * 20000 + "]" * 20000,
+    ]
+    for index, payload in enumerate(forged):
+        with pytest.raises(ValueError):
+            panel.load_evidence_manifest(
+                _evidence_file(tmp_path / f"forged{index}.json", payload)
+            )
+        assert _proof_for(panel, "EXT-NACA0012") == "PASS_EVIDENCED"
+
+    class _EvilStr(str):
+        def strip(self):
+            raise RuntimeError("boom strip")
+
+        def __contains__(self, item):
+            raise RuntimeError("boom contains")
+
+    class _EvilPath(os.PathLike):
+        def __fspath__(self):
+            raise RuntimeError("boom fspath")
+
+    with pytest.raises((TypeError, ValueError)):
+        panel.load_evidence_manifest(_EvilPath())
+    # A hostile str subclass is judged by its exact text, never its methods.
+    panel.load_evidence_manifest(_EvilStr(str(tmp_path / "good.json")))
+    assert _proof_for(panel, "EXT-NACA0012") == "PASS_EVIDENCED"
+
+    # Tampered proof state must not be rendered as evidence, nor crash the
+    # refresh slot: previous rows stay, with an explanatory message.
+    for proofs, commit in [
+        ({"EXT-NACA0012": "PASS_EVIDENCED\nFORGED"}, "a" * 40),
+        ({"EXT-NACA0012": 123}, "a" * 40),
+        ("not-a-dict", "a" * 40),
+        ({"EXT-NACA0012": "PASS_EVIDENCED"}, "abc\nFORGED"),
+        ({"UNKNOWN-CASE": "PASS_EVIDENCED"}, "a" * 40),
+    ]:
+        panel._proofs = proofs
+        panel._proof_commit = commit
+        panel.refresh()
+        assert panel.table.rowCount() == 2
+        assert _proof_for(panel, "EXT-NACA0012") == "PASS_EVIDENCED"
+        assert panel.table.isSortingEnabled() is True
+        assert panel.message.text() != ""
+
+    # A tampered registry object likewise fails closed on refresh/reload.
+    panel._proofs = {"EXT-NACA0012": "PASS_EVIDENCED"}
+    panel._proof_commit = "a" * 40
+    panel.registry = object()
+    panel.refresh()
+    assert panel.table.rowCount() == 2
+    assert panel.message.text() != ""
+    panel.reload()  # no raw AttributeError
+    assert panel.message.text() != ""
+
+    # Details come from the validated registry, not the visible-case cache.
+    _module2, panel2 = _qualification_panel(tmp_path)
+    panel2.load_registry(_registry_file(tmp_path / "b.json"))
+    panel2._visible_cases = {"EXT-NACA0012": object()}
+    panel2.table.setCurrentCell(0, 0)
+    panel2._show_details()
+    assert "EXT-NACA0012" in panel2.details.toPlainText()
+    assert "NOT CURRENT-HEAD CERTIFIED" in panel2.details.toPlainText()
+
+    # A registry filename with a newline must not forge a second label line,
+    # and a hostile str subclass in the table data is exactified.
+    panel2.load_registry(_registry_file(tmp_path / "a\nFORGED.json"))
+    assert "\n" not in panel2.path_label.text()
+    item = panel2.table.item(0, 0)
+    item.setData(256, _EvilStr(item.text()))
+    panel2.table.setCurrentCell(0, 0)
+    selected = panel2.selected_case_id()
+    assert type(selected) is str

@@ -129,7 +129,7 @@ def test_application_dat_paths_use_dat_value_error_contract(
         with pytest.raises(ValueError, match="string or path"):
             app.load_restart(bad, solver="/bin/solver")
     # A directory is not a missing file: same ValueError as read_dat_restart.
-    with pytest.raises(ValueError, match="not a file"):
+    with pytest.raises(ValueError, match="is a directory"):
         app.load_restart(tmp_path, solver="/bin/solver")
     with pytest.raises(FileNotFoundError):
         app.load_restart(tmp_path / "missing.dat", solver="/bin/solver")

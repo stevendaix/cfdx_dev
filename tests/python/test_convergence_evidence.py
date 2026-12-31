@@ -20,7 +20,9 @@ def _v8_certificate() -> dict[str, object]:
         "schur": "pcd",
         "momentum_global_relative": 1.0e-6,
         "momentum_max_active_component_relative": 2.0e-6,
-        "momentum_component_relative": [1.0e-6, 2.0e-6, None],
+        # all_finite certifies every component finite (native producer),
+        # so an inactive component is 0.0 here, never null.
+        "momentum_component_relative": [1.0e-6, 2.0e-6, 0.0],
         "continuity": 1.0e-6,
         "k": 1.0e-5,
         "omega": 1.0e-5,
@@ -88,9 +90,11 @@ def test_load_run_evidence_rejects_nested_non_numeric_v8_metric(tmp_path):
 
 
 def test_load_run_evidence_rejects_inconsistent_v8_sst_flags(tmp_path):
+    # SST residuals present while sst=false contradicts the producer
+    # (committed/bounded alone are vacuously true without SST).
     certificate = _v8_certificate()
     certificate["sst"] = False
-    with pytest.raises(EvidenceError, match="requires sst"):
+    with pytest.raises(EvidenceError, match="SST fields disagree"):
         _load(tmp_path, certificate)
 
 

@@ -78,3 +78,139 @@ def test_run_center_rejects_invalid_max_output_lines() -> None:
     for value in (-1, True, 2.5, "10"):
         with pytest.raises(ValueError, match="max_output_lines"):
             RunCenterModel(FakeController(), max_output_lines=value)
+
+
+def test_run_center_rejects_hostile_or_unbounded_inputs() -> None:
+    import pytest
+    from cfdx.session import SimulationState
+
+    from cfdx.application import RunCenterState
+
+    class HostileInt(int):
+        def __lt__(self, other):
+            raise RuntimeError("boom")
+
+    for value in (HostileInt(5), 4097, 10**18):
+        with pytest.raises(ValueError, match="max_output_lines"):
+            RunCenterModel(FakeController(), max_output_lines=value)
+    with pytest.raises(TypeError, match="controller"):
+        RunCenterModel(None)
+
+    # A controller slot that refuses assignment must not leak a partial
+    # attachment: the slots already replaced are rolled back.
+    class PartialController(FakeController):
+        @property
+        def on_metrics(self):
+            return self._on_metrics
+
+        @on_metrics.setter
+        def on_metrics(self, value):
+            if value is not None:
+                raise RuntimeError("no metrics slot")
+            self._on_metrics = value
+
+    partial = PartialController()
+    partial._on_metrics = None
+    with pytest.raises(TypeError, match="controller"):
+        RunCenterModel(partial)
+    assert partial.on_output is None
+    assert partial.on_probe_sample is None
+    assert partial.on_complete is None
+
+    # A non-callable previous callback is rejected before attaching.
+    junk = FakeController()
+    junk.on_output = 42
+    with pytest.raises(TypeError, match="on_output"):
+        RunCenterModel(junk)
+    assert junk.on_output == 42
+
+    controller = FakeController()
+    model = RunCenterModel(controller)
+    for line, is_stderr in ((None, False), (b"bytes", False), ("x", "false")):
+        with pytest.raises(TypeError):
+            controller.on_output(line, is_stderr)
+    assert model.output == []
+    with pytest.raises(TypeError, match="metrics"):
+        controller.on_metrics(object())
+    with pytest.raises(TypeError, match="probe sample"):
+        controller.on_probe_sample(object())
+    with pytest.raises(TypeError, match="process result"):
+        controller.on_complete(object())
+    assert model.state.latest_metrics is None
+
+    # A long or spoofing solver line must not kill the output stream or
+    # poison the panel: it is stored bounded and sanitized, tab kept.
+    controller.on_output("a\u202eb\tc" + "z" * 100_000, True)
+    stored = model.state.output[-1]
+    assert stored.startswith("STDERR | a\ufffdb\tc")
+    assert len(stored) <= 16384
+    assert "\n".join(model.state.output)
+
+    # Direct state construction obeys the snapshot contract.
+    for kwargs in (
+        {"simulation_state": "RUNNING"},
+        {"iteration": -1},
+        {"iteration": 10**5000},
+        {"time": float("nan")},
+        {"time": -1.0},
+        {"latest_metrics": object()},
+        {"output": ("ok", 42)},
+        {"output": ("x" * 16385,)},
+        {"output": ("a\u202eb",)},
+        {"convergence_verdict": 1},
+        {"convergence_evidence": object()},
+        {"convergence_evidence_error": 42},
+    ):
+        fields = {
+            "simulation_state": SimulationState.CREATED,
+            "iteration": 0,
+            "time": 0.0,
+            "latest_metrics": None,
+            "output": (),
+            "error": None,
+        }
+        fields.update(kwargs)
+        with pytest.raises((TypeError, ValueError)):
+            RunCenterState(**fields)
+
+
+def test_run_center_close_and_callbacks_survive_hostile_objects() -> None:
+    import pytest
+
+    class HostileEq:
+        def __eq__(self, other):
+            raise RuntimeError("boom")
+
+    class HostileBool:
+        def __bool__(self):
+            raise RuntimeError("boom")
+
+    controller = FakeController()
+    model = RunCenterModel(controller)
+    controller.on_output = HostileEq()
+    model.close()  # must still detach the other three callbacks
+    assert controller.on_metrics is None
+    assert controller.on_probe_sample is None
+    assert controller.on_complete is None
+    model.close()
+
+    # A closed model no longer stores or notifies, but still forwards to
+    # the previous callback so an in-flight chain is not broken.
+    forwarded = []
+    controller2 = FakeController()
+    controller2.on_output = lambda line, is_stderr: forwarded.append(line)
+    model2 = RunCenterModel(controller2)
+    changes = []
+    model2.on_change = changes.append
+    model2.close()
+    model2._on_output("ghost", False)
+    assert model2.output == []
+    assert forwarded == ["ghost"]
+    assert changes == []
+
+    # Hostile on_change truthiness must not raise raw after storing.
+    controller3 = FakeController()
+    model3 = RunCenterModel(controller3)
+    model3.on_change = HostileBool()
+    with pytest.raises(TypeError, match="on_change"):
+        controller3.on_output("x", False)

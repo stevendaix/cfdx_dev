@@ -377,3 +377,105 @@ def test_application_state_direct_construction_is_validated() -> None:
             workflow=good.workflow,
             results=good.results,
         )
+
+
+def test_commands_reject_unclean_keys_and_corrupt_session_without_mutation() -> None:
+    # Audit 2026-12-27: a bidi/format key was stored verbatim in the case
+    # numerics, a 100k key and a hostile str subclass crashed or passed
+    # validation, and SetProperty/ConfigureProbes mutated the case before
+    # discovering a corrupt case_revision (or accepted a corrupt state /
+    # non-Case case), so a raised command still left the edit applied.
+    class HostileKey(str):
+        def strip(self, *args):
+            raise RuntimeError("boom")
+
+    for key in (
+        "a b",
+        "a\u202eb",
+        "a\u2028b",
+        "a\u0085b",
+        "x" * 100_000,
+        HostileKey("cfl"),
+    ):
+        with pytest.raises(ValueError):
+            SetNumericalOption(key, 1.0)
+        with pytest.raises(ValueError):
+            SetProperty(key, 1.0)
+
+    class HostileRevision(int):
+        def __add__(self, other):
+            raise RuntimeError("boom")
+
+    for revision in ("x", -5, True, HostileRevision(0), 2**64 - 1):
+        session = CFDXSession()
+        session.case_revision = revision
+        with pytest.raises((TypeError, ValueError)):
+            SetProperty("numerics.cfl", 2.0).execute(_ctx(session))
+        assert "cfl" not in session.case.numerics
+        catalog = ProbeCatalog()
+        catalog.add(Probe("p1", 0.0, 0.0, 0.0))
+        with pytest.raises((TypeError, ValueError)):
+            ConfigureProbes(catalog).execute(_ctx(session))
+        assert session.case.probes == []
+
+    for state in (None, 123, "RUNNING"):
+        session = CFDXSession()
+        session.state = state
+        with pytest.raises((TypeError, ValueError)):
+            SetProperty("numerics.cfl", 2.0).execute(_ctx(session))
+        assert "cfl" not in session.case.numerics
+
+    session = CFDXSession()
+    session.case = SimpleNamespace(probes=[])
+    catalog = ProbeCatalog()
+    catalog.add(Probe("p1", 0.0, 0.0, 0.0))
+    with pytest.raises(TypeError):
+        ConfigureProbes(catalog).execute(_ctx(session))
+    assert session.case.probes == []
+    assert session.case_revision == 0
+
+    class HostileCatalog(ProbeCatalog):
+        def validate(self) -> None:
+            raise RuntimeError("boom")
+
+    command = ConfigureProbes(ProbeCatalog())
+    object.__setattr__(command, "catalog", object.__new__(HostileCatalog))
+    with pytest.raises(TypeError):
+        command.execute(_ctx())
+
+    class HostileList(list):
+        def __iter__(self):
+            raise RuntimeError("boom")
+
+    catalog = ProbeCatalog()
+    catalog.probes = HostileList([Probe("p1", 0.0, 0.0, 0.0)])
+    session = CFDXSession()
+    ConfigureProbes(catalog).execute(_ctx(session))
+    assert [probe.name for probe in session.case.probes] == ["p1"]
+
+    class HostileContext:
+        @property
+        def session(self):
+            raise RuntimeError("boom")
+
+        @property
+        def controller(self):
+            raise RuntimeError("boom")
+
+    with pytest.raises(TypeError):
+        SetProperty("numerics.cfl", 1.0).execute(HostileContext())
+    with pytest.raises(TypeError):
+        RunSolver().execute(HostileContext())
+
+    class HostileController:
+        @property
+        def start(self):
+            raise RuntimeError("boom")
+
+    with pytest.raises(TypeError):
+        RunSolver().execute(_ctx(controller=HostileController()))
+
+    big_type = type("X" * 100_000, (), {})
+    with pytest.raises(TypeError) as excinfo:
+        SetNumericalOption("cfl", 1.0, big_type())
+    assert len(str(excinfo.value)) < 200

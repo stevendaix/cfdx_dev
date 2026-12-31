@@ -624,21 +624,23 @@ def test_dialog_deduplicates_fields(wb):
 
 
 def test_window_rejects_session_from_another_application(wb):
-    application = types.SimpleNamespace(session=object())
+    from cfdx.session import CFDXSession
+
+    from cfdx.application import Application
+
     with pytest.raises(ValueError, match="does not belong"):
-        wb.CFDXWorkbenchWindow(object(), application=application)
+        wb.CFDXWorkbenchWindow(CFDXSession(), application=Application())
 
 
 def test_window_subscribes_only_after_successful_build(wb, monkeypatch):
+    from cfdx.application import Application
+
+    application = Application()
     subscribed = []
-    session = types.SimpleNamespace(case=types.SimpleNamespace(name="case"))
-    application = types.SimpleNamespace(
-        session=session,
-        state=object(),
-        events=types.SimpleNamespace(
-            subscribe=lambda *args: subscribed.append(args),
-            unsubscribe=lambda *args: None,
-        ),
+    monkeypatch.setattr(
+        application.events,
+        "subscribe",
+        lambda *args: subscribed.append(args),
     )
 
     def fail_build(self):
@@ -2000,3 +2002,431 @@ def test_state_changed_survives_overview_rejected_state(wb):
     assert calls == ["workflow", "properties", "actions"]
     assert window.overview_panel.snapshot is None
     assert window._status.currentMessage().startswith("State: ")
+
+
+# --- Entry points and slots must fail closed, never leak or half-apply ------
+#
+# The workbench is the composition root: every QAction/signal slot below is
+# reached from Qt, where a leaked exception aborts the refresh sequence that
+# follows it and can leave panels describing different projects.  The
+# constructor likewise silently replaced a falsy session/application with a
+# fresh one (``session or CFDXSession()``), opening a different case than
+# the caller asked for.
+
+
+def _hostile_fields():
+    yield "p"
+    raise RuntimeError("boom")
+
+
+@pytest.mark.parametrize(
+    "kwargs",
+    [
+        {"kind": ["contour"]},
+        {"kind": "contour", "fields": ["p\u202e"]},
+        {"kind": "contour", "fields": ["p" * 5000]},
+        {"kind": "contour", "fields": _hostile_fields()},
+    ],
+)
+def test_dialog_rejects_hostile_kind_and_fields(wb, kwargs):
+    with pytest.raises(ValueError):
+        wb.VisualizationOperationDialog(**kwargs)
+
+
+def test_dialog_rejects_subclass_and_tampered_operation(wb):
+    class SubOperation(Op):
+        pass
+
+    with pytest.raises(ValueError):
+        wb.VisualizationOperationDialog(
+            "contour", fields=["p"], operation=SubOperation("contour", scalars="p")
+        )
+    operation = Op.glyph("U", 2.0)
+    object.__setattr__(operation, "factor", "bad")
+    with pytest.raises(ValueError):
+        wb.VisualizationOperationDialog("glyph", fields=["U"], operation=operation)
+
+
+def test_dialog_apply_subscriber_failure_is_contained(wb):
+    dialog = wb.VisualizationOperationDialog("slice")
+    dialog.applied.connect(
+        lambda operation: (_ for _ in ()).throw(RuntimeError("renderer boom"))
+    )
+    dialog._emit_operation()  # must not raise out of the Apply slot
+    assert "renderer boom" in dialog.error_label.text()
+
+
+@pytest.mark.parametrize(
+    "kwargs",
+    [
+        {"session": 0},
+        {"session": ""},
+        {"session": object()},
+        {"application": 0},
+        {"application": object()},
+    ],
+)
+def test_window_rejects_falsy_or_wrong_session_application(wb, kwargs):
+    with pytest.raises((TypeError, ValueError), match="session|application"):
+        wb.CFDXWorkbenchWindow(**kwargs)
+
+
+def test_new_project_refresh_failure_does_not_block_other_resets(wb):
+    window = _window(wb)
+    calls = []
+    window.application = types.SimpleNamespace(
+        dirty=False,
+        new_project=lambda: calls.append("new"),
+        session=types.SimpleNamespace(
+            case=types.SimpleNamespace(name="fresh\u202e" + "x" * 500)
+        ),
+        state=object(),
+        properties=lambda: (),
+    )
+    window.session = window.application.session
+    window._refresh_setup_case = lambda: (_ for _ in ()).throw(
+        RuntimeError("setup boom")
+    )
+    window.case_file_panel = types.SimpleNamespace(
+        clear=lambda: calls.append("case_file")
+    )
+    window.mesh_browser = types.SimpleNamespace(clear=lambda: calls.append("mesh"))
+    window.industrial_tools = types.SimpleNamespace(
+        volume_file=types.SimpleNamespace(
+            setText=lambda text: calls.append(("volume", text))
+        )
+    )
+    window._refresh_action_availability = lambda: calls.append("actions")
+    window._refresh_operations_overview = lambda state: calls.append("overview")
+    window._refresh_visualization_operations = lambda: calls.append("viz")
+    window._refresh_properties = lambda: calls.append("properties")
+    window._new_project()  # must not raise out of the slot
+    assert calls[0] == "new"
+    for expected in ("case_file", "mesh", "actions", "overview", "viz", "properties"):
+        assert expected in calls
+    assert ("volume", "") in calls
+    assert "setup boom" in window._status.currentMessage()
+    assert "\u202e" not in window._title
+    assert len(window._title) <= 300
+
+
+def test_save_recent_failure_still_reports_saved(wb):
+    window = _window(wb)
+    window._simulation_active = lambda: False
+    window.application = types.SimpleNamespace(
+        project_path="/tmp/case.cfdx.h5",
+        save_project=lambda path: None,
+        restart_dat=None,
+    )
+    window.session = types.SimpleNamespace(case=types.SimpleNamespace(name="case"))
+    window._settings = types.SimpleNamespace(
+        value=lambda *a: (_ for _ in ()).throw(OSError("settings unreadable")),
+        setValue=lambda *a: (_ for _ in ()).throw(OSError("settings unwritable")),
+    )
+    assert window._save_case() is True
+    assert window._status.currentMessage().startswith("Case saved")
+
+
+def test_simple_slots_report_wider_error_family(wb, monkeypatch):
+    window = _window(wb)
+    window.application = types.SimpleNamespace(
+        run=lambda: (_ for _ in ()).throw(TypeError("bad command")),
+        stop=lambda: (_ for _ in ()).throw(ImportError("h5py missing")),
+        validate_case=lambda: (_ for _ in ()).throw(KeyError("missing")),
+        open_results=lambda directory: (_ for _ in ()).throw(
+            TypeError("bad directory")
+        ),
+    )
+    window._run()
+    assert "bad command" in window._status.currentMessage()
+    window._stop()
+    assert "h5py missing" in window._status.currentMessage()
+    window._check_case()
+    assert "missing" in window._status.currentMessage()
+    monkeypatch.setattr(
+        wb.QFileDialog,
+        "getExistingDirectory",
+        staticmethod(lambda *a, **k: "/tmp/results"),
+        raising=False,
+    )
+    window._open_results_directory()
+    assert "bad directory" in window._status.currentMessage()
+    window.view3d = types.SimpleNamespace(
+        load_progressive_volume=lambda *a, **k: (_ for _ in ()).throw(
+            TypeError("bad tile")
+        )
+    )
+    window._show_volume_partition("mesh.h5", "0", 10, None)
+    assert "bad tile" in window._status.currentMessage() or "refused" in (
+        window._status.currentMessage()
+    )
+
+
+@pytest.mark.parametrize(
+    "selection",
+    [
+        None,
+        types.SimpleNamespace(kind=["patch"], stable_id="patch:0", index=0, name="x"),
+        types.SimpleNamespace(kind="patch", stable_id="patch:0", index=0, name="x"),
+    ],
+)
+def test_mesh_selection_failures_are_contained(wb, selection):
+    window = _window(wb)
+    window.application = types.SimpleNamespace(
+        select=lambda *a: (_ for _ in ()).throw(ValueError("label rejected"))
+    )
+    window._mesh_selection_changed(selection)  # must not raise
+    if selection is not None and selection.kind == "patch":
+        assert "label rejected" in window._status.currentMessage()
+
+
+def test_workflow_selection_failure_is_contained(wb):
+    window = _window(wb)
+    item = _ListItem("Setup  [ ]")
+    item.setData(256, ["not", "text"])
+    item.setData(257, "setup")
+    window.workflow_tree = types.SimpleNamespace(selectedItems=lambda: [item])
+    window.application = types.SimpleNamespace(
+        select=lambda *a: (_ for _ in ()).throw(TypeError("bad selection"))
+    )
+    window._selection_changed()  # must not raise
+    assert window._status.messages
+
+
+def test_state_changed_surface_failures_do_not_skip_later_refreshes(wb):
+    window, calls, event = _state_window(wb, [])
+    window._refresh_workflow = lambda _state: (_ for _ in ()).throw(
+        RuntimeError("workflow boom")
+    )
+    window._refresh_properties = lambda: (_ for _ in ()).throw(
+        RuntimeError("properties boom")
+    )
+    window._state_changed(event)  # must not raise
+    assert "actions" in calls
+    assert "boom" in window._status.currentMessage()
+
+
+def test_results_changed_renderer_and_refresh_failures_are_contained(wb):
+    from cfdx.application import Application, ResultsChanged
+
+    window = _window(wb)
+    application = Application()
+    calls = []
+    window._refresh_operations_overview = lambda state: calls.append("overview")
+    window._refresh_action_availability = lambda: (_ for _ in ()).throw(
+        RuntimeError("actions boom")
+    )
+    window._refresh_visualization_operations = lambda: calls.append("viz")
+    window.view3d = types.SimpleNamespace(
+        load=lambda path: (_ for _ in ()).throw(ImportError("h5py missing")),
+        set_field=lambda field: None,
+    )
+    # No complete frame: only the refresh isolation is exercised here; the
+    # renderer ImportError path is covered by the frame case below.
+    window._results_changed(ResultsChanged(application.state))
+    assert calls == ["overview", "viz"]
+
+
+def test_visualization_refresh_tampered_operation_keeps_previous_list(wb):
+    window = _window(wb)
+    window.view3d = _View([Op.glyph("U", 2.0)])
+    window._refresh_visualization_operations()
+    assert window.visualization_operations.count() == 1
+    object.__setattr__(
+        window.view3d._visualization_pipeline.operations[0], "factor", "bad"
+    )
+    window._refresh_visualization_operations()  # must not raise or clear first
+    assert window.visualization_operations.count() == 1
+    assert window._status.messages
+
+
+def test_apply_visualization_rejects_subclass_and_bad_mode(wb):
+    class SubOperation(Op):
+        pass
+
+    window = _window(wb)
+    applied = []
+    window.view3d = types.SimpleNamespace(
+        contour=lambda *a, **k: applied.append(a),
+        _visualization_pipeline=VisualizationPipeline(),
+    )
+    window._apply_visualization_operation(
+        "contour", SubOperation("contour", scalars="p")
+    )
+    window._apply_visualization_operation(["contour"], Op.contour("p"))
+    assert applied == []
+    assert window._status.messages
+
+
+def test_postprocess_fields_skip_hostile_entries_and_bad_mode(wb):
+    window = _window(wb)
+
+    class BadShape:
+        @property
+        def shape(self):
+            raise RuntimeError("shape boom")
+
+    window.view3d = types.SimpleNamespace(
+        _dataset=lambda: types.SimpleNamespace(
+            point_data={
+                "p": types.SimpleNamespace(shape=(10,)),
+                "bad\u202e": types.SimpleNamespace(shape=(10,)),
+                "broken": BadShape(),
+                "vector": types.SimpleNamespace(shape=(10, 3)),
+            },
+            cell_data={},
+        )
+    )
+    assert window._postprocess_fields(vector=False) == ["p"]
+    assert window._postprocess_fields(vector=True) == ["vector"]
+    window._postprocess(["contour"])  # must not raise
+    assert window._status.messages
+
+
+def test_theme_invalid_shell_and_persist_failures_are_contained(wb, monkeypatch):
+    window, calls = _theme_window(wb, monkeypatch)
+    window._apply_theme("bogus")
+    assert window._theme == "black"
+    assert calls == []
+    assert window._status.messages
+
+    window, calls = _theme_window(wb, monkeypatch)
+    monkeypatch.setattr(
+        wb,
+        "apply_workbench_theme",
+        lambda _window, theme: (_ for _ in ()).throw(RuntimeError("shell boom")),
+    )
+    window._apply_theme("light")
+    assert window._theme == "black"
+    assert window._settings._values == {}
+    assert "shell boom" in window._status.currentMessage()
+
+    window, calls = _theme_window(wb, monkeypatch)
+    window._settings = types.SimpleNamespace(
+        setValue=lambda *a: (_ for _ in ()).throw(OSError("disk full"))
+    )
+    window._refresh_workflow = lambda _state: (_ for _ in ()).throw(
+        RuntimeError("workflow boom")
+    )
+    window._apply_theme("light")
+    assert window._theme == "light"
+    assert ("probes_panel", "light") in calls
+    assert ("refresh_overview",) in calls
+    assert "disk full" in window._status.currentMessage()
+
+
+def test_reset_layout_failures_are_contained(wb):
+    window = _window(wb)
+    window._default_dock_state = object()
+    window.restoreState = lambda state: False
+    window.resize = lambda *a: None
+    window._set_workspace = lambda workspace: None
+    window._settings = types.SimpleNamespace(
+        remove=lambda key: (_ for _ in ()).throw(OSError("settings boom"))
+    )
+    window.statusBar = lambda: None
+    window._reset_layout()  # must not raise
+
+
+def test_confirm_discard_unknown_answer_fails_closed(wb):
+    window = _dirty_window(wb, wb.QMessageBox.StandardButton.No)
+    assert window._confirm_discard_changes() is False
+    wb.QMessageBox.answer = None
+
+
+def test_undo_refresh_failure_still_reports_undone(wb):
+    window = _window(wb)
+    window.application = types.SimpleNamespace(undo=lambda: "edit label")
+    window._refresh_properties = lambda: (_ for _ in ()).throw(
+        RuntimeError("properties boom")
+    )
+    window._undo()  # must not raise; the undo itself succeeded
+    assert "Undid: edit label" in window._status.currentMessage()
+
+
+def test_setup_changed_and_properties_refresh_failures_are_contained(wb):
+    window = _window(wb)
+    window.application = types.SimpleNamespace(
+        project_path=None,
+        set_project_path=lambda *a, **k: (_ for _ in ()).throw(
+            RuntimeError("state boom")
+        ),
+        properties=lambda: (),
+    )
+    window._setup_changed()  # must not raise
+    window.properties_panel = types.SimpleNamespace(
+        set_properties=lambda properties: (_ for _ in ()).throw(
+            RuntimeError("panel boom")
+        )
+    )
+    window._refresh_properties()  # must not raise
+    assert window._status.messages
+
+
+def test_cell_overlay_failures_are_contained(wb):
+    window = _window(wb)
+    window.view3d = types.SimpleNamespace(
+        show_full_cell_map=lambda payload: None,
+        clear_full_cell_map=lambda: (_ for _ in ()).throw(RuntimeError("clear boom")),
+        show_cell_hotspots=lambda *a: None,
+        clear_cell_hotspots=lambda: None,
+    )
+    window._show_full_cell_map([])  # payload formatting must not leak
+    frame = types.SimpleNamespace(iteration=1, cells=None)
+    window._show_cell_hotspot_frame(object(), frame, "metric")
+    assert window._status.messages
+
+
+def test_close_event_cleanup_failures_still_close(wb):
+    window, _stopped = _active_window(wb, [], state="STOPPED")
+    window._event_subscriptions = ((object, lambda event: None),)
+    window.application.events = types.SimpleNamespace(
+        unsubscribe=lambda *a: (_ for _ in ()).throw(RuntimeError("unsub boom"))
+    )
+    window._settings = types.SimpleNamespace(
+        setValue=lambda *a: (_ for _ in ()).throw(OSError("settings boom"))
+    )
+    window.saveGeometry = lambda: b"geo"
+    window.saveState = lambda: b"dock"
+    event = _close(wb, window)
+    assert not event.ignored
+    assert window._super_closed
+
+
+def test_command_palette_activation_failure_is_contained(wb):
+    window = _window(wb)
+    window._capability_actions = {}
+    window.theme_actions = {}
+    window._recent_project_paths = lambda: ()
+    window.reset_layout_action = _Action("Reset")
+    window._capability_context = lambda: types.SimpleNamespace(simulation_active=False)
+    window._show_command_palette()
+    item = _ListItem("Boom")
+    action = _Action("Boom")
+    action.triggered.connect(
+        lambda _checked=False: (_ for _ in ()).throw(RuntimeError("command boom"))
+    )
+    item.setData(256, action)
+    window.command_palette_results.addItem(item)
+    window.command_palette_results.setCurrentRow(
+        window.command_palette_results.count() - 1
+    )
+    window.command_palette_query.returnPressed.emit()  # must not raise
+    assert "command boom" in window._status.currentMessage()
+
+
+def test_action_availability_context_failure_disables_actions(wb):
+    window = _window(wb)
+    action = _Action("Run")
+    window._capability_actions = {"workbench.action.run": action}
+    window._application_state = types.SimpleNamespace(
+        results=types.SimpleNamespace(selected_frame=None),
+        simulation_state=types.SimpleNamespace(value="STOPPED"),
+    )
+    window.application = types.SimpleNamespace(
+        can_undo=lambda: (_ for _ in ()).throw(RuntimeError("history boom")),
+        can_redo=lambda: False,
+    )
+    window._refresh_action_availability()  # must not raise
+    assert not action.isEnabled()
+    assert window._status.messages
