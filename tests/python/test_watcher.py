@@ -252,6 +252,28 @@ def test_result_watcher_recovers_from_callback_system_exit(tmp_path: Path) -> No
         watcher.stop()
 
 
+@pytest.mark.filterwarnings("ignore::pytest.PytestUnhandledThreadExceptionWarning")
+def test_result_watcher_keeps_change_during_callback_restart(tmp_path: Path) -> None:
+    calls = []
+
+    def callback() -> None:
+        calls.append("changed")
+        if len(calls) == 1:
+            (tmp_path / "b.vtu").write_text("b", encoding="utf-8")
+            raise SystemExit(1)
+
+    watcher = ResultWatcher(tmp_path, callback, interval=0.01)
+    watcher.start()
+    try:
+        (tmp_path / "a.vtu").write_text("a", encoding="utf-8")
+        deadline = time.monotonic() + 2.0
+        while len(calls) < 2 and time.monotonic() < deadline:
+            time.sleep(0.01)
+        assert calls == ["changed", "changed"]
+    finally:
+        watcher.stop()
+
+
 def test_result_watcher_signature_is_bounded(tmp_path: Path, monkeypatch) -> None:  # type: ignore[no-untyped-def]
     import cfdx.watcher as watcher_module
 

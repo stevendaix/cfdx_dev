@@ -8,9 +8,10 @@ from scripts.plot_bfs_pressure_v79 import extract_native_oracle, run
 def example(csr, face, commit="0"):
     return (
         "PRESSURE_SPLIT_ORACLE_V79 iter=1 corrector=0 "
-        f"csr_relative={csr} double_only_relative=3e-10 "
-        f"physical_face_relative={face} csr_closed={int(csr <= 1e-11)} "
-        f"physical_face_closed={int(face <= 1e-11)} requested_tolerance=1e-11 "
+        f"csr_relative={csr:.16e} double_only_relative={3e-10:.16e} "
+        f"physical_face_relative={face:.16e} csr_closed={int(csr <= 1e-11)} "
+        f"physical_face_closed={int(face <= 1e-11)} "
+        f"requested_tolerance={1e-11:.16e} "
         f"production_commit_authorized={commit} read_only=1\n"
     )
 
