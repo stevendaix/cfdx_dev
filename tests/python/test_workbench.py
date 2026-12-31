@@ -164,6 +164,49 @@ def test_workbench_inspects_mesh_interchange_without_replacing_project(
 @pytest.mark.skipif(
     importlib.util.find_spec("PySide6") is None, reason="PySide6 optional"
 )
+def test_rejected_interchange_keeps_case_file_panel(tmp_path) -> None:
+    import h5py
+    from cfdx.gui import create_application
+
+    app = create_application(["cfdx-workbench-rejected-interchange-test"])
+    session = CFDXSession()
+    window = CFDXWorkbenchWindow(session)
+    path = tmp_path / "empty.cfdx.h5"
+    with h5py.File(path, "w") as h5:
+        h5.attrs["format"] = "CFDX-HDF5-mesh-v1"
+
+    window._open_case_path(path)
+
+    # Neither a project configuration nor a mesh: rejected, and the
+    # case-file panel must not describe the refused file.
+    assert window.case_file_panel.summary is None
+    assert window.application.session is session
+    assert window.statusBar().currentMessage().startswith("Open failed")
+    window.close()
+    app.quit()
+
+
+@pytest.mark.skipif(
+    importlib.util.find_spec("PySide6") is None, reason="PySide6 optional"
+)
+def test_new_project_clears_volume_tile_source() -> None:
+    from cfdx.gui import create_application
+
+    app = create_application(["cfdx-workbench-new-project-volume-test"])
+    window = CFDXWorkbenchWindow(CFDXSession())
+    window.industrial_tools.volume_file.setText("/tmp/old-mesh.cfdx.h5")
+
+    window._new_project()
+
+    assert window.industrial_tools.volume_file.text() == ""
+    assert window.case_file_panel.summary is None
+    window.close()
+    app.quit()
+
+
+@pytest.mark.skipif(
+    importlib.util.find_spec("PySide6") is None, reason="PySide6 optional"
+)
 def test_metadata_only_mesh_open_clears_stale_mesh_catalog(
     tmp_path, monkeypatch
 ) -> None:
@@ -225,7 +268,12 @@ def test_workbench_has_stable_docks() -> None:
     assert window._status_marker(WorkflowStatus.NOT_CONFIGURED) == "[ ]"
     assert window.objectName() == ""
     assert window.workflow_tree.objectName() == "workbench.workflow_tree"
-    assert window.workflow_tree.topLevelItem(1).child(2).text(0).endswith("[OK]")
+    assert all(
+        window.workflow_tree.topLevelItem(index).isExpanded()
+        for index in range(window.workflow_tree.topLevelItemCount())
+    )
+    # READY means the solver has not run yet: Run is not complete.
+    assert window.workflow_tree.topLevelItem(1).child(2).text(0).endswith("[ ]")
     assert window.workflow_tree.topLevelItem(0).child(4).text(0).endswith("[ ]")
     assert window.findChild(QDockWidget, "workbench.dock.workflow") is not None
     assert window.findChild(QDockWidget, "workbench.dock.case_file") is not None
@@ -300,7 +348,7 @@ def test_workbench_has_stable_docks() -> None:
     or importlib.util.find_spec("pyvistaqt") is None,
     reason="optional GUI stack",
 )
-def test_renderer_patch_pick_selects_shared_mesh_catalog_entry() -> None:
+def test_renderer_patch_pick_selects_shared_mesh_catalog_entry(monkeypatch) -> None:
     from cfdx.gui import create_application
     from cfdx.mesh_model import MeshCatalog, MeshPatch
 
@@ -319,14 +367,47 @@ def test_renderer_patch_pick_selects_shared_mesh_catalog_entry() -> None:
     assert selection.kind == "patch"
     assert selection.label == "wall"
     assert window.mesh_browser.patches.currentItem().text(0).startswith("wall")
-    window.close()
+    plotter = window.view3d.plotter
+    assert not plotter._closed
+    with monkeypatch.context() as context:
+        context.setattr(window, "_confirm_discard_changes", lambda: False)
+        assert not window.close()
+        assert not plotter._closed
+    assert window.close()
+    assert plotter._closed
+    assert not plotter.render_timer.isActive()
     app.quit()
+
+
+def _close_dirty_workbench(window, monkeypatch) -> None:
+    """Respond only to the expected unsaved-change prompt in test teardown."""
+    from PySide6.QtWidgets import QMessageBox
+
+    assert window.application.dirty
+    questions = []
+
+    def discard(parent, title, text, buttons, default):
+        questions.append(title)
+        assert parent is window
+        assert title == "Unsaved changes"
+        assert buttons == (
+            QMessageBox.StandardButton.Save
+            | QMessageBox.StandardButton.Discard
+            | QMessageBox.StandardButton.Cancel
+        )
+        assert default == QMessageBox.StandardButton.Save
+        return QMessageBox.StandardButton.Discard
+
+    with monkeypatch.context() as patch:
+        patch.setattr(QMessageBox, "question", discard)
+        assert window.close()
+    assert questions == ["Unsaved changes"]
 
 
 @pytest.mark.skipif(
     importlib.util.find_spec("PySide6") is None, reason="PySide6 optional"
 )
-def test_properties_inspector_applies_typed_cfl_value() -> None:
+def test_properties_inspector_applies_typed_cfl_value(monkeypatch) -> None:
     from cfdx.gui import create_application
     from cfdx.session import SimulationState
     from PySide6.QtWidgets import QDoubleSpinBox, QPushButton
@@ -342,14 +423,14 @@ def test_properties_inspector_applies_typed_cfl_value() -> None:
     window.findChild(QPushButton, "workbench.property.apply.numerics.cfl").click()
     assert session.case.numerics["cfl"] == 2.5
     assert isinstance(session.case.numerics["cfl"], float)
-    window.close()
+    _close_dirty_workbench(window, monkeypatch)
     app.quit()
 
 
 @pytest.mark.skipif(
     importlib.util.find_spec("PySide6") is None, reason="PySide6 optional"
 )
-def test_properties_inspector_applies_typed_physics_toggle() -> None:
+def test_properties_inspector_applies_typed_physics_toggle(monkeypatch) -> None:
     from cfdx.gui import create_application
     from cfdx.session import SimulationState
     from PySide6.QtWidgets import QCheckBox, QPushButton
@@ -368,7 +449,7 @@ def test_properties_inspector_applies_typed_physics_toggle() -> None:
         QPushButton, "workbench.property.apply.physics.energy.enabled"
     ).click()
     assert session.case.physics["energy"]["enabled"] is False
-    window.close()
+    _close_dirty_workbench(window, monkeypatch)
     app.quit()
 
 
@@ -412,7 +493,7 @@ def test_mesh_selection_updates_typed_inspector_context() -> None:
 @pytest.mark.skipif(
     importlib.util.find_spec("PySide6") is None, reason="PySide6 optional"
 )
-def test_undo_and_redo_restore_previous_property_value() -> None:
+def test_undo_and_redo_restore_previous_property_value(monkeypatch) -> None:
     from cfdx.gui import create_application
     from cfdx.session import SimulationState
     from PySide6.QtCore import QCoreApplication, QEvent
@@ -452,7 +533,7 @@ def test_undo_and_redo_restore_previous_property_value() -> None:
     assert window.statusBar().currentMessage() == "Redid: set numerics.cfl to 2.5"
     assert window.undo_action.isEnabled()
     assert not window.redo_action.isEnabled()
-    window.close()
+    _close_dirty_workbench(window, monkeypatch)
     app.quit()
 
 

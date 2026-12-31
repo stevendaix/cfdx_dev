@@ -33,3 +33,6 @@ package-dir = {"" = "src/cfdx/python"}
 
 [tool.setuptools.packages.find]
 where = ["src/cfdx/python"]
+
+[tool.ruff]
+target-version = "py310"

@@ -8,6 +8,8 @@ Boundary faces are excluded.
 
 from __future__ import annotations
 
+import os
+import unicodedata
 from dataclasses import dataclass
 from math import frexp, isfinite, prod
 from numbers import Real
@@ -20,18 +22,40 @@ MAX_VOLUME_CELLS = 100_000
 MAX_VOLUME_FACES = 500_000
 MAX_VOLUME_CONNECTIVITY = 2_000_000
 MAX_VOLUME_SOURCE_BYTES = 64 * 1024 * 1024
+# Logical element cap per input array, checked before any scan or
+# conversion allocates in proportion to the size: a broadcast view is a
+# tiny object whose logical size would otherwise drive the allocation,
+# and raised caller limits must not reopen that hole. Same budget as
+# mesh_quality/mesh_topology; the file reader's byte budget stays far
+# below it.
+_MAX_ELEMENTS = 100_000_000
+_MAX_COUNT = 2**63 - 1
+_CHUNK = 65_536
+
+
+def _exact_int(value: Any) -> int | None:
+    if isinstance(value, (bool, np.bool_)):
+        return None
+    try:
+        # Direct call: operator.index would launder a bool result to 1.
+        result = value.__index__()
+    except Exception:  # noqa: BLE001 - a hostile __index__ is invalid input
+        return None
+    # A custom __index__ can return a bool or an int so large that
+    # formatting it in a later message fails outright; limits and stat
+    # fields are int64-bounded in the rest of the application.
+    if type(result) is not int or not -(2**63) <= result <= _MAX_COUNT:
+        return None
+    return result
 
 
 def _validated_limit(value: Any, label: str, *, minimum: int) -> int:
-    if isinstance(value, (bool, np.bool_)):
-        raise ValueError(f"{label} must be an integer")  # noqa: TRY004
-    try:
-        limit = value.__index__()
-    except AttributeError:
-        raise ValueError(f"{label} must be an integer") from None
+    limit = _exact_int(value)
+    if limit is None:
+        raise ValueError(f"{label} must be an integer")
     if limit < minimum:
         raise ValueError(f"{label} must be at least {minimum}")
-    return int(limit)
+    return limit
 
 
 def _validated_threshold(value: Any) -> float:
@@ -39,10 +63,136 @@ def _validated_threshold(value: Any) -> float:
         raise ValueError(  # noqa: TRY004
             "skewness threshold must be finite and positive"
         )
-    threshold = float(value)
+    try:
+        threshold = float(value)
+    except Exception:  # noqa: BLE001 - hostile/overflowing Real is invalid
+        raise ValueError("skewness threshold must be finite and positive") from None
     if not isfinite(threshold) or threshold <= 0:
         raise ValueError("skewness threshold must be finite and positive")
     return threshold
+
+
+def _snapshot_sequence(
+    values: list | tuple, *, message: str, name: str, depth: int, budget: list[int]
+) -> list:
+    """Copy a plain list/tuple once, rejecting coerced or hostile leaves.
+
+    Traversing the input a second time (once to reject bools, once in
+    ``np.asarray``) let a list subclass present clean values first and
+    bools second. Only exact sequences of exact scalars are copied, so
+    no user code runs during the later NumPy conversion either.
+    Containers count against the budget too, so a breadth of empty
+    nested lists cannot drive an unbounded copy.
+    """
+    if depth > 8:
+        raise ValueError(message)
+    budget[0] += 1
+    if budget[0] > _MAX_ELEMENTS:
+        raise ValueError(f"{name} exceeds the {_MAX_ELEMENTS}-element safety budget")
+    snapshot = []
+    for item in values:
+        if type(item) in (list, tuple):
+            snapshot.append(
+                _snapshot_sequence(
+                    item, message=message, name=name, depth=depth + 1, budget=budget
+                )
+            )
+            continue
+        if isinstance(item, (bool, np.bool_)) or not (
+            type(item) in (int, float) or isinstance(item, (np.integer, np.floating))
+        ):
+            raise ValueError(message)
+        budget[0] += 1
+        if budget[0] > _MAX_ELEMENTS:
+            raise ValueError(
+                f"{name} exceeds the {_MAX_ELEMENTS}-element safety budget"
+            )
+        snapshot.append(item)
+    return snapshot
+
+
+def _as_array(values: Any, *, name: str, message: str) -> np.ndarray:
+    """Return ``values`` as an ndarray without running user code.
+
+    Exact ndarrays and memoryviews are used as views (their dtype is
+    checked by the caller); plain lists/tuples are snapshot-copied once.
+    Anything else -- array subclasses such as masked arrays (whose mask
+    ``np.asarray`` silently drops), custom ``__array__`` objects, sets,
+    generators, bytes -- is rejected instead of coerced.
+    """
+    if type(values) is np.ndarray:
+        if values.size > _MAX_ELEMENTS:
+            raise ValueError(
+                f"{name} exceeds the {_MAX_ELEMENTS}-element safety budget"
+            )
+        return values
+    if type(values) is memoryview:
+        if values.format in (None, "B", "b", "c"):
+            raise ValueError(message)
+        if prod(values.shape) > _MAX_ELEMENTS:
+            raise ValueError(
+                f"{name} exceeds the {_MAX_ELEMENTS}-element safety budget"
+            )
+        try:
+            return np.asarray(values)
+        except Exception:  # noqa: BLE001 - malformed buffer
+            raise ValueError(message) from None
+    if type(values) in (list, tuple):
+        snapshot = _snapshot_sequence(
+            values, message=message, name=name, depth=0, budget=[0]
+        )
+        try:
+            return np.asarray(snapshot)
+        except Exception:  # noqa: BLE001 - malformed sequence
+            raise ValueError(message) from None
+    raise ValueError(message)
+
+
+def _validated_signature(
+    expected_signature: tuple[int, int, int, int],
+) -> tuple[int, int, int, int]:
+    # Exact container only: a subclass may lie about its length or
+    # raise from iteration instead of yielding the four components.
+    if type(expected_signature) not in (tuple, list) or len(expected_signature) != 4:
+        raise ValueError("invalid expected signature")
+    values = [_exact_int(value) for value in expected_signature]
+    # st_mtime_ns (last component) is negative before the epoch; all
+    # four are int64 stat fields (same bounds as the case-file panel
+    # and mesh_health signature contracts).
+    if (
+        any(value is None for value in values)
+        or any(not 0 <= value <= _MAX_COUNT for value in values[:3])  # type: ignore[operator]
+        or not -(2**63) <= values[3] <= _MAX_COUNT  # type: ignore[operator]
+    ):
+        raise ValueError("invalid expected signature")
+    return values[0], values[1], values[2], values[3]  # type: ignore[return-value]
+
+
+def _validated_path(path: str | Path) -> Path:
+    """Clean text path identity, as the mesh catalog requires.
+
+    A hostile ``__fspath__`` must fail as invalid input rather than
+    propagate, and control/format/surrogate characters would make the
+    path unrenderable in the panel report that displays failures.
+    """
+    message = "path must be a non-empty string path"
+    try:
+        raw = os.fspath(path) if isinstance(path, (str, os.PathLike)) else None
+    except Exception:  # noqa: BLE001 - a hostile __fspath__ is invalid input
+        raise ValueError(message) from None
+    if not isinstance(raw, str):
+        raise ValueError(message)  # noqa: TRY004
+    try:
+        # Normalize to an exact str through the C encoder so a hostile
+        # str subclass cannot override strip/encode/iteration below.
+        text = str.encode(raw, "utf-8").decode("utf-8")
+    except UnicodeEncodeError:
+        raise ValueError(message) from None
+    if not text.strip() or any(
+        unicodedata.category(char) in {"Cc", "Cf", "Cs", "Zl", "Zp"} for char in text
+    ):
+        raise ValueError(message)
+    return Path(text)
 
 
 @dataclass(frozen=True)
@@ -82,28 +232,52 @@ def analyze_volume_skewness(
     max_cells = _validated_limit(max_cells, "max_cells", minimum=1)
     max_faces = _validated_limit(max_faces, "max_faces", minimum=1)
     max_connectivity = _validated_limit(max_connectivity, "max_connectivity", minimum=1)
-    raw_points = np.asarray(points)
-    if raw_points.dtype.kind not in "fiu":
-        raise ValueError("points must be finite with shape (n_points, 3)")
-    xyz = raw_points.astype(np.float64, copy=False)
-    fv = np.asarray(face_vertices)
-    fo = np.asarray(face_offsets)
-    own = np.asarray(owner)
-    nei = np.asarray(neighbour)
-    cf = np.asarray(cell_faces)
-    co = np.asarray(cell_offsets)
-    if xyz.ndim != 2 or xyz.shape[1] != 3 or not np.isfinite(xyz).all():
-        raise ValueError("points must be finite with shape (n_points, 3)")
-    for name, array in (
-        ("face_vertices", fv),
-        ("face_offsets", fo),
-        ("owner", own),
-        ("neighbour", nei),
-        ("cell_faces", cf),
-        ("cell_offsets", co),
+    points_message = "points must be finite with shape (n_points, 3)"
+    raw_points = _as_array(points, name="points", message=points_message)
+    if (
+        raw_points.ndim != 2
+        or raw_points.shape[1] != 3
+        or raw_points.dtype.kind not in "fiu"
     ):
+        raise ValueError(points_message)
+    # Chunked so the finiteness temporary stays bounded on large views.
+    for start in range(0, raw_points.shape[0], _CHUNK):
+        if not np.isfinite(raw_points[start : start + _CHUNK]).all():
+            raise ValueError(points_message)
+    if raw_points.dtype.kind == "f" and raw_points.dtype.itemsize > 8:
+        # Wider floats (longdouble) are computed in float64 below: a
+        # finite 1e4000 would overflow to inf and 1e-4000 would
+        # silently collapse to zero instead of failing.
+        for start in range(0, raw_points.shape[0], _CHUNK):
+            chunk = raw_points[start : start + _CHUNK]
+            with np.errstate(over="ignore", under="ignore"):
+                converted = chunk.astype(np.float64)
+            unrepresentable = (chunk != 0) & (
+                (converted == 0) | ~np.isfinite(converted)
+            )
+            if np.any(unrepresentable):
+                raise ValueError("points must be representable in float64")
+    xyz = raw_points.astype(np.float64, copy=False)
+    integer_arrays = {}
+    for name, values in (
+        ("face_vertices", face_vertices),
+        ("face_offsets", face_offsets),
+        ("owner", owner),
+        ("neighbour", neighbour),
+        ("cell_faces", cell_faces),
+        ("cell_offsets", cell_offsets),
+    ):
+        message = f"{name} must be a one-dimensional integer array"
+        array = _as_array(values, name=name, message=message)
         if array.ndim != 1 or array.dtype.kind not in "iu":
-            raise ValueError(f"{name} must be a one-dimensional integer array")
+            raise ValueError(message)
+        integer_arrays[name] = array
+    fv = integer_arrays["face_vertices"]
+    fo = integer_arrays["face_offsets"]
+    own = integer_arrays["owner"]
+    nei = integer_arrays["neighbour"]
+    cf = integer_arrays["cell_faces"]
+    co = integer_arrays["cell_offsets"]
     n_faces = int(own.size)
     n_cells = int(co.size - 1)
     if n_cells < 1 or n_cells > max_cells or n_faces > max_faces:
@@ -314,16 +488,12 @@ def analyze_volume_skewness(
         raise ValueError("mesh has no internal faces; skewness cannot be assessed")
     bad = np.flatnonzero(cell_scores > threshold)
     assessed_cells = np.flatnonzero(np.isfinite(cell_scores))
-    problem_order = [
-        int(i)
-        for i in assessed_cells[np.argsort(cell_scores[assessed_cells])[::-1]]
-        if cell_scores[i] > threshold
-    ]
+    # Stable descending order: ties keep ascending cell ids, like
+    # bad_cell_ids and mesh_health worst cells.
+    ranked = assessed_cells[np.argsort(-cell_scores[assessed_cells], kind="stable")]
+    problem_order = [int(i) for i in ranked if cell_scores[i] > threshold]
     if not problem_order:
-        problem_order = [
-            int(i)
-            for i in assessed_cells[np.argsort(cell_scores[assessed_cells])[::-1]][:20]
-        ]
+        problem_order = [int(i) for i in ranked[:20]]
     return VolumeSkewnessReport(
         cell_skewness=cell_scores,
         face_skewness=face_scores,
@@ -349,7 +519,13 @@ def analyze_cfdx_volume_skewness(
     """Load and analyze root CFDX volume topology under strict HDF5 budgets."""
     import h5py
 
-    source = Path(path)
+    threshold = _validated_threshold(threshold)
+    source = _validated_path(path)
+    expected = (
+        _validated_signature(expected_signature)
+        if expected_signature is not None
+        else None
+    )
     stat = source.stat()
     signature = (
         int(stat.st_dev),
@@ -357,7 +533,7 @@ def analyze_cfdx_volume_skewness(
         int(stat.st_size),
         int(stat.st_mtime_ns),
     )
-    if expected_signature is not None and signature != expected_signature:
+    if expected is not None and signature != expected:
         raise RuntimeError("mesh file changed since metadata inspection")
     names = (
         "points",

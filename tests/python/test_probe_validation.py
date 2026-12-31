@@ -409,3 +409,356 @@ def test_read_probe_csv_ignores_metadata_when_unavailable(tmp_path) -> None:
     assert loaded[0].point == ()
     assert loaded[0].field is None
     assert loaded[0].unit is None
+
+
+def test_probe_sample_and_series_reject_malformed_values() -> None:
+    # Bool/float/string iterations and non-finite times used to be accepted
+    # (NaN comparisons are false) and then written as unreadable CSV rows.
+    for bad_sample in (
+        lambda: ProbeSample(True, 0.0, 1.0),
+        lambda: ProbeSample(1.5, 0.0, 1.0),
+        lambda: ProbeSample("1", 0.0, 1.0),
+        lambda: ProbeSample(-1, 0.0, 1.0),
+        lambda: ProbeSample(1, math.nan, 1.0),
+        lambda: ProbeSample(1, 0.0, math.inf),
+        lambda: ProbeSample(1, 0.0, 10**400),
+        lambda: ProbeSample(1, True, 1.0),
+    ):
+        with pytest.raises((TypeError, ValueError)):
+            bad_sample()
+    for bad_series in (
+        lambda: ProbeSeries(123, (), (ProbeSample(1, 0.0, 1.0),)),
+        lambda: ProbeSeries(
+            "p", "abc", (ProbeSample(1, 0.0, 1.0),), field="p", unit="Pa"
+        ),
+        lambda: ProbeSeries(
+            "p", (True, 0, 0), (ProbeSample(1, 0.0, 1.0),), field="p", unit="Pa"
+        ),
+        lambda: ProbeSeries("p", (), None),
+        lambda: ProbeSeries("p", (), (object(),)),
+        lambda: ProbeSeries(
+            "p", (0, 0, 0), (ProbeSample(1, 0.0, 1.0),), field=123, unit="Pa"
+        ),
+    ):
+        with pytest.raises((TypeError, ValueError)):
+            bad_series()
+    # Mutable caller containers are copied into immutable tuples.
+    point = [0, 0, 0]
+    samples = [ProbeSample(1, 0, 1)]
+    series = ProbeSeries("p", point, samples, field="p", unit="Pa")
+    point[0] = 99
+    samples.append(ProbeSample(2, 1, 2))
+    assert series.point == (0.0, 0.0, 0.0)
+    assert len(series.samples) == 1
+
+
+def test_probe_validation_rejects_bad_reference_and_tolerances() -> None:
+    series = ProbeSeries("p", (), (ProbeSample(1, 0.0, 100.0),))
+    # NaN/infinite tolerances silently passed every comparison.
+    for kwargs in (
+        {"atol": math.nan},
+        {"rtol": math.nan},
+        {"atol": math.inf},
+        {"atol": -1.0},
+        {"atol": "x"},
+        {"atol": 10**400},
+    ):
+        with pytest.raises((TypeError, ValueError)):
+            series.validate_against((1.0,), **kwargs)
+    for reference in ("1", (True,), (10**400,), None, (math.nan,)):
+        with pytest.raises((TypeError, ValueError)):
+            series.max_relative_error(reference)
+
+
+def test_write_probe_csv_generator_keeps_metadata(tmp_path) -> None:
+    # The series iterable was consumed twice, so a generator lost its
+    # metadata line on the second pass.
+    path = write_probe_csv(
+        tmp_path / "gen.csv",
+        (
+            series
+            for series in [
+                ProbeSeries(
+                    "p", (0, 0, 0), (ProbeSample(1, 0.0, 1.0),), field="p", unit="Pa"
+                )
+            ]
+        ),
+    )
+    loaded = read_probe_csv(path)
+    assert loaded[0].point == (0.0, 0.0, 0.0)
+    assert loaded[0].field == "p"
+
+
+def test_write_probe_csv_rejects_unrepresentable_series(tmp_path) -> None:
+    with pytest.raises(ValueError, match="must not start with '#'"):
+        write_probe_csv(
+            tmp_path / "hash.csv", [ProbeSeries("#p", (), (ProbeSample(1, 0.0, 1.0),))]
+        )
+    with pytest.raises(ValueError, match="no samples"):
+        write_probe_csv(tmp_path / "empty.csv", [ProbeSeries("p", (), ())])
+    with pytest.raises(ValueError, match="no samples"):
+        write_probe_csv(
+            tmp_path / "mixed.csv",
+            [
+                ProbeSeries("empty", (), ()),
+                ProbeSeries("full", (), (ProbeSample(1, 0.0, 1.0),)),
+            ],
+        )
+    # A newline in field/unit is now rejected at construction (clean
+    # text), before the writer's surrounding-whitespace guard.
+    with pytest.raises(ValueError, match="clean text"):
+        ProbeSeries(
+            "p",
+            (0, 0, 0),
+            (ProbeSample(1, 0.0, 1.0),),
+            field="p\nx,1,0,9",
+            unit="Pa",
+        )
+    with pytest.raises(ValueError, match="field/unit"):
+        write_probe_csv(
+            tmp_path / "padded.csv",
+            [
+                ProbeSeries(
+                    "p",
+                    (0, 0, 0),
+                    (ProbeSample(1, 0.0, 1.0),),
+                    field=" p",
+                    unit="Pa",
+                )
+            ],
+        )
+    with pytest.raises(TypeError, match="sequence of probe series"):
+        write_probe_csv(tmp_path / "none.csv", None)
+
+
+def test_write_probe_json_rejects_bad_max_samples(tmp_path) -> None:
+    from cfdx.probe_validation import write_probe_json
+
+    series = [
+        ProbeSeries("p", (0, 0, 0), (ProbeSample(1, 0.0, 1.0),), field="p", unit="Pa")
+    ]
+    for bad in (True, 0.5, math.nan, "2", 0, -1):
+        with pytest.raises(ValueError, match="max_samples_per_probe"):
+            write_probe_json(tmp_path / "bad.json", series, max_samples_per_probe=bad)
+
+
+@pytest.mark.parametrize(
+    "text,match",
+    [
+        (
+            "# probe p at nan,inf,0 field=p unit=Pa\np,1,0,1\n",
+            "malformed probe metadata",
+        ),
+        ("# probe p at 0,0,0 field= unit=\np,1,0,1\n", "malformed probe metadata"),
+        ("# probe p at 0,0 field=p unit=Pa\np,1,0,1\n", "malformed probe metadata"),
+        (
+            (
+                "# probe p at 0,0,0 field=p unit=Pa\n"
+                "# probe p at 9,9,9 field=q unit=bar\np,1,0,1\n"
+            ),
+            "duplicate probe metadata",
+        ),
+        ("# probe ghost at 0,0,0 field=p unit=Pa\np,1,0,1\n", "unknown probe"),
+        ("# cfdx-probe-csv v9\np,1,0,1\n", "duplicate probe CSV header"),
+        ("p,1_0,0,1\n", "non-integer iteration"),
+        ("p,+1,0,1\n", "non-integer iteration"),
+        ("p,1,1_0,1\n", "non-numeric"),
+        ("p,1,0,nan\n", "non-numeric"),
+    ],
+)
+def test_read_probe_csv_rejects_malformed_metadata_and_tokens(
+    tmp_path, text, match
+) -> None:
+    csv = tmp_path / "bad.csv"
+    csv.write_text(
+        f"# {PROBE_CSV_MAGIC} v{PROBE_CSV_VERSION}\n"
+        "# columns: probe,iteration,time,value\n" + text
+    )
+    with pytest.raises(ValueError, match=match):
+        read_probe_csv(csv)
+
+
+def test_read_probe_csv_rejects_data_before_headers(tmp_path) -> None:
+    csv = tmp_path / "early.csv"
+    csv.write_text(
+        "p,1,0,1\n"
+        f"# {PROBE_CSV_MAGIC} v{PROBE_CSV_VERSION}\n"
+        "# columns: probe,iteration,time,value\n"
+    )
+    with pytest.raises(ValueError, match="not a CFDX probe CSV"):
+        read_probe_csv(csv)
+
+
+def test_probe_paths_reject_malformed_at_the_boundary(tmp_path, monkeypatch):
+    from cfdx.probe_validation import write_probe_json
+
+    monkeypatch.chdir(tmp_path)
+    series = [
+        ProbeSeries("p", (0, 0, 0), (ProbeSample(1, 0.0, 1.0),), field="p", unit="Pa")
+    ]
+
+    class _PathLike:
+        def __init__(self, value):
+            self.value = value
+
+        def __fspath__(self):
+            return self.value
+
+    class _HostileStr(str):
+        def strip(self, *args):
+            raise RuntimeError("hostile strip")
+
+    # Direct access used a bare Path(): "" became "." (IsADirectoryError),
+    # "   " silently created a blank-named file, control/format names were
+    # written/read back, and int/bytes/exotic PathLike results, surrogates
+    # and over-long paths leaked raw TypeError/UnicodeEncodeError/OSError
+    # where the application facade already raises ValueError.
+    for bad in (
+        "",
+        "   ",
+        123,
+        None,
+        b"/tmp/probes.csv",
+        _PathLike(b"/tmp/probes.csv"),
+        _PathLike(123),
+        _PathLike(""),
+        "a\x00b",
+        "a\nb",
+        "a\u202eb",
+        "a\ud800b",
+        "a" * 5000,
+        _HostileStr(str(tmp_path / "probes.csv")),
+    ):
+        with pytest.raises(ValueError, match="probe export path"):
+            write_probe_csv(bad, series)
+        with pytest.raises(ValueError, match="probe export path"):
+            write_probe_json(bad, series)
+        with pytest.raises(ValueError, match="probe results path"):
+            read_probe_csv(bad)
+    assert list(tmp_path.iterdir()) == []
+    # An existing file whose name is not clean text is rejected too.
+    newline_file = tmp_path / "a\nb.csv"
+    newline_file.write_text(
+        f"# {PROBE_CSV_MAGIC} v{PROBE_CSV_VERSION}\n"
+        "# columns: probe,iteration,time,value\np,1,0,1\n",
+        encoding="utf-8",
+    )
+    with pytest.raises(ValueError, match="probe results path"):
+        read_probe_csv(newline_file)
+    # Well-formed but missing/wrong-kind keeps the OSError contract, and
+    # clean str/Path destinations still round-trip.
+    with pytest.raises(FileNotFoundError):
+        read_probe_csv(tmp_path / "missing.csv")
+    with pytest.raises(IsADirectoryError):
+        write_probe_csv(tmp_path, series)
+    destination = write_probe_csv(str(tmp_path / "ok.csv"), series)
+    assert read_probe_csv(destination)[0].name == "p"
+
+
+def test_probe_labels_must_be_clean_text(tmp_path):
+    # A vertical tab / NEL / line separator in a name or field was written
+    # to CSV but split into two lines by the reader; a lone surrogate
+    # raised a raw UnicodeEncodeError (CSV) or produced a lone-surrogate
+    # JSON escape; other control/format characters built series the probe
+    # definition, live stream and plot layers all reject.
+    for bad_name in (
+        "p\x0bq",
+        "p\x85q",
+        "p\u2028q",
+        "p\tq",
+        "p\x00q",
+        "p\u202eq",
+        "p\ud800q",
+    ):
+        with pytest.raises(ValueError, match="clean text"):
+            ProbeSeries(bad_name, (), (ProbeSample(1, 0.0, 1.0),))
+    for kwargs in (
+        {"field": "p\x0bq", "unit": "Pa"},
+        {"field": "p", "unit": "P\u2028a"},
+        {"field": "p", "unit": "Pa\ud800"},
+    ):
+        with pytest.raises(ValueError, match="clean text"):
+            ProbeSeries("p", (0, 0, 0), (ProbeSample(1, 0.0, 1.0),), **kwargs)
+
+    class _HostileStr(str):
+        def __len__(self):
+            raise RuntimeError("hostile len")
+
+    with pytest.raises(TypeError, match="probe name must be a string"):
+        ProbeSeries(_HostileStr("p"), (), (ProbeSample(1, 0.0, 1.0),))
+    # The reader rejects the same labels coming from a file.
+    csv = tmp_path / "tab_name.csv"
+    csv.write_text(
+        f"# {PROBE_CSV_MAGIC} v{PROBE_CSV_VERSION}\n"
+        "# columns: probe,iteration,time,value\np\tq,1,0,1\n",
+        encoding="utf-8",
+    )
+    with pytest.raises(ValueError, match="clean text"):
+        read_probe_csv(csv)
+
+
+def test_probe_containers_reject_mapping_and_bytearray(tmp_path):
+    # A Mapping iterates its keys: {0: x, 1: y, 2: z} silently became the
+    # coordinates (0, 1, 2), and a samples/series mapping silently kept
+    # only its keys. bytearray iterated byte values as coordinates.
+    sample = ProbeSample(1, 0.0, 1.0)
+    with pytest.raises(TypeError, match="sequence of coordinates"):
+        ProbeSeries("p", {0: 9.0, 1: 9.0, 2: 9.0}, (sample,))
+    with pytest.raises(TypeError, match="sequence of coordinates"):
+        ProbeSeries("p", bytearray(b"\x01\x02\x03"), (sample,))
+    with pytest.raises(TypeError, match="sequence of ProbeSample"):
+        ProbeSeries("p", (), {sample: "x"})
+    series = ProbeSeries("p", (), (sample,))
+    with pytest.raises(TypeError, match="sequence of probe series"):
+        write_probe_csv(tmp_path / "mapping.csv", {series: "x"})
+    with pytest.raises(TypeError, match="sequence of finite numbers"):
+        series.max_relative_error(bytearray(b"\x01"))
+
+
+def test_probe_values_reject_hostile_and_oversized(tmp_path):
+    from cfdx.probe_validation import write_probe_json
+
+    class _HostileFloat(float):
+        def __float__(self):
+            raise RuntimeError("hostile float")
+
+    class _HostileRepr:
+        def __repr__(self):
+            raise RuntimeError("hostile repr")
+
+    class _HostileInt(int):
+        def __int__(self):
+            raise RuntimeError("hostile int")
+
+        def __le__(self, other):
+            raise RuntimeError("hostile le")
+
+    # Hostile __float__/__repr__ leaked raw RuntimeError out of validation.
+    with pytest.raises(ValueError, match="finite number"):
+        ProbeSample(1, _HostileFloat(0.5), 1.0)
+    with pytest.raises(TypeError, match="finite number"):
+        ProbeSample(1, _HostileRepr(), 1.0)
+    with pytest.raises(TypeError, match="non-negative integer"):
+        ProbeSample(_HostileRepr(), 0.0, 1.0)
+    # An int subclass is normalized to its exact value, bypassing hostile
+    # __int__/comparison overrides.
+    assert ProbeSample(_HostileInt(3), 0.0, 1.0).iteration == 3
+    series = [
+        ProbeSeries("p", (0, 0, 0), (ProbeSample(1, 0.0, 1.0),), field="p", unit="Pa")
+    ]
+    write_probe_json(
+        tmp_path / "hostile.json", series, max_samples_per_probe=_HostileInt(5)
+    )
+    # The native iteration counter is a size_t: 2**64 cannot round-trip
+    # through the native schema (live stream and plot already bound it).
+    assert ProbeSample(2**64 - 1, 0.0, 1.0).iteration == 2**64 - 1
+    with pytest.raises(ValueError, match="size_t"):
+        ProbeSample(2**64, 0.0, 1.0)
+    csv = tmp_path / "oversized_iteration.csv"
+    csv.write_text(
+        f"# {PROBE_CSV_MAGIC} v{PROBE_CSV_VERSION}\n"
+        f"# columns: probe,iteration,time,value\np,{2**64},0,1\n",
+        encoding="utf-8",
+    )
+    with pytest.raises(ValueError, match="size_t"):
+        read_probe_csv(csv)

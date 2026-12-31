@@ -15,11 +15,18 @@ def action(
     operator="deflated",
 ):
     return (
-        "COUPLED_NESTED_PCD_FP bilateral_deflation=1 "
-        f"auxiliary_operator={operator} preconditioner_anchored=1 "
-        f"auxiliary_true_relative_rhs={aux} projected_original_true_relative={projected} "
-        f"left_incompatible_floor={floor} original_true_relative_rhs={original} "
-        f"accepted={accepted} status=0 iterations=27"
+        "COUPLED_NESTED_PCD_FP status=0 iterations=27 "
+        "reported_residual=8e-09 reported_relative=4e-09 "
+        "original_initial_l2=2 original_true_l2=0.12 "
+        f"original_true_relative_rhs={original} "
+        "original_true_relative_initial=0.06 original_true_linf=0.05 "
+        "bilateral_deflation=1 full_rank_action=0 "
+        f"left_incompatible_floor={floor} "
+        f"projected_original_true_relative={projected} "
+        f"auxiliary_operator={operator} auxiliary_anchored=0 "
+        "preconditioner_anchored=1 "
+        f"auxiliary_true_relative_rhs={aux} auxiliary_anchors=3 "
+        f"accepted={accepted}"
     )
 
 
