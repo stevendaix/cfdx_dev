@@ -159,6 +159,32 @@ class TestProducerLog(RejectMixin, unittest.TestCase):
         base = self.accept_text(log_text(implicit=False), implicit=False)
         self.assertEqual(base["updates"], [])
 
+    def test_inner_and_returned_residuals_are_independent(self):
+        for implicit in (True, False):
+            with self.subTest(implicit=implicit):
+                text = log_text(implicit=implicit)
+                for it in (1, 10):
+                    text = text.replace(
+                        diag(it),
+                        diag(it, k_raw="9.000000000e-01", omega_raw="3.000000000e+01"),
+                    )
+                result = self.accept_text(text, implicit=implicit)
+                self.assertEqual(result["k_final_raw"], 0.01)
+                self.assertEqual(result["omega_final_raw"], 40.0)
+                self.reject_text(
+                    text.replace(
+                        "k_residual=1.000000000e-02", "k_residual=9.000000000e-01"
+                    ),
+                    implicit=implicit,
+                )
+                self.reject_text(
+                    text.replace(
+                        "omega_residual=4.000000000e+01",
+                        "omega_residual=3.000000000e+01",
+                    ),
+                    implicit=implicit,
+                )
+
     def test_valid_early_stall_has_only_first_diagnostic(self):
         result = self.accept_text(log_text(iterations=8))
         self.assertEqual(sorted(result["samples"]), [1])

@@ -152,6 +152,16 @@ class TestParsing(RejectMixin, unittest.TestCase):
         self.assertEqual(len(result["diagnostics"]), 2)
         self.assertEqual(len(result["budgets"]), 4)
 
+    def test_inner_and_returned_residuals_are_independent(self):
+        text = log_text(k_raw="9.000000000e+00", omega_raw="3.000000000e+00")
+        result = self.accept_text(text)
+        self.assertEqual(result["diagnostics"][-1]["k_raw"], "9.000000000e+00")
+        self.assertEqual(
+            result["diagnostics"][-1]["k_returned_nonlinear_raw"], "1.000000000e+00"
+        )
+        self.reject_text(text.replace("k_residual=1", "k_residual=9"))
+        self.reject_text(text.replace("omega_residual=2", "omega_residual=3"))
+
     def test_parse_line_junk_token(self):
         with self.assertRaises(ValueError):
             parse_line("SST_CELL_BUDGET iteration=1 junk")
@@ -239,7 +249,8 @@ class TestParsing(RejectMixin, unittest.TestCase):
             {"k_reference_scale": "-1.000000000e-03"},
             {"k_linear_status": "forged"},
             {"relative_criterion": "2"},
-            {"k_raw": "9.000000000e+00"},
+            {"k_raw": "-9.000000000e+00"},
+            {"k_returned_nonlinear_raw": "-9.000000000e+00"},
             {"floor_k": "-1"},
             {"picard_damping": "2.000000000e+00"},
             {"linear_relaxation": "0.000000000e+00"},

@@ -144,9 +144,10 @@ class ResultWatcher:
             return self._signature
         return tuple(sorted(entries))
 
-    def _launch_locked(self) -> None:
+    def _launch_locked(self, *, reset_signature: bool = True) -> None:
         """Start the polling thread; caller must hold ``_lock``."""
-        self._signature = self._signature_for()
+        if reset_signature:
+            self._signature = self._signature_for()
         self._stop.clear()
         self._thread = threading.Thread(
             target=self._watch, name="cfdx-result-watcher", daemon=True
@@ -187,13 +188,15 @@ class ResultWatcher:
                 # silently while _desired_running stayed True. The
                 # relaunched thread waits a full interval before its
                 # first scan, so a persistently dying callback cannot
-                # spin, and the signature is recomputed at launch so
-                # the same change is not reported again.
+                # spin. Preserve the last delivered signature on recovery:
+                # recomputing it would lose changes during the dying callback.
+                # An explicit start after stop still takes a fresh baseline.
                 if self._desired_running and (
                     self._restart_pending or not self._stop.is_set()
                 ):
+                    reset_signature = self._restart_pending
                     self._restart_pending = False
-                    self._launch_locked()
+                    self._launch_locked(reset_signature=reset_signature)
 
     def stop(self, timeout: float = 2.0) -> None:
         # Validate fully before signalling, so a rejected timeout leaves

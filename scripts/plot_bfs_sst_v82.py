@@ -426,13 +426,8 @@ def _validate_diagnostic(row):
         _count(row[field], field, 10**9)
     for field in ("finite_events", "floor_k", "floor_omega"):
         _count(row[field], field)
-    # The producer prints the same inner residual twice at equal precision.
-    if _number(row["k_raw"], "k_raw") != _number(
-        row["k_returned_nonlinear_raw"], "k_returned_nonlinear_raw"
-    ) or _number(row["omega_raw"], "omega_raw") != _number(
-        row["omega_returned_nonlinear_raw"], "omega_returned_nonlinear_raw"
-    ):
-        _fail("SST raw and returned residuals disagree")
+    # Inner residuals describe the undamped candidate; returned nonlinear
+    # residuals describe the independently reassembled current state.
     return iteration
 
 
@@ -608,8 +603,8 @@ def parse_private_cycle(path, *, implicit=False):
             _fail("SST floor events disagree between diagnostic and end")
     if iterations == _BUDGET:
         for end_value, diag_field in (
-            (k_final, "k_raw"),
-            (omega_final, "omega_raw"),
+            (k_final, "k_returned_nonlinear_raw"),
+            (omega_final, "omega_returned_nonlinear_raw"),
         ):
             diag_value = _number(diagnostics[-1][diag_field], diag_field)
             if abs(end_value - diag_value) > max(1e-15, 2e-5 * abs(diag_value)):
