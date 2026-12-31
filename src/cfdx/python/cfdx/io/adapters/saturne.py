@@ -48,8 +48,11 @@ import ast
 import io
 import json
 import math
+import os
 import re
 import tokenize
+import unicodedata
+from collections import deque
 from pathlib import Path
 from xml.etree import ElementTree as ET
 
@@ -69,6 +72,175 @@ from cfdx.io.schema import (
     CaseSetup,
     MaterialSpec,
 )
+
+# Bounds aligned with the neighbouring io modules (schema/converter:
+# path/text 4096, collections and gap findings 100_000, mapping-rules
+# file 16 MiB, pipeline cell blocks 256, interfaces point elements
+# 100M). A setup file or directory scan must stay a bounded
+# intermediate representation: distinct entries/BCs/materials/exports
+# in a hostile or corrupted input cannot grow the setup past the
+# schema cap, and the supported gap findings leave room for the
+# truncation note and the blocking findings that must always be
+# recorded (or, when the report is already full, for the return value
+# to carry the blocking outcome on its own).
+_MAX_PATH_CHARS = 4096
+_MAX_TEXT_CHARS = 4096
+_MAX_ITEMS = 100_000
+_MAX_FILE_BYTES = 16 * 1024 * 1024
+_MAX_DIR_ENTRIES = 100_000
+_MAX_XML_ELEMENTS = 100_000
+_MAX_XML_DEPTH = 10_000
+_MAX_GAP_SUPPORTED = 99_980
+_MAX_CANDIDATE_NAMES = 20
+_MAX_CELL_BLOCKS = 256
+_MAX_POINT_ELEMENTS = 100_000_000
+_MAX_FIELD_ELEMENTS = 100_000_000
+_SCAN_BLOCK_ELEMENTS = 65_536
+_UNCLEAN_CATEGORIES = frozenset({"Cc", "Cf", "Cs", "Zl", "Zp"})
+
+
+def _type_name(value: object) -> str:
+    name = type(value).__name__
+    if type(name) is str and len(name) <= 64 and name.isprintable():
+        return name
+    return "object"
+
+
+def _is_clean_text(raw: object, limit: int = _MAX_TEXT_CHARS) -> bool:
+    """Text the setup schema can store and a report can print.
+
+    Control/format/line-separator characters and lone surrogates are
+    rejected by the schema's text contract, so accepting them here
+    only moved the failure to a raw ``ValidationError`` when the value
+    was recorded (or a raw gap-report ``ValueError`` when it was not).
+    """
+    return (
+        type(raw) is str
+        and len(raw) <= limit
+        and not any(unicodedata.category(char) in _UNCLEAN_CATEGORIES for char in raw)
+    )
+
+
+def _checked_path(path: str | Path, name: str = "case_path") -> Path:
+    """Resolve a path argument exactly once, fail closed.
+
+    Exact text only: a ``str`` subclass can hook the operations
+    ``Path`` performs on it, and a hostile ``__fspath__`` must surface
+    as a clean ``TypeError``, never as whatever it raises.
+    ``str(bytes)`` would silently turn b"/tmp/case.xml" into the
+    literal path "b'/tmp/case.xml'"; reject non-path types instead.
+    ``~`` expansion is preserved from the historical behaviour, then
+    re-checked: the expanded path is what gets stored. The value is
+    never echoed: it can be arbitrarily long.
+    """
+    if type(path) is str:
+        raw = path
+    elif isinstance(path, os.PathLike):
+        try:
+            raw = os.fspath(path)
+        except Exception:  # noqa: BLE001 - hostile hook, fail closed
+            raise TypeError(
+                f"{name} must be a string or path, got {_type_name(path)}"
+            ) from None
+        if type(raw) is not str:
+            raise TypeError(f"{name} must be a text path, not bytes")
+    else:
+        raise TypeError(f"{name} must be a string or path, got {_type_name(path)}")
+    if not raw.strip():
+        raise ValueError(f"{name} must not be empty")
+    if len(raw) > _MAX_PATH_CHARS:
+        raise ValueError(f"{name} exceeds {_MAX_PATH_CHARS} characters")
+    if not _is_clean_text(raw, _MAX_PATH_CHARS):
+        raise ValueError(f"{name} contains control or format characters")
+    try:
+        expanded = str(Path(raw).expanduser())
+    except (OSError, RuntimeError):
+        raise ValueError(f"{name} cannot be expanded") from None
+    if len(expanded) > _MAX_PATH_CHARS or not _is_clean_text(expanded, _MAX_PATH_CHARS):
+        raise ValueError(f"{name} is not representable in the case setup")
+    return Path(expanded)
+
+
+def _safe_name(name: str) -> str:
+    """A directory entry name that can always enter a gap detail."""
+    return "".join(
+        char
+        if unicodedata.category(char) not in _UNCLEAN_CATEGORIES
+        else f"\\u{ord(char):04x}"
+        for char in name
+    )[:_MAX_TEXT_CHARS]
+
+
+def _bounded_error(exc: BaseException) -> str:
+    """Bounded, sanitised error text for metadata and gap details.
+
+    Parser errors embed the offending input (a 20 000-digit density
+    used to overflow the gap detail limit and crash ``convert()``
+    while recording why the file was rejected).
+    """
+    try:
+        text = str(exc)
+    except Exception:  # noqa: BLE001 - untrusted __str__
+        text = _type_name(exc)
+    cleaned = "".join(
+        char
+        if unicodedata.category(char) not in _UNCLEAN_CATEGORIES
+        else f"\\u{ord(char):04x}"
+        for char in text[:1024]
+    )
+    return cleaned if len(text) <= 1024 else cleaned[:1023] + "…"
+
+
+def _record(gap: GapAnalysis, method: str, *args: str) -> bool:
+    """Record a finding; recording must never itself crash the adapter.
+
+    A gap report already at the findings cap (reused result, or tens
+    of thousands of BCs) used to make the recording raise
+    ``ValueError`` and lose the conversion entirely.
+    """
+    try:
+        getattr(gap, method)(*args)
+    except (AttributeError, TypeError, ValueError):
+        return False
+    return True
+
+
+def _probe(path: Path, method: str) -> bool:
+    # A component longer than the filesystem limit raises
+    # ENAMETOOLONG from stat instead of answering False.
+    try:
+        return bool(getattr(path, method)())
+    except OSError:
+        return False
+
+
+def _read_bounded_file(path: Path) -> tuple[bytes | None, str]:
+    """Bounded regular-file read: ``(raw, "ok")`` or ``(None, status)``.
+
+    Only regular files are read: opening a FIFO/device would block
+    forever waiting for a writer. Status is one of ``"missing"``
+    (absent or not a regular file), ``"oversized"`` or
+    ``"unreadable"``.
+    """
+    if not _probe(path, "is_file"):
+        return None, "missing"
+    try:
+        with path.open("rb") as stream:
+            raw = stream.read(_MAX_FILE_BYTES + 1)
+    except OSError:
+        return None, "unreadable"
+    if len(raw) > _MAX_FILE_BYTES:
+        return None, "oversized"
+    return raw, "ok"
+
+
+def _shown_names(names: list[str]) -> str:
+    """Bounded, sanitised name list for a gap detail."""
+    shown = ", ".join(_safe_name(name) for name in names[:_MAX_CANDIDATE_NAMES])
+    if len(names) > _MAX_CANDIDATE_NAMES:
+        shown += f", and {len(names) - _MAX_CANDIDATE_NAMES} more"
+    return shown
+
 
 # XML element name → (section, field) for Code_Saturne
 _SATURNE_XML_MAP: dict[str, tuple[str, str]] = {
@@ -122,12 +294,17 @@ def _material_property(attrib: dict, name: str) -> float:
     raw = (attrib.get(name) or "").strip()
     if not raw:
         return 0.0
+    # Never echo an unbounded value into the error: it used to flow
+    # into source_metadata and overflow the gap detail limit.
+    shown = f": {raw!r}" if len(raw) <= 64 and _is_clean_text(raw) else ""
+    if len(raw) > _MAX_TEXT_CHARS:
+        raise ValueError(f"invalid Code_Saturne material {name}{shown}")
     try:
         value = float(raw)
     except ValueError:
-        raise ValueError(f"invalid Code_Saturne material {name}: {raw!r}") from None
+        raise ValueError(f"invalid Code_Saturne material {name}{shown}") from None
     if not math.isfinite(value) or value < 0.0:
-        raise ValueError(f"invalid Code_Saturne material {name}: {raw!r}")
+        raise ValueError(f"invalid Code_Saturne material {name}{shown}")
     return value
 
 
@@ -178,12 +355,26 @@ class SaturneAdapter(SolverAdapter):
     format_name = "saturne_xml_py"
 
     def __init__(self, rules: MappingRules | None = None) -> None:
-        self.rules = rules or MappingRules.load_default()
+        if rules is not None and type(rules) is not MappingRules:
+            # A wrong-typed rules object used to be accepted here and
+            # crash mid-parse on the first lookup; a falsy one was
+            # silently replaced by the defaults. Exact type only: a
+            # subclass can override the lookups and leak its own
+            # error mid-parse.
+            raise TypeError(
+                f"rules must be a MappingRules or None, got {_type_name(rules)}"
+            )
+        self.rules = rules if rules is not None else MappingRules.load_default()
+        self._reset_state()
+
+    def _reset_state(self) -> None:
         self.setup = CaseSetup(
             source=SourceInfo(solver="Code_Saturne", format="saturne_xml_py")
         )
         self._entries: list[dict] = []
         self._neutral_files: list[str] = []
+        self._neutral_unclean = 0
+        self._scan_truncated = False
         # Status of the Python setup extraction. "status" is always one of:
         #   "not_attempted" — no Python case file was present
         #   "partial"        — literal case.set() calls were extracted, but the
@@ -197,25 +388,96 @@ class SaturneAdapter(SolverAdapter):
             "unresolved": {},
         }
 
-    def detect_source(self, case_path: str, info: SourceInfo) -> bool:
-        p = Path(str(case_path)).expanduser()
-        candidates: list[Path] = []
-        if p.is_file():
-            candidates.append(p)
-        elif p.is_dir():
-            candidates = sorted(
-                f
-                for f in p.iterdir()
-                if f.is_file() and f.suffix.lower() in (".xml", ".py")
+    def _checked_rules(self) -> None:
+        # Rules replaced after construction are re-checked, not
+        # trusted: a subclass lookup used to leak its own error
+        # mid-parse instead of failing at the call site.
+        if type(self.rules) is not MappingRules:
+            raise TypeError(
+                f"rules must be a MappingRules, got {_type_name(self.rules)}"
             )
+
+    def _checked_setup(self) -> None:
+        if type(self.setup) is not CaseSetup:
+            raise TypeError(f"setup must be a CaseSetup, got {_type_name(self.setup)}")
+
+    @staticmethod
+    def _checked_result(result: ConversionResult) -> None:
+        # Exact type only: a subclass can hook assignment and leak
+        # its own error instead of recording the conversion.
+        if type(result) is not ConversionResult:
+            raise TypeError(
+                f"result must be a ConversionResult, got {_type_name(result)}"
+            )
+
+    def _scan_directory(self, directory: Path) -> dict:
+        """One bounded pass over a case directory.
+
+        Examines at most ``_MAX_DIR_ENTRIES`` entries (the converter's
+        directory-scan cap) and collects only what the adapter needs:
+        sorted .xml/.py candidates and clean neutral exports.
+        Unrepresentable neutral names are counted, not stored: their
+        path could never enter the setup or a gap detail. A truncated
+        or unreadable scan is flagged so ``convert()`` can fail
+        closed instead of silently picking from a partial listing.
+        """
+        candidates: list[Path] = []
+        neutral: list[str] = []
+        neutral_unclean = 0
+        truncated = False
+        try:
+            entries = directory.iterdir()
+            for index, entry in enumerate(entries):
+                if index >= _MAX_DIR_ENTRIES:
+                    truncated = True
+                    break
+                if not _probe(entry, "is_file"):
+                    continue
+                suffix = entry.suffix.lower()
+                if suffix in (".xml", ".py"):
+                    candidates.append(entry)
+                elif suffix in _SATURNE_RESULT_EXTS:
+                    if _is_clean_text(str(entry), _MAX_PATH_CHARS):
+                        if len(neutral) < _MAX_ITEMS:
+                            neutral.append(str(entry))
+                    else:
+                        neutral_unclean += 1
+        except OSError:
+            truncated = True
+        candidates.sort(key=str)
+        neutral.sort()
+        return {
+            "candidates": candidates,
+            "neutral": neutral,
+            "neutral_unclean": neutral_unclean,
+            "truncated": truncated,
+        }
+
+    def detect_source(self, case_path: str | Path, info: SourceInfo) -> bool:
+        if type(info) is not SourceInfo:
+            raise TypeError(f"info must be a SourceInfo, got {_type_name(info)}")
+        p = _checked_path(case_path)
+        candidates: list[Path] = []
+        if _probe(p, "is_file"):
+            candidates.append(p)
+        elif _probe(p, "is_dir"):
+            candidates = self._scan_directory(p)["candidates"]
         else:
-            for f in (p, Path(str(p) + ".xml"), Path(str(p) + ".py")):
-                if f.is_file():
-                    candidates.append(f)
+            for suffix in (".xml", ".py"):
+                sibling = Path(str(p) + suffix)
+                if _is_clean_text(str(sibling), _MAX_PATH_CHARS) and _probe(
+                    sibling, "is_file"
+                ):
+                    candidates.append(sibling)
 
         for cand in candidates:
             suffix = cand.suffix.lower()
             if suffix not in (".xml", ".py"):
+                continue
+            if not _is_clean_text(str(cand), _MAX_PATH_CHARS):
+                # A candidate whose name the setup cannot store is
+                # skipped, not crashed on; a clean sibling can still
+                # identify the case.
                 continue
             try:
                 with cand.open("rb") as f:
@@ -245,33 +507,44 @@ class SaturneAdapter(SolverAdapter):
         return False
 
     def convert(self, case_path: str | Path, result: ConversionResult) -> bool:
-        # A conversion never inherits entries/BCs/materials from a previous
-        # parse or conversion on the same adapter instance.
-        self.setup = CaseSetup(
-            source=SourceInfo(solver="Code_Saturne", format="saturne_xml_py")
+        self._checked_result(result)
+        self._checked_rules()
+        base = _checked_path(case_path)
+        # A conversion never inherits entries/BCs/materials from a
+        # previous parse or conversion on the same adapter instance,
+        # and never leaves a previous result's fields/mesh visible.
+        self._reset_state()
+        result.setup = None
+        result.source = SourceInfo(
+            solver="Code_Saturne", format="saturne_xml_py", version="unknown"
         )
-        self._entries = []
-        self._neutral_files = []
-        self._python_extraction = {
-            "status": "not_attempted",
-            "entries": 0,
-            "unresolved": {},
-        }
-        base = Path(str(case_path)).expanduser()
+        result.mesh = None
+        result.scalar_fields = []
+        result.vec_fields = []
+        result.available_fields = {}
+        result.field_data_source = ""
+
         xml_file: Path | None = None
         py_file: Path | None = None
+        neutral_dir: Path | None = None
+        scan: dict | None = None
 
-        if base.is_file():
+        if _probe(base, "is_file"):
             if base.suffix.lower() == ".xml":
                 xml_file = base
             elif base.suffix.lower() == ".py":
                 py_file = base
-        elif base.is_dir():
-            # Sorted, case-insensitive candidates: the same deterministic
-            # choice detect_source() makes, not filesystem glob order.
-            files = sorted(f for f in base.iterdir() if f.is_file())
-            xml_candidates = [f for f in files if f.suffix.lower() == ".xml"]
-            py_candidates = [f for f in files if f.suffix.lower() == ".py"]
+            neutral_dir = base.parent
+        elif _probe(base, "is_dir"):
+            # Sorted, case-insensitive candidates: the same
+            # deterministic choice detect_source() makes, not
+            # filesystem glob order. One bounded pass also collects
+            # the neutral exports.
+            scan = self._scan_directory(base)
+            xml_candidates = [
+                f for f in scan["candidates"] if f.suffix.lower() == ".xml"
+            ]
+            py_candidates = [f for f in scan["candidates"] if f.suffix.lower() == ".py"]
             xml_file = xml_candidates[0] if xml_candidates else None
             py_file = py_candidates[0] if py_candidates else None
         elif base.suffix.lower() == ".xml":
@@ -280,15 +553,66 @@ class SaturneAdapter(SolverAdapter):
             py_file = base
         else:
             # Mirror detect_source(): append, never replace the suffix.
-            xml_file = Path(str(base) + ".xml")
-            py_file = Path(str(base) + ".py")
+            for suffix in (".xml", ".py"):
+                sibling = Path(str(base) + suffix)
+                if not _is_clean_text(str(sibling), _MAX_PATH_CHARS):
+                    continue
+                if suffix == ".xml":
+                    xml_file = sibling
+                else:
+                    py_file = sibling
+            # A sibling setup file sits next to its neutral exports,
+            # exactly like an explicitly named case file.
+            if (xml_file is not None and _probe(xml_file, "is_file")) or (
+                py_file is not None and _probe(py_file, "is_file")
+            ):
+                neutral_dir = base.parent
+
+        if scan is None and neutral_dir is not None:
+            scan = self._scan_directory(neutral_dir)
+        if scan is not None:
+            self._neutral_files = scan["neutral"]
+            self._neutral_unclean = scan["neutral_unclean"]
+            self._scan_truncated = scan["truncated"]
+
+        blocking = False
+        gap = result.gap_report
+
+        if self._scan_truncated:
+            # The deterministic xml/py choice and the neutral list
+            # cannot be guaranteed from a partial listing.
+            blocking = True
+            _record(
+                gap,
+                "unsupported_blocking",
+                "config",
+                "saturne_scan",
+                f"Case directory scan truncated at {_MAX_DIR_ENTRIES} "
+                "entries (or unreadable); setup and neutral-export "
+                "selection cannot be guaranteed",
+                "Pass the intended .xml/.py case file explicitly",
+            )
 
         # Parse XML
-        if xml_file and xml_file.exists():
+        if xml_file is not None and not _is_clean_text(str(xml_file), _MAX_PATH_CHARS):
+            blocking = True
+            _record(
+                gap,
+                "unsupported_blocking",
+                "config",
+                "saturne_xml",
+                "Code_Saturne XML setup file name is not representable "
+                f"in the case setup: {_safe_name(xml_file.name)}",
+                "Rename the XML setup file and re-run the conversion",
+            )
+        elif xml_file is not None and _probe(xml_file, "exists"):
             if not self.parse_xml_setup(str(xml_file)):
                 # A present-but-invalid XML setup must not silently degrade
                 # to invented physics/materials with a successful convert().
-                result.gap_report.unsupported_blocking(
+                blocking = True
+                _record(
+                    gap,
+                    "unsupported_blocking",
                     "config",
                     "saturne_xml",
                     f"Cannot parse Code_Saturne XML setup file: {xml_file}: "
@@ -297,7 +621,9 @@ class SaturneAdapter(SolverAdapter):
                     "material density/viscosity) and re-run the conversion",
                 )
         else:
-            result.gap_report.unsupported_nonblocking(
+            _record(
+                gap,
+                "unsupported_nonblocking",
                 "config",
                 "saturne_xml",
                 f"No Code_Saturne XML setup file found at {xml_file}",
@@ -305,47 +631,80 @@ class SaturneAdapter(SolverAdapter):
             )
 
         # Parse Python
-        if py_file and py_file.exists():
+        if py_file is not None and not _is_clean_text(str(py_file), _MAX_PATH_CHARS):
+            blocking = True
+            _record(
+                gap,
+                "unsupported_blocking",
+                "config",
+                "saturne_py",
+                "Code_Saturne Python setup file name is not "
+                f"representable in the case setup: {_safe_name(py_file.name)}",
+                "Rename the Python setup file and re-run the conversion",
+            )
+        elif py_file is not None and _probe(py_file, "exists"):
             if not self.parse_python_setup(str(py_file)):
-                result.gap_report.unsupported_blocking(
+                blocking = True
+                _record(
+                    gap,
+                    "unsupported_blocking",
                     "config",
                     "saturne_py",
                     f"Cannot read Code_Saturne Python setup file: {py_file}",
                     "Verify the case script is readable and re-run the conversion",
                 )
         else:
-            result.gap_report.unsupported_nonblocking(
+            _record(
+                gap,
+                "unsupported_nonblocking",
                 "config",
                 "saturne_py",
                 f"No Code_Saturne Python setup file found at {py_file}",
                 "Code_Saturne Python setup is optional; some BCs may be approximated",
             )
 
-        # Detect neutral mesh exports
-        self._detect_neutral_exports(base)
-
-        result.source = self.setup.source
+        # Copies, not aliases: mutating the adapter (or reusing it)
+        # must not rewrite a result already handed out.
+        result.source = self.setup.source.model_copy(deep=True)
         result.setup = self.setup.model_copy(deep=True)
 
         # Mesh: only reported when a neutral export is available. Detection is
-        # not parsing — no mesh geometry is read during convert().
+        # not parsing — no mesh geometry is read during convert(). The
+        # missing-export blocking finding is recorded once, by
+        # _populate_gap_report(); ``blocking`` here carries it even
+        # when a full gap report cannot record it.
         if self._neutral_files:
-            result.gap_report.approximated(
+            _record(
+                gap,
+                "approximated",
                 "mesh",
                 "neutral_export",
                 f"Detected {len(self._neutral_files)} neutral mesh export(s) "
-                f"({', '.join(self._neutral_files)}); file presence only, mesh not read",
+                f"({_shown_names(self._neutral_files)}); file presence only, "
+                "mesh not read",
                 "Call import_results() on a readable export (.vtk/.vtu) to load mesh and field data",
             )
         else:
-            result.gap_report.unsupported_blocking(
+            blocking = True
+        if self._neutral_unclean:
+            _record(
+                gap,
+                "unsupported_nonblocking",
                 "mesh",
-                "neutral_mesh",
-                "No neutral mesh export (MED/CGNS/VTK/EnSight) found for Code_Saturne mesh import",
-                "Export mesh via: Computation → Export → Select format (MED, CGNS, VTK, EnSight)",
+                "neutral_export",
+                f"{self._neutral_unclean} neutral export(s) have names "
+                "that are not representable in the case setup and were "
+                "not recorded",
+                "Rename the neutral export(s) and re-run the conversion",
             )
 
-        self._populate_gap_report(result.gap_report)
+        blocking = self._populate_gap_report(gap) or blocking
+        try:
+            recorded_blocking = gap.has_blocking()
+        except Exception:  # noqa: BLE001 - corrupted report, fail closed
+            recorded_blocking = True
+        return not blocking and not recorded_blocking
+
         return not result.gap_report.has_blocking()
 
     def _reset_xml_state(self) -> None:
@@ -455,27 +814,52 @@ class SaturneAdapter(SolverAdapter):
                         self.setup.end_time = number
         return invalid_python
 
-    def parse_xml_setup(self, xml_file: str) -> bool:
+    def _fail_xml(self, message: str) -> bool:
+        """Reject the XML file leaving no half-parsed setup behind."""
+        self._reset_xml_state()
+        self._apply_physics(xml_strict=False)
+        self.setup.source_metadata = {
+            **self.setup.source_metadata,
+            "xml_parse_error": message,
+        }
+        return False
+
+    def parse_xml_setup(self, xml_file: str | Path) -> bool:
+        self._checked_rules()
+        self._checked_setup()
+        path = _checked_path(xml_file, "xml_file")
         # Replacing (not appending to) the previous XML state: a failed
         # re-parse must not leave the previous file's BCs/materials live.
         self._reset_xml_state()
-        try:
-            tree = ET.parse(xml_file)
-        except (ET.ParseError, OSError) as exc:
-            self._apply_physics(xml_strict=False)
-            self.setup.source_metadata = {
-                **self.setup.source_metadata,
-                "xml_parse_error": f"invalid XML structure: {exc}",
-            }
-            return False
+        raw, status = _read_bounded_file(path)
+        if raw is None:
+            if status == "oversized":
+                return self._fail_xml(f"XML setup file exceeds {_MAX_FILE_BYTES} bytes")
+            return self._fail_xml("invalid XML structure: cannot read file")
 
-        root = tree.getroot()
         seen_bc_names: set[str] = set()
         seen_material_names: set[str] = set()
 
-        def _walk(elem: ET.Element) -> None:
-            tag = elem.tag.split("}")[-1].lower()
-            text = (elem.text or "").strip()
+        def _add_entry(key: str, value: str, attributes: dict) -> None:
+            value = value.strip()
+            if not _is_clean_text(value):
+                raise ValueError(
+                    f"Code_Saturne XML value for {key} is not "
+                    "representable in the case setup"
+                )
+            if len(self._entries) >= _MAX_ITEMS:
+                raise ValueError(f"Code_Saturne XML setup exceeds {_MAX_ITEMS} entries")
+            self._entries.append(
+                {
+                    "key": key,
+                    "value": value,
+                    "section": _SATURNE_XML_MAP[key][0],
+                    "attributes": attributes,
+                }
+            )
+
+        def _start(elem: ET.Element) -> None:
+            tag = elem.tag.split("}")[-1].lower() if type(elem.tag) is str else ""
             # Attribute names are matched case-insensitively; conflicting
             # case variants of the same attribute are an error, not a coin
             # flip over dict order.
@@ -484,44 +868,46 @@ class SaturneAdapter(SolverAdapter):
                 lowered = attr_name.lower()
                 if lowered in attrib and attrib[lowered] != attr_val:
                     raise ValueError(
-                        f"conflicting Code_Saturne XML attribute {lowered}: "
-                        f"{attrib[lowered]!r} vs {attr_val!r}"
+                        f"conflicting Code_Saturne XML attribute {lowered}"
                     )
                 attrib[lowered] = attr_val
 
-            for attr_name, attr_val in attrib.items():
-                if attr_name in _SATURNE_XML_MAP:
-                    sec, _field = _SATURNE_XML_MAP[attr_name]
-                    self._entries.append(
-                        {
-                            "key": attr_name,
-                            "value": attr_val.strip(),
-                            "section": sec,
-                            "attributes": dict(attrib),
-                        }
-                    )
-
-            if tag in _SATURNE_XML_MAP:
-                sec, _field = _SATURNE_XML_MAP[tag]
-                self._entries.append(
-                    {
-                        "key": tag,
-                        "value": text,
-                        "section": sec,
-                        "attributes": dict(attrib),
-                    }
-                )
+            # Only mapped attributes are retained on entries: copying
+            # every attribute of every element made the retained state
+            # proportional to irrelevant input text.
+            mapped_attrib = {
+                name: attrib[name].strip()
+                for name in attrib
+                if name in _SATURNE_XML_MAP
+            }
+            for attr_name, attr_val in mapped_attrib.items():
+                _add_entry(attr_name, attr_val, dict(mapped_attrib))
 
             if tag in ("boundary", "boundary_condition"):
                 name = (attrib.get("name") or attrib.get("marker") or "").strip()
                 if not name:
                     raise ValueError("Code_Saturne boundary condition without a name")
+                if not _is_clean_text(name):
+                    raise ValueError(
+                        "Code_Saturne boundary condition name is not "
+                        "representable in the case setup"
+                    )
                 if name.lower() in seen_bc_names:
                     raise ValueError(
                         f"duplicate Code_Saturne boundary condition {name!r}"
                     )
+                if len(self.setup.boundary_conditions) >= _MAX_ITEMS:
+                    raise ValueError(
+                        f"Code_Saturne XML setup exceeds {_MAX_ITEMS} "
+                        "boundary conditions"
+                    )
                 seen_bc_names.add(name.lower())
                 type_raw = (attrib.get("type") or attrib.get("bc_type") or "").strip()
+                if not _is_clean_text(type_raw):
+                    raise ValueError(
+                        "Code_Saturne boundary condition type is not "
+                        "representable in the case setup"
+                    )
                 bc = BoundarySpec(
                     patch_name=name,
                     source_zone_name=name,
@@ -542,8 +928,17 @@ class SaturneAdapter(SolverAdapter):
             # instead of being silently dropped to 0.0.
             if tag in ("material", "fluid"):
                 name = (attrib.get("name") or "fluid").strip() or "fluid"
+                if not _is_clean_text(name):
+                    raise ValueError(
+                        "Code_Saturne material name is not representable "
+                        "in the case setup"
+                    )
                 if name.lower() in seen_material_names:
                     raise ValueError(f"duplicate Code_Saturne material {name!r}")
+                if len(self.setup.materials) >= _MAX_ITEMS:
+                    raise ValueError(
+                        f"Code_Saturne XML setup exceeds {_MAX_ITEMS} materials"
+                    )
                 seen_material_names.add(name.lower())
                 viscosity = _material_property(attrib, "viscosity")
                 alias = _material_property(attrib, "dynamic_viscosity")
@@ -559,27 +954,57 @@ class SaturneAdapter(SolverAdapter):
                 )
                 self.setup.materials.append(mat)
 
-            for child in elem:
-                _walk(child)
+        def _end(elem: ET.Element) -> None:
+            tag = elem.tag.split("}")[-1].lower() if type(elem.tag) is str else ""
+            if tag in _SATURNE_XML_MAP:
+                _add_entry(tag, elem.text or "", {})
 
+        # Streaming parse with cleared elements: building the whole
+        # tree (and walking it recursively) made retained memory and
+        # stack depth proportional to a hostile file — deeply nested
+        # XML used to crash with a raw RecursionError. Element count
+        # and depth are capped; expat's own entity-amplification
+        # limit rejects billion-laughs inputs as parse errors.
+        depth = 0
+        elements = 0
         try:
-            _walk(root)
+            context = ET.iterparse(io.BytesIO(raw), events=("start", "end"))
+            for event, elem in context:
+                if event == "start":
+                    depth += 1
+                    elements += 1
+                    if depth > _MAX_XML_DEPTH:
+                        raise ValueError(
+                            f"Code_Saturne XML nesting exceeds {_MAX_XML_DEPTH} levels"
+                        )
+                    if elements > _MAX_XML_ELEMENTS:
+                        raise ValueError(
+                            f"Code_Saturne XML setup exceeds "
+                            f"{_MAX_XML_ELEMENTS} elements"
+                        )
+                    _start(elem)
+                else:
+                    _end(elem)
+                    depth -= 1
+                    elem.clear()
             self._apply_physics(xml_strict=True)
-        except ValueError as exc:
+        except ET.ParseError as exc:
+            return self._fail_xml(f"invalid XML structure: {_bounded_error(exc)}")
+        except (ValueError, RecursionError) as exc:
             # A rejected file leaves no half-parsed setup behind.
-            self._reset_xml_state()
-            self._apply_physics(xml_strict=False)
-            self.setup.source_metadata = {
-                **self.setup.source_metadata,
-                "xml_parse_error": str(exc),
-            }
-            return False
+            return self._fail_xml(_bounded_error(exc))
 
-        self.setup.source.case_path = xml_file
-        self.setup.source.case_name = Path(xml_file).stem
+        self.setup.source.case_path = str(path)
+        self.setup.source.case_name = path.stem
         return True
 
-    def parse_python_setup(self, py_file: str) -> bool:
+    def _record_python_extraction(self) -> None:
+        self.setup.source_metadata = {
+            **self.setup.source_metadata,
+            "python_extraction": json.dumps(self._python_extraction, sort_keys=True),
+        }
+
+    def parse_python_setup(self, py_file: str | Path) -> bool:
         """Syntactically extract literal ``case.set()`` calls from a case script.
 
         This is *syntactic extraction only*, not a validated setup mapping: the
@@ -590,60 +1015,26 @@ class SaturneAdapter(SolverAdapter):
         See the module docstring for the full statement of the limitation and
         ``_PYTHON_UNRESOLVABLE_PATTERNS`` for what gets skipped.
         """
+        self._checked_rules()
+        self._checked_setup()
+        path = _checked_path(py_file, "py_file")
         # Replacing the previous Python state, as in parse_xml_setup().
         self._entries = [e for e in self._entries if e["section"] != "python"]
-        try:
-            text = Path(py_file).read_text(errors="replace")
-        except OSError:
+        raw, status = _read_bounded_file(path)
+        if raw is None:
+            oversized = status == "oversized"
             self._python_extraction = {
-                "status": "not_attempted",
+                "status": "partial" if oversized else "not_attempted",
                 "entries": 0,
-                "unresolved": {},
+                "unresolved": {"oversized_script": 1} if oversized else {},
                 "unresolved_case_set_calls": 0,
-                "file": str(py_file),
+                "file": str(path),
             }
-            self.setup.source_metadata = {
-                **self.setup.source_metadata,
-                "python_extraction": json.dumps(
-                    self._python_extraction, sort_keys=True
-                ),
-            }
+            self._record_python_extraction()
             self._apply_physics(xml_strict=False)
             return False
-
-        try:
-            tokens = list(tokenize.generate_tokens(io.StringIO(text).readline))
-        except (tokenize.TokenError, SyntaxError, ValueError) as exc:
-            self._python_extraction = {
-                "status": "partial",
-                "entries": 0,
-                "unresolved": {"unparseable_script": 1},
-                "unresolved_case_set_calls": 0,
-                "file": str(py_file),
-                "error": str(exc),
-            }
-            self.setup.source_metadata = {
-                **self.setup.source_metadata,
-                "python_extraction": json.dumps(
-                    self._python_extraction, sort_keys=True
-                ),
-            }
-            self._apply_physics(xml_strict=False)
-            return False
-
-        significant = [
-            tok
-            for tok in tokens
-            if tok.type
-            not in (
-                tokenize.COMMENT,
-                tokenize.NL,
-                tokenize.NEWLINE,
-                tokenize.INDENT,
-                tokenize.DEDENT,
-                tokenize.ENCODING if hasattr(tokenize, "ENCODING") else -1,
-            )
-        ]
+        # Universal newlines, as read_text() used to provide.
+        text = raw.decode(errors="replace").replace("\r\n", "\n").replace("\r", "\n")
 
         def _literal(tok: tokenize.TokenInfo) -> str | None:
             if tok.type == tokenize.STRING:
@@ -663,78 +1054,158 @@ class SaturneAdapter(SolverAdapter):
             return None
 
         extracted: list[dict] = []
+        dropped = 0
         all_set_calls = 0
-        i = 0
-        while i < len(significant):
-            tok = significant[i]
-            is_case_set = (
-                tok.type == tokenize.NAME
-                and tok.string == "case"
-                and i + 2 < len(significant)
-                and significant[i + 1].string == "."
-                and significant[i + 2].type == tokenize.NAME
-                and significant[i + 2].string == "set"
-                and not (i > 0 and significant[i - 1].string == ".")
-            )
-            if not is_case_set:
-                i += 1
-                continue
-            all_set_calls += 1
-            # The recognised shape: case.set(<str literal>, <literal>)
-            shape = significant[i + 3 : i + 8]
-            if (
-                len(shape) == 5
-                and shape[0].string == "("
-                and shape[1].type == tokenize.STRING
-                and shape[2].string == ","
-                and shape[4].string == ")"
-            ):
-                key = _literal(shape[1])
-                value = _literal(shape[3])
-                if key is not None and value is not None and key.strip():
-                    extracted.append(
-                        {
-                            "key": key.strip(),
-                            "value": value.strip() if isinstance(value, str) else value,
-                            "section": "python",
-                            "attributes": {},
-                        }
-                    )
-                    i += 8
-                    continue
-            i += 3
-
-        self._entries.extend(extracted)
-        unresolved_calls = max(0, all_set_calls - len(extracted))
+        entry_budget = max(0, _MAX_ITEMS - len(self._entries))
 
         # Count unresolvable constructs in code only: blank out comments
-        # and string literals so their contents cannot inflate the counts.
-        code_chars = list(text)
+        # and string literals so their contents cannot inflate the
+        # counts. Segments are joined once; the previous per-character
+        # list copy made retained memory several times the file size.
         lines = text.splitlines(keepends=True)
         line_offsets = []
         offset = 0
         for line in lines:
             line_offsets.append(offset)
             offset += len(line)
-        for tok in tokens:
-            if tok.type in (tokenize.COMMENT, tokenize.STRING):
-                (srow, scol), (erow, ecol) = tok.start, tok.end
-                for row in range(srow, erow + 1):
-                    if row - 1 >= len(line_offsets):
-                        continue
-                    start_col = scol if row == srow else 0
-                    end_col = ecol if row == erow else len(lines[row - 1])
-                    base = line_offsets[row - 1]
-                    for pos in range(base + start_col, base + end_col):
-                        if pos < len(code_chars) and code_chars[pos] != "\n":
-                            code_chars[pos] = " "
-        code_only = "".join(code_chars)
+
+        def _offset(row: int, col: int) -> int:
+            if row - 1 >= len(line_offsets):
+                return len(text)
+            return min(line_offsets[row - 1] + col, len(text))
+
+        code_segments: list[str] = []
+        blanked_up_to = 0
+
+        def _blank(tok: tokenize.TokenInfo) -> None:
+            nonlocal blanked_up_to
+            start = _offset(*tok.start)
+            end = _offset(*tok.end)
+            if start < blanked_up_to:
+                return
+            code_segments.append(text[blanked_up_to:start])
+            code_segments.append(re.sub(r"[^\n]", " ", text[start:end]))
+            blanked_up_to = end
+
+        # Streaming significant-token scan with a bounded pending
+        # window: materialising every token of a large script made
+        # retained memory proportional to the token count. The
+        # recognised shape is case.set(<str literal>, <literal>);
+        # on a mismatch the pending tokens after the first are
+        # reprocessed, so a nested case.set() is still seen.
+        queue: deque[tokenize.TokenInfo] = deque()
+        pending: list[tokenize.TokenInfo] = []
+        prev_string = ""
+
+        def _abandon() -> None:
+            nonlocal pending, prev_string
+            if pending:
+                prev_string = pending[0].string
+                queue.extendleft(reversed(pending[1:]))
+            pending = []
+
+        def _feed(tok: tokenize.TokenInfo) -> None:
+            nonlocal all_set_calls, dropped, pending, prev_string
+            if not pending:
+                if (
+                    tok.type == tokenize.NAME
+                    and tok.string == "case"
+                    and prev_string != "."
+                ):
+                    pending.append(tok)
+                prev_string = tok.string
+                return
+            pending.append(tok)
+            if len(pending) == 2:
+                if tok.string != ".":
+                    _abandon()
+                return
+            if len(pending) == 3:
+                if tok.type == tokenize.NAME and tok.string == "set":
+                    all_set_calls += 1
+                else:
+                    _abandon()
+                return
+            shape_ok = (
+                (len(pending) == 4 and tok.string == "(")
+                or (len(pending) == 5 and tok.type == tokenize.STRING)
+                or (len(pending) == 6 and tok.string == ",")
+                or len(pending) == 7
+                or (len(pending) == 8 and tok.string == ")")
+            )
+            if not shape_ok:
+                _abandon()
+                return
+            if len(pending) < 8:
+                return
+            key = _literal(pending[4])
+            value = _literal(pending[6])
+            if (
+                key is not None
+                and value is not None
+                and key.strip()
+                and _is_clean_text(key.strip())
+                and _is_clean_text(value.strip())
+            ):
+                if len(extracted) < entry_budget:
+                    extracted.append(
+                        {
+                            "key": key.strip(),
+                            "value": value.strip(),
+                            "section": "python",
+                            "attributes": {},
+                        }
+                    )
+                else:
+                    dropped += 1
+            # Consumed whole, extracted or not: an oversized/unclean
+            # literal is an unresolved call, never assigned.
+            pending = []
+            prev_string = ")"
+
+        try:
+            for tok in tokenize.generate_tokens(io.StringIO(text).readline):
+                if tok.type in (tokenize.COMMENT, tokenize.STRING):
+                    _blank(tok)
+                if tok.type in (
+                    tokenize.COMMENT,
+                    tokenize.NL,
+                    tokenize.NEWLINE,
+                    tokenize.INDENT,
+                    tokenize.DEDENT,
+                    tokenize.ENCODING if hasattr(tokenize, "ENCODING") else -1,
+                    tokenize.ENDMARKER,
+                ):
+                    continue
+                queue.append(tok)
+                while queue:
+                    _feed(queue.popleft())
+        except (tokenize.TokenError, SyntaxError, ValueError) as exc:
+            self._python_extraction = {
+                "status": "partial",
+                "entries": 0,
+                "unresolved": {"unparseable_script": 1},
+                "unresolved_case_set_calls": 0,
+                "file": str(path),
+                "error": _bounded_error(exc),
+            }
+            self._record_python_extraction()
+            self._apply_physics(xml_strict=False)
+            return False
+
+        code_segments.append(text[blanked_up_to:])
+        code_only = "".join(code_segments)
+
+        self._entries.extend(extracted)
+        unresolved_calls = max(0, all_set_calls - len(extracted) - dropped)
 
         unresolved: dict[str, int] = {}
         for label, pattern in _PYTHON_UNRESOLVABLE_PATTERNS.items():
             n = len(pattern.findall(code_only))
             if n:
                 unresolved[label] = n
+        if dropped:
+            unresolved["entries_truncated"] = dropped
 
         invalid_keys = self._apply_physics(xml_strict=False)
         if invalid_keys:
@@ -746,17 +1217,35 @@ class SaturneAdapter(SolverAdapter):
             "entries": len(extracted),
             "unresolved": unresolved,
             "unresolved_case_set_calls": unresolved_calls,
-            "file": str(py_file),
+            "file": str(path),
         }
-        self.setup.source_metadata = {
-            **self.setup.source_metadata,
-            "python_extraction": json.dumps(self._python_extraction, sort_keys=True),
-        }
-        self.setup.source.case_path = py_file
-        self.setup.source.case_name = Path(py_file).stem
+        self._record_python_extraction()
+        self.setup.source.case_path = str(path)
+        self.setup.source.case_name = path.stem
         return True
 
-    def import_results(self, results_path: str, result: ConversionResult) -> bool:
+    @staticmethod
+    def _finite_as_float64(arr: np.ndarray) -> bool:
+        """Finite when stored as float64, checked in bounded blocks.
+
+        A longdouble coordinate beyond float64 range used to be
+        rejected by the cast; checking in its own precision would
+        silently store inf downstream. The block cast keeps the
+        check from allocating a second copy of a large array.
+        """
+        if arr.dtype.kind in "iu":
+            return True
+        flat = arr.reshape(-1)
+        with np.errstate(over="ignore", invalid="ignore"):
+            for start in range(0, flat.size, _SCAN_BLOCK_ELEMENTS):
+                block = flat[start : start + _SCAN_BLOCK_ELEMENTS]
+                if not np.all(np.isfinite(block.astype(np.float64))):
+                    return False
+        return True
+
+    def import_results(
+        self, results_path: str | Path, result: ConversionResult
+    ) -> bool:
         """Import field data from a Code_Saturne neutral result export.
 
         Returns True ONLY when field data was actually read into
@@ -764,29 +1253,38 @@ class SaturneAdapter(SolverAdapter):
         neutral export exists is not a successful import, so the detect-only
         formats record a GapAnalysis finding and return False.
         """
-        rp = Path(str(results_path)).expanduser()
+        self._checked_result(result)
+        rp = _checked_path(results_path, "results_path")
         suffix = rp.suffix.lower()
+        gap = result.gap_report
 
         if suffix not in _SATURNE_RESULT_EXTS:
-            result.gap_report.unsupported_nonblocking(
+            _record(
+                gap,
+                "unsupported_nonblocking",
                 "results",
                 "saturne_results",
-                f"Code_Saturne results file format '{suffix}' not supported: {results_path}",
+                f"Code_Saturne results file format '{suffix}' not supported: {rp}",
                 f"Use a neutral export format: {', '.join(sorted(_SATURNE_RESULT_EXTS))}",
             )
             return False
 
-        if not rp.is_file():
-            result.gap_report.unsupported_nonblocking(
+        if not _probe(rp, "is_file"):
+            _record(
+                gap,
+                "unsupported_nonblocking",
                 "results",
                 "saturne_results",
-                f"Code_Saturne results file does not exist: {results_path}",
+                f"Code_Saturne results file does not exist or is not a "
+                f"regular file: {rp}",
                 "Verify the export path and re-export from Code_Saturne",
             )
             return False
 
         if suffix not in _SATURNE_READABLE_RESULT_EXTS:
-            result.gap_report.unsupported_nonblocking(
+            _record(
+                gap,
+                "unsupported_nonblocking",
                 "results",
                 f"neutral_{suffix[1:]}",
                 f"Detected Code_Saturne results in neutral format ({suffix}) but no reader "
@@ -799,7 +1297,9 @@ class SaturneAdapter(SolverAdapter):
         try:
             import meshio
         except ImportError:
-            result.gap_report.unsupported_nonblocking(
+            _record(
+                gap,
+                "unsupported_nonblocking",
                 "results",
                 f"neutral_{suffix[1:]}",
                 f"Code_Saturne results in {suffix} require the optional 'meshio' dependency, "
@@ -816,168 +1316,310 @@ class SaturneAdapter(SolverAdapter):
             reason = (
                 "meshio could not parse the file"
                 if isinstance(e, SystemExit)
-                else str(e)
+                else _bounded_error(e)
             )
-            result.gap_report.unsupported_nonblocking(
+            _record(
+                gap,
+                "unsupported_nonblocking",
                 "results",
                 f"neutral_{suffix[1:]}",
-                f"Failed to read Code_Saturne results from {results_path}: {reason}",
+                f"Failed to read Code_Saturne results from {rp}: {reason}",
                 "Re-export the results from Code_Saturne, or use another conversion tool",
+            )
+            return False
+
+        def _reject(detail: str) -> bool:
+            _record(
+                gap,
+                "unsupported_nonblocking",
+                "results",
+                f"neutral_{suffix[1:]}",
+                detail,
+                "Re-export the results from Code_Saturne",
             )
             return False
 
         # Validate everything before mutating the result: non-finite or
         # length-mismatched fields and out-of-range connectivity used to be
         # imported verbatim, and a re-import duplicated every field.
-        points = (
-            np.asarray(mesh.points)
-            if getattr(mesh, "points", None) is not None
-            else None
-        )
+        # Exact ndarrays only: a masked array would silently drop its
+        # mask through np.asarray, and a list/object array is not
+        # meshio output this adapter can trust.
+        points = getattr(mesh, "points", None)
         if (
-            points is None
+            type(points) is not np.ndarray
             or points.ndim != 2
             or points.shape[1] != 3
+            or points.shape[0] == 0
+            or points.size > _MAX_POINT_ELEMENTS
             or points.dtype.kind not in "fiu"
-            or not np.all(np.isfinite(points.astype(np.float64)))
+            or not self._finite_as_float64(points)
         ):
-            result.gap_report.unsupported_nonblocking(
-                "results",
-                f"neutral_{suffix[1:]}",
-                f"Read {results_path} but its points are not finite XYZ "
-                "coordinates; no field data imported",
-                "Re-export the results from Code_Saturne",
+            return _reject(
+                f"Read {rp} but its points are not finite XYZ "
+                "coordinates; no field data imported"
             )
-            return False
         n_points = len(points)
 
+        raw_cells = getattr(mesh, "cells", None)
+        if type(raw_cells) is not list or len(raw_cells) > _MAX_CELL_BLOCKS:
+            return _reject(
+                f"Read {rp} but its cell blocks are not a bounded list; "
+                "no field data imported"
+            )
         cells: dict[str, np.ndarray] = {}
-        for cell_block in mesh.cells or []:
-            data = np.asarray(cell_block.data)
-            if data.size and (
-                data.dtype.kind not in "iu"
-                or int(data.min()) < 0
-                or int(data.max()) >= n_points
+        cell_elements = 0
+        for cell_block in raw_cells:
+            cell_type = getattr(cell_block, "type", None)
+            data = getattr(cell_block, "data", None)
+            if (
+                type(cell_type) is not str
+                or not cell_type
+                or len(cell_type) > 64
+                or not cell_type.isascii()
+                or not cell_type.isprintable()
+                or " " in cell_type
+                or type(data) is not np.ndarray
+                or data.ndim != 2
+                or data.shape[1] == 0
+                or data.dtype.kind not in "iu"
             ):
-                result.gap_report.unsupported_nonblocking(
-                    "results",
-                    f"neutral_{suffix[1:]}",
-                    f"Read {results_path} but cell block {cell_block.type!r} "
-                    "references points outside the mesh; no field data imported",
-                    "Re-export the results from Code_Saturne",
+                return _reject(
+                    f"Read {rp} but a cell block is not bounded 2-D "
+                    "integer connectivity; no field data imported"
                 )
-                return False
-            if cell_block.type in cells and data.size:
+            cell_elements += data.size
+            if cell_elements > _MAX_POINT_ELEMENTS:
+                return _reject(
+                    f"Read {rp} but its connectivity exceeds "
+                    f"{_MAX_POINT_ELEMENTS} elements; no field data imported"
+                )
+            if data.size and (int(data.min()) < 0 or int(data.max()) >= n_points):
+                return _reject(
+                    f"Read {rp} but cell block {cell_type!r} "
+                    "references points outside the mesh; no field data imported"
+                )
+            if cell_type in cells and data.size:
                 # Merge repeated blocks of one type instead of keeping
                 # only the last one.
-                cells[cell_block.type] = np.concatenate([cells[cell_block.type], data])
+                cells[cell_type] = np.concatenate([cells[cell_type], data])
             else:
-                cells.setdefault(cell_block.type, data)
+                cells.setdefault(cell_type, data.copy())
+
+        point_data = getattr(mesh, "point_data", None)
+        if type(point_data) is not dict:
+            return _reject(
+                f"Read {rp} but its point data is not a mapping; no field data imported"
+            )
 
         scalars: list[tuple[str, np.ndarray]] = []
         vecs: list[tuple[str, np.ndarray]] = []
         rejected: list[str] = []
-        for name, data in (mesh.point_data or {}).items():
-            arr = np.asarray(data)
-            if arr.dtype.kind not in "fiu" or len(arr) != n_points:
-                rejected.append(name)
+        rejected_count = 0
+        field_elements = 0
+
+        def _note_rejected(name: object) -> None:
+            nonlocal rejected_count
+            rejected_count += 1
+            if len(rejected) < _MAX_CANDIDATE_NAMES:
+                rejected.append(
+                    _safe_name(name) if type(name) is str else _type_name(name)
+                )
+
+        for index, (name, data) in enumerate(point_data.items()):
+            if index >= _MAX_ITEMS or len(scalars) + len(vecs) >= _MAX_ITEMS:
+                _note_rejected(name)
                 continue
-            arr = arr.astype(np.float64)
-            if not np.all(np.isfinite(arr)):
-                rejected.append(name)
+            if (
+                type(name) is not str
+                or not name.strip()
+                or not _is_clean_text(name)
+                or type(data) is not np.ndarray
+                or data.dtype.kind not in "fiu"
+                or len(data) != n_points
+                or not (
+                    data.ndim == 1 or (data.ndim == 2 and data.shape[1] in (1, 2, 3))
+                )
+                or field_elements + data.size > _MAX_FIELD_ELEMENTS
+                or not self._finite_as_float64(data)
+            ):
+                # Unrepresentable names (oversized/control) are
+                # rejected like non-finite fields: storing them used
+                # to crash on the result field validation instead.
+                _note_rejected(name)
                 continue
+            arr = data.astype(np.float64)
+            field_elements += data.size
             if arr.ndim == 1:
                 scalars.append((name, arr))
-            elif arr.ndim == 2 and arr.shape[1] == 1:
+            elif arr.shape[1] == 1:
                 scalars.append((name, arr[:, 0]))
-            elif arr.ndim == 2 and arr.shape[1] in (2, 3):
-                vecs.append((name, arr))
             else:
-                rejected.append(name)
+                vecs.append((name, arr))
 
-        if rejected:
-            result.gap_report.unsupported_nonblocking(
+        if rejected_count:
+            shown = ", ".join(rejected)
+            if rejected_count > len(rejected):
+                shown += f", and {rejected_count - len(rejected)} more"
+            _record(
+                gap,
+                "unsupported_nonblocking",
                 "results",
                 f"neutral_{suffix[1:]}",
-                f"Rejected non-finite, non-numeric or length-mismatched "
-                f"field(s) from {results_path}: {', '.join(sorted(rejected))}",
+                f"Rejected non-finite, non-numeric, unrepresentable or "
+                f"length-mismatched field(s) from {rp}: {shown}",
                 "Re-export the results from Code_Saturne",
             )
         if not scalars and not vecs:
-            result.gap_report.unsupported_nonblocking(
-                "results",
-                f"neutral_{suffix[1:]}",
-                f"Read {results_path} but found no usable point data fields; no field data imported",
-                "Ensure the export includes solution fields (velocity, pressure, ...)",
+            return _reject(
+                f"Read {rp} but found no usable point data fields; "
+                "no field data imported"
             )
-            return False
+
+        # Existing fields are validated before any mutation: a
+        # corrupted field list must not half-import.
+        for existing in (result.scalar_fields, result.vec_fields):
+            if type(existing) is not list or len(existing) > _MAX_ITEMS:
+                return _reject(
+                    "Existing result fields are not a bounded list; "
+                    "no field data imported"
+                )
+            for item in existing:
+                if (
+                    type(item) not in (tuple, list)
+                    or len(item) != 2
+                    or type(item[0]) is not str
+                    or not item[0].strip()
+                    or not _is_clean_text(item[0])
+                ):
+                    return _reject(
+                        "Existing result fields are malformed; no field data imported"
+                    )
+
+        available = result.available_fields
+        if type(available) is not dict or len(available) > _MAX_ITEMS:
+            return _reject(
+                "Existing available_fields is not a bounded mapping; "
+                "no field data imported"
+            )
+        for category, names in available.items():
+            if (
+                type(category) is not str
+                or not category.strip()
+                or not _is_clean_text(category)
+                or type(names) not in (list, tuple)
+                or len(names) > _MAX_ITEMS
+                or any(
+                    type(name) is not str
+                    or not name.strip()
+                    or not _is_clean_text(name)
+                    for name in names
+                )
+            ):
+                return _reject(
+                    "Existing available_fields is malformed; no field data imported"
+                )
 
         imported_names = {n for n, _ in scalars} | {n for n, _ in vecs}
-        result.scalar_fields = [
+        kept_scalars = [
             (n, v) for n, v in result.scalar_fields if n not in imported_names
-        ] + scalars
-        result.vec_fields = [
-            (n, v) for n, v in result.vec_fields if n not in imported_names
-        ] + vecs
-        result.available_fields = {
-            **result.available_fields,
-            "scalar": [n for n, _ in result.scalar_fields],
-            "vector": [n for n, _ in result.vec_fields],
-        }
-        result.field_data_source = str(rp)
-        if result.mesh is None:
-            result.mesh = {"points": points, "cells": cells}
+        ]
+        kept_vecs = [(n, v) for n, v in result.vec_fields if n not in imported_names]
+        # The combined field lists stay within the result cap:
+        # excess imported fields are dropped from the end, reported
+        # through the rejected-fields finding above on re-import.
+        capacity = _MAX_ITEMS - len(kept_scalars) - len(kept_vecs)
+        if capacity < 0:
+            return _reject(
+                "Existing result fields already exceed the field cap; "
+                "no field data imported"
+            )
+        while len(scalars) + len(vecs) > capacity:
+            if vecs:
+                vecs.pop()
+            else:
+                scalars.pop()
+        if not scalars and not vecs:
+            return _reject(
+                f"Read {rp} but the result field cap leaves no room; "
+                "no field data imported"
+            )
 
-        result.gap_report.supported(
+        try:
+            result.scalar_fields = kept_scalars + scalars
+            result.vec_fields = kept_vecs + vecs
+            result.available_fields = {
+                **result.available_fields,
+                "scalar": [n for n, _ in result.scalar_fields],
+                "vector": [n for n, _ in result.vec_fields],
+            }
+            result.field_data_source = str(rp)
+            if result.mesh is None:
+                result.mesh = {"points": points.copy(), "cells": cells}
+        except (TypeError, ValueError):
+            return _reject(
+                f"Read {rp} but its fields are not representable in "
+                "the result; no field data imported"
+            )
+
+        _record(
+            gap,
+            "supported",
             "results",
             f"neutral_{suffix[1:]}",
-            f"Read {len(scalars)} scalar and {len(vecs)} vector field(s) from {results_path}",
+            f"Read {len(scalars)} scalar and {len(vecs)} vector field(s) from {rp}",
         )
         return True
 
     @property
     def readable_neutral_exports(self) -> list[str]:
         """Detected neutral exports whose field data can actually be read."""
+        if type(self._neutral_files) is not list:
+            return []
         return [
             f
             for f in self._neutral_files
-            if Path(f).suffix.lower() in _SATURNE_READABLE_RESULT_EXTS
+            if type(f) is str
+            and _is_clean_text(f, _MAX_PATH_CHARS)
+            and Path(f).suffix.lower() in _SATURNE_READABLE_RESULT_EXTS
         ]
 
-    def _detect_neutral_exports(self, base: Path) -> None:
-        # A case file (.xml/.py) sits next to its neutral exports, exactly
-        # like a case directory contains them: scan the containing
-        # directory in both cases. Only regular files count (a directory
-        # named ``mesh.vtk`` is not an export) and the suffix match is
-        # case-insensitive, as in import_results().
-        if base.is_dir():
-            search_dir = base
-        elif base.is_file():
-            search_dir = base.parent
-        else:
-            self._neutral_files = []
-            return
-        try:
-            entries = list(search_dir.iterdir())
-        except OSError:
-            entries = []
-        self._neutral_files = sorted(
-            str(f)
-            for f in entries
-            if f.is_file() and f.suffix.lower() in _SATURNE_RESULT_EXTS
-        )
+    def _populate_gap_report(self, gap: GapAnalysis) -> bool:
+        """Record setup findings; return True when mesh import blocks.
 
-    def _populate_gap_report(self, gap: GapAnalysis) -> None:
+        Supported findings are budgeted and every recording is
+        fail-closed: tens of thousands of entries/BCs/materials used
+        to crash on the gap findings cap, losing the conversion and
+        its blocking findings.
+        """
+        if type(gap) is not GapAnalysis:
+            raise TypeError(f"gap must be a GapAnalysis, got {_type_name(gap)}")
+        budget = _MAX_GAP_SUPPORTED
+        truncated = False
+
+        def supported(category: str, feature: str, detail: str) -> bool:
+            nonlocal budget, truncated
+            if budget <= 0:
+                truncated = True
+                return False
+            if not _record(gap, "supported", category, feature, detail):
+                truncated = True
+                return False
+            budget -= 1
+            return True
+
         xml_entries = [e for e in self._entries if e["section"] != "python"]
 
         if xml_entries:
-            gap.supported(
+            supported(
                 "config",
                 "saturne_xml",
                 f"Code_Saturne XML setup parsed ({len(xml_entries)} recognised element(s)/attribute(s))",
             )
         else:
-            gap.unsupported_nonblocking(
+            _record(
+                gap,
+                "unsupported_nonblocking",
                 "config",
                 "saturne_xml",
                 "No Code_Saturne XML setup entries were recognised",
@@ -986,50 +1628,82 @@ class SaturneAdapter(SolverAdapter):
 
         self._report_python_extraction(gap)
 
+        recording = True
         for entry in self._entries:
             if entry["section"] == "python":
                 # Syntactic extraction is reported as approximated above,
                 # never as supported per-entry parsing.
                 continue
-            gap.supported(
+            if not supported(
                 "config",
                 entry["key"],
                 f"Parsed '{entry['key']}' = '{entry['value']}' from setup",
-            )
+            ):
+                recording = False
+                break
 
-        for bc in self.setup.boundary_conditions:
-            gap.supported(
-                "boundary_condition",
-                bc.patch_name,
-                f"Mapped Code_Saturne BC '{bc.source_zone_name}' to {bc.type.value}",
-            )
+        if recording:
+            for bc in self.setup.boundary_conditions:
+                if not supported(
+                    "boundary_condition",
+                    bc.patch_name,
+                    f"Mapped Code_Saturne BC '{bc.source_zone_name}' to {bc.type.value}",
+                ):
+                    recording = False
+                    break
 
-        for mat in self.setup.materials:
-            gap.supported(
-                "material", mat.name, f"Parsed material '{mat.name}' (ρ={mat.density})"
-            )
+        if recording:
+            for mat in self.setup.materials:
+                if not supported(
+                    "material",
+                    mat.name,
+                    f"Parsed material '{mat.name}' (ρ={mat.density})",
+                ):
+                    recording = False
+                    break
 
         if self._neutral_files:
             for nf in self._neutral_files:
-                gap.approximated(
+                if not _record(
+                    gap,
+                    "approximated",
                     "mesh",
                     "neutral_export",
                     f"Detected neutral export: {nf} (presence only, contents not read)",
-                )
-            gap.unsupported_nonblocking(
+                ):
+                    truncated = True
+                    break
+            _record(
+                gap,
+                "unsupported_nonblocking",
                 "results",
                 "neutral_field_data",
                 "Neutral exports were detected but no field data was read; "
                 f"readable formats are {', '.join(sorted(_SATURNE_READABLE_RESULT_EXTS))}",
                 "Call import_results() with a .vtk/.vtu export to populate field data",
             )
+            blocking = False
         else:
-            gap.unsupported_blocking(
+            _record(
+                gap,
+                "unsupported_blocking",
                 "mesh",
                 "neutral_mesh",
                 "No neutral mesh export (MED/CGNS/VTK/EnSight) found",
                 "Export mesh via: Computation → Export → Select format (MED, CGNS, VTK, EnSight)",
             )
+            blocking = True
+
+        if truncated:
+            _record(
+                gap,
+                "approximated",
+                "config",
+                "gap_truncation",
+                "Supported findings beyond the gap report cap were omitted",
+                "The setup itself is complete; only per-item findings were truncated",
+            )
+        return blocking
 
     def _report_python_extraction(self, gap: GapAnalysis) -> None:
         """Report the Python setup extraction as partial, never as full support."""
@@ -1037,7 +1711,9 @@ class SaturneAdapter(SolverAdapter):
         status = ex["status"]
 
         if status == "not_attempted":
-            gap.unsupported_nonblocking(
+            _record(
+                gap,
+                "unsupported_nonblocking",
                 "config",
                 "saturne_py",
                 "No Code_Saturne Python case script was found or parsed",
@@ -1052,7 +1728,9 @@ class SaturneAdapter(SolverAdapter):
         )
 
         if status == "literal_only":
-            gap.approximated(
+            _record(
+                gap,
+                "approximated",
                 "config",
                 "saturne_py",
                 detail
@@ -1062,13 +1740,17 @@ class SaturneAdapter(SolverAdapter):
 
         reasons = ", ".join(f"{k}×{v}" for k, v in sorted(ex["unresolved"].items()))
         missed = ex.get("unresolved_case_set_calls", 0)
-        gap.approximated(
+        _record(
+            gap,
+            "approximated",
             "config",
             "saturne_py",
             detail + f" Unresolvable constructs found ({reasons}); "
             f"{missed} case.set() call(s) with non-literal arguments were skipped entirely.",
         )
-        gap.unsupported_nonblocking(
+        _record(
+            gap,
+            "unsupported_nonblocking",
             "features",
             "python_scripting",
             "Code_Saturne Python scripting is only syntactically scanned. Settings expressed as "
@@ -1076,25 +1758,33 @@ class SaturneAdapter(SolverAdapter):
             "computed values are not extracted and cannot be distinguished from unset settings.",
             "Review the case script manually and confirm every boundary and physics option in the CFDX setup",
         )
-        gap.unsupported_nonblocking(
+        _record(
+            gap,
+            "unsupported_nonblocking",
             "features",
             "user_subscripts",
             "User subroutines (.usr files) not supported",
             "Verify user subroutines are translated to CFDX equivalent models",
         )
-        gap.unsupported_nonblocking(
+        _record(
+            gap,
+            "unsupported_nonblocking",
             "features",
             "multiphase_advanced",
             "Advanced multiphase models (lift, turbulent dispersion, etc.) may not fully translate",
             "Review multiphase model settings in CFDX setup",
         )
-        gap.unsupported_nonblocking(
+        _record(
+            gap,
+            "unsupported_nonblocking",
             "features",
             "radiation",
             "Code_Saturne radiation models not mapped",
             "Configure radiation manually in CFDX if required",
         )
-        gap.unsupported_nonblocking(
+        _record(
+            gap,
+            "unsupported_nonblocking",
             "features",
             "anisotropy",
             "Anisotropic conductivity and permeability tensors not supported",

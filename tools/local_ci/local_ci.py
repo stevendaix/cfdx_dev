@@ -190,10 +190,22 @@ def git(root, *args):
 
 
 def snapshot(root):
-    return (
-        git(root, "rev-parse", "HEAD").strip(),
-        git(root, "status", "--porcelain", "--untracked-files=all"),
+    # A clean porcelain status is insufficient if tracked paths are marked
+    # assume-unchanged or skip-worktree (including sparse checkouts).
+    status = git(
+        root,
+        "status",
+        "--porcelain",
+        "--untracked-files=all",
+        "--ignore-submodules=none",
     )
+    entries = git(root, "ls-files", "-v", "-z").split("\0")
+    hidden = [
+        entry for entry in entries if entry and (entry[0].islower() or entry[0] == "S")
+    ]
+    if hidden:
+        status += f"Git index hides {len(hidden)} tracked paths\n"
+    return git(root, "rev-parse", "HEAD").strip(), status
 
 
 def execute(root, commands, timeout, inventory=None):
@@ -433,7 +445,10 @@ def main():
         parser.error("root must be the repository root")
     head, dirty = snapshot(root)
     if dirty:
-        parser.error("commit changes locally before generating SHA-bound evidence")
+        parser.error(
+            "full clean checkout required for SHA-bound evidence; commit changes "
+            "and clear index flags that hide tracked files"
+        )
     base = git(root, "rev-parse", "--verify", args.base + "^{commit}").strip()
     if not re.fullmatch(r"[0-9a-f]{40,64}", base):
         parser.error("invalid baseline SHA")

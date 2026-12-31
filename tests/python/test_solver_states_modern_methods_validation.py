@@ -153,3 +153,70 @@ def test_state_view_rejects_padded_text_and_unknown_is_trimmed() -> None:
     with pytest.raises(ValueError):
         SolverStateView(**fields)
     assert unknown_state_view("  SOMETHING_NEW  ").label == "SOMETHING_NEW"
+
+
+def test_state_views_judge_exact_text_and_unknown_never_crashes() -> None:
+    class Hostile(str):
+        def strip(self, *args: object) -> str:
+            raise RuntimeError("strip boom")
+
+        def __hash__(self) -> int:
+            raise RuntimeError("hash boom")
+
+    class Liar(str):
+        def strip(self, *args: object) -> str:
+            return str(self)
+
+        def __len__(self) -> int:
+            return 1
+
+        def __eq__(self, other: object) -> bool:
+            return True
+
+        __hash__ = str.__hash__  # type: ignore[assignment]
+
+    # Hostile subclasses are judged on their stored text, stored exact.
+    view = SolverStateView(
+        Hostile("X"), Hostile("Label"), Hostile("?"), Hostile("status.warning")
+    )
+    assert type(view.key) is str and type(view.token) is str
+    hash(view)
+    assert unknown_state_view(Hostile("SOMETHING")).label == "SOMETHING"
+    assert not session_state_view(Hostile("CONVERGED")).converged
+
+    # A lying subclass cannot bypass blank/length/marker limits.
+    for fields in (
+        {"key": Liar("   ")},
+        {"key": Liar("  X" + "Y" * 5000)},
+        {"marker": Liar("?" * 100)},
+        {"token": "a." + "b" * 1000},
+        {"key": "X\u2028Y"},
+        {"label": "X\u2029Y"},
+    ):
+        merged = {"key": "X", "label": "X", "marker": "?", "token": "status.warning"}
+        merged.update(fields)
+        with pytest.raises(ValueError):
+            SolverStateView(**merged)  # type: ignore[arg-type]
+
+    # Line/paragraph separators are display-unsafe in unknown values too.
+    for separator in ("\u2028", "\u2029"):
+        assert separator not in unknown_state_view(f"X{separator}Y").label
+
+    # A broken __str__ whose type name also raises still surfaces unknown.
+    class BadNameMeta(type):
+        @property
+        def __name__(cls) -> str:  # type: ignore[override]
+            raise RuntimeError("name boom")
+
+    class Broken(metaclass=BadNameMeta):
+        def __str__(self) -> str:
+            raise RuntimeError("str boom")
+
+    view = unknown_state_view(Broken())
+    assert view.marker == "?" and not view.converged
+
+    class ReturnsHostile:
+        def __str__(self) -> str:
+            return Hostile("SOMETHING")
+
+    assert unknown_state_view(ReturnsHostile()).label == "SOMETHING"

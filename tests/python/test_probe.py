@@ -145,3 +145,102 @@ def test_probe_catalog_validates_on_construction_without_aliasing() -> None:
         catalog.csv_path("")
     with pytest.raises(ValueError):
         catalog.csv_path("case\x00.h5")
+
+
+def test_probe_normalizes_hostile_subclasses_to_stored_values(tmp_path) -> None:
+    class HostileStr(str):
+        def strip(self, *args):  # type: ignore[override]
+            raise RuntimeError("strip boom")
+
+        def __iter__(self):  # type: ignore[override]
+            raise RuntimeError("iter boom")
+
+        def encode(self, *args, **kwargs):  # type: ignore[override]
+            raise RuntimeError("encode boom")
+
+    class HostileFloat(float):
+        def __float__(self):  # type: ignore[override]
+            raise RuntimeError("float boom")
+
+        def __format__(self, spec=""):  # type: ignore[override]
+            raise RuntimeError("format boom")
+
+    class HostileInt(int):
+        def __float__(self):  # type: ignore[override]
+            raise RuntimeError("int float boom")
+
+    probe = Probe(HostileStr("wall"), HostileFloat(1.5), HostileInt(2), 0)
+    assert type(probe.name) is str
+    assert type(probe.x) is float
+    assert probe.spec() == "wall:1.5,2.0,0.0:p"
+    assert ProbeField.from_cli(HostileStr(" u_x ")) is ProbeField.U_X
+    # Integer coordinates serialize identically before and after a
+    # case-file round trip.
+    assert Probe("a", 1, 2, 3).spec() == "a:1.0,2.0,3.0:p"
+    assert Probe.from_dict(Probe("a", 1, 2, 3).to_dict()).spec() == "a:1.0,2.0,3.0:p"
+    # Format/bidi characters would spoof the CSV/stream framing.
+    for bad_name in ("a\u202eb", "a\u200bb", "a\ufeffb"):
+        with pytest.raises(ValueError):
+            Probe(bad_name, 0.0, 0.0, 0.0)
+    catalog = ProbeCatalog([probe])
+    assert catalog.csv_path(HostileStr(str(tmp_path / "case.h5"))) == (
+        tmp_path / "case.probes.csv"
+    )
+
+
+def test_probe_catalog_and_dict_judge_stored_contents() -> None:
+    class HostileList(list):
+        def __iter__(self):  # type: ignore[override]
+            raise RuntimeError("list iter boom")
+
+    class HostileTuple(tuple):
+        def __iter__(self):  # type: ignore[override]
+            raise RuntimeError("tuple iter boom")
+
+    class HostileDict(dict):
+        def __iter__(self):  # type: ignore[override]
+            raise RuntimeError("dict iter boom")
+
+    class HostileEq(str):
+        def __eq__(self, other):  # type: ignore[override]
+            raise RuntimeError("eq boom")
+
+        __hash__ = str.__hash__  # type: ignore[assignment]
+
+    assert ProbeCatalog(HostileList([Probe("a", 0, 0, 0)])).names() == ["a"]
+    assert ProbeCatalog(HostileTuple([Probe("b", 0, 0, 0)])).names() == ["b"]
+    rebuilt = Probe.from_dict(HostileDict(name="c", x=0, y=0, z=0))
+    assert rebuilt.spec() == "c:0.0,0.0,0.0:p"
+    catalog = ProbeCatalog([Probe("a", 0, 0, 0)])
+    assert catalog.has(HostileEq("a")) is True
+    assert catalog.remove(HostileEq("a")) is True
+    # A catalogue mutated behind add() must not serialize duplicates or
+    # non-probes to the solver argv.
+    catalog = ProbeCatalog([Probe("a", 0, 0, 0)])
+    catalog.probes.append(Probe("a", 1, 1, 1))
+    with pytest.raises(ValueError):
+        catalog.specs()
+    catalog.probes = ["x"]  # type: ignore[list-item]
+    with pytest.raises(ValueError):
+        catalog.specs()
+
+
+def test_nearest_probe_fails_closed_on_hostile_sequences() -> None:
+    from collections.abc import Sequence
+
+    class HostileFloat(float):
+        def __float__(self):  # type: ignore[override]
+            raise RuntimeError("float boom")
+
+    class HostileSequence(Sequence):
+        def __len__(self):
+            raise RuntimeError("len boom")
+
+        def __getitem__(self, index):
+            raise RuntimeError("get boom")
+
+    assert nearest_probe([(HostileFloat(0.0),)], [1.0], (0.0,)) == 1.0
+    with pytest.raises(ValueError):
+        nearest_probe(HostileSequence(), [1.0], (0.0,))  # type: ignore[arg-type]
+    with pytest.raises(ValueError):
+        Probe.from_dict(HostileSequence())  # type: ignore[arg-type]

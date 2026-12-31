@@ -14,9 +14,15 @@ import types
 from pathlib import Path
 
 import pytest
+from cfdx.convergence_evidence import ConvergenceEvidence
+from cfdx.execution import ExecutionController
+from cfdx.metrics import SolverMetrics
 from cfdx.probe import Probe
 from cfdx.probe_validation import ProbeSample, ProbeSeries
-from cfdx.session import SimulationState
+from cfdx.runner import SolverRunner
+from cfdx.session import CFDXSession, SimulationState
+
+from cfdx.application import Application
 
 
 class _BoundSignal:
@@ -539,13 +545,38 @@ def _probes_panel(probes=()):
 
 
 def _run_panel(command):
-    application = _FakeApplication()
+    session = CFDXSession()
+    if (
+        type(command) is tuple
+        and command
+        and all(type(arg) is str and arg for arg in command)
+    ):
+        runner = SolverRunner(command)
+    else:
+        # An invalid command can only reach the panel by mutation after
+        # construction; SolverRunner itself rejects it up front.
+        runner = SolverRunner(("cfdx_production_solver",))
+        runner.command = command
+    application = Application(session, controller=ExecutionController(session, runner))
     panel = _PANELS["run"].RunCenterPanel(application)
-    runner = _NS(command=command, supports_pause=False)
-    application.run_center = _NS(controller=_NS(runner=runner), state=None)
     invoked = []
     panel._invoke = invoked.append
     return application, panel, runner, invoked
+
+
+def _evidence():
+    return ConvergenceEvidence(
+        overall_converged=True,
+        flow_converged=True,
+        iterations=20,
+        reason="criteria met",
+        convergence_status=0,
+        final_metrics=(("mass", 0.0),),
+        flow_history_count=20,
+        execution_sha256="a" * 64,
+        convergence_sha256="b" * 64,
+        output_directory="/test/run",
+    )
 
 
 def test_probe_editor_dirty_state_tracks_every_edit_kind():
@@ -698,35 +729,140 @@ def test_evidence_export_is_atomic_and_preserves_existing_on_failure(tmp_path):
     _application, panel, _runner, _invoked = _run_panel(("cfdx_production_solver",))
     destination = tmp_path / "evidence.json"
     destination.write_text("ORIGINAL\n", encoding="utf-8")
-    panel._last_evidence = _NS(to_dict=lambda: {"value": float("nan")})
+    evidence = _evidence()
+    object.__setattr__(evidence, "final_metrics", (("mass", float("nan")),))
+    panel._last_evidence = evidence
     _FileDialog.result = (str(destination), "")
     panel._export_evidence()
     assert destination.read_text(encoding="utf-8") == "ORIGINAL\n"
     assert "Evidence export failed" in panel.evidence_summary.text()
     assert list(tmp_path.iterdir()) == [destination]
 
-    panel._last_evidence = _NS(to_dict=lambda: {"value": 1})
+    panel._last_evidence = _evidence()
     panel._export_evidence()
-    assert json.loads(destination.read_text(encoding="utf-8")) == {"value": 1}
+    exported = json.loads(destination.read_text(encoding="utf-8"))
+    assert exported["overall_converged"] is True
+    assert exported["final_metrics"] == {"mass": 0.0}
     assert list(tmp_path.iterdir()) == [destination]
 
 
 def test_run_metrics_render_exact_time_and_cfl():
     application, panel, runner, _invoked = _run_panel(("cfdx_production_solver",))
-    state = _NS(
-        simulation_state=_NS(value="RUNNING"),
-        iteration=3,
-        time=0.123456789012345,
-        latest_metrics=_NS(cfl=0.987654321098765),
-        convergence_verdict=None,
-        convergence_evidence=None,
-        convergence_evidence_error="none",
-        output=(),
-    )
-    application.run_center.state = state
-    application.run_center.controller.monitor_series = None
-    application.run_center.controller._run_output_dir = None
+    application.session.state = SimulationState.RUNNING
+    application.session.iteration = 3
+    application.session.time = 0.123456789012345
+    application.run_center._latest_metrics = SolverMetrics(cfl=0.987654321098765)
     panel._refresh(application.state)
     assert "Time: 0.123456789012345" in panel.metrics.text()
     assert "CFL: 0.987654321098765" in panel.metrics.text()
     assert runner.command == ("cfdx_production_solver",)
+
+
+def test_run_panel_tampered_state_slots_and_widgets_fail_closed():
+    # A tampered application/center/evidence/trend, a hostile slot
+    # argument, or a replaced widget must fail with a clean
+    # TypeError/ValueError (or a status message) before any widget
+    # changes, not leak a raw AttributeError halfway through a refresh
+    # or poison the evidence cache so a retry never renders.
+    with pytest.raises(TypeError):
+        _PANELS["run"].RunCenterPanel(object())
+
+    class _SubApplication(Application):
+        pass
+
+    with pytest.raises(TypeError):
+        _PANELS["run"].RunCenterPanel(_SubApplication())
+    application, panel, runner, invoked = _run_panel(("cfdx_production_solver",))
+    with pytest.raises(TypeError):
+        _PANELS["run"].RunCenterPanel(application, parent=object())
+    with pytest.raises(ValueError):
+        panel.apply_theme("bogus")
+
+    status = panel.status.text()
+    center = application.run_center
+    application.run_center = object()
+    try:
+        with pytest.raises(TypeError):
+            panel._refresh(application.state)
+    finally:
+        application.run_center = center
+    assert panel.status.text() == status
+
+    real_status = panel.status
+    panel.status = object()
+    try:
+        with pytest.raises(TypeError):
+            panel._refresh(application.state)
+    finally:
+        panel.status = real_status
+    assert panel.status.text() == status
+
+    summary = panel.evidence_summary.text()
+    evidence = _evidence()
+    object.__setattr__(evidence, "final_metrics", (("mass", "bad"),))
+    with pytest.raises(ValueError):
+        panel._refresh_evidence(evidence, None)
+    assert panel.evidence_summary.text() == summary
+    assert panel.evidence_table.rowCount() == 0
+    assert not panel.export_evidence.isEnabled()
+    object.__setattr__(evidence, "final_metrics", (("mass", 1.0),))
+    panel._refresh_evidence(evidence, None)
+    assert panel.evidence_table.rowCount() == 1
+    assert panel.evidence_table.item(0, 1).text() == "mass"
+    assert panel.export_evidence.isEnabled()
+
+    panel._trends = (object(),)
+    with pytest.raises(TypeError):
+        panel._refresh_monitor_details()
+    assert panel.table.rowCount() == 0
+    panel._trends = ()
+
+    with pytest.raises(TypeError):
+        panel._state_changed(object())
+
+    del panel._invoke
+    panel.application = object()
+    try:
+        with pytest.raises(TypeError):
+            panel._invoke("run")
+    finally:
+        panel.application = application
+    with pytest.raises(ValueError):
+        panel._invoke("bogus")
+    assert invoked == []
+
+    # Flags the panel added must not be forgotten when writing the
+    # command back fails: unchecking afterwards still removes them.
+    application, panel, runner, invoked = _run_panel(
+        ("cfdx_production_solver", "--mesh", "native.h5")
+    )
+    panel.full_cell_map.setChecked(True)
+    panel._run_with_cell_diagnostics()
+    assert panel._spatial_flags_added == {"--cell-hotspots", "--cell-map-full"}
+
+    class _BoomRunner:
+        supports_pause = False
+
+        def __init__(self, command):
+            self._command = command
+
+        @property
+        def command(self):
+            return self._command
+
+        @command.setter
+        def command(self, _value):
+            raise RuntimeError("setter boom")
+
+    application.controller.runner = _BoomRunner(runner.command)
+    panel.full_cell_map.setChecked(False)
+    panel._run_with_cell_diagnostics()
+    assert "unavailable" in panel.status.text()
+    assert panel._spatial_flags_added == {"--cell-hotspots", "--cell-map-full"}
+    assert invoked == ["run"]
+    application.controller.runner = runner
+    panel.spatial_diagnostics.setChecked(False)
+    panel._run_with_cell_diagnostics()
+    assert runner.command == ("cfdx_production_solver", "--mesh", "native.h5")
+    assert panel._spatial_flags_added == set()
+    assert invoked == ["run", "run"]

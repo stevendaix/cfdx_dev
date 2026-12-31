@@ -43,7 +43,7 @@ def test_runner_revalidates_mutated_command_and_cwd() -> None:
 def test_restart_option_must_be_an_option_token(tmp_path: Path) -> None:
     dat = tmp_path / "checkpoint.dat"
     dat.write_text("dat\n", encoding="utf-8")
-    for bad in ["foo", "--restart=now", "-", "--re start"]:
+    for bad in ["foo", "--restart=now", "-", "--", "--re start"]:
         runner = SolverRunner([sys.executable, "-c", "pass"])
         with pytest.raises(ValueError):
             runner.start(restart_path=dat, restart_option=bad)
@@ -187,3 +187,325 @@ def test_complete_with_mutated_result_fails_closed() -> None:
     controller._complete(result)
     assert controller.session.state.value == "FAILED"
     assert controller.convergence_verdict is None
+
+
+class _HostileStr(str):
+    def strip(self, *args: object) -> str:
+        raise RuntimeError("strip")
+
+    def startswith(self, *args: object) -> bool:
+        raise RuntimeError("startswith")
+
+
+class _LyingStr(str):
+    """Reports a valid option token whatever text is actually stored."""
+
+    def __len__(self) -> int:
+        return 9
+
+    def startswith(self, *args: object) -> bool:
+        return True
+
+    def __contains__(self, item: object) -> bool:
+        return False
+
+    def __iter__(self):  # type: ignore[no-untyped-def]
+        return iter("--restart")
+
+    def strip(self, *args: object) -> str:
+        return "x"
+
+
+def test_validate_path_judges_stored_text() -> None:
+    from cfdx.runner import validate_path
+
+    # A hostile subclass must not leak RuntimeError, and a lying one
+    # must not smuggle a blank or NUL path past the checks.
+    assert validate_path(_HostileStr("/tmp/x"), "cwd") == Path("/tmp/x")
+    for bad in [_LyingStr("   "), _LyingStr("/tmp/a\x00b")]:
+        with pytest.raises(ValueError):
+            validate_path(bad, "cwd")
+
+    class _RaisingPathLike:
+        def __fspath__(self) -> str:
+            raise RuntimeError("fspath")
+
+    class _BytesPathLike:
+        def __fspath__(self) -> bytes:
+            return b"/tmp/x"
+
+    for bad in [_RaisingPathLike(), _BytesPathLike()]:
+        with pytest.raises(TypeError):
+            validate_path(bad, "cwd")  # type: ignore[arg-type]
+
+
+def test_validate_restart_option_judges_stored_text() -> None:
+    from cfdx.runner import validate_restart_option
+
+    exact = validate_restart_option(_HostileStr("--restart"))
+    assert exact == "--restart"
+    assert type(exact) is str
+    for bad in ["x", "--restart=now", "--re start", "--ok\x00", "--ok\u2028"]:
+        with pytest.raises(ValueError):
+            validate_restart_option(_LyingStr(bad))
+
+
+def test_process_result_returncode_stored_exact() -> None:
+    class _HostileInt(int):
+        def __eq__(self, other: object) -> bool:
+            raise RuntimeError("eq")
+
+        __hash__ = None  # type: ignore[assignment]
+
+    result = ProcessResult(_HostileInt(3), ("echo",))
+    assert type(result.returncode) is int
+    assert result.returncode == 3
+
+
+def test_execution_error_returncode_stored_exact() -> None:
+    class _HostileInt(int):
+        def __eq__(self, other: object) -> bool:
+            raise RuntimeError("eq")
+
+        __hash__ = None  # type: ignore[assignment]
+
+    error = ExecutionError(_HostileInt(3), ("echo",))
+    assert type(error.returncode) is int
+    assert error.returncode == 3
+
+
+def test_falsy_callable_callbacks_are_still_called() -> None:
+    class _FalsyCallable:
+        def __init__(self) -> None:
+            self.calls: list[tuple] = []
+
+        def __bool__(self) -> bool:
+            return False
+
+        def __call__(self, *args: object) -> None:
+            self.calls.append(args)
+
+    controller = ExecutionController(
+        CFDXSession(), SolverRunner([sys.executable, "-c", "pass"])
+    )
+    on_output, on_metrics, on_probe, on_complete = (_FalsyCallable() for _ in range(4))
+    controller.on_output = on_output  # type: ignore[assignment]
+    controller.on_metrics = on_metrics  # type: ignore[assignment]
+    controller.on_probe_sample = on_probe  # type: ignore[assignment]
+    controller.on_complete = on_complete  # type: ignore[assignment]
+    controller._output("Iteration 1 Time = 0.1", False)
+    controller._output(
+        "CFDX_PROBE_SAMPLE_V1\t70726f6265\tp\tPa\t1\t0.0\t101325.0", False
+    )
+    controller._complete(ProcessResult(0, ("echo",)))
+    assert len(on_output.calls) == 1
+    assert len(on_metrics.calls) == 1
+    assert len(on_probe.calls) == 1
+    assert len(on_complete.calls) == 1
+
+
+def test_output_line_judged_by_stored_text() -> None:
+    class _HostileLine(str):
+        def __eq__(self, other: object) -> bool:
+            raise RuntimeError("eq")
+
+        def startswith(self, *args: object) -> bool:  # type: ignore[override]
+            raise RuntimeError("startswith")
+
+        __hash__ = None  # type: ignore[assignment]
+
+    controller = ExecutionController(
+        CFDXSession(), SolverRunner([sys.executable, "-c", "pass"])
+    )
+    output: list[tuple[str, bool]] = []
+    controller.on_output = lambda line, is_stderr: output.append((line, is_stderr))
+    controller._output(_HostileLine("Iteration 4 Time = 0.25"), False)
+    assert controller.session.iteration == 4
+    assert output == [("Iteration 4 Time = 0.25", False)]
+    assert type(output[0][0]) is str
+
+
+def test_case_output_dir_and_restart_path_judge_stored_values(
+    tmp_path: Path,
+) -> None:
+    import os
+
+    class _RaisingStr(str):
+        def __str__(self) -> str:
+            raise RuntimeError("str")
+
+    class _RaisingPathLike(os.PathLike):  # type: ignore[type-arg]
+        def __fspath__(self) -> str:
+            raise RuntimeError("fspath")
+
+    class _BytesPathLike(os.PathLike):  # type: ignore[type-arg]
+        def __fspath__(self) -> bytes:
+            return b"/tmp/x"
+
+    controller = ExecutionController(CFDXSession(), SolverRunner(["echo"]))
+    # A legitimate str subclass keeps its stored content.
+    controller.session.case.execution.output_dir = _RaisingStr(str(tmp_path))  # type: ignore[assignment]
+    assert controller._prepare_run_evidence() == tmp_path
+    for bad in [_RaisingPathLike(), _BytesPathLike()]:
+        controller.session.case.execution.output_dir = bad  # type: ignore[assignment]
+        with pytest.raises(ValueError):
+            controller._prepare_run_evidence()
+        with pytest.raises(TypeError):
+            controller.restart(bad)  # type: ignore[arg-type]
+
+
+def test_restart_relative_dat_path_resolves_before_runner_cwd(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    # The DAT file is checked in the caller's cwd; the solver runs in
+    # runner.cwd, so it must receive that same file, not a relative
+    # name reinterpreted under the runner's cwd.
+    script = tmp_path / "solver.py"
+    script.write_text(
+        "import os, sys\n"
+        "assert os.path.samefile(sys.argv[2], os.environ['EXPECTED_DAT']), sys.argv\n",
+        encoding="utf-8",
+    )
+    dat = tmp_path / "checkpoint.dat"
+    dat.write_text("CFDX DAT restart\n", encoding="utf-8")
+    elsewhere = tmp_path / "elsewhere"
+    elsewhere.mkdir()
+    monkeypatch.chdir(tmp_path)
+    monkeypatch.setenv("EXPECTED_DAT", str(dat))
+    controller = ExecutionController(
+        CFDXSession(), SolverRunner([sys.executable, str(script)], cwd=elsewhere)
+    )
+    controller.restart("checkpoint.dat")
+    assert controller.runner._thread is not None
+    controller.runner._thread.join(timeout=5)
+    assert controller.session.state.value == "STOPPED"
+    assert controller.error is None
+
+
+def test_boundary_check_snapshots_stored_mapping() -> None:
+    class _LyingDict(dict):  # type: ignore[type-arg]
+        def items(self):  # type: ignore[no-untyped-def]
+            return []
+
+    class _HostileName(str):
+        def __repr__(self) -> str:
+            raise RuntimeError("repr")
+
+    controller = ExecutionController(CFDXSession(), SolverRunner(["echo"]))
+    controller.session.case.boundaries = _LyingDict(
+        {_HostileName("wall"): {"type": "bogus"}}
+    )
+    with pytest.raises(ValueError, match="wall"):
+        controller._assert_native_boundary_ready()
+
+
+def test_start_from_terminal_state_preserves_previous_run_state() -> None:
+    from cfdx.session import SimulationState
+
+    for state in (SimulationState.FAILED, SimulationState.CONVERGED):
+        controller = ExecutionController(
+            CFDXSession(), SolverRunner([sys.executable, "-c", "pass"])
+        )
+        controller.session.state = state
+        controller.convergence_evidence_error = "previous"
+        with pytest.raises(RuntimeError):
+            controller.start()
+        assert controller.session.state is state
+        assert controller.convergence_evidence_error == "previous"
+        assert not controller.runner.running
+
+
+def test_mutated_session_or_runner_rejected_before_launch() -> None:
+    controller = ExecutionController(CFDXSession(), SolverRunner(["echo"]))
+    controller.runner = None  # type: ignore[assignment]
+    with pytest.raises(TypeError):
+        controller.start()
+    controller = ExecutionController(CFDXSession(), SolverRunner(["echo"]))
+    controller.session = None  # type: ignore[assignment]
+    with pytest.raises(TypeError):
+        controller.start()
+
+
+def test_mutated_probe_samples_rejected_before_session_moves() -> None:
+    controller = ExecutionController(
+        CFDXSession(), SolverRunner([sys.executable, "-c", "pass"])
+    )
+    controller.latest_probe_samples = 42  # type: ignore[assignment]
+    with pytest.raises(TypeError, match="latest_probe_samples"):
+        controller.start()
+    # The session must not be left RUNNING with no solver behind it.
+    assert controller.session.state.value == "CREATED"
+    assert not controller.runner.running
+
+
+def test_mutated_probe_samples_rejected_on_output() -> None:
+    controller = ExecutionController(
+        CFDXSession(), SolverRunner([sys.executable, "-c", "pass"])
+    )
+    controller.latest_probe_samples = []  # type: ignore[assignment]
+    with pytest.raises(TypeError, match="latest_probe_samples"):
+        controller._output(
+            "CFDX_PROBE_SAMPLE_V1\t70726f6265\tp\tPa\t1\t0.0\t101325.0", False
+        )
+
+
+def test_stop_with_mutated_runner_does_not_arm_stop_flag() -> None:
+    from cfdx.session import SimulationState
+
+    controller = ExecutionController(
+        CFDXSession(), SolverRunner([sys.executable, "-c", "pass"])
+    )
+    controller.session.state = SimulationState.RUNNING
+    controller.runner = object()  # type: ignore[assignment]
+    with pytest.raises(TypeError, match="runner"):
+        controller.stop()
+    # A later natural completion must not be misreported as a user stop.
+    assert controller._stop_requested is False
+    assert controller.session.state is SimulationState.RUNNING
+
+
+def test_pause_resume_with_mutated_session_or_runner_fail_cleanly() -> None:
+    from cfdx.session import SimulationState
+
+    controller = ExecutionController(
+        CFDXSession(), SolverRunner([sys.executable, "-c", "pass"])
+    )
+    controller.session = "x"  # type: ignore[assignment]
+    with pytest.raises(TypeError, match="session"):
+        controller.pause()
+    controller = ExecutionController(
+        CFDXSession(), SolverRunner([sys.executable, "-c", "pass"])
+    )
+    controller.session.state = SimulationState.PAUSED
+    controller.runner = object()  # type: ignore[assignment]
+    with pytest.raises(TypeError, match="runner"):
+        controller.resume()
+    assert controller.session.state is SimulationState.PAUSED
+
+
+def test_mutated_callbacks_fail_cleanly_on_output_and_complete() -> None:
+    controller = ExecutionController(
+        CFDXSession(), SolverRunner([sys.executable, "-c", "pass"])
+    )
+    controller.on_output = 42  # type: ignore[assignment]
+    with pytest.raises(TypeError, match="on_output"):
+        controller._output("hello", False)
+    controller = ExecutionController(
+        CFDXSession(), SolverRunner([sys.executable, "-c", "pass"])
+    )
+    controller.on_complete = 42  # type: ignore[assignment]
+    with pytest.raises(TypeError, match="on_complete"):
+        controller._complete(ProcessResult(0, ("echo",)))
+
+
+def test_output_dir_after_option_terminator_is_not_scanned(tmp_path: Path) -> None:
+    # After "--" the solver sees positional arguments, not options: the
+    # evidence root must not be taken from there.
+    controller = ExecutionController(
+        CFDXSession(),
+        SolverRunner(
+            [sys.executable, "-c", "pass", "--", "--output-dir", str(tmp_path)]
+        ),
+    )
+    assert controller._prepare_run_evidence() is None
+    assert controller._run_output_dir is None

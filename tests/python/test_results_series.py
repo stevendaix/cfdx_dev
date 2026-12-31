@@ -422,3 +422,135 @@ def test_discover_overlong_component_is_not_a_directory(tmp_path):
     # well-formed missing directories already get.
     with pytest.raises(NotADirectoryError):
         discover_result_series(tmp_path / ("x" * 300))
+
+
+def test_discover_skips_unclean_filenames_instead_of_losing_series(tmp_path):
+    # One file whose name cannot be represented in a ResultFrame (newline /
+    # bidi control) crashed the whole discovery, losing every good frame in
+    # the live watcher refresh. It is skipped like other unusable entries.
+    (tmp_path / "good_0.vtu").write_text(MINIMAL_VTU, encoding="utf-8")
+    (tmp_path / "a\nb_1.vtu").write_text(MINIMAL_VTU, encoding="utf-8")
+    (tmp_path / "a\u202eb_2.vtu").write_text(MINIMAL_VTU, encoding="utf-8")
+    series = discover_result_series(tmp_path)
+    assert [f.path.name for f in series.frames] == ["good_0.vtu"]
+
+
+def test_inspection_drops_unusable_field_names_and_flags_frame(monkeypatch, tmp_path):
+    # A field name the frame contract rejects (newline, bidi, non-text)
+    # crashed discovery from ResultFrame construction, outside the reader
+    # error handling. Valid fields survive; the frame is flagged incomplete
+    # because its field list is not the file's.
+    (tmp_path / "step_1.vtu").write_text(MINIMAL_VTU, encoding="utf-8")
+
+    class Data:
+        n_points = 1
+        n_cells = 1
+        point_data: ClassVar[dict] = {"pressure": 1, "a\nb": 2, "a\u202eb": 3, 123: 4}
+        cell_data: ClassVar[dict] = {"velocity": 5}
+        field_data: ClassVar[dict] = {}
+
+    class PV:
+        @staticmethod
+        def read(_path):
+            return Data()
+
+    monkeypatch.setitem(__import__("sys").modules, "pyvista", PV)
+    frame = discover_result_series(tmp_path, inspect_fields=True).frames[0]
+    assert frame.fields == ("pressure", "velocity")
+    assert frame.complete is False
+
+
+def test_frame_fields_are_bounded_clean_names():
+    from pathlib import Path
+
+    from cfdx.results_series import ResultFrame
+
+    good = Path("step_0.vtu")
+    for bad_fields in (
+        ("a\u202eb",),
+        ("x" * 1025,),
+        tuple(f"f{i}" for i in range(4097)),
+    ):
+        with pytest.raises(ValueError, match="fields"):
+            ResultFrame(good, 0, None, True, bad_fields)
+    frame = ResultFrame(good, 0, None, True, ("x" * 1024,))
+    assert len(frame.fields[0]) == 1024
+
+
+def test_metadata_boolean_and_exact_iteration(monkeypatch, tmp_path):
+    # pyvista hands back numpy scalars: a boolean physical_time is a
+    # numpy bool, not a Python bool, so the isinstance guard never fired
+    # and True was trusted as metadata time 1.0. The native iteration is
+    # UInt64; routing it through float rounded 2**53+1 and rejected
+    # 2**64-1 outright.
+    (tmp_path / "step_12.vtu").write_text(MINIMAL_VTU, encoding="utf-8")
+
+    class _Dtype:
+        kind = "b"
+
+    class BoolScalar:
+        dtype = _Dtype()
+
+        def __float__(self):
+            return 1.0
+
+    class Data:
+        n_points = 1
+        n_cells = 1
+        point_data: ClassVar[dict] = {}
+        cell_data: ClassVar[dict] = {}
+        field_data: ClassVar[dict] = {
+            "physical_time": [BoolScalar()],
+            "iteration": [2**64 - 1],
+        }
+
+    class PV:
+        @staticmethod
+        def read(_path):
+            return Data()
+
+    monkeypatch.setitem(__import__("sys").modules, "pyvista", PV)
+    frame = discover_result_series(tmp_path, inspect_fields=True).frames[0]
+    assert frame.time == 12.0
+    assert frame.time_source == "filename"
+    assert frame.iteration == 2**64 - 1
+
+    Data.field_data = {"iteration": [2**53 + 1]}
+    frame = discover_result_series(tmp_path, inspect_fields=True).frames[0]
+    assert frame.iteration == 2**53 + 1
+
+
+def test_direct_frame_rejects_hostile_counts_and_duplicate_paths():
+    import math
+    from pathlib import Path
+
+    from cfdx.results_series import ResultFrame, ResultSeries
+
+    class EvilInt(int):
+        def __format__(self, spec=""):
+            raise RuntimeError("evil format")
+
+    good = Path("step_0.vtu")
+    # An int subclass was stored verbatim and crashed build_results_state
+    # formatting the stable id; counts are exact ints now.
+    with pytest.raises(ValueError, match="sequence"):
+        ResultFrame(good, EvilInt(0))  # type: ignore[arg-type]
+    with pytest.raises(ValueError, match="iteration"):
+        ResultFrame(good, 0, None, True, (), EvilInt(3))  # type: ignore[arg-type]
+    with pytest.raises(ValueError, match="iteration"):
+        ResultFrame(good, 0, None, True, (), 2**64)
+    # -0.0 is normalised like the other time contracts.
+    frame = ResultFrame(good, 0, -0.0)
+    assert math.copysign(1.0, frame.time) == 1.0
+    # The same file twice is not a series discovery could produce.
+    with pytest.raises(ValueError, match="duplicate"):
+        ResultSeries((frame, ResultFrame(good, 1)))
+    # A hostile __index__ leaks TypeError, not its RuntimeError.
+    series = ResultSeries((frame,))
+
+    class Boom:
+        def __index__(self):
+            raise RuntimeError("boom index")
+
+    with pytest.raises(TypeError, match="must be an integer"):
+        series.frame(Boom())  # type: ignore[arg-type]

@@ -178,6 +178,47 @@ class LocalCITests(unittest.TestCase):
         self.assertNotEqual(self.run_ci().returncode, 0)
         self.assertFalse(self.work.exists())
 
+    def test_hidden_index_flags_cannot_qualify_another_source(self):
+        self.add_test(False)
+        source = self.root / "tools/knowledge/test_sample.py"
+        relative = str(source.relative_to(self.root))
+        committed = source.read_text()
+        for flag, unset in (
+            ("--assume-unchanged", "--no-assume-unchanged"),
+            ("--skip-worktree", "--no-skip-worktree"),
+        ):
+            with self.subTest(flag=flag):
+                self.git("update-index", flag, relative)
+                source.write_text(committed.replace("False", "True"))
+                status = subprocess.check_output(
+                    ["git", "-C", str(self.root), "status", "--porcelain"],
+                    text=True,
+                )
+                self.assertEqual(status, "")
+                result = self.run_ci()
+                self.git("update-index", unset, relative)
+                source.write_text(committed)
+                self.assertNotEqual(result.returncode, 0, result.stdout)
+                self.assertFalse(self.work.exists())
+
+    def test_index_flag_added_during_run_invalidates_evidence(self):
+        path = self.root / "tools/knowledge/test_sample.py"
+        path.parent.mkdir(parents=True)
+        path.write_text(
+            "import subprocess, unittest\n"
+            "class Test(unittest.TestCase):\n"
+            "    def test_one(self):\n"
+            "        subprocess.check_call(['git', 'update-index', "
+            "'--assume-unchanged', 'tools/knowledge/test_sample.py'])\n"
+        )
+        self.git("add", ".")
+        self.git("commit", "-qm", "test fixture")
+        result = self.run_ci()
+        report = json.loads(Path(result.stdout.splitlines()[-1]).read_text())
+        self.assertEqual(result.returncode, 1, result.stdout)
+        self.assertFalse(report["source_unchanged"])
+        self.assertEqual(report["status"], "FAIL")
+
     def test_timeout_and_fail_fast(self):
         commands = [
             [sys.executable, "-c", "import time; time.sleep(5)"],

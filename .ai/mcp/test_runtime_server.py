@@ -31,13 +31,23 @@ def make_valid_case(path: pathlib.Path) -> pathlib.Path:
     )
     save_case(session, path)
     with h5py.File(path, "a") as h5:
-        h5.create_dataset("points", data=[[0.0, 0.0, 0.0], [1.0, 0.0, 0.0]])
-        h5.create_dataset("face_vertices", data=[0, 1])
-        h5.create_dataset("face_offsets", data=[0, 2])
-        h5.create_dataset("owner", data=[0])
-        h5.create_dataset("neighbour", data=[])
-        h5.create_dataset("cell_faces", data=[0])
-        h5.create_dataset("cell_offsets", data=[0, 1])
+        # A closed tetrahedral cell. CFDX stores one neighbour per face,
+        # including -1 for each boundary face (not an empty OpenFOAM list).
+        h5.create_dataset(
+            "points",
+            data=[
+                [0.0, 0.0, 0.0],
+                [1.0, 0.0, 0.0],
+                [0.0, 1.0, 0.0],
+                [0.0, 0.0, 1.0],
+            ],
+        )
+        h5.create_dataset("face_vertices", data=[0, 2, 1, 0, 1, 3, 0, 3, 2, 1, 2, 3])
+        h5.create_dataset("face_offsets", data=[0, 3, 6, 9, 12])
+        h5.create_dataset("owner", data=[0, 0, 0, 0])
+        h5.create_dataset("neighbour", data=[-1, -1, -1, -1])
+        h5.create_dataset("cell_faces", data=[0, 1, 2, 3])
+        h5.create_dataset("cell_offsets", data=[0, 4])
         h5.require_group("fields").create_dataset("values", data=[0.0])
     assert all(validate_case_bundle(path).values())
     return path

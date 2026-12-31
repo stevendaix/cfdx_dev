@@ -100,13 +100,15 @@ def _display_text(text: str) -> str:
     A filename may legally contain newlines or bidi controls; echoing it
     raw into the info label would let it forge a second status line.
     """
+    # Bound before scanning: cleaning is one-to-one, so only the first
+    # 512 characters can ever be shown.
     cleaned = "".join(
         "�"
         if unicodedata.category(char) in {"Cc", "Cf", "Cs"} or char in "\u2028\u2029"
         else char
-        for char in text
+        for char in text[:512]
     )
-    return cleaned if len(cleaned) <= 512 else cleaned[:511] + "…"
+    return cleaned if len(text) <= 512 else cleaned[:511] + "…"
 
 
 class OperationsOverviewPanel(QWidget):
@@ -257,7 +259,10 @@ class OperationsOverviewPanel(QWidget):
         # widget, so a validation or theme problem cannot leave a
         # half-updated panel (new snapshot, stale findings) behind.
         rows = self._finding_rows(snapshot, self._theme)
-        project_text = snapshot.project + (
+        # A project name may carry newlines (case_io); the one-line
+        # label must not let it forge a second status/verdict line.
+        # The snapshot itself keeps the exact name for export.
+        project_text = _display_text(snapshot.project) + (
             "  •  modified" if snapshot.unsaved_changes else ""
         )
         project_tooltip = snapshot.project_path or "Unsaved in-memory case"
@@ -413,6 +418,8 @@ class OperationsOverviewPanel(QWidget):
             ) as handle:
                 temporary = Path(handle.name)
                 handle.write(payload)
+                handle.flush()
+                os.fsync(handle.fileno())
             os.replace(temporary, dest)
             temporary = None
             self.info_label.setText(

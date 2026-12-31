@@ -38,6 +38,57 @@ from .mesh_quality import (
 )
 from .volume_skewness_view import VolumeSkewnessDialog
 
+_MAX_COUNT = 2**63 - 1
+# The inspector caps names at 300, attributes at 100 and datasets at
+# 5000; these display-side caps keep a directly constructed summary
+# from driving unbounded tree allocation while leaving ample headroom.
+_MAX_NAMES = 10_000
+_MAX_ATTRIBUTES = 10_000
+_MAX_DATASETS = 20_000
+_MAX_TEXT = 65_536
+_MAX_RANK = 64
+
+
+def _exact_text(value: object) -> str | None:
+    """Exact bounded ``str`` copy, or None for non-text/oversized input.
+
+    Normalizing through the C encoder means a hostile ``str`` subclass
+    cannot lie about its length or raise from ``strip``/formatting
+    after validation; surrogates are preserved so a legitimately
+    inspected file with a non-UTF-8 name still displays.
+    """
+    if not isinstance(value, str) or str.__len__(value) > _MAX_TEXT:
+        return None
+    return str.encode(value, "utf-8", "surrogatepass").decode("utf-8", "surrogatepass")
+
+
+def _exact_count(value: object, *, minimum: int = 0) -> int | None:
+    """Exact int64-bounded ``int`` copy, or None for invalid input."""
+    if isinstance(value, bool) or not isinstance(value, int):
+        return None
+    result = int.__int__(value)
+    return result if minimum <= result <= _MAX_COUNT else None
+
+
+def _exact_tuple(value: object, max_length: int) -> tuple | None:
+    """Exact bounded ``tuple`` copy of the underlying storage, or None."""
+    if not isinstance(value, tuple) or tuple.__len__(value) > max_length:
+        return None
+    return tuple.__getitem__(value, slice(None))
+
+
+def _safe_error_text(error: object) -> str:
+    """Bounded exact text for a failure, even if its ``__str__`` raises."""
+    try:
+        text = _exact_text(error) if isinstance(error, str) else None
+        if text is None:
+            text = _exact_text(str(error))
+    except Exception:  # noqa: BLE001 - hostile __str__ is just a failure
+        text = None
+    if text:
+        return text
+    return type(error).__name__
+
 
 class _QualityTaskSignals(QObject):
     ready = Signal(int, object, object)
@@ -62,9 +113,7 @@ class _QualityTask(QRunnable):
         except Exception as exc:  # noqa: BLE001 - the panel must always hear back
             # Any failure must reach the panel; a silent worker death would
             # leave the action disabled and the task registered forever.
-            self.signals.ready.emit(
-                self.job_id, None, str(exc) or exc.__class__.__name__
-            )
+            self.signals.ready.emit(self.job_id, None, _safe_error_text(exc))
         else:
             self.signals.ready.emit(self.job_id, result, None)
 
@@ -190,9 +239,10 @@ class CaseFilePanel(QWidget):
 
     def _filter_tree(self, text: str) -> None:
         """Filter the metadata tree while retaining matching ancestor nodes."""
-        if not isinstance(text, str):
+        exact = _exact_text(text)
+        if exact is None:
             return
-        query = text.strip().casefold()
+        query = exact.strip().casefold()
         for index in range(self.tree.topLevelItemCount()):
             self._filter_item(self.tree.topLevelItem(index), query)
         current = self.tree.currentItem()
@@ -266,7 +316,7 @@ class CaseFilePanel(QWidget):
                 "(uniform value statistics; no cell-volume weighting)"
             )
         except (OSError, RuntimeError, TypeError, ValueError, KeyError) as exc:
-            report = f"Unable to compute dataset statistics: {exc}"
+            report = f"Unable to compute dataset statistics: {_safe_error_text(exc)}"
         self.preview.setPlainText(report)
 
     def compute_surface_quality(self) -> None:
@@ -307,7 +357,7 @@ class CaseFilePanel(QWidget):
                 "available from this surface-only topology."
             )
         except (OSError, RuntimeError, TypeError, ValueError, KeyError) as exc:
-            report_text = f"Unable to analyze surface quality: {exc}"
+            report_text = f"Unable to analyze surface quality: {_safe_error_text(exc)}"
         self.preview.setPlainText(report_text)
 
     def open_volume_skewness(self) -> None:
@@ -331,7 +381,9 @@ class CaseFilePanel(QWidget):
             if dialog is not None:
                 with contextlib.suppress(Exception):
                     dialog.close()
-            self.preview.setPlainText(f"Unable to open volume skewness view: {exc}")
+            self.preview.setPlainText(
+                f"Unable to open volume skewness view: {_safe_error_text(exc)}"
+            )
             return
         self._volume_quality_dialog = dialog
         if previous is not None and previous is not dialog:
@@ -358,7 +410,7 @@ class CaseFilePanel(QWidget):
             self._quality_tasks.pop(job_id, None)
             self.volume_health_button.setEnabled(self.volume_quality_button.isEnabled())
             self.preview.setPlainText(
-                f"Mesh health analysis failed: {exc or type(exc).__name__}"
+                f"Mesh health analysis failed: {_safe_error_text(exc)}"
             )
 
     def _volume_health_ready(self, job_id: int, snapshot, error) -> None:
@@ -367,35 +419,56 @@ class CaseFilePanel(QWidget):
             return  # File or selection replaced before this worker completed.
         self.volume_health_button.setEnabled(self.volume_quality_button.isEnabled())
         if error is not None:
-            self.preview.setPlainText(f"Mesh health analysis failed: {error}")
+            self.preview.setPlainText(
+                f"Mesh health analysis failed: {_safe_error_text(error)}"
+            )
             return
-        if snapshot is None or not hasattr(snapshot, "source_file"):
+        if snapshot is None:
             self.preview.setPlainText(
                 "Mesh health analysis failed: no result was produced"
             )
             return
-        if (
-            not isinstance(getattr(snapshot, "source_file", None), str)
-            or not hasattr(snapshot, "file_signature")
-            or not callable(getattr(snapshot, "to_dict", None))
-        ):
+        try:
+            source_file = _exact_text(snapshot.source_file)
+            file_signature = snapshot.file_signature
+            to_dict = snapshot.to_dict
+        except Exception:  # noqa: BLE001 - hostile snapshot is invalid input
+            source_file = None
+            file_signature = None
+            to_dict = None
+        if source_file is None or not callable(to_dict):
             self._mesh_health_snapshot = None
             self.mesh_health_export.setEnabled(False)
             self.preview.setPlainText(
                 "Mesh health analysis failed: invalid worker result"
             )
             return
-        if (
-            snapshot.source_file != str(self.summary.path)
-            or getattr(snapshot, "file_signature", None) != self.summary.file_signature
+        signature_parts = _exact_tuple(file_signature, 4)
+        normalized_signature = (
+            tuple(_exact_count(part, minimum=-(2**63)) for part in signature_parts)
+            if signature_parts is not None and len(signature_parts) == 4
+            else None
+        )
+        if source_file != str(self.summary.path) or (
+            normalized_signature != self.summary.file_signature
+            and not (file_signature is None and self.summary.file_signature is None)
         ):
             self.preview.setPlainText(
                 "Mesh health result ignored: inspected file changed"
             )
             return
+        try:
+            report_text = mesh_health_text(snapshot)
+        except Exception:  # noqa: BLE001 - invalid worker result, not a crash
+            self._mesh_health_snapshot = None
+            self.mesh_health_export.setEnabled(False)
+            self.preview.setPlainText(
+                "Mesh health analysis failed: invalid worker result"
+            )
+            return
         self._mesh_health_snapshot = snapshot
         self.mesh_health_export.setEnabled(True)
-        self.preview.setPlainText(mesh_health_text(snapshot))
+        self.preview.setPlainText(report_text)
 
     def export_mesh_health(self) -> None:
         snapshot = self._mesh_health_snapshot
@@ -406,7 +479,17 @@ class CaseFilePanel(QWidget):
         def source_changed() -> bool:
             if summary.file_signature is None:
                 return True
-            if getattr(snapshot, "file_signature", None) != summary.file_signature:
+            try:
+                snapshot_signature = snapshot.file_signature
+            except Exception:  # noqa: BLE001 - hostile snapshot is invalid
+                return True
+            parts = _exact_tuple(snapshot_signature, 4)
+            normalized = (
+                tuple(_exact_count(part, minimum=-(2**63)) for part in parts)
+                if parts is not None and len(parts) == 4
+                else None
+            )
+            if normalized != summary.file_signature:
                 return True
             return self._inspected_file_changed(summary)
 
@@ -476,8 +559,10 @@ class CaseFilePanel(QWidget):
                 )
                 + "\n"
             )
-        except (OSError, RuntimeError, ValueError, TypeError) as exc:
-            self.preview.setPlainText(f"Mesh audit export rejected: {exc}")
+        except (OSError, RuntimeError, ValueError, TypeError, RecursionError) as exc:
+            self.preview.setPlainText(
+                f"Mesh audit export rejected: {_safe_error_text(exc)}"
+            )
             return
         try:
             # Serialize first (above), then write a sibling temporary file
@@ -513,7 +598,9 @@ class CaseFilePanel(QWidget):
             temporary = None
             self.preview.setPlainText(f"Mesh audit exported to {destination}")
         except (OSError, ValueError, TypeError) as exc:
-            self.preview.setPlainText(f"Mesh audit export failed: {exc}")
+            self.preview.setPlainText(
+                f"Mesh audit export failed: {_safe_error_text(exc)}"
+            )
         finally:
             if temporary is not None:
                 try:
@@ -563,40 +650,68 @@ class CaseFilePanel(QWidget):
                 f"\nfirst values: {values}{truncated}"
             )
         except (OSError, RuntimeError, TypeError, ValueError, KeyError) as exc:
-            preview = f"Unable to read dataset sample: {exc}"
+            preview = f"Unable to read dataset sample: {_safe_error_text(exc)}"
         self.preview.setPlainText(preview)
 
     @staticmethod
-    def _validate_summary(summary: CaseFileSummary) -> None:
-        """Reject a malformed summary before it replaces the displayed one."""
+    def _validated_summary(summary: CaseFileSummary) -> CaseFileSummary:
+        """Snapshot a summary into exact bounded values before display.
+
+        Validation alone is not enough: a lying subclass (int, str,
+        tuple, Path or the summary record itself) could pass the checks
+        and then raise or change its answers while the tree is built,
+        leaving the panel half-updated. Every field is therefore read
+        once, normalized to an exact type and bounded here, before any
+        panel state is touched; the displayed summary is this snapshot.
+        """
         if not isinstance(summary, CaseFileSummary):
             raise TypeError(
                 f"summary must be a CaseFileSummary, got {type(summary).__name__}"
             )
-        limit = 2**63 - 1
 
-        def count(value: object, name: str) -> None:
-            if value is not None and (
-                isinstance(value, bool)
-                or not isinstance(value, int)
-                or not 0 <= value <= limit
-            ):
+        def field(record: object, name: str) -> object:
+            try:
+                return getattr(record, name)
+            except Exception:  # noqa: BLE001 - hostile record is invalid
+                raise ValueError(f"summary field {name} is unreadable") from None
+
+        def count(value: object, name: str) -> int | None:
+            if value is None:
+                return None
+            result = _exact_count(value)
+            if result is None:
                 raise ValueError(f"{name} must be a non-negative count or None")
+            return result
 
-        def text_tuple(values: object, name: str) -> None:
-            if (
-                not isinstance(values, tuple)
-                or any(not isinstance(value, str) for value in values)
-                or len(set(values)) != len(values)
-            ):
+        def text(value: object, name: str) -> str | None:
+            if value is None:
+                return None
+            result = _exact_text(value)
+            if result is None:
+                raise ValueError(f"{name} must be bounded text or None")
+            return result
+
+        def text_tuple(values: object, name: str) -> tuple[str, ...]:
+            exact = _exact_tuple(values, _MAX_NAMES)
+            if exact is None:
+                raise ValueError(f"{name} must be a bounded tuple of names")
+            names = tuple(_exact_text(value) for value in exact)
+            if any(name_ is None for name_ in names) or len(set(names)) != len(names):
                 raise ValueError(f"{name} must be a tuple of unique names")
+            return names  # type: ignore[return-value]
 
-        if not isinstance(summary.path, Path):
+        raw_path = field(summary, "path")
+        if not isinstance(raw_path, Path):
             raise ValueError("summary path must be a Path")  # noqa: TRY004
-        for name in ("format", "schema_version", "case_name", "preview_block_reason"):
-            value = getattr(summary, name)
-            if value is not None and not isinstance(value, str):
-                raise ValueError(f"{name} must be text or None")
+        try:
+            path_text = _exact_text(os.fspath(raw_path))
+        except Exception:  # noqa: BLE001 - hostile __fspath__ is invalid
+            path_text = None
+        if path_text is None or not path_text.strip():
+            raise ValueError("summary path must be a non-empty Path")
+        path = Path(path_text)
+
+        flags: dict[str, bool] = {}
         for name in (
             "is_cfdx",
             "has_case_config",
@@ -611,92 +726,132 @@ class CaseFilePanel(QWidget):
             "scalar_fields_truncated",
             "vector_fields_truncated",
         ):
-            if not isinstance(getattr(summary, name), bool):
-                raise ValueError(f"{name} must be true or false")  # noqa: TRY004
-        for name in ("n_points", "n_faces", "n_cells"):
-            count(getattr(summary, name), name)
-        for name in (
-            "regions",
-            "scalar_fields",
-            "vector_fields",
-            "physics",
-            "numerics",
-            "boundaries",
-        ):
-            text_tuple(getattr(summary, name), name)
-        if not isinstance(summary.attributes, tuple) or any(
-            not isinstance(pair, tuple)
-            or len(pair) != 2
-            or any(not isinstance(part, str) for part in pair)
-            for pair in summary.attributes
-        ):
-            raise ValueError("attributes must be pairs of text")
-        if summary.file_signature is not None:
-            signature = summary.file_signature
+            value = field(summary, name)
+            if type(value) is not bool:
+                raise ValueError(f"{name} must be true or false")
+            flags[name] = value
+
+        raw_attributes = _exact_tuple(field(summary, "attributes"), _MAX_ATTRIBUTES)
+        if raw_attributes is None:
+            raise ValueError("attributes must be bounded pairs of text")
+        attributes = []
+        for pair in raw_attributes:
+            exact_pair = _exact_tuple(pair, 2)
+            if exact_pair is None or len(exact_pair) != 2:
+                raise ValueError("attributes must be pairs of text")
+            key, value = (_exact_text(part) for part in exact_pair)
+            if key is None or value is None:
+                raise ValueError("attributes must be pairs of text")
+            attributes.append((key, value))
+
+        raw_signature = field(summary, "file_signature")
+        signature = None
+        if raw_signature is not None:
+            parts = _exact_tuple(raw_signature, 4)
             # st_dev/st_ino/st_size are non-negative, but st_mtime_ns is
             # negative for a file timestamped before the epoch (same
             # contract as mesh_health/volume_mesh_quality signatures).
-            if (
-                not isinstance(signature, tuple)
-                or len(signature) != 4
-                or any(
-                    isinstance(part, bool) or not isinstance(part, int)
-                    for part in signature
-                )
-                or any(not 0 <= part <= limit for part in signature[:3])
-                or not -(2**63) <= signature[3] <= limit
+            normalized = (
+                tuple(_exact_count(part, minimum=-(2**63)) for part in parts)
+                if parts is not None and len(parts) == 4
+                else (None, None, None, None)
+            )
+            if any(part is None for part in normalized) or any(
+                part < 0
+                for part in normalized[:3]  # type: ignore[operator]
             ):
                 raise ValueError(
                     "file signature must be (dev, ino, size, mtime_ns) integers "
                     "with non-negative dev/ino/size"
                 )
-        if not isinstance(summary.datasets, tuple):
-            raise ValueError("datasets must be a tuple")  # noqa: TRY004
+            signature = normalized
+
+        raw_datasets = _exact_tuple(field(summary, "datasets"), _MAX_DATASETS)
+        if raw_datasets is None:
+            raise ValueError("datasets must be a bounded tuple")
+        datasets = []
         seen_paths: set[str] = set()
-        for dataset in summary.datasets:
+        for dataset in raw_datasets:
             if not isinstance(dataset, Hdf5DatasetInfo):
                 raise ValueError("datasets must be Hdf5DatasetInfo records")  # noqa: TRY004
+            dataset_path = _exact_text(field(dataset, "path"))
             if (
-                not isinstance(dataset.path, str)
-                or not dataset.path.startswith("/")
-                or dataset.path == "/"
-                or dataset.path.endswith("/")
-                or "//" in dataset.path
-                or dataset.path in seen_paths
+                dataset_path is None
+                or not dataset_path.startswith("/")
+                or dataset_path == "/"
+                or dataset_path.endswith("/")
+                or "//" in dataset_path
+                or dataset_path in seen_paths
             ):
-                raise ValueError(f"invalid or duplicate dataset path: {dataset.path!r}")
-            seen_paths.add(dataset.path)
-            if not isinstance(dataset.shape, tuple) or any(
-                isinstance(size, bool)
-                or not isinstance(size, int)
-                or not 0 <= size <= limit
-                for size in dataset.shape
-            ):
-                raise ValueError(f"invalid dataset shape: {dataset.path}")
-            if not isinstance(dataset.dtype, str) or not dataset.dtype:
-                raise ValueError(f"invalid dataset dtype: {dataset.path}")
-            count(dataset.size_bytes, "size_bytes")
-            count(dataset.storage_bytes, "storage_bytes")
-            if dataset.chunks is not None and (
-                not isinstance(dataset.chunks, tuple)
-                or any(
-                    isinstance(size, bool)
-                    or not isinstance(size, int)
-                    or not 0 < size <= limit
-                    for size in dataset.chunks
+                raise ValueError("invalid or duplicate dataset path")
+            seen_paths.add(dataset_path)
+            raw_shape = _exact_tuple(field(dataset, "shape"), _MAX_RANK)
+            shape = (
+                tuple(_exact_count(size) for size in raw_shape)
+                if raw_shape is not None
+                else ()
+            )
+            if raw_shape is None or any(size is None for size in shape):
+                raise ValueError(f"invalid dataset shape: {dataset_path}")
+            dtype = _exact_text(field(dataset, "dtype"))
+            if not dtype:
+                raise ValueError(f"invalid dataset dtype: {dataset_path}")
+            raw_chunks = field(dataset, "chunks")
+            chunks = None
+            if raw_chunks is not None:
+                exact_chunks = _exact_tuple(raw_chunks, _MAX_RANK)
+                normalized_chunks = (
+                    tuple(_exact_count(size, minimum=1) for size in exact_chunks)
+                    if exact_chunks is not None
+                    else ()
                 )
-            ):
-                raise ValueError(f"invalid dataset chunks: {dataset.path}")
-            if dataset.compression is not None and not isinstance(
-                dataset.compression, str
-            ):
-                raise ValueError(f"invalid dataset compression: {dataset.path}")
-            ratio = dataset.storage_ratio
-            if ratio is not None and not isfinite(ratio):
-                raise ValueError(f"invalid dataset storage ratio: {dataset.path}")
+                if exact_chunks is None or any(
+                    size is None for size in normalized_chunks
+                ):
+                    raise ValueError(f"invalid dataset chunks: {dataset_path}")
+                chunks = normalized_chunks
+            record = Hdf5DatasetInfo(
+                path=dataset_path,
+                shape=shape,  # type: ignore[arg-type]
+                dtype=dtype,
+                size_bytes=count(field(dataset, "size_bytes"), "size_bytes"),
+                storage_bytes=count(field(dataset, "storage_bytes"), "storage_bytes"),
+                chunks=chunks,  # type: ignore[arg-type]
+                compression=text(field(dataset, "compression"), "compression"),
+            )
+            # Exact counts make the ratio finite and non-negative by
+            # construction; a lying int subclass previously reached
+            # isfinite() with an overflowing or negative ratio.
+            ratio = record.storage_ratio
+            if ratio is not None and (not isfinite(ratio) or ratio < 0):
+                raise ValueError(f"invalid dataset storage ratio: {dataset_path}")
+            datasets.append(record)
+
+        return CaseFileSummary(
+            path=path,
+            format=text(field(summary, "format"), "format"),
+            schema_version=text(field(summary, "schema_version"), "schema_version"),
+            preview_block_reason=text(
+                field(summary, "preview_block_reason"), "preview_block_reason"
+            ),
+            n_points=count(field(summary, "n_points"), "n_points"),
+            n_faces=count(field(summary, "n_faces"), "n_faces"),
+            n_cells=count(field(summary, "n_cells"), "n_cells"),
+            regions=text_tuple(field(summary, "regions"), "regions"),
+            scalar_fields=text_tuple(field(summary, "scalar_fields"), "scalar_fields"),
+            vector_fields=text_tuple(field(summary, "vector_fields"), "vector_fields"),
+            case_name=text(field(summary, "case_name"), "case_name"),
+            physics=text_tuple(field(summary, "physics"), "physics"),
+            numerics=text_tuple(field(summary, "numerics"), "numerics"),
+            boundaries=text_tuple(field(summary, "boundaries"), "boundaries"),
+            attributes=tuple(attributes),
+            datasets=tuple(datasets),
+            file_signature=signature,  # type: ignore[arg-type]
+            **flags,
+        )
 
     def set_summary(self, summary: CaseFileSummary) -> None:
-        self._validate_summary(summary)
+        summary = self._validated_summary(summary)
         self._close_volume_dialog()
         self.summary = summary
         self._quality_job_id += 1

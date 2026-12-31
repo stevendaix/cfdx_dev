@@ -40,17 +40,34 @@ class SetupField:
     impact: ChangeImpact = ChangeImpact.HOT
 
     def __post_init__(self) -> None:
-        _require_text(
-            self.key, "setup field key", max_length=1024, allow_whitespace=False
+        # The key doubles as the Parameter name in value(), whose contract
+        # caps names at 256 chars; reject longer keys here instead of
+        # exposing a field whose value() can never succeed.
+        object.__setattr__(
+            self,
+            "key",
+            _require_text(
+                self.key, "setup field key", max_length=256, allow_whitespace=False
+            ),
         )
-        _require_text(self.label, "setup field label", max_length=1024)
+        object.__setattr__(
+            self,
+            "label",
+            _require_text(self.label, "setup field label", max_length=1024),
+        )
         if not isinstance(self.kind, ParameterType):
             raise ValueError(f"{self.key}: kind must be a ParameterType")  # noqa: TRY004
         if not callable(self.reader):
             raise ValueError(f"{self.key}: reader must be callable")  # noqa: TRY004
         if self.unit is not None:
-            _require_text(self.unit, f"{self.key} unit", max_length=256)
-        _validate_choices(self.key, self.kind, self.choices)
+            object.__setattr__(
+                self,
+                "unit",
+                _require_text(self.unit, f"{self.key} unit", max_length=256),
+            )
+        object.__setattr__(
+            self, "choices", _validate_choices(self.key, self.kind, self.choices)
+        )
         if not isinstance(self.editable, bool):
             raise ValueError(f"{self.key}: editable must be bool")  # noqa: TRY004
         if not isinstance(self.impact, ChangeImpact):
@@ -77,10 +94,18 @@ class SetupDomain:
     fields: tuple[SetupField, ...]
 
     def __post_init__(self) -> None:
-        _require_text(
-            self.key, "setup domain key", max_length=256, allow_whitespace=False
+        object.__setattr__(
+            self,
+            "key",
+            _require_text(
+                self.key, "setup domain key", max_length=256, allow_whitespace=False
+            ),
         )
-        _require_text(self.label, "setup domain label", max_length=1024)
+        object.__setattr__(
+            self,
+            "label",
+            _require_text(self.label, "setup domain label", max_length=1024),
+        )
         if not isinstance(self.fields, tuple) or not all(
             isinstance(field, SetupField) for field in self.fields
         ):
@@ -180,7 +205,7 @@ def _boundary_fields(case: Case) -> tuple[SetupField, ...]:
     for name, boundary in sorted(
         case.boundaries.items(), key=lambda item: str(item[0])
     ):
-        _require_text(name, "boundary name", max_length=1024)
+        _require_text(name, "boundary name")
         if not isinstance(boundary, dict):
             continue
         # The field key is dot-separated, so a boundary name with dots or
@@ -211,6 +236,15 @@ def _boundary_fields(case: Case) -> tuple[SetupField, ...]:
                 else patch_specs
             )
         except KeyError:
+            continue
+        # A name too long for the field-key contract cannot be addressed
+        # either; skip the whole boundary rather than exposing fields
+        # whose value() always fails, or only some of its fields.
+        if any(
+            len(f"boundaries.{name}.{spec.name}") > 256
+            for spec in specs
+            if spec.name != "type"
+        ):
             continue
         for spec in specs:
             if spec.name == "type":
@@ -278,7 +312,9 @@ def build_setup_schema(case: Case) -> SetupSchema:
 
     def solver_reader(c: Case) -> Any:
         solver = getattr(c.execution, "solver", None)
-        return solver or ""
+        # Only an unset solver reads as empty; a falsy non-text value must
+        # fail validation in value(), not masquerade as unconfigured.
+        return "" if solver is None else solver
 
     numerics = SetupDomain(
         "numerics",

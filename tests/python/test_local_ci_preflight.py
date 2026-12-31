@@ -15,6 +15,7 @@ def test_local_ci_preflight_contracts():
             "unittest",
             "test_local_ci.LocalCITests",
             "test_native_junit_integrity.NativeJUnitIntegrity",
+            "test_cache_diagnostics.CacheParserTests",
         ],
         cwd=repo / "tools" / "local_ci",
         capture_output=True,

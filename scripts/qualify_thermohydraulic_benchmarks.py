@@ -13,9 +13,13 @@ import csv
 import hashlib
 import json
 import math
+import os
 import re
+import stat
+import unicodedata
 from pathlib import Path
 from typing import Any
+from urllib.parse import urlsplit
 
 ROOT = Path(__file__).resolve().parents[1]
 CONTRACTS = ROOT / "docs/validation/14-benchmarks/09-thermohydraulics"
@@ -63,6 +67,20 @@ PROFILE_UNITS = {
 }
 
 
+# Bounded, fail-closed evidence surface. Real profile CSVs and native JSON
+# artifacts are far below these caps; solver-owned CSV artifacts are only
+# hash-streamed, never loaded whole.
+MAX_JSON_BYTES = 1 << 20
+MAX_PROFILE_CSV_BYTES = 16 << 20
+MAX_HASHED_FILE_BYTES = 1 << 30
+MAX_PROFILE_ROWS = 100_000
+MAX_RUNS_PER_SCENARIO = 32
+MAX_PROFILES_PER_RUN = 64
+MAX_HISTORY_ENTRIES = 100_000
+MAX_TEXT_CHARS = 4096
+_NUMBER_RE = re.compile(r"[+-]?(?:[0-9]+(?:\.[0-9]*)?|\.[0-9]+)(?:[eE][+-]?[0-9]+)?")
+
+
 class EvidenceError(ValueError):
     """Missing, malformed, or physically inadmissible qualification evidence."""
 
@@ -74,58 +92,259 @@ def check(ok: bool, message: str) -> None:
 
 def number(value: Any, name: str, *, nonnegative: bool = False) -> float:
     check(type(value) in (int, float), f"{name}: expected numeric value")
-    result = float(value)
+    try:
+        result = float(value)
+    except OverflowError as exc:
+        raise EvidenceError(f"{name}: numeric value out of range") from exc
     check(math.isfinite(result), f"{name}: nonfinite value")
     if nonnegative:
         check(result >= 0.0, f"{name}: negative value")
     return result
 
 
-def checked_file(base: Path, relative: str, sha256: str) -> Path:
-    check(isinstance(relative, str) and relative != "", "file path missing")
+def _is_clean_text(value: Any, max_chars: int = MAX_TEXT_CHARS) -> bool:
+    return (
+        type(value) is str
+        and bool(value)
+        and len(value) <= max_chars
+        and value == value.strip()
+        and not any(
+            unicodedata.category(char) in ("Cc", "Cf", "Cs", "Zl", "Zp")
+            for char in value
+        )
+    )
+
+
+def _check_clean_text(value: Any, name: str, max_chars: int = MAX_TEXT_CHARS) -> str:
+    check(_is_clean_text(value, max_chars), f"{name}: expected clean bounded text")
+    return value
+
+
+def _check_https_url(value: Any, name: str) -> str:
+    text = _check_clean_text(value, name)
+    try:
+        parts = urlsplit(text)
+        port = parts.port
+    except ValueError as exc:
+        raise EvidenceError(f"{name}: malformed reference provenance URL") from exc
     check(
-        isinstance(sha256, str) and re.fullmatch(r"[0-9a-f]{64}", sha256) is not None,
+        parts.scheme == "https"
+        and bool(parts.hostname)
+        and parts.username is None
+        and parts.password is None
+        and (port is None or 0 < port < 65536),
+        f"{name}: reference provenance must be an https URL without credentials",
+    )
+    return text
+
+
+def _canonical_relative(relative: Any) -> str:
+    check(
+        _is_clean_text(relative) and "\\" not in relative,
+        "file path missing or not clean bounded text",
+    )
+    parts = relative.split("/")
+    check(
+        not relative.startswith("/")
+        and all(part not in ("", ".", "..") for part in parts),
+        f"{relative}: file path must be canonical and relative",
+    )
+    return relative
+
+
+def _open_regular(path: Path, label: str) -> int:
+    try:
+        descriptor = os.open(path, os.O_RDONLY | os.O_NONBLOCK)
+    except OSError as exc:
+        raise EvidenceError(f"{label}: missing or unreadable file") from exc
+    try:
+        info = os.fstat(descriptor)
+    except OSError as exc:
+        os.close(descriptor)
+        raise EvidenceError(f"{label}: unreadable file") from exc
+    if not stat.S_ISREG(info.st_mode):
+        os.close(descriptor)
+        raise EvidenceError(f"{label}: not a regular file")
+    return descriptor
+
+
+def _snapshot(path: Path, label: str, max_bytes: int) -> bytes:
+    descriptor = _open_regular(path, label)
+    try:
+        before = os.fstat(descriptor)
+        check(before.st_size <= max_bytes, f"{label}: file exceeds size bound")
+        chunks: list[bytes] = []
+        total = 0
+        while True:
+            chunk = os.read(descriptor, 1 << 20)
+            if not chunk:
+                break
+            total += len(chunk)
+            check(total <= max_bytes, f"{label}: file exceeds size bound")
+            chunks.append(chunk)
+        after = os.fstat(descriptor)
+        check(
+            (before.st_dev, before.st_ino, before.st_size, before.st_mtime_ns)
+            == (after.st_dev, after.st_ino, after.st_size, after.st_mtime_ns)
+            and total == before.st_size,
+            f"{label}: file changed while being read",
+        )
+        return b"".join(chunks)
+    finally:
+        os.close(descriptor)
+
+
+def _resolve_inside(base: Path, relative: Any, sha256: Any) -> tuple[Path, str]:
+    relative = _canonical_relative(relative)
+    check(
+        type(sha256) is str and re.fullmatch(r"[0-9a-f]{64}", sha256) is not None,
         f"{relative}: SHA-256 must be pinned in lowercase hex",
     )
-    path = (base / relative).resolve()
+    base_resolved = base.resolve()
+    path = (base_resolved / relative).resolve()
     check(
-        path.is_relative_to(base.resolve()),
+        path.is_relative_to(base_resolved),
         f"{relative}: file outside evidence directory",
     )
-    check(path.is_file(), f"{relative}: missing file")
-    digest = hashlib.sha256(path.read_bytes()).hexdigest()
-    check(digest == sha256, f"{relative}: SHA-256 mismatch (reference changed)")
+    return path, sha256
+
+
+def checked_file(base: Path, relative: str, sha256: str) -> Path:
+    path, expected = _resolve_inside(base, relative, sha256)
+    descriptor = _open_regular(path, relative)
+    try:
+        before = os.fstat(descriptor)
+        check(
+            before.st_size <= MAX_HASHED_FILE_BYTES,
+            f"{relative}: file exceeds size bound",
+        )
+        digest = hashlib.sha256()
+        total = 0
+        while True:
+            chunk = os.read(descriptor, 1 << 20)
+            if not chunk:
+                break
+            total += len(chunk)
+            check(
+                total <= MAX_HASHED_FILE_BYTES,
+                f"{relative}: file exceeds size bound",
+            )
+            digest.update(chunk)
+        after = os.fstat(descriptor)
+        check(
+            (before.st_dev, before.st_ino, before.st_size, before.st_mtime_ns)
+            == (after.st_dev, after.st_ino, after.st_size, after.st_mtime_ns)
+            and total == before.st_size,
+            f"{relative}: file changed while being read",
+        )
+    finally:
+        os.close(descriptor)
+    check(
+        digest.hexdigest() == expected,
+        f"{relative}: SHA-256 mismatch (reference changed)",
+    )
     return path
 
 
-def read_points(path: Path, *, reference: bool) -> list[tuple[float, float, float]]:
+def checked_snapshot(
+    base: Path, relative: str, sha256: str, max_bytes: int
+) -> tuple[Path, bytes]:
+    """Hash and return the exact bytes that will be parsed (no re-read)."""
+    path, expected = _resolve_inside(base, relative, sha256)
+    payload = _snapshot(path, relative, max_bytes)
+    check(
+        hashlib.sha256(payload).hexdigest() == expected,
+        f"{relative}: SHA-256 mismatch (reference changed)",
+    )
+    return path, payload
+
+
+def _strict_json(payload: bytes, label: str) -> Any:
+    def no_duplicates(pairs: list[tuple[str, Any]]) -> dict[str, Any]:
+        result: dict[str, Any] = {}
+        for key, value in pairs:
+            if key in result:
+                raise EvidenceError(f"{label}: duplicate JSON key")
+            result[key] = value
+        return result
+
+    def no_constants(value: str) -> Any:
+        raise EvidenceError(f"{label}: nonfinite JSON constant {value}")
+
+    try:
+        text = payload.decode("utf-8")
+    except UnicodeDecodeError as exc:
+        raise EvidenceError(f"{label}: invalid UTF-8") from exc
+    try:
+        data = json.loads(
+            text, object_pairs_hook=no_duplicates, parse_constant=no_constants
+        )
+    except EvidenceError:
+        raise
+    except (json.JSONDecodeError, ValueError, RecursionError) as exc:
+        raise EvidenceError(f"{label}: malformed JSON") from exc
+    # Bound nesting/node count iteratively so hostile structures cannot
+    # exhaust the stack in later validation or reporting.
+    stack: list[tuple[Any, int]] = [(data, 0)]
+    nodes = 0
+    while stack:
+        node, depth = stack.pop()
+        nodes += 1
+        check(nodes <= 100_000 and depth <= 32, f"{label}: JSON structure too large")
+        if isinstance(node, dict):
+            stack.extend((value, depth + 1) for value in node.values())
+        elif isinstance(node, list):
+            stack.extend((value, depth + 1) for value in node)
+    return data
+
+
+def _json_object(payload: bytes, label: str) -> dict[str, Any]:
+    data = _strict_json(payload, label)
+    check(isinstance(data, dict), f"{label}: expected a JSON object")
+    return data
+
+
+def read_points(
+    payload: bytes, label: str, *, reference: bool
+) -> list[tuple[float, float, float]]:
     """Read x,value[,sigma] as comma-separated data without extrapolation."""
+    try:
+        text = payload.decode("utf-8")
+    except UnicodeDecodeError as exc:
+        raise EvidenceError(f"{label}: invalid UTF-8") from exc
+    check("\x00" not in text, f"{label}: NUL byte in CSV")
+    expected_header = ["x", "value", "sigma"] if reference else ["x", "value"]
     rows: list[tuple[float, float, float]] = []
-    with path.open(encoding="utf-8", newline="") as stream:
-        reader = csv.DictReader(stream)
-        needed = {"x", "value", "sigma"} if reference else {"x", "value"}
+    try:
+        reader = csv.reader(text.splitlines())
+        header = next(reader, None)
         check(
-            reader.fieldnames is not None and needed.issubset(reader.fieldnames),
-            f"{path.name}: expected CSV columns {sorted(needed)}",
+            header == expected_header,
+            f"{label}: expected CSV columns {expected_header}",
         )
         for ix, row in enumerate(reader, 2):
-            try:
-                x = float(row["x"])
-                y = float(row["value"])
-                sigma = float(row["sigma"]) if reference else 0.0
-            except (ValueError, TypeError, KeyError) as exc:
-                raise EvidenceError(f"{path.name}:{ix}: malformed CSV row") from exc
+            check(len(rows) < MAX_PROFILE_ROWS, f"{label}: too many profile rows")
             check(
-                all(map(math.isfinite, (x, y, sigma))), f"{path.name}:{ix}: nonfinite"
+                len(row) == len(expected_header),
+                f"{label}:{ix}: malformed CSV row",
             )
+            check(
+                all(_NUMBER_RE.fullmatch(field) is not None for field in row),
+                f"{label}:{ix}: malformed CSV number",
+            )
+            x, y = float(row[0]), float(row[1])
+            sigma = float(row[2]) if reference else 0.0
+            check(all(map(math.isfinite, (x, y, sigma))), f"{label}:{ix}: nonfinite")
             if reference:
-                check(sigma > 0.0, f"{path.name}:{ix}: sigma must be positive")
+                check(sigma > 0.0, f"{label}:{ix}: sigma must be positive")
             if rows:
-                check(x > rows[-1][0], f"{path.name}:{ix}: x must increase strictly")
+                check(x > rows[-1][0], f"{label}:{ix}: x must increase strictly")
             rows.append((x, y, sigma))
+    except csv.Error as exc:
+        raise EvidenceError(f"{label}: malformed CSV") from exc
     check(
         len(rows) >= 5,
-        f"{path.name}: at least five independent profile points required",
+        f"{label}: at least five independent profile points required",
     )
     return rows
 
@@ -139,32 +358,46 @@ def interpolate(points: list[tuple[float, float, float]], x: float) -> float:
     return points[-1][1]
 
 
+PROFILE_KEYS = {
+    "name",
+    "station",
+    "units",
+    "reference_source_url",
+    "reference_file",
+    "reference_sha256",
+    "simulation_file",
+    "simulation_sha256",
+}
+
+
 def compare_profile(base: Path, case: str, entry: dict[str, Any]) -> dict[str, Any]:
+    check(isinstance(entry, dict), "malformed profile entry")
+    check(set(entry) == PROFILE_KEYS, "profile entry keys must match the contract")
     name = entry.get("name")
-    check(isinstance(name, str), "profile name missing")
     check(
-        bool(entry.get("reference_source_url")), f"{name}: reference provenance missing"
+        type(name) is str and name in PROFILE_UNITS[case],
+        "profile name missing or unsupported",
     )
-    check(
-        bool(entry.get("station")) and bool(entry.get("units")),
-        f"{name}: explicit station and physical units/normalization required",
-    )
+    _check_https_url(entry.get("reference_source_url"), f"{name}.reference_source_url")
+    _check_clean_text(entry.get("station"), f"{name}.station", 256)
     check(
         entry["units"] == PROFILE_UNITS[case].get(name),
-        f"{name}: unsupported normalization {entry['units']!r} for {case}",
+        f"{name}: unsupported normalization for {case}",
     )
-    reference = read_points(
-        checked_file(
-            base, entry.get("reference_file", ""), entry.get("reference_sha256", "")
-        ),
-        reference=True,
+    reference_path, reference_payload = checked_snapshot(
+        base,
+        entry.get("reference_file", ""),
+        entry.get("reference_sha256", ""),
+        MAX_PROFILE_CSV_BYTES,
     )
-    simulation = read_points(
-        checked_file(
-            base, entry.get("simulation_file", ""), entry.get("simulation_sha256", "")
-        ),
-        reference=False,
+    reference = read_points(reference_payload, reference_path.name, reference=True)
+    simulation_path, simulation_payload = checked_snapshot(
+        base,
+        entry.get("simulation_file", ""),
+        entry.get("simulation_sha256", ""),
+        MAX_PROFILE_CSV_BYTES,
     )
+    simulation = read_points(simulation_payload, simulation_path.name, reference=False)
     # Require every published station to lie in the CFDX coordinate interval.
     check(
         simulation[0][0] <= reference[0][0] and simulation[-1][0] >= reference[-1][0],
@@ -175,8 +408,13 @@ def compare_profile(base: Path, case: str, entry: dict[str, Any]) -> dict[str, A
         (predicted - y) / sigma
         for predicted, (_, y, sigma) in zip(sampled, reference, strict=True)
     ]
+    check(all(math.isfinite(e) for e in errors), f"{name}: nonfinite weighted error")
     wrms = math.sqrt(sum(e * e for e in errors) / len(errors))
     wpeak = max(abs(e) for e in errors)
+    check(
+        math.isfinite(wrms) and math.isfinite(wpeak),
+        f"{name}: nonfinite weighted error",
+    )
     check(
         wrms <= MAX_PROFILE_WEIGHTED_RMS and wpeak <= MAX_PROFILE_WEIGHTED_PEAK,
         f"{name}: physical mismatch: weighted RMS={wrms:.4g}, peak={wpeak:.4g}",
@@ -195,7 +433,10 @@ def compare_profile(base: Path, case: str, entry: dict[str, Any]) -> dict[str, A
 
 
 def scalar_targets(case: str, scenario: str) -> dict[str, tuple[float, float]]:
-    data = json.loads((CONTRACTS / f"{case}.json").read_text(encoding="utf-8"))
+    data = _json_object(
+        _snapshot(CONTRACTS / f"{case}.json", f"{case} contract", MAX_JSON_BYTES),
+        f"{case} contract",
+    )
     if case == "TH-01":
         nominal = int(scenario.removeprefix("Re_tau_"))
         row = next(
@@ -250,12 +491,13 @@ def check_native_run_evidence(
     CFDX outputs and records their SHA-256. A manually assembled profile
     manifest is not sufficient to satisfy the strict production gate.
     """
-    evidence_path = checked_file(
+    evidence_path, evidence_payload = checked_snapshot(
         base,
         run.get("native_run_evidence_file", ""),
         run.get("native_run_evidence_sha256", ""),
+        MAX_JSON_BYTES,
     )
-    evidence = json.loads(evidence_path.read_text(encoding="utf-8"))
+    evidence = _json_object(evidence_payload, f"{tag} native run evidence")
     check(
         evidence.get("status") == "EXECUTED_UNQUALIFIED"
         and evidence.get("physical_qualification") == "NOT_QUALIFIED"
@@ -293,33 +535,41 @@ def check_native_run_evidence(
     if case == "TH-03":
         expected_files.add("wall_resolution.json")
     check(
-        expected_files.issubset(file_hashes),
-        f"{tag}: missing native solver-owned outputs",
+        set(file_hashes) == expected_files,
+        f"{tag}: native solver-owned outputs must match the contract exactly",
     )
-    for name in expected_files:
-        checked_file(evidence_path.parent, name, file_hashes[name])
-    native_execution = json.loads(
-        (evidence_path.parent / "execution.json").read_text(encoding="utf-8")
+    # Parse the exact hashed bytes for every JSON artifact; hash-stream the
+    # solver-owned CSV artifacts without loading them whole.
+    payloads: dict[str, bytes] = {}
+    for name in sorted(expected_files):
+        if name.endswith(".json"):
+            _, payloads[name] = checked_snapshot(
+                evidence_path.parent, name, file_hashes[name], MAX_JSON_BYTES
+            )
+        else:
+            checked_file(evidence_path.parent, name, file_hashes[name])
+    native_execution = _json_object(payloads["execution.json"], f"{tag} execution")
+    native_convergence = _json_object(
+        payloads["convergence.json"], f"{tag} convergence"
     )
-    native_convergence = json.loads(
-        (evidence_path.parent / "convergence.json").read_text(encoding="utf-8")
-    )
-    native_mass = json.loads(
-        (
-            evidence_path.parent / "benchmark_observables/mass_conservation.json"
-        ).read_text(encoding="utf-8")
+    native_mass = _json_object(
+        payloads["benchmark_observables/mass_conservation.json"],
+        f"{tag} mass conservation",
     )
     check(
         native_execution.get("format") == "CFDX-EXECUTION"
-        and native_execution.get("process_exit_code") == 0
+        and type(native_execution.get("process_exit_code")) is int
+        and native_execution["process_exit_code"] == 0
         and native_execution.get("converged") is True
         and native_convergence.get("format") == "CFDX-CONVERGENCE"
         and native_convergence.get("converged") is True
         and isinstance(native_convergence.get("history"), list)
-        and native_convergence["history"]
+        and 0 < len(native_convergence["history"]) <= MAX_HISTORY_ENTRIES
+        and all(isinstance(entry, dict) for entry in native_convergence["history"])
         and native_mass.get("format") == "CFDX-THERMOHYDRAULIC-CONSERVATION"
         and native_mass.get("physical_qualification") == "NOT_QUALIFIED"
-        and native_mass.get("cells") == run["cells"],
+        and type(native_mass.get("cells")) is int
+        and native_mass["cells"] == run["cells"],
         f"{tag}: native solver status or cell count mismatch",
     )
     last = native_convergence["history"][-1]
@@ -354,8 +604,8 @@ def check_native_run_evidence(
             from scripts.audit_th03_wall_resolution import audit as audit_sst_wall
         except ImportError:
             from audit_th03_wall_resolution import audit as audit_sst_wall
-        native_wall = json.loads(
-            (evidence_path.parent / "wall_resolution.json").read_text()
+        native_wall = _json_object(
+            payloads["wall_resolution.json"], f"{tag} wall resolution"
         )
         rho = number(native_wall.get("density_kg_m3"), f"{tag}.density")
         nu = number(
@@ -366,7 +616,9 @@ def check_native_run_evidence(
         check(
             isinstance(walls, list)
             and walls
-            and all(isinstance(w, str) and w for w in walls),
+            and len(walls) <= 1024
+            and all(_is_clean_text(w, 256) for w in walls)
+            and len(set(walls)) == len(walls),
             f"{tag}: missing all-wall coverage",
         )
         derived = audit_sst_wall(
@@ -381,7 +633,8 @@ def check_native_run_evidence(
             and derived["status"] == "PREFLIGHT_PASS"
             and native_wall.get("physical_qualification") == "NOT_QUALIFIED"
             and native_wall.get("wall_method") == derived["wall_method"]
-            and native_wall.get("n_faces") == derived["n_faces"]
+            and type(native_wall.get("n_faces")) is int
+            and native_wall["n_faces"] == derived["n_faces"]
             and abs(
                 number(native_wall.get("max_y_plus_estimate"), f"{tag}.wall_y_plus")
                 - derived["max_y_plus_estimate"]
@@ -390,10 +643,10 @@ def check_native_run_evidence(
             f"{tag}: native SST wall-resolution diagnostic does not pass",
         )
     if case == "TH-07":
-        energy = json.loads(
-            (evidence_path.parent / "energy_convergence.json").read_text()
+        energy = _json_object(
+            payloads["energy_convergence.json"], f"{tag} energy convergence"
         )
-        summary = json.loads((evidence_path.parent / "energy_summary.json").read_text())
+        summary = _json_object(payloads["energy_summary.json"], f"{tag} energy summary")
         check(
             energy.get("converged") is True
             and energy.get("linear_solver_converged") is True
@@ -461,27 +714,49 @@ def check_meshes(
     require_native_evidence: bool = False,
 ) -> dict[str, Any]:
     check(
-        isinstance(runs, list) and len(runs) >= 3,
+        isinstance(runs, list) and 3 <= len(runs) <= MAX_RUNS_PER_SCENARIO,
         f"{scenario}: at least three distinct mesh levels required",
     )
     targets = scalar_targets(case, scenario)
     meshes: list[dict[str, Any]] = []
     measurements: dict[str, list[float]] = {q: [] for q in targets}
     mesh_profiles: list[dict[tuple[str, str], tuple[str, list[float]]]] = []
+    required_run_keys = {
+        "mesh_id",
+        "cells",
+        "characteristic_h",
+        "solver_executed",
+        "converged",
+        "true_residual_max",
+        "mass_imbalance_relative",
+        "qoi",
+        "profiles",
+    }
+    optional_run_keys = {
+        "energy_imbalance_relative",
+        "native_run_evidence_file",
+        "native_run_evidence_sha256",
+    }
+    seen_mesh_ids: set[str] = set()
     for i, run in enumerate(runs):
         check(isinstance(run, dict), f"{scenario}: malformed run")
         tag = f"{scenario}/mesh[{i}]"
         check(
+            required_run_keys.issubset(run)
+            and set(run) <= required_run_keys | optional_run_keys,
+            f"{tag}: run keys must match the contract",
+        )
+        check(
             run.get("solver_executed") is True and run.get("converged") is True,
             f"{tag}: missing actual converged CFDX production run",
         )
-        check(
-            isinstance(run.get("mesh_id"), str) and bool(run["mesh_id"]),
-            f"{tag}: mesh ID missing",
-        )
+        _check_clean_text(run.get("mesh_id"), f"{tag}.mesh_id", 256)
+        check(run["mesh_id"] not in seen_mesh_ids, f"{tag}: duplicate mesh ID")
+        seen_mesh_ids.add(run["mesh_id"])
+        check(type(run.get("cells")) is int, f"{tag}.cells: expected exact integer")
+        cells = run["cells"]
         if require_native_evidence:
             check_native_run_evidence(base, case, scenario, run, tag)
-        cells = number(run.get("cells"), f"{tag}.cells")
         h = number(run.get("characteristic_h"), f"{tag}.characteristic_h")
         check(cells >= 100 and h > 0, f"{tag}: invalid mesh resolution")
         if meshes:
@@ -516,7 +791,10 @@ def check_meshes(
                 f"{tag}: energy imbalance {energy} > {MAX_ENERGY_IMBALANCE}",
             )
         qoi = run.get("qoi")
-        check(isinstance(qoi, dict), f"{tag}: missing measured QoIs")
+        check(
+            isinstance(qoi, dict) and set(qoi) == set(targets),
+            f"{tag}: measured QoIs must match the contract exactly",
+        )
         for name, (target, tolerance) in targets.items():
             actual = number(qoi.get(name), f"{tag}.{name}")
             measurements[name].append(actual)
@@ -526,7 +804,12 @@ def check_meshes(
                     f"{tag}: {name}={actual} outside reference {target} +/- {tolerance}",
                 )
         profiles = run.get("profiles")
-        check(isinstance(profiles, list), f"{tag}: missing profile comparisons")
+        check(
+            isinstance(profiles, list)
+            and len(profiles) <= MAX_PROFILES_PER_RUN
+            and all(isinstance(profile, dict) for profile in profiles),
+            f"{tag}: missing or malformed profile comparisons",
+        )
         required = set(PROFILE_NAMES[case][scenario])
         present = {p.get("name") for p in profiles if isinstance(p, dict)}
         check(
@@ -662,10 +945,36 @@ def qualify_one(
 ) -> dict[str, Any]:
     entry = evidence_dir / f"{case}.json"
     try:
-        check(entry.is_file(), f"{case}: no CFDX solver evidence file ({entry})")
-        data = json.loads(entry.read_text(encoding="utf-8"))
+        check(case in CASES, f"{case}: unsupported case")
+        try:
+            payload = _snapshot(entry, f"{case} evidence manifest", MAX_JSON_BYTES)
+        except EvidenceError as exc:
+            raise EvidenceError(
+                f"{case}: no readable CFDX solver evidence file"
+            ) from exc
+        data = _json_object(payload, f"{case} evidence manifest")
+        required_keys = {
+            "schema_version",
+            "case_id",
+            "solver",
+            "model",
+            "production_run",
+            "solver_revision",
+            "case_configuration_file",
+            "case_configuration_sha256",
+            "solver_log_file",
+            "solver_log_sha256",
+            "scenarios",
+        }
+        optional_keys = {"statistics_converged", "independent_averaging_blocks"}
         check(
-            data.get("schema_version") == 1 and data.get("case_id") == case,
+            required_keys.issubset(data) and set(data) <= required_keys | optional_keys,
+            f"{case}: manifest keys must match the contract",
+        )
+        check(
+            type(data.get("schema_version")) is int
+            and data["schema_version"] == 1
+            and data.get("case_id") == case,
             f"{case}: invalid schema_version/case_id",
         )
         check(
@@ -699,8 +1008,17 @@ def qualify_one(
             data.get("solver_log_sha256", ""),
         )
         scenarios = data.get("scenarios")
-        check(isinstance(scenarios, list), f"{case}: scenarios missing")
-        found = {s.get("id") for s in scenarios if isinstance(s, dict)}
+        check(
+            isinstance(scenarios, list)
+            and all(
+                isinstance(scenario, dict)
+                and set(scenario) == {"id", "runs"}
+                and type(scenario.get("id")) is str
+                for scenario in scenarios
+            ),
+            f"{case}: scenarios missing or malformed",
+        )
+        found = {scenario["id"] for scenario in scenarios}
         required = set(SCENARIOS[case])
         check(
             found == required and len(scenarios) == len(required),
@@ -735,12 +1053,29 @@ def qualify_one(
             "solver_revision": data["solver_revision"],
             "scenarios": evaluated,
         }
-    except (EvidenceError, OSError, json.JSONDecodeError, KeyError, TypeError) as exc:
+    except (
+        EvidenceError,
+        OSError,
+        ValueError,
+        KeyError,
+        TypeError,
+        AttributeError,
+        OverflowError,
+        RecursionError,
+        csv.Error,
+    ) as exc:
+        # Never echo hostile control/format characters or unbounded text
+        # from the evidence into the report.
+        reason = "".join(
+            char
+            for char in str(exc)
+            if unicodedata.category(char) not in ("Cc", "Cf", "Cs", "Zl", "Zp")
+        )[:1024]
         return {
             "case_id": case,
             "status": "INCOMPLETE_OR_FAIL",
             "physical_validation": "NOT_QUALIFIED",
-            "reason": str(exc),
+            "reason": reason or "malformed evidence",
         }
 
 
@@ -761,11 +1096,26 @@ def main() -> int:
     )
     args = parser.parse_args()
     cases = list(dict.fromkeys(args.case or CASES))
+    evidence_dir = args.evidence_dir.resolve()
+    if args.output is not None:
+        # The report must never destroy the evidence it just judged (or
+        # this script / the frozen contracts).
+        if args.output.is_symlink():
+            parser.error("--output must not be a symlink")
+        output_resolved = args.output.resolve()
+        if (
+            output_resolved == Path(__file__).resolve()
+            or output_resolved.is_relative_to(evidence_dir)
+            or output_resolved.is_relative_to(CONTRACTS.resolve())
+        ):
+            parser.error("--output must not overwrite evidence or contracts")
+        if args.output.exists() and not args.output.is_file():
+            parser.error("--output must be a regular file")
     # The blocking qualification path must not accept manually asserted
     # solver_executed/converged flags without authentic solver output artifacts.
     native = args.require_native_evidence or args.require_pass
     results = [
-        qualify_one(case, args.evidence_dir.resolve(), require_native_evidence=native)
+        qualify_one(case, evidence_dir, require_native_evidence=native)
         for case in cases
     ]
     complete = all(r["status"] == "PREQUALIFICATION_PASS" for r in results)

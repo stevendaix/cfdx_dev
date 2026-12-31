@@ -608,3 +608,71 @@ def test_results_panel_validates_application_and_on_open(panels):
     panel.on_open = "not-callable"
     with pytest.raises(TypeError):
         panel.open_button.click()
+
+
+def test_results_panel_tampered_state_slots_and_widgets_fail_closed(panels):
+    # A state/results/frame mutated past its frozen contract, a hostile
+    # slot argument, or a replaced widget must fail with a clean
+    # TypeError/ValueError (or resync) before any widget changes, not
+    # leak a raw AttributeError/RuntimeError halfway through a refresh
+    # that leaves the frame list and the status describing different
+    # results.
+    application = _application_with_frames()
+    panel = panels.results.ResultsPanel(application)
+    before = panel.frame_list.item(0).text()
+    status = panel.status.text()
+
+    good_frames = application.results.frames
+    for bad_frames in ("abc", {"a": 1}, (object(),)):
+        state = application.state
+        object.__setattr__(state.results, "frames", bad_frames)
+        try:
+            with pytest.raises((TypeError, ValueError)):
+                panel._refresh(state)
+        finally:
+            # The snapshot shares the results object with the
+            # application; restore it for the next case.
+            object.__setattr__(application.results, "frames", good_frames)
+        assert panel.frame_list.item(0).text() == before
+        assert panel.status.text() == status
+
+    class _BadResults(ResultsState):
+        @property
+        def frames(self):  # type: ignore[override]
+            raise RuntimeError("boom")
+
+    state = application.state
+    object.__setattr__(state, "results", object.__new__(_BadResults))
+    with pytest.raises((TypeError, ValueError)):
+        panel._refresh(state)
+    assert panel.frame_list.item(0).text() == before
+
+    with pytest.raises(TypeError):
+        panel._results_changed(object())
+
+    class _HostileStr(str):
+        def __hash__(self):
+            raise RuntimeError("boom")
+
+        def __eq__(self, other):
+            raise RuntimeError("boom")
+
+    stale = types.SimpleNamespace(data=lambda role: _HostileStr("result:0"))
+    panel._frame_changed(stale, None)
+    panel._frame_changed(object(), None)
+    panel._field_changed(_HostileStr("pressure"))
+    assert application.results.selected_frame_id == "result:0"
+    assert application.results.selected_field == "pressure"
+    assert panel.frame_list.item(0).text() == before
+
+    good_field = panel.field
+    panel.field = object()
+    with pytest.raises(TypeError):
+        panel._refresh(application.state)
+    assert panel.frame_list.item(0).text() == before
+    assert panel.status.text() == status
+    panel.field = good_field
+
+    panel.application = object()
+    with pytest.raises(TypeError):
+        panel._field_changed("pressure")

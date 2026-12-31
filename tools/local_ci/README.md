@@ -37,8 +37,10 @@ N12 gate, NACA benchmark, full N-level or physical campaigns. The existing
 qualification.py catalog remains the authority for domain qualification.
 
 Results: SHA/base/profile, each command, exit code and elapsed duration in
-a uniquely named JSON file. A clean checkout is required before and after;
-missing suites, nonzero exit, timeout or source drift cannot be a PASS.
+a uniquely named JSON file. A full, clean checkout is required before and after;
+index flags that hide tracked files (assume-unchanged or skip-worktree,
+including sparse checkouts) invalidate local evidence.
+Missing suites, nonzero exit, timeout or source drift cannot be a PASS.
 Timeout kills the POSIX process group. A local report is not signed or
 independently attested and must never be published as a protected GitHub
 check. Native CTest writes fresh JUnit evidence per run. Release and sanitizer
@@ -100,3 +102,13 @@ commits. Old build trees can be removed under the work directory when no CI
 command is running. Use a fresh work directory after a toolchain change.
 Every execution has a distinct artifact directory named in its JSON report. The clean-checkout, lock, timeout and local-only evidence rules
 remain in force. No new Actions workflow or remote trigger is introduced.
+
+## Historical compiler-cache diagnostics
+
+`cache_diagnostics.py` accepts one JSON record per observed, completed build job
+(`run`, `job`, `head`, `name`, `buildSeconds`, and `summary` containing the
+ccache restoration line and final human-readable counters). It checks count and
+rounding consistency and reports build durations, cache misses, cleanups, and
+observed saturation. It does not change cache limits, start CI, or establish a
+speedup or qualification. Compare identical SHA, tools and runner before any
+optimization experiment; independently verify the available cache quota.
