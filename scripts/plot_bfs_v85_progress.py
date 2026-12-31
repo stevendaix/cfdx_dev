@@ -4,8 +4,8 @@ Uses PyVista when installed, or explicitly reports VTK fallback. Never treats
 provisional states as converged. No inference of wall-Cf or reattachment from
 Ux alone. Every accepted iteration is certified by the native COMMITTED marker.
 
-Inputs fail closed: the native ledger must be producer-shaped, every committed
-iteration must have exactly one matching VTU on the same geometry, the HDF5
+Inputs fail closed: the native ledger must be producer-shaped, each scheduled committed
+snapshot must have exactly one matching VTU on the same geometry, the HDF5
 topology is validated before use, and outputs go to a fresh directory that is
 removed again if anything fails (never overwritten, never through a symlink).
 """
@@ -237,7 +237,21 @@ def mesh_centres(h5file):
     return _mesh_points_and_centres(h5file)[1]
 
 
-def _discover_vtu(cases, accepted_ids):
+def _discover_vtu(cases, accepted_ids, iteration_limit=None):
+    if not accepted_ids:
+        raise ValueError("no committed snapshot candidates")
+    last = max(accepted_ids)
+    if iteration_limit is not None and (
+        type(iteration_limit) is not int or not last <= iteration_limit <= 2**31 - 1
+    ):
+        raise ValueError("iteration limit is invalid or precedes a committed state")
+    scheduled = {
+        it for it in accepted_ids if it <= 10 or it % 10 == 0 or it == iteration_limit
+    }
+    # With no supplied limit, the last non-cadence snapshot is permitted
+    # (it may be the configured final iteration), but cannot be required.
+    optional_last = {last} if iteration_limit is None else set()
+    allowed = scheduled | optional_last
     cases = base._as_path(cases, "states directory")
     try:
         info = os.lstat(cases)
@@ -255,15 +269,19 @@ def _discover_vtu(cases, accepted_ids):
         iteration = int(loose.group(1))
         if iteration not in accepted_ids:
             continue
+        if iteration not in allowed:
+            raise ValueError(f"VTU {entry.name} is not a scheduled committed snapshot")
         if _VTU_RE.fullmatch(entry.name) is None or iteration in found:
             raise ValueError(f"duplicated/non-canonical VTU for iteration {iteration}")
         found[iteration] = entry
-    missing = sorted(accepted_ids - set(found))
+    missing = sorted(scheduled - set(found))
     if missing:
         raise RuntimeError(
-            f"No VTU matches committed iteration(s) {missing}: "
+            f"No VTU matches scheduled committed iteration(s) {missing}: "
             "will not plot a partial history"
         )
+    if not found:
+        raise RuntimeError("No matching committed snapshots to plot")
     return [found[i] for i in sorted(found)]
 
 
@@ -278,12 +296,19 @@ def _same_geometry(a, b):
     pb = np.asarray(vtk_to_numpy(b.GetPoints().GetData()), dtype=np.float64)
     if not np.array_equal(pa, pb):
         return False
+
     # GetCellTypes() replaces the deprecated GetCellTypesArray() (VTK >= 9.6
     # warns); both return the per-cell type array when available.
-    types_a = a.GetCellTypes() if hasattr(a, "GetCellTypes") else None
-    types_b = b.GetCellTypes() if hasattr(b, "GetCellTypes") else None
-    if types_a is None or types_b is None:
-        types_a, types_b = a.GetCellTypesArray(), b.GetCellTypesArray()
+    def cell_types(grid):
+        try:
+            # VTK 9.6+ exposes the per-cell array via this zero-argument overload.
+            types = grid.GetCellTypes()
+        except (AttributeError, TypeError):
+            # Older VTK exposes a different one-argument GetCellTypes overload.
+            types = None
+        return types if types is not None else grid.GetCellTypesArray()
+
+    types_a, types_b = cell_types(a), cell_types(b)
     if not np.array_equal(
         np.asarray(vtk_to_numpy(types_a)), np.asarray(vtk_to_numpy(types_b))
     ):
@@ -330,7 +355,7 @@ def _save_fig(fig, dest):
         temp.unlink(missing_ok=True)
 
 
-def make_figures(log, cases, h5, out, backend="auto"):
+def make_figures(log, cases, h5, out, backend="auto", *, iteration_limit=None):
     if backend not in ("auto", "vtk", "pyvista"):
         raise ValueError(f"unknown backend: {backend!r}")
     log = base._as_path(log, "native log")
@@ -349,7 +374,7 @@ def make_figures(log, cases, h5, out, backend="auto"):
     if not rows:
         raise RuntimeError("No native V85 COMMITTED records: will not fabricate plots")
     accepted_ids = {r["iteration"] for r in rows}
-    vtu_files = _discover_vtu(cases, accepted_ids)
+    vtu_files = _discover_vtu(cases, accepted_ids, iteration_limit)
     if backend == "auto":
         backend = "pyvista" if importlib.util.find_spec("pyvista") else "vtk"
     from vtk.util.numpy_support import numpy_to_vtk
@@ -440,6 +465,7 @@ def make_figures(log, cases, h5, out, backend="auto"):
         "hdf5_sha256": base.checksum(h5),
         "accepted_iterations": [r["iteration"] for r in rows],
         "plotted_iterations": [s[0] for s in states],
+        "requested_iteration_limit": iteration_limit,
         "rejected_trials": sum(t.get("accepted") == "0" for t in trials),
         "states": stats,
         "scales": {k: list(v) for k, v in lim.items()},
@@ -453,6 +479,11 @@ def make_figures(log, cases, h5, out, backend="auto"):
         ],
     }
     json.dumps(manifest, allow_nan=False)  # reject non-finite before writing
+
+    if iteration_limit is None:
+        manifest["limitations"].append(
+            "Configured iteration limit not supplied; final off-cadence snapshot completeness is not verified"
+        )
 
     def render(grid, field, limits, cmap, path):
         raw = base._temp_sibling(path, ".png")
@@ -590,10 +621,18 @@ def main(argv=None):
     parser.add_argument("--h5", type=Path, required=True)
     parser.add_argument("--output", type=Path, required=True)
     parser.add_argument("--backend", choices=("auto", "vtk", "pyvista"), default="auto")
+    parser.add_argument(
+        "--iteration-limit", type=int, help="Native configured outer iteration limit"
+    )
     args = parser.parse_args(argv)
     try:
         manifest = make_figures(
-            args.native_log, args.states, args.h5, args.output, args.backend
+            args.native_log,
+            args.states,
+            args.h5,
+            args.output,
+            args.backend,
+            iteration_limit=args.iteration_limit,
         )
     except Exception as exc:  # noqa: BLE001 - CLI boundary, never a traceback
         print(f"error: {exc}", file=sys.stderr)

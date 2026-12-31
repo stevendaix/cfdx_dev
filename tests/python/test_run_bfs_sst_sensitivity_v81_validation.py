@@ -103,6 +103,32 @@ class SensitivityValidationTest(unittest.TestCase):
         self.assertEqual(raw["sst_omega_newton_sink"], "false")
         self.assertEqual(raw["sst_sequential_omega_first"], "false")
 
+    def test_scientific_sst_target_matches_native_double(self):
+        for index, value in enumerate(
+            ("1.0000000000000000e-08", "0.00000001", "1.00000000000000002e-08")
+        ):
+            with self.subTest(value=value):
+                solver = make_solver(
+                    self.root / f"valid_{index}",
+                    solver_printing(BEGIN.replace("1e-08", value), END),
+                )
+                out = self.root / f"valid_run_{index}"
+                self.assertEqual(self.run_main(solver=solver, out=out), 0)
+                self.assertTrue(self.verdict(out)["full_SST_TRANSPORT_END_seen"])
+
+    def test_wrong_sst_targets_are_refused(self):
+        for index, value in enumerate(
+            ("0", "1e-07", "1.000000000000001e-08", "nan", "inf", "1e999", "1e-999")
+        ):
+            with self.subTest(value=value):
+                solver = make_solver(
+                    self.root / f"invalid_{index}",
+                    solver_printing(BEGIN.replace("1e-08", value), END),
+                )
+                out = self.root / f"invalid_run_{index}"
+                self.assertEqual(self.run_main(solver=solver, out=out), 2)
+                self.assertFalse(self.verdict(out)["full_SST_TRANSPORT_END_seen"])
+
     def test_budget_below_solver_minimum_refused_before_output(self):
         self.assertNotEqual(self.run_main("--iterations", "9"), 0)
         self.assertFalse(self.out.exists())

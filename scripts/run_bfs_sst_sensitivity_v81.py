@@ -48,7 +48,7 @@ _INT = r"(?:0|[1-9][0-9]*)"
 _NUM = r"-?(?:0|[1-9][0-9]*)(?:\.[0-9]+)?(?:[eE][+-]?[0-9]+)?"
 BEGIN_RE = re.compile(
     rf"^BFS_PHASE_V10 iteration=({_INT}) phase=SST_TRANSPORT_BEGIN "
-    rf"budget=({_INT}) target=1e-08$"
+    rf"budget=({_INT}) target=({_NUM})$"
 )
 END_RE = re.compile(
     rf"^BFS_PHASE_V10 iteration=({_INT}) phase=SST_TRANSPORT_END "
@@ -408,6 +408,7 @@ def launch(args):
                                 not match
                                 or int(match.group(1)) != 1
                                 or int(match.group(2)) != args.iterations
+                                or float(match.group(3)) != 1e-8
                                 or seen_begin
                             ):
                                 protocol_error = "incoherent SST_TRANSPORT_BEGIN line"

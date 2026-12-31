@@ -252,6 +252,45 @@ class PressureOracleV79ValidationTests(unittest.TestCase):
             ):
                 self.assertEqual(main(argv), 2)
 
+    def test_exact_gate_rejects_extended_cancellation(self):
+        from fractions import Fraction
+
+        a = float.fromhex("0x1.d047ae7a43591p+0")
+        b = float.fromhex("0x1.6b451b81378b2p+0")
+        h = float.fromhex("0x1.909b9c096a695p-1")
+        exact = abs(Fraction(b) - Fraction(a) * Fraction(h)) / Fraction(b)
+        target = float(exact) / 2
+        (self.d / "m.mtx").write_text(
+            f"%%MatrixMarket matrix coordinate real general\n1 1 1\n1 1 {a:.17g}\n"
+        )
+        (self.d / "b.rhs").write_text(f"{b:.17g}\n")
+        calc = factor_and_split(self.d / "m.mtx", self.d / "b.rhs", target, 0)
+        actual = abs(
+            Fraction(b)
+            - Fraction(a)
+            * (Fraction(float(calc["high"][0])) + Fraction(float(calc["low"][0])))
+        ) / Fraction(b)
+        self.assertGreater(actual, Fraction(target))
+        self.assertFalse(calc["report"]["algebraically_closed"])
+        self.assertEqual(calc["report"]["exact_algebraic_verdict"], "not_certified")
+
+    def test_exact_gate_budget_is_explicit_not_a_pass(self):
+        from unittest.mock import patch
+
+        with patch("scripts.bfs_pressure_precision_oracle_v79._EXACT_MAX_ROWS", 1):
+            report = factor_and_split(self.d / "m.mtx", self.d / "b.rhs")["report"]
+        self.assertFalse(report["algebraically_closed"])
+        self.assertEqual(report["exact_algebraic_verdict"], "not_evaluated_size_limit")
+
+    def test_exact_gate_distinguishes_small_low_component(self):
+        from scripts.bfs_pressure_precision_oracle_v79 import _exact_algebraic_gate
+
+        a = csr_matrix([[1.0]])
+        b = np.array([1.0])
+        h = np.array([1.0])
+        self.assertFalse(_exact_algebraic_gate(a, b, h, np.array([2.0**-80]), 1e-30))
+        self.assertTrue(_exact_algebraic_gate(a, b, h, np.array([0.0]), 1e-30))
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -253,6 +253,69 @@ class TestMakeFigures(Fixture):
         write_vtu(self.cases / "result_2.vtu", iteration=2)
         write_vtu(self.cases / "result_3.vtu", iteration=3, ux0=1.0)
 
+    def test_native_cell_type_api_compares_per_cell_topology(self):
+        import vtk
+
+        def grid(cell_type):
+            pts = vtk.vtkPoints()
+            for point in POINTS:
+                pts.InsertNextPoint(*point)
+            mesh = vtk.vtkUnstructuredGrid()
+            mesh.SetPoints(pts)
+            cell = (
+                vtk.vtkTriangle() if cell_type == vtk.VTK_TRIANGLE else vtk.vtkPolygon()
+            )
+            cell.GetPointIds().SetNumberOfIds(3)
+            for i in range(3):
+                cell.GetPointIds().SetId(i, i)
+            mesh.InsertNextCell(cell.GetCellType(), cell.GetPointIds())
+            return mesh
+
+        a = grid(vtk.VTK_TRIANGLE)
+        self.assertTrue(M._same_geometry(a, grid(vtk.VTK_TRIANGLE)))
+        self.assertFalse(M._same_geometry(a, grid(vtk.VTK_POLYGON)))
+
+    def test_native_sparse_snapshot_schedule(self):
+        accepted = set(range(1, 21))
+        for it in (*range(1, 11), 20):
+            (self.cases / f"result_{it}.vtu").touch()
+        expected = [*range(1, 11), 20]
+        files = M._discover_vtu(self.cases, accepted)
+        self.assertEqual([int(f.stem.split("_")[-1]) for f in files], expected)
+        files = M._discover_vtu(self.cases, accepted, iteration_limit=20)
+        self.assertEqual([int(f.stem.split("_")[-1]) for f in files], expected)
+        (self.cases / "result_20.vtu").unlink()
+        with self.assertRaises(RuntimeError):
+            M._discover_vtu(self.cases, accepted, iteration_limit=20)
+
+    def test_off_cadence_limit_and_interrupted_history(self):
+        accepted = set(range(1, 14))
+        for it in range(1, 11):
+            (self.cases / f"result_{it}.vtu").touch()
+        with self.assertRaises(RuntimeError):
+            M._discover_vtu(self.cases, accepted, iteration_limit=13)
+        self.assertEqual(
+            len(M._discover_vtu(self.cases, accepted, iteration_limit=20)), 10
+        )
+        (self.cases / "result_13.vtu").touch()
+        self.assertEqual(
+            len(M._discover_vtu(self.cases, accepted, iteration_limit=13)), 11
+        )
+        self.assertEqual(len(M._discover_vtu(self.cases, accepted)), 11)
+        (self.cases / "result_12.vtu").touch()
+        with self.assertRaises(ValueError):
+            M._discover_vtu(self.cases, accepted, iteration_limit=13)
+
+    def test_sparse_plot_preserves_full_committed_residual_history(self):
+        self.log.write_text("".join(COMMIT.format(it=it) for it in range(1, 21)))
+        expected = [*range(1, 11), 20]
+        for it in expected:
+            write_vtu(self.cases / f"result_{it}.vtu", iteration=it)
+        manifest = self.make()
+        self.assertEqual(manifest["accepted_iterations"], list(range(1, 21)))
+        self.assertEqual(manifest["plotted_iterations"], expected)
+        self.assertIsNone(manifest["requested_iteration_limit"])
+
     def test_nominal_and_no_overwrite(self):
         self.seed_states()
         manifest = self.make()

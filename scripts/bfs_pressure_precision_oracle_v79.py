@@ -33,6 +33,9 @@ _MAX_FILE_BYTES = 512 * 1024**2
 _MAX_ROWS = 20_000_000
 _MAX_NNZ = 200_000_000
 _MAX_PATH_CHARS = 4096
+# Explicit work bound for the offline exact diagnostic, not a physical gate.
+_EXACT_MAX_ROWS = 50_000
+_EXACT_MAX_NNZ = 200_000
 # Producer forms: C++ setprecision(17) default formatting and SciPy mmwrite,
 # e.g. ``1``, ``-0``, ``0.5``, ``1.0000000000000000e+00``. A leading ``+``,
 # underscores, leading zeros and nan/inf spellings are not producer output.
@@ -268,6 +271,50 @@ def _finite_report_value(value: np.longdouble, label: str) -> float:
     return result
 
 
+def _binary64_units(value: float) -> int:
+    numerator, denominator = float(value).as_integer_ratio()
+    return numerator << (1075 - denominator.bit_length())
+
+
+def _exact_algebraic_gate(a, b, high, low, tolerance):
+    # All finite binary64 values are integer multiples of 2**-1074.
+    # The residual has units 2**-2148; so does rhs * tolerance.
+    # Compare squared norms without subtractive cancellation, rounding
+    # or a square root. This certifies stored CSR/split values only.
+    if (
+        not isinstance(a, csr_matrix)
+        or a.shape[0] != a.shape[1]
+        or not 1 <= a.shape[0] <= _EXACT_MAX_ROWS
+        or a.nnz > _EXACT_MAX_NNZ
+    ):
+        raise ValueError("outside bounded offline CSR oracle domain")
+    a.check_format(full_check=True)
+    if a.data.dtype != np.float64 or not np.all(np.isfinite(a.data)):
+        raise ValueError("exact gate requires finite binary64 CSR")
+    for vector in (b, high, low):
+        if (
+            not isinstance(vector, np.ndarray)
+            or vector.dtype != np.float64
+            or vector.shape != (a.shape[0],)
+            or not np.all(np.isfinite(vector))
+        ):
+            raise ValueError("exact gate requires finite binary64 vectors")
+    tolerance = _checked_tolerance(tolerance)
+    if not np.any(b):
+        raise ValueError("zero RHS")
+    x = [_binary64_units(h) + _binary64_units(l) for h, l in zip(high, low)]
+    rhs = [_binary64_units(v) for v in b]
+    bsq = sum(y * y for y in rhs)
+    rsq = 0
+    for i, y in enumerate(rhs):
+        r = (y << 1074) - sum(
+            _binary64_units(a.data[k]) * x[a.indices[k]]
+            for k in range(a.indptr[i], a.indptr[i + 1])
+        )
+        rsq += r * r
+    return rsq <= bsq * _binary64_units(tolerance) ** 2
+
+
 def factor_and_split(matrix_path, rhs_path, tolerance=1e-11, max_passes=6):
     tolerance = _checked_tolerance(tolerance)
     max_passes = _checked_max_passes(max_passes)
@@ -311,6 +358,12 @@ def factor_and_split(matrix_path, rhs_path, tolerance=1e-11, max_passes=6):
             break
         high, low = next_high, next_low
     last = history[-1]["relative_extended"]
+    if a.shape[0] > _EXACT_MAX_ROWS or a.nnz > _EXACT_MAX_NNZ:
+        algebraically_closed = False
+        exact_verdict = "not_evaluated_size_limit"
+    else:
+        algebraically_closed = _exact_algebraic_gate(a, b, high, low, tolerance)
+        exact_verdict = "certified" if algebraically_closed else "not_certified"
     gap = a - a.T
     asymmetry = _finite_report_value(
         np.max(np.abs(gap.data.astype(ld))) if gap.nnz else ld(0),
@@ -335,7 +388,8 @@ def factor_and_split(matrix_path, rhs_path, tolerance=1e-11, max_passes=6):
             "fp64_direct_relative": fp64_relative,
             "extended_split_relative": last,
             "original_tolerance": tolerance,
-            "algebraically_closed": bool(last <= tolerance),
+            "algebraically_closed": algebraically_closed,
+            "exact_algebraic_verdict": exact_verdict,
             "physical_face_flux_certified": False,
             "native_linear_certificates": False,
             "production_commit_authorized": False,
