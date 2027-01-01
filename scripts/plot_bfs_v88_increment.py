@@ -130,6 +130,15 @@ def _snapshot(path, label, max_bytes):
 
 
 def _strict_json(text):
+    # Native case_write_attr_str writes a fixed-length H5T_C_S1 scalar.
+    # h5py returns bytes (including numpy.bytes_); the generator uses str.
+    if isinstance(text, bytes):
+        if len(text) > _MAX_SETUP_JSON_CHARS:
+            _fail("case_setup_json must be a bounded JSON string")
+        try:
+            text = text.decode("utf-8", errors="strict")
+        except UnicodeDecodeError as exc:
+            raise ValueError("case_setup_json is not valid UTF-8") from exc
     if type(text) is not str or len(text) > _MAX_SETUP_JSON_CHARS:
         _fail("case_setup_json must be a bounded JSON string")
 

@@ -199,7 +199,8 @@ class PrepareBFS20540V87CaseTests(unittest.TestCase):
 
     def test_rejects_coerced_n_cells_and_missing_provenance(self):
         for attrs in (
-            {"n_cells": "20540"},
+            {"n_cells": "020540"},
+            {"n_cells": "20540 "},
             {"n_cells": 20540.9},
             {"n_cells": np.array([20540])},
             {"n_cells": None},

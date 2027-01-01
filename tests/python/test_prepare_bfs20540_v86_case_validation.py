@@ -121,7 +121,7 @@ class PrepareBFS20540V86CaseTests(unittest.TestCase):
             source = _write_case(root / "source.h5", setup_json=dup)
             with self.assertRaises((ValueError, RuntimeError)):
                 mod.prepare(source, root / "out.h5")
-        for n_cells in ("20540", 20540.9, True):
+        for n_cells in ("020540", "20540 ", 20540.9, True):
             with self.subTest(n_cells=n_cells), tempfile.TemporaryDirectory() as d:
                 root = Path(d)
                 source = _write_case(root / "source.h5", attrs={"n_cells": n_cells})

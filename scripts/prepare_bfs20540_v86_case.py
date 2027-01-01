@@ -54,6 +54,15 @@ def _fail(message):
 
 
 def _strict_json(text):
+    # Native case_write_attr_str writes a fixed-length H5T_C_S1 scalar.
+    # h5py returns bytes (including numpy.bytes_); the generator uses str.
+    if isinstance(text, bytes):
+        if len(text) > _MAX_SETUP_JSON_CHARS:
+            _fail("case_setup_json must be a bounded JSON string")
+        try:
+            text = text.decode("utf-8", errors="strict")
+        except UnicodeDecodeError as exc:
+            raise ValueError("case_setup_json is not valid UTF-8") from exc
     if type(text) is not str or len(text) > _MAX_SETUP_JSON_CHARS:
         _fail("case_setup_json must be a bounded JSON string")
 
@@ -159,6 +168,16 @@ def _validate_setup(setup):
 
 
 def _attr_integer(value, name):
+    if isinstance(value, bytes):
+        try:
+            value = value.decode("ascii", errors="strict")
+        except UnicodeDecodeError as exc:
+            raise ValueError(f"{name} must be a canonical decimal integer") from exc
+    if type(value) is str:
+        # std::to_string and the Python generator both emit canonical decimals.
+        if not re.fullmatch(r"0|[1-9][0-9]{0,18}", value):
+            _fail(f"{name} must be a canonical decimal integer")
+        return int(value)
     if isinstance(value, bool) or type(value).__name__ == "bool_":
         _fail(f"{name} must be an integer")
     if getattr(value, "shape", ()) not in ((), None):
@@ -174,7 +193,13 @@ def _validate_case(h5):
     if "n_cells" not in attrs or _attr_integer(attrs["n_cells"], "n_cells") != 20540:
         _fail("BFS20540 required")
     for name in _PROVENANCE_ATTRS:
-        if type(attrs.get(name)) is not str or not attrs[name]:
+        value = attrs.get(name)
+        if isinstance(value, bytes):
+            try:
+                value = value.decode("utf-8", errors="strict")
+            except UnicodeDecodeError as exc:
+                raise ValueError(f"case is missing a valid {name} attribute") from exc
+        if type(value) is not str or not value:
             _fail(f"case is missing a valid {name} attribute")
     if "case_setup_json" not in attrs:
         _fail("case is missing case_setup_json")
@@ -319,10 +344,17 @@ def prepare(preimage, destination):
             "enabled"
         )
         with h5py.File(temp_path, "r+") as h5:
-            h5.attrs.modify(
-                "case_setup_json",
-                json.dumps(expected, separators=(",", ":"), allow_nan=False),
-            )
+            serialized = json.dumps(expected, separators=(",", ":"), allow_nan=False)
+            if isinstance(h5.attrs["case_setup_json"], bytes):
+                # Modifying a fixed-width string cannot grow it and silently
+                # truncates a newly enabled setting. Only replace this attribute.
+                encoded = serialized.encode("utf-8")
+                del h5.attrs["case_setup_json"]
+                h5.attrs.create(
+                    "case_setup_json", encoded, dtype=f"S{len(encoded) + 1}"
+                )
+            else:
+                h5.attrs.modify("case_setup_json", serialized)
         try:
             with h5py.File(temp_path, "r") as h5:
                 if _strict_json(h5.attrs["case_setup_json"]) != expected:
