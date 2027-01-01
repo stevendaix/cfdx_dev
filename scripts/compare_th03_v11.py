@@ -212,7 +212,7 @@ def _patch_case_setup(case: str, inner: int, mode: bool) -> None:
             descriptor = -1
             with h5py.File(stream, "r+") as handle:
                 raw = handle.attrs.get("case_setup_json")
-                if type(raw) is bytes:
+                if isinstance(raw, bytes):
                     try:
                         raw = raw.decode("utf-8")
                     except UnicodeDecodeError as exc:

@@ -213,7 +213,7 @@ def sha(path: Path) -> str:
 
 
 def _strict_setup(payload: object) -> dict:
-    if type(payload) is bytes:
+    if isinstance(payload, bytes):
         try:
             payload = payload.decode("utf-8")
         except UnicodeDecodeError as exc:

@@ -14,7 +14,7 @@ def make_log(path: pathlib.Path, values):
     path.write_text(
         "".join(
             f"GLOBAL_NONLINEAR_COMMITTED_V13 iteration={i} U={m} "
-            f"p_continuity=0.0001 k=1e-12 omega=1e-12 nut_closure=0 "
+            f"p_continuity={m / 10} k={m / 100} omega={m / 100} nut_closure=0 "
             f"merit={m} converged=0 qualified=0\n"
             for i, m in enumerate(values, 1)
         ),
@@ -53,7 +53,7 @@ class TestGlobalMeritForensics(unittest.TestCase):
             p = pathlib.Path(d) / "a.log"
             make_log(p, [0.002, 0.004] * 8)
             p.write_text(p.read_text().replace("U=0.004", "U=nan", 1))
-            with self.assertRaisesRegex(ValueError, "invalid global"):
+            with self.assertRaisesRegex(ValueError, "invalid U"):
                 audit(p)
 
     def test_missing_file(self):

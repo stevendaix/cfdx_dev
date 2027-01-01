@@ -9,10 +9,15 @@ from bfs_outer_fields_v43 import audit
 def specimen(cycle=True, missing=False, fake=False):
     values = []
     for k in range(1, 17):
-        values.append(
-            f"GLOBAL_NONLINEAR_COMMITTED_V13 iteration={k} merit={1.0 / k:.9e} qualified=0"
+        merit = 1.0 / k
+        committed = (
+            f"GLOBAL_NONLINEAR_COMMITTED_V13 iteration={k} "
+            f"U={merit / 2:.9e} p_continuity={merit / 3:.9e} k={merit / 4:.9e} "
+            f"omega={merit / 5:.9e} nut_closure={merit / 6:.9e} "
+            f"merit={merit:.9e} converged=0 qualified=0"
         )
         if k < 5 or (missing and k == 12):
+            values.append(committed)
             continue
         four = 1e-6 if cycle else 0.10
         count = k - 4 if cycle else 0
@@ -40,7 +45,9 @@ def specimen(cycle=True, missing=False, fake=False):
                 f"physical_qualified={int(fake)}",
             ]
         )
+        # The producer prints the V43 line before the V13 line.
         values.append(" ".join(row))
+        values.append(committed)
     return "\n".join(values)
 
 
