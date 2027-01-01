@@ -151,7 +151,7 @@ int main() {
     // Sampled monitoring never qualifies a whole field, even if the sampled
     // points happen to be exact and an interior unsampled node is wrong.
     WallDistanceResult fake=safe.raw;
-    fake.method="eikonal_synthetic_field";
+    fake.method=wall_distance_method_name(WallDistanceMethod::EIKONAL);
     fake.active_pde_samples=1;
     fake.converged=true;
     std::size_t fluid_ordinal=0,corrupt=grid.points.size();
@@ -188,7 +188,7 @@ int main() {
     WallDistanceServiceOptions directional;
     directional.method=WallDistanceMethod::DIRECTIONAL_MESH_WAVE;
     auto directional_fake=safe.raw;
-    directional_fake.method="directional_synthetic";
+    directional_fake.method=wall_distance_method_name(directional.method);
     directional_fake.converged=true;
     directional_fake.geometrically_exact_on_input_mesh=false;
     const auto mismatch=assess_wall_distance_field(
@@ -201,6 +201,7 @@ int main() {
     // actually participated or the raw iteration did not converge.
     eik.on_failure=WallDistanceFailureAction::REJECT;
     auto only_seeds=safe.raw;
+    only_seeds.method=wall_distance_method_name(eik.method);
     only_seeds.geometrically_exact_on_input_mesh=false;
     only_seeds.active_pde_samples=0;
     only_seeds.converged=true;
@@ -258,6 +259,19 @@ int main() {
         const auto boundary=assess_wall_distance_field(raw,method,surface,grid,opts);
         require(boundary.quality.solver_actually_exercised,
                 "valid count boundary incorrectly rejected");
+    }
+
+    // A real, correctly labelled BVH output cannot certify mesh-wave.
+    WallDistanceServiceOptions mesh_wave;
+    mesh_wave.method=WallDistanceMethod::MESH_WAVE;
+    for (const auto scope:{WallDistanceCheckScope::ALL_FLUID_NODES,
+                          WallDistanceCheckScope::SAMPLED_MONITORING,
+                          WallDistanceCheckScope::NONE}) {
+        mesh_wave.check_scope=scope;
+        threw=false;
+        try { (void)assess_wall_distance_field(safe.raw,mesh_wave.method,surface,grid,mesh_wave); }
+        catch (const std::invalid_argument&) { threw=true; }
+        require(threw,"BVH result mislabelled as mesh-wave");
     }
 
     // Explicitly unsupported inputs must fail closed, not turn into an oracle.

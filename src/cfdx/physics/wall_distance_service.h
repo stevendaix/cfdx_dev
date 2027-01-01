@@ -209,6 +209,14 @@ inline WallDistanceServiceResult assess(
         q.invalid_fluid_nodes==0 && traits.euclidean_distance_target;
 
     const bool direct=traits.direct_geometric;
+    // The exported postprocessor must not certify a different algorithm's
+    // stored result under the requested name. The only alternate label is
+    // the service's own explicit BVH fallback.
+    const bool bvh_fallback=method==WallDistanceMethod::SEARCH_BASED &&
+        out.raw.method=="search_based_bvh_full_fallback";
+    if (supplied && ((out.raw.method!=q.source_method && !bvh_fallback) ||
+                     (direct && !out.raw.geometrically_exact_on_input_mesh)))
+        throw std::invalid_argument("wall-distance service result provenance mismatch");
     q.full_geometry_check=direct || controls.check_scope==WallDistanceCheckScope::ALL_FLUID_NODES;
     q.geometry_within_tolerance=direct && q.invalid_fluid_nodes==0;
 
@@ -216,12 +224,6 @@ inline WallDistanceServiceResult assess(
     // Recompute the same direct algorithm, even for NONE or sampled monitoring.
     bool exact_match=true;
     if ((direct && supplied) || (!direct && controls.check_scope!=WallDistanceCheckScope::NONE)) {
-        // A saved explicit full fallback carries the service's own BVH label.
-        const bool bvh_fallback=method==WallDistanceMethod::SEARCH_BASED &&
-            out.raw.method=="search_based_bvh_full_fallback";
-        if (direct && (!out.raw.geometrically_exact_on_input_mesh ||
-                       (out.raw.method!=q.source_method && !bvh_fallback)))
-            throw std::invalid_argument("wall-distance service direct provenance mismatch");
         std::optional<WallDistanceBvh> oracle;
         if (method!=WallDistanceMethod::EXACT_GEOMETRIC) oracle.emplace(surface);
         long double err2=0.0L, ref2=0.0L;
