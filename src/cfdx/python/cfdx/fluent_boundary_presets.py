@@ -7,9 +7,16 @@ or zero-gradient. This module is GUI-independent and can be used from a CLI.
 
 from __future__ import annotations
 
+import unicodedata
 from collections.abc import Mapping, Sequence
 from math import isfinite
 from numbers import Real
+
+# Same patch-name bound as boundary_setup / boundary_matrix.
+_MAX_PATCH_NAME_CHARS = 256
+# Longest legitimate kind is well under this; cap before strip/lower so an
+# unbounded kind is rejected without scanning or echoing it.
+_MAX_KIND_CHARS = 256
 
 from .io.schema import BCType, BCValueType, BoundarySpec
 
@@ -52,8 +59,16 @@ def _finite_real(value: object) -> float | None:
     if isinstance(value, bool) or not isinstance(value, Real):
         return None
     try:
-        number = float(value)
-    except (OverflowError, ValueError):
+        # C slots for int/float so a hostile subclass __float__ cannot leak
+        # a raw RuntimeError; other Reals (Fraction, ...) go through float()
+        # with any failure treated as a clean rejection.
+        if isinstance(value, float):
+            number = float.__float__(value)
+        elif isinstance(value, int):
+            number = int.__float__(value)
+        else:
+            number = float(value)
+    except Exception:  # noqa: BLE001 - hostile Real __float__
         return None
     return number if isfinite(number) else None
 
@@ -72,23 +87,31 @@ def make_simple_boundary(
     For SST, CH/T and radiation use advanced native scalar BC contracts; do not
     silently populate their required fields with fictional default values.
     """
-    if not isinstance(patch_name, str) or not patch_name.strip():
+    # Exact str only (perimeter convention): a subclass may override
+    # strip()/__iter__ and smuggle a non-str or forged name past the checks.
+    if type(patch_name) is not str or len(patch_name) > 4096:
         raise ValueError("un nom de patch non vide est requis")
     patch_name = patch_name.strip()
-    if any(ord(char) < 0x20 or ord(char) == 0x7F for char in patch_name):
+    if not patch_name or len(patch_name) > _MAX_PATCH_NAME_CHARS:
+        raise ValueError("un nom de patch non vide est requis")
+    if any(
+        unicodedata.category(char) in {"Cc", "Cf", "Cs"} or char in {"\u2028", "\u2029"}
+        for char in patch_name
+    ):
         raise ValueError("le nom de patch contient des caracteres de controle")
     try:
         patch_name.encode("utf-8")
     except UnicodeEncodeError as exc:
         raise ValueError("le nom de patch n'est pas encodable en UTF-8") from exc
-    if not isinstance(kind, str):
-        raise ValueError(f"condition limite inconnue : {kind!r}")  # noqa: TRY004
+    if type(kind) is not str or len(kind) > _MAX_KIND_CHARS:
+        raise ValueError("condition limite inconnue")
     kind = kind.strip().lower()
     if kind in UNSUPPORTED_CHOICE_REASONS:
         raise ValueError(f"{kind} non disponible : {UNSUPPORTED_CHOICE_REASONS[kind]}")
     available = {name for name, _, _ in SIMPLE_BOUNDARY_CHOICES}
     if kind not in available:
-        raise ValueError(f"condition limite inconnue : {kind}")
+        # Do not echo the raw kind: it may carry control characters.
+        raise ValueError("condition limite inconnue")
 
     if velocity is None:
         vector = None
@@ -104,9 +127,18 @@ def make_simple_boundary(
             raise ValueError(
                 "la vitesse doit contenir 3 composantes reelles finies (m/s)"
             )
+        # Bounded manual iteration: list() on an endless or hostile
+        # iterator would hang/OOM or leak a raw exception instead of
+        # failing closed. Four items already prove the vector is wrong.
+        components = []
         try:
-            components = list(velocity)
-        except TypeError as exc:
+            iterator = iter(velocity)
+            for _ in range(4):
+                try:
+                    components.append(next(iterator))
+                except StopIteration:
+                    break
+        except Exception as exc:
             raise ValueError(
                 "la vitesse doit contenir 3 composantes reelles finies (m/s)"
             ) from exc

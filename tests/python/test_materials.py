@@ -80,6 +80,11 @@ def test_material_spec_rejects_hostile_subclasses_with_value_error() -> None:
         MaterialSpec("air", HostileFloat(1.0), 1.0),
         MaterialSpec("air", HostileInt(1), 1.0),
         MaterialSpec("air", 1.0, HostileFloat(1.0)),
+        MaterialSpec("air", 1.0, HostileInt(1)),
+        MaterialSpec("air", 1.0, 1.0, HostileFloat(1000.0)),
+        MaterialSpec("air", 1.0, 1.0, HostileInt(1000)),
+        MaterialSpec("air", 1.0, 1.0, 1000.0, HostileFloat(0.0)),
+        MaterialSpec("air", 1.0, 1.0, 1000.0, HostileInt(0)),
     ):
         with pytest.raises(ValueError):
             spec.validate()

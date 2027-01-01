@@ -3,6 +3,7 @@ on:
   pull_request:
     paths:
       - 'tools/knowledge/history.py'
+      - 'tools/knowledge/search.py'
       - 'tools/knowledge/test_history.py'
       - '.github/workflows/cfdx-knowledge-history.yml'
   workflow_dispatch:

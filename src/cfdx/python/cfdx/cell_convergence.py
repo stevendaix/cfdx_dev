@@ -92,11 +92,17 @@ def sampled_cell_scalar_map(
     """
     title = cell_trace_metric_name(metric)
     metric = _exact_text(metric)  # type: ignore[assignment]
-    if not isinstance(trace, CellTrace) or not isinstance(frame, CellFrame):
-        raise ValueError("scalar map requires a CellTrace and a CellFrame")  # noqa: TRY004
+    # Exact records only: a subclass could skip __post_init__ validation
+    # entirely and carry garbage metrics into the overlay.
+    if type(trace) is not CellTrace or type(frame) is not CellFrame:
+        raise ValueError("scalar map requires a CellTrace and a CellFrame")
     n_cells = _index(trace.n_cells)
     if n_cells is None or not 1 <= n_cells <= 5_000_000:
         raise ValueError("trace cell count must be a positive integer")
+    assessed = _index(frame.assessed)
+    nonfinite = _index(frame.nonfinite)
+    if assessed is None or nonfinite is None or assessed + nonfinite != n_cells:
+        raise ValueError("frame cell counts disagree with the trace mesh")
     values = [math.nan] * n_cells
     field = {
         "momentum": "momentum_scaled",
@@ -107,28 +113,16 @@ def sampled_cell_scalar_map(
     if cells is None:
         raise ValueError("frame cells exceed the bounded top-K budget")
     seen: set[int] = set()
-    for cell in cells:
-        # A negative ID would silently wrap onto the last cell, attributing
-        # the hotspot to the wrong cell in the overlay.
-        cell_id = _index(cell.cell_id)
-        if cell_id is None or not 0 <= cell_id < n_cells or cell_id in seen:
+    for raw_cell in cells:
+        # Revalidated exact copy: a sample mutated after construction (or
+        # a fake object) must not render, and a negative ID would silently
+        # wrap onto the last cell, attributing the hotspot to the wrong
+        # cell in the overlay.
+        cell = _revalidated_sample(raw_cell)
+        if cell.cell_id >= n_cells or cell.cell_id in seen:
             raise ValueError("frame cell ID duplicate or outside the trace mesh")
-        seen.add(cell_id)
-        value = getattr(cell, field)
-        if isinstance(value, bool) or not isinstance(value, (int, float)):
-            raise ValueError("frame cell metric must be a finite number")  # noqa: TRY004
-        try:
-            # C slots: a hostile int/float subclass cannot override this.
-            value = (
-                float.__float__(value)
-                if isinstance(value, float)
-                else float(int.__int__(value))
-            )
-        except OverflowError:
-            raise ValueError("frame cell metric must be a finite number") from None
-        if not math.isfinite(value) or value < 0:
-            raise ValueError("frame cell metric must be finite and nonnegative")
-        values[cell_id] = value
+        seen.add(cell.cell_id)
+        values[cell.cell_id] = float(getattr(cell, field))
     return title, tuple(values)
 
 
@@ -145,7 +139,9 @@ def _unique_pairs(pairs: list[tuple[str, object]]) -> dict[str, object]:
     result: dict[str, object] = {}
     for key, value in pairs:
         if key in result:
-            raise CellConvergenceError(f"duplicate trace JSON key {key}")
+            # Never echo the key: it is untrusted trace text and could
+            # carry terminal escapes into the CLI/panel error display.
+            raise CellConvergenceError("duplicate trace JSON key")
         result[key] = value
     return result
 
@@ -238,6 +234,10 @@ class CellSample:
         # reader: a NaN/negative hotspot would otherwise rank first, render
         # as a real scalar, or be exported as if it were solver evidence.
         object.__setattr__(self, "cell_id", _integer(self.cell_id, "cell_id"))
+        if self.cell_id >= 5_000_000:
+            # The recorder caps n_cells at 5,000,000, so no real mesh can
+            # contain this cell.
+            raise CellConvergenceError("cell_id outside the native mesh cap")
         object.__setattr__(self, "center", _validated_triple(self.center, "center"))
         object.__setattr__(
             self,
@@ -264,18 +264,26 @@ class CellSample:
 
     @property
     def stagnant(self) -> bool:
-        return self.nondecrease_streak >= 3
+        streak = _index(self.nondecrease_streak)
+        if streak is None or not 0 <= streak <= 65535:
+            raise CellConvergenceError(
+                "nondecrease_streak exceeds the recorder uint16 cap"
+            )
+        return streak >= 3
 
     def to_dict(self) -> dict[str, object]:
+        # Emit only a revalidated exact copy: fields mutated after
+        # construction must not be exported as solver evidence.
+        cell = _revalidated_sample(self)
         return {
-            "cell_id": self.cell_id,
-            "center": list(self.center),
-            "momentum_abs": list(self.momentum_abs),
-            "momentum_scaled": self.momentum_scaled,
-            "mass_imbalance_abs": self.mass_imbalance_abs,
-            "nondecrease_streak": self.nondecrease_streak,
+            "cell_id": cell.cell_id,
+            "center": list(cell.center),
+            "momentum_abs": list(cell.momentum_abs),
+            "momentum_scaled": cell.momentum_scaled,
+            "mass_imbalance_abs": cell.mass_imbalance_abs,
+            "nondecrease_streak": cell.nondecrease_streak,
             "classification": "nondecreasing_3+"
-            if self.stagnant
+            if cell.stagnant
             else "not_established",
         }
 
@@ -309,6 +317,9 @@ class CellFrame:
         if (
             self.momentum_above_reference > self.assessed
             or self.persistent_momentum_cells > self.momentum_above_reference
+            # The recorder caps n_cells at 5,000,000 and assessed +
+            # nonfinite is exactly n_cells, so no real frame exceeds it.
+            or self.assessed + self.nonfinite > 5_000_000
         ):
             raise CellConvergenceError("invalid frame cell counts")
         if not isinstance(self.operator_comparable, bool):
@@ -324,13 +335,15 @@ class CellFrame:
             "rhs_scale",
             _validated_triple(self.rhs_scale, "rhs_scale", positive=True),
         )
-        cells = _exact_sequence(self.cells, MAX_CELLS_PER_FRAME)
-        if cells is None:
+        raw_cells = _exact_sequence(self.cells, MAX_CELLS_PER_FRAME)
+        if raw_cells is None:
             raise CellConvergenceError("frame cells exceed the bounded top-K budget")
+        # Store only revalidated exact copies: a subclass could skip
+        # __post_init__, and a sample mutated after construction must not
+        # enter a frame as if it were solver evidence.
+        cells = tuple(_revalidated_sample(cell) for cell in raw_cells)
         seen: set[int] = set()
         for cell in cells:
-            if not isinstance(cell, CellSample):
-                raise CellConvergenceError("frame cells must be CellSample records")
             if cell.cell_id in seen:
                 raise CellConvergenceError("duplicate cell ID in frame")
             seen.add(cell.cell_id)
@@ -352,43 +365,28 @@ class CellFrame:
         limit = _index(limit)  # type: ignore[assignment]
         if limit is None or not 1 <= limit <= 192:
             raise ValueError("limit must be within 1..192")
-        cells = _exact_sequence(self.cells, MAX_CELLS_PER_FRAME)
-        if cells is None:
+        raw_cells = _exact_sequence(self.cells, MAX_CELLS_PER_FRAME)
+        if raw_cells is None:
             raise ValueError("frame cells exceed the bounded top-K budget")
         scored: list[tuple[tuple, CellSample]] = []
-        for cell in cells:
-            # A sample mutated after construction must not rank: NaN scores
-            # would sort arbitrarily instead of ranking hotspots. Keys are
-            # exact values read once, so sorting cannot re-enter hostile
-            # subclass comparisons.
-            metrics: list[float] = []
-            for value in (cell.momentum_scaled, cell.mass_imbalance_abs):
-                if isinstance(value, bool) or not isinstance(value, (int, float)):
-                    raise ValueError(  # noqa: TRY004
-                        "cell metrics must be finite and nonnegative"
-                    )
-                try:
-                    exact = (
-                        float.__float__(value)
-                        if isinstance(value, float)
-                        else float(int.__int__(value))
-                    )
-                except OverflowError:
-                    raise ValueError(
-                        "cell metrics must be finite and nonnegative"
-                    ) from None
-                if not math.isfinite(exact) or exact < 0:
-                    raise ValueError("cell metrics must be finite and nonnegative")
-                metrics.append(exact)
-            streak = _index(cell.nondecrease_streak)
-            if streak is None or streak < 0:
-                raise ValueError("cell streak must be a nonnegative integer")
+        seen: set[int] = set()
+        for raw_cell in raw_cells:
+            # A sample mutated after construction (or a fake object) must
+            # not rank: NaN scores would sort arbitrarily, an unbounded
+            # streak would rank first, and duplicate IDs would export the
+            # same cell twice. Revalidated exact copies carry only exact
+            # finite metrics, so sorting cannot re-enter hostile subclass
+            # comparisons.
+            cell = _revalidated_sample(raw_cell)
+            if cell.cell_id in seen:
+                raise ValueError("duplicate cell ID in frame")
+            seen.add(cell.cell_id)
             if by == "momentum":
-                key = (metrics[0], streak)
+                key = (cell.momentum_scaled, cell.nondecrease_streak)
             elif by == "mass":
-                key = (metrics[1], metrics[0])
+                key = (cell.mass_imbalance_abs, cell.momentum_scaled)
             else:
-                key = (streak, metrics[0])
+                key = (cell.nondecrease_streak, cell.momentum_scaled)
             scored.append((key, cell))
         scored.sort(key=lambda item: item[0], reverse=True)
         return tuple(cell for _key, cell in scored[:limit])
@@ -417,14 +415,16 @@ class CellTrace:
             )
         if self.n_cells > 5_000_000 or self.top_k > 64 or self.every > 100_000:
             raise CellConvergenceError("diagnostic exceeds native recorder limits")
-        frames = _exact_sequence(self.frames, 100_000)
-        if frames is None:
+        raw_frames = _exact_sequence(self.frames, 100_000)
+        if raw_frames is None:
             raise CellConvergenceError("trace frames exceed the frame budget")
+        # Store only revalidated exact copies, as for frame cells: a
+        # subclass could skip __post_init__, and fields mutated after
+        # construction must not enter a trace unchecked.
+        frames = tuple(_revalidated_frame(frame) for frame in raw_frames)
         previous_iteration = 0
         fixed_rhs_scale: tuple[float, float, float] | None = None
         for frame in frames:
-            if not isinstance(frame, CellFrame):
-                raise CellConvergenceError("trace frames must be CellFrame records")
             if frame.iteration <= previous_iteration:
                 raise CellConvergenceError("frame iterations must increase strictly")
             previous_iteration = frame.iteration
@@ -475,7 +475,12 @@ class CellTrace:
 
     @property
     def latest(self) -> CellFrame | None:
-        return self.frames[-1] if self.frames else None
+        frames = _exact_sequence(self.frames, 100_000)
+        if frames is None:
+            raise CellConvergenceError("trace frames exceed the frame budget")
+        if not frames:
+            return None
+        return _revalidated_frame(frames[-1])
 
     def observed_history(self, cell_id: int) -> tuple[tuple[int, CellSample], ...]:
         """Only recorded top-K snapshots, NOT every accepted cell state.
@@ -492,28 +497,62 @@ class CellTrace:
             raise ValueError("trace frames exceed the frame budget")
         history: list[tuple[int, CellSample]] = []
         for frame in frames:
+            if type(frame) is not CellFrame:
+                raise ValueError("trace frames must be CellFrame records")
+            iteration = _index(frame.iteration)
+            if iteration is None or not 1 <= iteration <= 2**64 - 1:
+                raise ValueError("frame iteration must be a positive integer")
             cells = _exact_sequence(frame.cells, MAX_CELLS_PER_FRAME)
             if cells is None:
                 raise ValueError("frame cells exceed the bounded top-K budget")
-            history.extend(
-                (frame.iteration, sample)
-                for sample in cells
-                if _index(sample.cell_id) == cell_id
-            )
+            for sample in cells:
+                if type(sample) is not CellSample:
+                    raise ValueError("frame cells must be CellSample records")
+                if _index(sample.cell_id) == cell_id:
+                    history.append((iteration, _revalidated_sample(sample)))
         return tuple(history)
 
     def to_dict(self) -> dict[str, object]:
+        # Emit only revalidated exact values: fields mutated after
+        # construction must not be exported as solver evidence.
+        mesh_source = _validated_text(self.mesh_source, "mesh_source")
+        n_cells = _integer(self.n_cells, "n_cells", min_value=1)
+        n_faces = _integer(self.n_faces, "n_faces", min_value=1)
+        every = _integer(self.every, "every", min_value=1)
+        if n_cells > 5_000_000 or every > 100_000:
+            raise CellConvergenceError("diagnostic exceeds native recorder limits")
+        frames = _exact_sequence(self.frames, 100_000)
+        if frames is None:
+            raise CellConvergenceError("trace frames exceed the frame budget")
+        if not isinstance(self.complete, bool):
+            raise CellConvergenceError("trace complete flag must be boolean")
+        accepted = (
+            _integer(self.accepted_iterations, "accepted_iterations")
+            if self.complete
+            else None
+        )
+        if not self.complete and self.accepted_iterations is not None:
+            raise CellConvergenceError(
+                "an incomplete trace has no accepted iteration count"
+            )
+        digest = _exact_text(self.sha256)
+        if (
+            digest is None
+            or len(digest) != 64
+            or any(char not in "0123456789abcdef" for char in digest)
+        ):
+            raise CellConvergenceError("trace sha256 must be a lowercase hex digest")
         frame = self.latest
         return {
             "format": "CFDX-CELL-CONVERGENCE",
             "schema_version": 1,
-            "mesh_source": self.mesh_source,
-            "n_cells": self.n_cells,
-            "n_faces": self.n_faces,
-            "every": self.every,
-            "snapshots": len(self.frames),
+            "mesh_source": mesh_source,
+            "n_cells": n_cells,
+            "n_faces": n_faces,
+            "every": every,
+            "snapshots": len(frames),
             "complete": self.complete,
-            "accepted_iterations": self.accepted_iterations,
+            "accepted_iterations": accepted,
             "last_iteration": frame.iteration if frame else None,
             "last_assessed": frame.assessed if frame else None,
             "last_nonfinite": frame.nonfinite if frame else None,
@@ -521,10 +560,45 @@ class CellTrace:
             "latest_hotspots": [cell.to_dict() for cell in frame.ranked(limit=25)]
             if frame
             else [],
-            "trace_sha256": self.sha256,
+            "trace_sha256": digest,
             "solver_convergence_certificate": False,
             "spatial_coverage": "bounded top-K snapshots; full-cell persistence counters computed within solver",
         }
+
+
+def _revalidated_sample(cell: object) -> CellSample:
+    """Exact CellSample copy, or a clean error for any other record.
+
+    A subclass could skip ``__post_init__`` and a frozen record can still
+    be mutated via ``object.__setattr__``; consumers therefore never trust
+    a sample they did not just revalidate.
+    """
+    if type(cell) is not CellSample:
+        raise CellConvergenceError("frame cells must be CellSample records")
+    return CellSample(
+        cell.cell_id,
+        cell.center,
+        cell.momentum_abs,
+        cell.momentum_scaled,
+        cell.mass_imbalance_abs,
+        cell.nondecrease_streak,
+    )
+
+
+def _revalidated_frame(frame: object) -> CellFrame:
+    """Exact CellFrame copy; see ``_revalidated_sample``."""
+    if type(frame) is not CellFrame:
+        raise CellConvergenceError("trace frames must be CellFrame records")
+    return CellFrame(
+        frame.iteration,
+        frame.assessed,
+        frame.nonfinite,
+        frame.momentum_above_reference,
+        frame.persistent_momentum_cells,
+        frame.operator_comparable,
+        frame.rhs_scale,
+        frame.cells,
+    )
 
 
 def _validated_path(path: str | Path) -> str:

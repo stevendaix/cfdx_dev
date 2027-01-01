@@ -89,9 +89,13 @@ def _clean_text(
 ) -> str:
     if isinstance(value, bytes):
         try:
-            value = value.decode("utf-8")
+            value = bytes.__bytes__(value).decode("utf-8")
         except UnicodeDecodeError as exc:
             raise ValueError(f"CFDX attribute {name!r} must be UTF-8 text") from exc
+    if isinstance(value, str):
+        # Snapshot through the C slot: a lying subclass __len__/__iter__
+        # otherwise validated text other than the text actually stored.
+        value = str.__str__(value)
     if (
         not isinstance(value, str)
         or len(value) > max_length
@@ -112,13 +116,13 @@ def _resolved_path(value: object, message: str) -> Path:
     if isinstance(value, (str, os.PathLike)):
         try:
             raw = os.fspath(value)
-        except TypeError:
+        except Exception:  # noqa: BLE001 - hostile __fspath__ hook
             raise ValueError(message) from None
     else:
         raise ValueError(message)  # noqa: TRY004
     if not isinstance(raw, str):
         raise ValueError(message)  # noqa: TRY004
-    return Path(raw)
+    return Path(str.__str__(raw))
 
 
 def _validate_path(path: Path) -> Path:
@@ -140,9 +144,13 @@ def _validate_dat_path(path: Path) -> Path:
 def _strict_json_loads(raw: object) -> object:
     """Parse persisted case JSON without duplicate keys or NaN/Infinity."""
     if isinstance(raw, bytes):
-        raw = raw.decode("utf-8")
+        try:
+            raw = bytes.__bytes__(raw).decode("utf-8")
+        except UnicodeDecodeError as exc:
+            raise ValueError("case configuration must be UTF-8 text") from exc
     if not isinstance(raw, str):
         raise ValueError("case configuration must be JSON text")  # noqa: TRY004
+    raw = str.__str__(raw)
     if len(raw) > 64 * 1024 * 1024:
         raise ValueError("case configuration is too large")
 
@@ -157,7 +165,12 @@ def _strict_json_loads(raw: object) -> object:
     def no_constants(value: str) -> object:
         raise ValueError(f"non-finite case configuration value {value!r}")
 
-    return json.loads(raw, object_pairs_hook=no_duplicates, parse_constant=no_constants)
+    try:
+        return json.loads(
+            raw, object_pairs_hook=no_duplicates, parse_constant=no_constants
+        )
+    except RecursionError as exc:
+        raise ValueError("case configuration is nested too deeply") from exc
 
 
 def _paired_dat_path(case_path: Path) -> Path:
@@ -172,47 +185,72 @@ def _paired_dat_path(case_path: Path) -> Path:
 
 def _validate_case_data(
     value: object, *, _depth: int = 0, _seen: set | None = None
-) -> None:
-    """Reject case data that could not be read back after saving.
+) -> object:
+    """Return an exact-type copy of case data, or raise ValueError.
 
     Sets, cycles, non-string keys, surrogates and non-finite floats all
     either crashed serialization mid-save or persisted a configuration the
-    strict reader then refused.
+    strict reader then refused. Subclass hooks (a lying ``__abs__`` on an
+    int, a hostile list ``__iter__``) likewise validated one value while
+    ``json.dumps`` serialized another, so every scalar/container is read
+    through its C slot and the normalized copy is what gets persisted and
+    hashed. The reader runs the same validation, so a crafted artifact
+    cannot smuggle in values (``1e999`` -> inf, integers beyond int64,
+    over-long keys) the writer would have rejected.
     """
     if _depth > 100:
         raise ValueError("case configuration is nested too deeply")
     if value is None or isinstance(value, bool):
-        return
+        return value
     if isinstance(value, int):
-        if abs(value) > 2**63 - 1:
+        exact_int = int.__int__(value)
+        if abs(exact_int) > 2**63 - 1:
             raise ValueError("case configuration integer is too large")
-        return
+        return exact_int
     if isinstance(value, float):
-        if not math.isfinite(value):
+        exact_float = float.__float__(value)
+        if not math.isfinite(exact_float):
             raise ValueError("case configuration must contain finite numbers")
-        return
+        return exact_float
     if isinstance(value, str):
-        _clean_text(value, "case value", max_length=1024 * 1024, allow_newlines=True)
-        return
+        return _clean_text(
+            value, "case value", max_length=1024 * 1024, allow_newlines=True
+        )
     if isinstance(value, (list, tuple)):
         seen = _seen if _seen is not None else set()
         if id(value) in seen:
             raise ValueError("case configuration must not be cyclic")
         seen.add(id(value))
-        for item in value:
-            _validate_case_data(item, _depth=_depth + 1, _seen=seen)
-        seen.discard(id(value))
-        return
+        try:
+            if isinstance(value, list):
+                items = [list.__getitem__(value, i) for i in range(list.__len__(value))]
+            else:
+                items = [
+                    tuple.__getitem__(value, i) for i in range(tuple.__len__(value))
+                ]
+            return [
+                _validate_case_data(item, _depth=_depth + 1, _seen=seen)
+                for item in items
+            ]
+        finally:
+            seen.discard(id(value))
     if isinstance(value, dict):
         seen = _seen if _seen is not None else set()
         if id(value) in seen:
             raise ValueError("case configuration must not be cyclic")
         seen.add(id(value))
-        for key, item in value.items():
-            _clean_text(key, "case key", max_length=4096)
-            _validate_case_data(item, _depth=_depth + 1, _seen=seen)
-        seen.discard(id(value))
-        return
+        try:
+            result: dict[str, object] = {}
+            for key in dict.__iter__(value):
+                exact_key = _clean_text(key, "case key", max_length=4096)
+                if exact_key in result:
+                    raise ValueError("case configuration has duplicate keys")
+                result[exact_key] = _validate_case_data(
+                    dict.__getitem__(value, key), _depth=_depth + 1, _seen=seen
+                )
+            return result
+        finally:
+            seen.discard(id(value))
     raise ValueError(
         f"case configuration contains an unsupported value: {type(value).__name__}"
     )
@@ -221,7 +259,11 @@ def _validate_case_data(
 def _session_revisions(session: CFDXSession) -> dict[str, int]:
     if not isinstance(session, CFDXSession):
         raise ValueError("case save requires a CFDXSession")  # noqa: TRY004
-    if not isinstance(session.case, Case):
+    try:
+        case = session.case
+    except Exception:  # noqa: BLE001 - hostile session attribute hook
+        raise ValueError("session.case must be a Case") from None
+    if not isinstance(case, Case):
         raise ValueError("session.case must be a Case")  # noqa: TRY004
     revisions: dict[str, int] = {}
     for name in (
@@ -230,14 +272,17 @@ def _session_revisions(session: CFDXSession) -> dict[str, int]:
         "physics_revision",
         "numerics_revision",
     ):
-        value = getattr(session, name, None)
-        if (
-            isinstance(value, bool)
-            or not isinstance(value, int)
-            or not 0 <= value <= 2**63 - 1
-        ):
+        try:
+            value = getattr(session, name, None)
+        except Exception:  # noqa: BLE001 - hostile session attribute hook
+            raise ValueError(
+                f"session field {name!r} must be a non-negative integer"
+            ) from None
+        # Judge the stored integer, not subclass comparison hooks.
+        exact = int.__int__(value) if isinstance(value, int) else None
+        if isinstance(value, bool) or exact is None or not 0 <= exact <= 2**63 - 1:
             raise ValueError(f"session field {name!r} must be a non-negative integer")
-        revisions[name] = value
+        revisions[name] = exact
     return revisions
 
 
@@ -297,13 +342,21 @@ def save_case(session: CFDXSession, path: Path) -> Path:
         raise ValueError("case configuration must be a mapping")  # noqa: TRY004
     # Serialize (strictly) and validate the existing artifact before
     # opening it for writing, so a rejected save changes nothing on disk.
-    _validate_case_data(case_data)
+    normalized = _validate_case_data(case_data)
+    assert isinstance(normalized, dict)
+    case_data = normalized
+    # The reader caps the case name at 4096 chars and the whole JSON at
+    # 64 MiB; persisting beyond either produced a "successful" save the
+    # reader then refused. Reject before touching the existing artifact.
+    _clean_text(case_data.get("name"), "name", allow_newlines=True)
     try:
         encoded_case = json.dumps(
             case_data, sort_keys=True, separators=(",", ":"), allow_nan=False
         )
     except (TypeError, ValueError) as exc:
         raise ValueError("case configuration is not JSON serializable") from exc
+    if len(encoded_case) > 64 * 1024 * 1024:
+        raise ValueError("case configuration is too large")
     preserved = _existing_case_attributes(path)
     mesh_hash = preserved.get("mesh_hash")
     case_hash = _canonical_case_hash(
@@ -354,16 +407,18 @@ def _checkpoint_revision_attributes(session: CFDXSession) -> dict[str, int]:
         raise ValueError("checkpoint requires a CFDXSession")  # noqa: TRY004
     attributes = {"checkpoint_schema_version": _CHECKPOINT_SCHEMA_VERSION}
     for name in _CHECKPOINT_REVISION_NAMES:
-        value = getattr(session, name)
-        if (
-            isinstance(value, bool)
-            or not isinstance(value, int)
-            or not 0 <= value <= 2**63 - 1
-        ):
+        try:
+            value = getattr(session, name, None)
+        except Exception:  # noqa: BLE001 - hostile session attribute hook
+            raise ValueError(
+                f"checkpoint field {name!r} must be a non-negative integer"
+            ) from None
+        exact = int.__int__(value) if isinstance(value, int) else None
+        if isinstance(value, bool) or exact is None or not 0 <= exact <= 2**63 - 1:
             raise ValueError(
                 f"checkpoint field {name!r} must be a non-negative integer"
             )
-        attributes[name] = value
+        attributes[name] = exact
     return attributes
 
 
@@ -418,7 +473,11 @@ def save_case_with_dat(
     """Save the case and canonicalize a numerical DAT checkpoint beside it."""
     case_path = _validate_path(path)
     dat_path = _validate_dat_path(dat_path)
-    if dat_path.resolve() == case_path.resolve():
+    try:
+        same_artifact = dat_path.resolve() == case_path.resolve()
+    except (OSError, RuntimeError) as exc:
+        raise ValueError("DAT checkpoint path cannot be resolved") from exc
+    if same_artifact:
         raise ValueError("DAT checkpoint must not be the case artifact itself")
     if not dat_path.is_file():
         raise FileNotFoundError(dat_path)
@@ -428,7 +487,11 @@ def save_case_with_dat(
     # and a symlink/hard link from that path back to the case itself let
     # the DAT write truncate and replace the case just saved.
     target_dat = _paired_dat_path(case_path)
-    if target_dat.resolve() == case_path.resolve() or (
+    try:
+        paired_is_case = target_dat.resolve() == case_path.resolve()
+    except (OSError, RuntimeError) as exc:
+        raise ValueError("paired DAT checkpoint path cannot be resolved") from exc
+    if paired_is_case or (
         case_path.exists()
         and target_dat.exists()
         and os.path.samefile(target_dat, case_path)
@@ -476,6 +539,7 @@ def _read_session(path: Path) -> CFDXSession:
             data = _strict_json_loads(h5[_CASE_DATASET][()])
             if not isinstance(data, dict):
                 raise ValueError("case configuration must be a mapping")  # noqa: TRY004
+            _validate_case_data(data)
             if not isinstance(data.get("execution"), dict):
                 raise ValueError("case execution must be a mapping")  # noqa: TRY004
             for section in ("physics", "numerics", "boundaries", "materials"):
@@ -568,6 +632,7 @@ def validate_case_bundle(path: Path) -> dict[str, bool]:
         data = _strict_json_loads(h5[_CASE_DATASET][()])
         if not isinstance(data, dict):
             raise ValueError("case configuration must be a mapping")  # noqa: TRY004
+        _validate_case_data(data)
         expected_case_hash = _canonical_case_hash(data, mesh_hash)
         recorded_case_hash = _clean_text(
             h5.attrs["case_hash"], "case_hash", max_length=256

@@ -12,12 +12,19 @@ import os
 import unicodedata
 from dataclasses import dataclass
 from itertools import pairwise
+from math import prod
 from pathlib import Path
 
 import numpy as np
 
 from .volume_mesh_quality import VolumeSkewnessReport, analyze_cfdx_volume_skewness
 
+# Logical element cap per metric input, checked before any scan or
+# conversion allocates in proportion to the size: a broadcast view is a
+# tiny object whose logical size would otherwise drive the allocation.
+# Same budget as mesh_quality/mesh_topology/volume_mesh_quality.
+_MAX_ELEMENTS = 100_000_000
+_CHUNK = 65_536
 _SKEW_BINS = (0.0, 0.1, 0.25, 0.5, 1.0, 2.0, math.inf)
 _ANGLE_BINS = (0.0, 10.0, 30.0, 45.0, 60.0, 70.0, 80.0, 90.0, 180.0, math.inf)
 
@@ -163,65 +170,113 @@ def _validated_limit(limit: object, name: str) -> float:
     return value
 
 
-def _reject_coerced_values(values: object, *, name: str, depth: int = 0) -> None:
-    """Reject inputs NumPy would silently read as plausible measurements.
+def _snapshot_sequence(
+    values: list | tuple, *, name: str, depth: int, budget: list[int]
+) -> list:
+    """Copy a plain list/tuple once, rejecting coerced or hostile leaves.
 
-    A bool array is caught by the dtype check, but a bool mixed into a
-    list of floats is coerced to 1.0/0.0 before any dtype exists, and
-    bytearray/bytes-like memoryviews are read as their octet values.
+    Traversing the input a second time (once to reject bools, once in
+    ``np.asarray``) let a list subclass present clean values first and
+    bools second. Only exact sequences of exact scalars are copied, so
+    no user code runs during the later NumPy conversion either.
+    Containers count against the budget too, so a breadth of empty
+    nested lists cannot drive an unbounded copy.
     """
-    if isinstance(values, (bool, np.bool_, bytes, bytearray)) or (
-        isinstance(values, memoryview) and values.format in (None, "B", "b", "c")
-    ):
-        raise ValueError(f"{name} must contain real numbers")
+    message = f"{name} must contain real numbers"
     if depth > 8:
-        raise ValueError(f"{name} must contain real numbers")
-    if isinstance(values, (list, tuple)):
-        # Iterate the underlying storage so a subclass cannot hide a
-        # coerced entry behind a hostile __iter__.
-        items = (
-            list.__iter__(values)
-            if isinstance(values, list)
-            else tuple.__iter__(values)
-        )  # type: ignore[arg-type]
-        for item in items:
-            _reject_coerced_values(item, name=name, depth=depth + 1)
-    elif isinstance(values, np.ndarray) and values.dtype.kind in "bO":
-        for item in values.flat:
-            _reject_coerced_values(item, name=name, depth=depth + 1)
+        raise ValueError(message)
+    budget[0] += 1
+    if budget[0] > _MAX_ELEMENTS:
+        raise ValueError(f"{name} exceeds the {_MAX_ELEMENTS}-element safety budget")
+    snapshot = []
+    for item in values:
+        if type(item) in (list, tuple):
+            snapshot.append(
+                _snapshot_sequence(item, name=name, depth=depth + 1, budget=budget)
+            )
+            continue
+        if isinstance(item, (bool, np.bool_)) or not (
+            type(item) in (int, float) or isinstance(item, (np.integer, np.floating))
+        ):
+            raise ValueError(message)
+        budget[0] += 1
+        if budget[0] > _MAX_ELEMENTS:
+            raise ValueError(
+                f"{name} exceeds the {_MAX_ELEMENTS}-element safety budget"
+            )
+        snapshot.append(item)
+    return snapshot
+
+
+def _as_array(values: object, *, name: str) -> np.ndarray:
+    """Return ``values`` as an ndarray without running user code.
+
+    Exact ndarrays and numeric memoryviews are used as views (their
+    dtype is checked by the caller); plain lists/tuples are
+    snapshot-copied once. Anything else -- array subclasses such as
+    masked arrays (whose mask ``np.asarray`` silently drops), custom
+    ``__array__`` objects, sets, generators, bytes -- is rejected
+    instead of coerced. A bool mixed into a float list or byte-like
+    memoryview octets would otherwise be read as plausible values.
+    """
+    message = f"{name} must contain real numbers"
+    if type(values) is np.ndarray:
+        if values.size > _MAX_ELEMENTS:
+            raise ValueError(
+                f"{name} exceeds the {_MAX_ELEMENTS}-element safety budget"
+            )
+        return values
+    if type(values) is memoryview:
+        if values.format in (None, "B", "b", "c"):
+            raise ValueError(message)
+        if prod(values.shape) > _MAX_ELEMENTS:
+            raise ValueError(
+                f"{name} exceeds the {_MAX_ELEMENTS}-element safety budget"
+            )
+        try:
+            return np.asarray(values)
+        except Exception:  # noqa: BLE001 - malformed buffer
+            raise ValueError(message) from None
+    if type(values) in (list, tuple):
+        snapshot = _snapshot_sequence(values, name=name, depth=0, budget=[0])
+        try:
+            return np.asarray(snapshot)
+        except Exception:  # noqa: BLE001 - malformed sequence
+            raise ValueError(message) from None
+    raise ValueError(message)
 
 
 def _metric_array(values: object, *, name: str) -> np.ndarray:
-    _reject_coerced_values(values, name=name)
-    try:
-        data = np.asarray(values)
-    except Exception:  # noqa: BLE001 - hostile __array__/ragged is invalid
-        raise ValueError(f"{name} must contain real numbers") from None
+    data = _as_array(values, name=name)
     # Bool/complex/string arrays would silently coerce to plausible floats
     # (True -> 1.0, 0.5+2j -> 0.5); only real numeric measurements count.
     if data.dtype.kind not in "fiu":
         raise ValueError(f"{name} must contain real numbers")
+    flat = data.ravel()
     if data.dtype.kind == "f" and data.dtype.itemsize > 8:
         # Wider floats (longdouble) must survive the float64 summary:
         # a finite 1e4000 would become inf and 1e-4000 a silent 0.0.
-        with np.errstate(over="ignore", under="ignore"):
-            converted = data.astype(float)
-        unrepresentable = (
-            np.isfinite(data)
-            & (data != 0)
-            & ((converted == 0) | ~np.isfinite(converted))
-        )
-        if np.any(unrepresentable):
-            raise ValueError(f"{name} must be representable in float64")
-        return converted
-    if data.dtype.kind in "iu" and np.any((data > 2**53) | (data < -(2**53))):
+        # Chunked so the temporaries stay bounded on large views.
+        for start in range(0, flat.size, _CHUNK):
+            chunk = flat[start : start + _CHUNK]
+            with np.errstate(over="ignore", under="ignore"):
+                converted = chunk.astype(float)
+            unrepresentable = (
+                np.isfinite(chunk)
+                & (chunk != 0)
+                & ((converted == 0) | ~np.isfinite(converted))
+            )
+            if np.any(unrepresentable):
+                raise ValueError(f"{name} must be representable in float64")
+        return data.astype(float)
+    if data.dtype.kind in "iu":
         # An integer metric beyond float64's exact range would be
         # summarized as a different, rounded measurement.
-        raise ValueError(f"{name} must be representable in float64")
-    try:
-        return data.astype(float)
-    except Exception:  # noqa: BLE001 - hostile array subclass is invalid
-        raise ValueError(f"{name} must contain real numbers") from None
+        for start in range(0, flat.size, _CHUNK):
+            chunk = flat[start : start + _CHUNK]
+            if np.any((chunk > 2**53) | (chunk < -(2**53))):
+                raise ValueError(f"{name} must be representable in float64")
+    return data.astype(float)
 
 
 def _distribution(

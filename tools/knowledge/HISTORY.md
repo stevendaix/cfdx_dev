@@ -25,9 +25,18 @@ A zero-result successful search is still a valid observation. For dataset
 searches, the declared configuration and split must be nonblank strings, and
 each candidate must preserve the exact pair declared for its own provider;
 a contradictory or missing locator rejects the report before any append.
+A candidate with a dataset locator must retain the producer's
+`dataset_row_unverified` evidence kind; a bibliographic or other evidence
+label cannot replace it.
+Coverage flags must be typed (Boolean or null), reported matches must be a
+nonnegative integer at least as large as the retained page count or null, and
+failed providers may not claim successful coverage. Missing remains unknown;
+a non-partial provider result can still be a bounded first page.
 The DOI is normalized and indexed, but results are not merged or promoted to
 scientific evidence. A Hugging Face row number is a locator in the observed
-split, not a stable paper identifier. Searches are literal Unicode case-insensitive
+split, not a stable paper identifier. Dataset row indices must be canonical
+nonnegative decimal strings and unique within each provider/config/split per
+run; later retrieval observations of the same row remain valid. Searches are literal Unicode case-insensitive
 substring matches (equivalent Unicode spellings match; accents are retained) over query, title and DOI, newest first; not BM25 or vector
 retrieval. Full-text rights, retrieval ranking, cache eviction, shared storage,
 and durable reviewed solution dossiers remain separate work.

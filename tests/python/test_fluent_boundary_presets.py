@@ -130,3 +130,50 @@ def test_pressure_must_be_a_finite_real(pressure):
 def test_wall_temperature_huge_int_is_rejected_cleanly():
     with pytest.raises(ValueError, match="kelvins"):
         make_simple_boundary("wall", "no-slip-wall", wall_temperature_k=10**400)
+
+
+def test_hostile_subclasses_and_unbounded_inputs_fail_closed():
+    class EvilPatch(str):
+        def strip(self, *args):
+            return 123
+
+    class EvilKind(str):
+        def strip(self, *args):
+            return ["symmetry"]
+
+    class HostileFloat(float):
+        def __float__(self):
+            raise RuntimeError("boom")
+
+    class RaisingVelocity:
+        def __iter__(self):
+            raise RuntimeError("boom")
+
+    def endless_velocity():
+        while True:
+            yield 1.0
+
+    with pytest.raises(ValueError, match="patch"):
+        make_simple_boundary(EvilPatch("in"), "symmetry")
+    with pytest.raises(ValueError, match="inconnue"):
+        make_simple_boundary("patch", EvilKind("symmetry"))
+    with pytest.raises(ValueError, match="patch"):
+        make_simple_boundary("x" * 257, "symmetry")
+    with pytest.raises(ValueError, match="patch"):
+        make_simple_boundary("in\u202elet", "symmetry")
+    # The unknown-kind message must not echo an unbounded raw kind.
+    with pytest.raises(ValueError, match="inconnue") as excinfo:
+        make_simple_boundary("patch", "y" * 100_000)
+    assert len(str(excinfo.value)) < 200
+    # A float subclass is read through the C slot: its stored value is
+    # used and its hostile __float__ never runs (perimeter convention).
+    spec = make_simple_boundary(
+        "in", "velocity-inlet", velocity=(HostileFloat(1.0), 0.0, 0.0)
+    )
+    assert spec.velocity_vector == [1.0, 0.0, 0.0]
+    spec = make_simple_boundary("out", "pressure-outlet", pressure_pa=HostileFloat(2.0))
+    assert spec.pressure == 2.0
+    with pytest.raises(ValueError, match="vitesse"):
+        make_simple_boundary("in", "velocity-inlet", velocity=RaisingVelocity())
+    with pytest.raises(ValueError, match="vitesse"):
+        make_simple_boundary("in", "velocity-inlet", velocity=endless_velocity())

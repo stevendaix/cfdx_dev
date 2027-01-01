@@ -301,6 +301,155 @@ class HistoryTests(unittest.TestCase):
                     self.assertEqual(len(history(db)), 1)
                     self.assertEqual(len(lookup(db)), 1)
 
+    def test_archive_rows_match_producer_identity_contract(self):
+        # Build a report using the exact current offline producer, not a
+        # hand-translated dataset contract.
+        from search import BASE, HF_DATASETS, search
+
+        def fetch(url, params, headers=None):
+            if url == BASE["openalex"]:
+                return {"results": []}
+            if url == BASE["semantic_scholar"]:
+                return {"data": []}
+            if url.endswith("/splits"):
+                return {"splits": [{"config": "default", "split": "train"}]}
+            return {
+                "rows": [
+                    {"row_idx": 0, "row": {"text": "never store"}},
+                    {"row_idx": 7, "row": {"text": "never store"}},
+                ],
+                "partial": True,
+                "num_rows_total": 10,
+            }
+
+        def make_report():
+            return search("finite volume", 2, [HF_DATASETS[0]], fetch)
+
+        for value in (
+            "0",
+            "00",
+            "07",
+            "-1",
+            "+7",
+            " 7",
+            "7 ",
+            "7.0",
+            "７",
+            "0e1",
+            "row-seven",
+        ):
+            with self.subTest(value=value), closing(sqlite3.connect(":memory:")) as db:
+                self.assertEqual(ingest(db, make_report())["candidates"], 2)
+                report = make_report()
+                report["records"][1]["id"] = value
+                with self.assertRaises(ValueError):
+                    ingest(db, report)
+                self.assertEqual(len(history(db)), 1)
+                self.assertEqual(len(lookup(db)), 2)
+
+        # Archive locator evidence is not interchangeable with bibliographic
+        # metadata, preprint abstracts, or any other claimed evidence kind.
+        for kind in (
+            "bibliographic_metadata",
+            "abstract_and_metadata",
+            "preprint_abstract",
+            "verified_solution",
+            "dataset_row_unverified ",
+        ):
+            with self.subTest(kind=kind), closing(sqlite3.connect(":memory:")) as db:
+                self.assertEqual(ingest(db, make_report())["candidates"], 2)
+                report = make_report()
+                report["records"][1]["evidence_kind"] = kind
+                with self.assertRaises(ValueError):
+                    ingest(db, report)
+                self.assertEqual(len(history(db)), 1)
+                self.assertEqual(len(lookup(db)), 2)
+
+        with closing(sqlite3.connect(":memory:")) as db:
+            report = make_report()
+            self.assertEqual(ingest(db, report)["candidates"], 2)
+            # Same row index in later retrieval runs is a valid observation.
+            self.assertEqual(ingest(db, make_report())["candidates"], 2)
+            report = make_report()
+            another = dict(report["sources"][-1], name="dataset/another")
+            report["sources"].append(another)
+            report["records"].extend(
+                dict(row, source="dataset/another") for row in list(report["records"])
+            )
+            self.assertEqual(ingest(db, report)["candidates"], 4)
+            self.assertNotIn("never store", str(lookup(db)))
+
+    def test_archive_coverage_is_typed_and_bounded(self):
+        def report():
+            return {
+                "schema": 1,
+                "status": "unverified_candidates",
+                "query": "finite volume",
+                "sources": [
+                    {
+                        "name": "dataset/example",
+                        "status": "ok",
+                        "count": 2,
+                        "config": "default",
+                        "split": "train",
+                        "scope": "first_listed_split_first_page",
+                        "partial": False,
+                        "reported_matches": 10,
+                    },
+                    {"name": "failed", "status": "error"},
+                    {"name": "empty", "status": "ok", "count": 0},
+                ],
+                "records": [
+                    {
+                        "source": "dataset/example",
+                        "id": str(i),
+                        "config": "default",
+                        "split": "train",
+                        "evidence_kind": "dataset_row_unverified",
+                    }
+                    for i in [0, 7]
+                ],
+            }
+
+        invalid = [
+            (0, "partial", 1),
+            (0, "partial", "false"),
+            (0, "reported_matches", True),
+            (0, "reported_matches", -1),
+            (0, "reported_matches", 1),
+            (0, "reported_matches", "10"),
+            (0, "scope", "all_splits"),
+            (0, "scope", 1),
+            (1, "partial", False),
+            (1, "reported_matches", 0),
+            (1, "scope", "first_listed_split_first_page"),
+            (1, "config", "default"),
+            (1, "split", "train"),
+            (2, "partial", False),
+            (2, "reported_matches", 0),
+        ]
+        for index, key, value in invalid:
+            with (
+                self.subTest(key=key, value=value, provider=index),
+                closing(sqlite3.connect(":memory:")) as db,
+            ):
+                ingest(db, report())
+                malformed = report()
+                malformed["sources"][index][key] = value
+                with self.assertRaises(ValueError):
+                    ingest(db, malformed)
+                self.assertEqual(len(history(db)), 1)
+                self.assertEqual(len(lookup(db)), 2)
+        with closing(sqlite3.connect(":memory:")) as db:
+            for partial, reported in [(None, None), (False, 10), (True, 2)]:
+                valid = report()
+                valid["sources"][0]["partial"] = partial
+                valid["sources"][0]["reported_matches"] = reported
+                ingest(db, valid)
+                saved = history(db)[0]["sources"][0]
+                self.assertIs(saved["partial"], partial)
+                self.assertEqual(saved["reported_matches"], reported)
+
     def test_literal_search_and_schema(self):
         with closing(sqlite3.connect(":memory:")) as db:
             ingest(db, fixture())

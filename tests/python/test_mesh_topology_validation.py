@@ -296,3 +296,143 @@ def test_unrepresentable_longdouble_points_are_rejected():
             n_faces=1,
             n_patches=1,
         )
+
+
+def test_counts_contain_hostile_index_and_reject_unbounded_values():
+    points, vertices, face_offsets, patch_ids, patch_offsets = _valid_surface()
+
+    class HostileIndex:
+        def __index__(self):
+            raise RuntimeError("index boom")
+
+    class BoolIndex:
+        def __index__(self):
+            return True  # noqa: PLE0305 - deliberately malformed __index__
+
+    for bad_count in (HostileIndex(), BoolIndex(), 10**5000):
+        with pytest.raises(ValueError, match="non-negative integer"):
+            validate_surface_topology(
+                points,
+                vertices,
+                face_offsets,
+                patch_ids,
+                patch_offsets,
+                n_faces=bad_count,
+                n_patches=1,
+            )
+
+
+def test_array_inputs_are_exact_and_snapshot_once():
+    points, vertices, face_offsets, patch_ids, patch_offsets = _valid_surface()
+
+    class FlipList(list):
+        def __init__(self, clean, flipped):
+            super().__init__(clean)
+            self._clean = clean
+            self._flipped = flipped
+            self._calls = 0
+
+        def __iter__(self):
+            self._calls += 1
+            return iter(self._clean if self._calls == 1 else self._flipped)
+
+    class HostileArray:
+        def __array__(self, *args, **kwargs):
+            raise RuntimeError("array boom")
+
+    with pytest.raises(ValueError, match="integer indices"):
+        validate_surface_topology(
+            points,
+            FlipList([0, 1, 2], [False, 1, 2]),
+            face_offsets,
+            patch_ids,
+            patch_offsets,
+            n_faces=1,
+            n_patches=1,
+        )
+    with pytest.raises(ValueError, match="real numbers"):
+        validate_surface_topology(
+            FlipList(
+                [[0, 0, 0], [1, 0, 0], [0, 1, 0]],
+                [[True, 0, 0], [1, 0, 0], [0, 1, 0]],
+            ),
+            vertices,
+            face_offsets,
+            patch_ids,
+            patch_offsets,
+            n_faces=1,
+            n_patches=1,
+        )
+    with pytest.raises(ValueError, match="integer indices"):
+        validate_surface_topology(
+            points,
+            HostileArray(),
+            face_offsets,
+            patch_ids,
+            patch_offsets,
+            n_faces=1,
+            n_patches=1,
+        )
+    # Masked arrays silently dropped their mask in np.asarray: masked
+    # coordinates were accepted as if present.
+    with pytest.raises(ValueError, match="real numbers"):
+        validate_surface_topology(
+            np.ma.masked_array(points, mask=[[1, 0, 0]] * 3),
+            vertices,
+            face_offsets,
+            patch_ids,
+            patch_offsets,
+            n_faces=1,
+            n_patches=1,
+        )
+    with pytest.raises(ValueError, match="real numbers"):
+        validate_surface_topology(
+            [[0, 0, 0], [1, 0]],
+            vertices,
+            face_offsets,
+            patch_ids,
+            patch_offsets,
+            n_faces=1,
+            n_patches=1,
+        )
+    # Plain tuples and integer memoryviews remain accepted.
+    validate_surface_topology(
+        points,
+        memoryview(np.asarray([0, 1, 2], dtype=np.int64)),
+        (0, 3),
+        (0,),
+        (0, 1),
+        n_faces=1,
+        n_patches=1,
+    )
+
+
+def test_broadcast_points_exceeding_element_budget_are_rejected():
+    # A broadcast view is a tiny object with a huge logical size; the
+    # finiteness scan used to allocate a bool per logical coordinate.
+    _, vertices, face_offsets, patch_ids, patch_offsets = _valid_surface()
+    points = np.broadcast_to(np.asarray([0.0, 0.0, 0.0]), (40_000_000, 3))
+    with pytest.raises(ValueError, match="safety budget"):
+        validate_surface_topology(
+            points,
+            vertices,
+            face_offsets,
+            patch_ids,
+            patch_offsets,
+            n_faces=1,
+            n_patches=1,
+        )
+
+
+def test_cell_topology_rejects_faces_below_three_vertices():
+    # The surface validator already requires >= 3 vertices per face; the
+    # cell validator accepted the same face_offsets with 2-vertex faces
+    # and would expand them into an invalid VTK polyhedron.
+    with pytest.raises(ValueError, match="at least three"):
+        validate_cell_topology(
+            np.asarray([0], dtype=np.int64),
+            np.asarray([0, 1], dtype=np.int64),
+            np.asarray([0, 2], dtype=np.int64),
+            n_cells=1,
+            n_faces=1,
+        )

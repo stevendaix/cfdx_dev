@@ -7,6 +7,7 @@ used by the application layer. Numerical kernels remain in C++.
 from __future__ import annotations
 
 import math
+import unicodedata
 from dataclasses import dataclass, field
 from enum import Enum
 from typing import Any
@@ -32,21 +33,31 @@ class ChangeImpact(str, Enum):
     REBUILD = "REBUILD"
 
 
+# Text here is displayed (case tree) or routed into case state (edit
+# keys, field names), so it follows the neighbouring clean-text
+# contracts (application commands/state): exact str only -- a hostile
+# subclass overriding strip crashed validation with a raw RuntimeError
+# -- no bidi/format or line/paragraph separators, bounded length.
+_MAX_TEXT_CHARS = 1024
+_MAX_FIELDS = 4096
+# Revisions/iteration use the int64 bound checkpoint serialization
+# already enforces, cell ids the DAT UInt64 bound; an unbounded count
+# (10**5000) poisons int->str formatting in every consumer.
+_MAX_COUNT = 2**63 - 1
+_MAX_CELL_ID = 2**64 - 1
+_UNCLEAN_CATEGORIES = frozenset({"Cc", "Cf", "Cs", "Zl", "Zp"})
+
+
 def _valid_text(value: object, *, allow_spaces: bool = False) -> bool:
-    if not isinstance(value, str) or not value or value != value.strip():
+    if type(value) is not str or not value or len(value) > _MAX_TEXT_CHARS:
         return False
-    if any(
+    if value != value.strip():
+        return False
+    return not any(
         (character.isspace() and not (allow_spaces and character == " "))
-        or ord(character) < 0x20
-        or 0x7F <= ord(character) <= 0x9F
+        or unicodedata.category(character) in _UNCLEAN_CATEGORIES
         for character in value
-    ):
-        return False
-    try:
-        value.encode("utf-8")
-    except UnicodeEncodeError:
-        return False
-    return True
+    )
 
 
 @dataclass(frozen=True)
@@ -69,15 +80,22 @@ class CaseNode:
             raise ValueError("case node parent must be a non-empty token or None")
 
 
-def _non_negative_int(value: Any, name: str) -> int:
+def _non_negative_int(value: Any, name: str, max_value: int = _MAX_COUNT) -> int:
     if isinstance(value, bool):
         raise ValueError(f"{name} must be a non-negative integer")  # noqa: TRY004
     try:
         number = value.__index__()
     except Exception:  # noqa: BLE001 - a hostile __index__ is invalid input
         raise ValueError(f"{name} must be a non-negative integer") from None
-    if not isinstance(number, int) or isinstance(number, bool) or number < 0:
+    if not isinstance(number, int) or isinstance(number, bool):
+        raise ValueError(f"{name} must be a non-negative integer")  # noqa: TRY004
+    # Normalize through the C slot: __index__ may return an int subclass
+    # whose comparisons raise later, in consumers.
+    number = int.__int__(number)
+    if number < 0:
         raise ValueError(f"{name} must be a non-negative integer")
+    if number > max_value:
+        raise ValueError(f"{name} must fit in int64")
     return number
 
 
@@ -90,7 +108,8 @@ def _non_negative_finite(value: Any, name: str) -> float:
         raise ValueError(f"{name} must be a non-negative finite number") from None
     if not math.isfinite(number) or number < 0:
         raise ValueError(f"{name} must be a non-negative finite number")
-    return number
+    # Normalize -0.0 so checkpoints/snapshots never carry a signed zero.
+    return 0.0 if number == 0 else number
 
 
 @dataclass(frozen=True)
@@ -131,10 +150,10 @@ class CFDXSession:
     _requires_restart: bool = False
 
     def __post_init__(self) -> None:
-        if not isinstance(self.case, Case):
-            raise ValueError("case must be a Case")  # noqa: TRY004
-        if not isinstance(self.state, SimulationState):
-            raise ValueError("state must be a SimulationState")  # noqa: TRY004
+        if type(self.case) is not Case:
+            raise ValueError("case must be a Case")
+        if type(self.state) is not SimulationState:
+            raise ValueError("state must be a SimulationState")
         for name in (
             "case_revision",
             "mesh_revision",
@@ -144,32 +163,57 @@ class CFDXSession:
         ):
             setattr(self, name, _non_negative_int(getattr(self, name), name))
         self.time = _non_negative_finite(self.time, "time")
-        if not isinstance(self.fields, dict):
-            raise ValueError("fields must be a dict of DatField")  # noqa: TRY004
+        # Exact dict/DatField only: hostile subclasses raised raw
+        # RuntimeError from items()/name access during validation.
+        if type(self.fields) is not dict or len(self.fields) > _MAX_FIELDS:
+            raise ValueError("fields must be a dict of DatField")
         fields: dict[str, DatField] = {}
+        cell_count: int | None = None
         for name, field_value in self.fields.items():
-            if not _valid_text(name) or not isinstance(field_value, DatField):
+            if not _valid_text(name) or type(field_value) is not DatField:
                 raise ValueError("fields must be a dict of DatField")
-            if field_value.name != name:
+            field_name = getattr(field_value, "name", None)
+            if type(field_name) is not str or field_name != name:
                 raise ValueError("field name must match its dictionary key")
-            fields[name] = field_value
+            # Rebuild, like DatRestart: a field mutated after its own
+            # construction (dimension, values list) entered the session
+            # as poison, and the stored alias let later caller mutation
+            # poison it too. DatField stores values as an exact list.
+            raw_values = getattr(field_value, "values", None)
+            if type(raw_values) is not list:
+                raise ValueError("fields must be a dict of DatField")
+            rebuilt = DatField(
+                name, getattr(field_value, "dimension", None), list(raw_values)
+            )
+            # Fields share one cell ordering (field_cell_ids): counts
+            # disagreeing with each other silently misalign consumers.
+            field_cells = len(rebuilt.values) // rebuilt.dimension
+            if cell_count is None:
+                cell_count = field_cells
+            elif field_cells != cell_count:
+                raise ValueError("fields must share the same cell count")
+            fields[name] = rebuilt
         self.fields = fields
         if self.field_cell_ids is not None:
-            if not isinstance(self.field_cell_ids, (tuple, list)):
+            if type(self.field_cell_ids) not in (tuple, list):
                 raise ValueError("field_cell_ids must be a tuple of cell ids")
             cell_ids = tuple(
-                _non_negative_int(cell_id, "field_cell_id")
+                _non_negative_int(cell_id, "field_cell_id", _MAX_CELL_ID)
                 for cell_id in self.field_cell_ids
             )
             if len(set(cell_ids)) != len(cell_ids):
                 raise ValueError("field_cell_ids must be unique")
+            if cell_ids and cell_count is None:
+                raise ValueError("field_cell_ids require fields")
+            if cell_count is not None and len(cell_ids) != cell_count:
+                raise ValueError("field_cell_ids must match the field cell count")
             self.field_cell_ids = cell_ids
         if not isinstance(self._requires_restart, bool):
             raise ValueError("_requires_restart must be a bool")  # noqa: TRY004
 
     def _require_state(self) -> SimulationState:
-        if not isinstance(self.state, SimulationState):
-            raise ValueError("state must be a SimulationState")  # noqa: TRY004
+        if type(self.state) is not SimulationState:
+            raise ValueError("state must be a SimulationState")
         return self.state
 
     def validate(self) -> None:
@@ -180,8 +224,8 @@ class CFDXSession:
             raise RuntimeError("cannot validate while the session is active")
         self.state = SimulationState.VALIDATING
         try:
-            if not isinstance(self.case, Case):
-                raise ValueError("case must be a Case")  # noqa: TRY004
+            if type(self.case) is not Case:
+                raise ValueError("case must be a Case")
             # Same exact-int contract as every launch path. A mutated
             # execution object may raise anything from mpi_ranks access;
             # fail closed instead of leaving the session stuck VALIDATING.
@@ -227,9 +271,14 @@ class CFDXSession:
             raise ValueError("key must be a non-empty string")
         if not isinstance(impact, ChangeImpact):
             raise ValueError("impact must be a ChangeImpact")  # noqa: TRY004
-        if not isinstance(self.case, Case) or not isinstance(self.case.numerics, dict):
-            raise ValueError("case numerics must be a dict")  # noqa: TRY004
+        # Exact Case/dict only, checked before any mutation: a hostile
+        # numerics mapping mutated the case and then raised raw, leaving
+        # the edit applied with the revision unincremented.
+        if type(self.case) is not Case or type(self.case.numerics) is not dict:
+            raise ValueError("case numerics must be a dict")
         revision = _non_negative_int(self.case_revision, "case_revision")
+        if revision >= _MAX_COUNT:
+            raise ValueError("case_revision must leave room for the increment")
         self.case.numerics[key] = value
         self.case_revision = revision + 1
         if impact is not ChangeImpact.HOT:
@@ -238,6 +287,8 @@ class CFDXSession:
 
     @property
     def requires_restart(self) -> bool:
+        if type(self._requires_restart) is not bool:
+            raise ValueError("_requires_restart must be a bool")
         return self._requires_restart
 
     def mark_restart_required(self) -> None:
@@ -256,6 +307,8 @@ class CFDXSession:
         }:
             raise RuntimeError("case edits are not allowed while the session is active")
         revision = _non_negative_int(self.numerics_revision, "numerics_revision")
+        if revision >= _MAX_COUNT:
+            raise ValueError("numerics_revision must leave room for the increment")
         self._requires_restart = False
         self.numerics_revision = revision + 1
 
@@ -273,6 +326,8 @@ class CFDXSession:
         new_time = current_time + elapsed
         if not math.isfinite(new_time):
             raise ValueError("time must be a non-negative finite number")
+        if current_iteration + count > _MAX_COUNT:
+            raise ValueError("iteration must be a non-negative integer")
         self.iteration = current_iteration + count
         self.time = new_time
 

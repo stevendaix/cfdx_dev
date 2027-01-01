@@ -580,7 +580,8 @@ def test_set_summary_rejects_non_summary_without_mutating_panel(tmp_path):
         for invalid in (None, object(), "mesh.h5"):
             with pytest.raises(TypeError):
                 panel.set_summary(invalid)
-            assert panel.summary is summary
+            # The panel displays an exact snapshot, not the caller's object.
+            assert panel.summary == summary
             assert panel.status.text() == status_before
             assert panel.tree.topLevelItemCount() == top_before
 
@@ -642,3 +643,146 @@ def test_non_string_dataset_path_enables_no_actions(tmp_path):
         assert not panel.statistics_button.isEnabled()
         panel.copy_selected_dataset_path()
         assert _CLIPBOARD.text_value is None
+
+
+def test_panel_fails_closed_on_hostile_summary_and_worker_results(tmp_path):
+    import dataclasses
+
+    path = tmp_path / "mesh.h5"
+    path.write_bytes(b"mesh")
+    summary = _summary(path)
+
+    class LyingInt(int):
+        def __le__(self, other):
+            return True
+
+        def __ge__(self, other):
+            return True
+
+        def __str__(self):
+            raise RuntimeError("hostile int")
+
+        __format__ = __str__
+
+    class FlipTuple(tuple):
+        def __new__(cls):
+            return super().__new__(cls, ("region-a",))
+
+        def __init__(self):
+            self.calls = 0
+
+        def __iter__(self):
+            self.calls += 1
+            if self.calls <= 2:
+                return iter(("region-a",))
+            raise RuntimeError("flip tuple")
+
+    class RatioInt(int):
+        def __truediv__(self, other):
+            return 10**400
+
+    class HostilePath(type(path)):
+        @property
+        def name(self):
+            raise RuntimeError("hostile name")
+
+    class HostileFilter(str):
+        def strip(self, *args):
+            raise RuntimeError("hostile strip")
+
+    with _panel_module() as module:
+        panel = module.CaseFilePanel()
+        panel.set_summary(summary)
+        status_before = panel.status.text()
+        top_before = panel.tree.topLevelItemCount()
+
+        invalid = [
+            dataclasses.replace(summary, n_faces=LyingInt(10**30)),
+            dataclasses.replace(
+                summary, regions=tuple(f"region-{i}" for i in range(200_000))
+            ),
+            dataclasses.replace(
+                summary,
+                datasets=(
+                    dataclasses.replace(
+                        summary.datasets[0], shape=(1,) * 5000, dtype="f8" * 100_000
+                    ),
+                )
+                + summary.datasets[1:],
+            ),
+        ]
+        for bad in invalid:
+            with pytest.raises(ValueError):
+                panel.set_summary(bad)
+            # The panel displays an exact snapshot, not the caller's object.
+            assert panel.summary == summary
+            assert panel.status.text() == status_before
+            assert panel.tree.topLevelItemCount() == top_before
+
+        # Lying-but-valid underlying values are snapshot-normalized to
+        # exact types instead of poisoning the displayed summary.
+        panel.set_summary(
+            dataclasses.replace(
+                summary,
+                path=HostilePath(path),
+                n_faces=LyingInt(1),
+                regions=FlipTuple(),
+            )
+        )
+        assert isinstance(panel.summary.path, Path)
+        assert not isinstance(panel.summary.path, HostilePath)
+        assert type(panel.summary.n_faces) is int
+        assert panel.summary.regions == ("region-a",)
+        assert type(panel.summary.regions) is tuple
+
+        # A lying __truediv__ cannot reach the storage-ratio display:
+        # counts are exact before the ratio is computed.
+        panel.set_summary(
+            dataclasses.replace(
+                summary,
+                datasets=(
+                    dataclasses.replace(summary.datasets[0], storage_bytes=RatioInt(8)),
+                )
+                + summary.datasets[1:],
+            )
+        )
+        assert panel.summary.datasets[0].storage_bytes == 8
+        assert type(panel.summary.datasets[0].storage_bytes) is int
+
+        panel._filter_tree(HostileFilter("points"))
+
+        class HostileSnapshot:
+            @property
+            def source_file(self):
+                raise RuntimeError("hostile source_file")
+
+        class HostileError:
+            def __format__(self, spec=""):
+                raise RuntimeError("hostile error")
+
+            __str__ = __format__
+
+        panel._quality_job_id += 1
+        panel._volume_health_ready(panel._quality_job_id, HostileSnapshot(), None)
+        assert "failed" in panel.preview.toPlainText()
+        assert not panel.mesh_health_export.isEnabled()
+
+        panel._quality_job_id += 1
+        panel._volume_health_ready(panel._quality_job_id, None, HostileError())
+        assert "failed" in panel.preview.toPlainText()
+
+        def explode(worker_path, *, expected_signature=None):
+            class HostileFailure(Exception):
+                def __str__(self):
+                    raise RuntimeError("hostile failure text")
+
+            raise HostileFailure()
+
+        module.analyze_mesh_health_file = explode
+        task = module._QualityTask(9, path, summary.file_signature)
+        emitted = []
+        task.signals.ready.connect(lambda *args: emitted.append(args))
+        task.run()
+        assert emitted[0][0] == 9
+        assert emitted[0][1] is None
+        assert isinstance(emitted[0][2], str) and emitted[0][2]

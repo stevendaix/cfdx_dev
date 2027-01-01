@@ -49,10 +49,19 @@ class MaterialSpec:
             raise ValueError("material name must be clean bounded text")
         # Type/finiteness first: range comparisons on str/None crash with
         # TypeError instead of the documented ValueError. Exact int/float
-        # only: a hostile subclass could raise from its comparison
-        # operators instead of comparing (bool is already excluded).
-        for parameter in self.parameters():
-            if type(parameter.value) not in (int, float):
+        # only, checked on the stored fields themselves: Parameter now
+        # normalizes subclasses to exact scalars, so checking
+        # parameter.value would miss a hostile subclass still stored here
+        # whose comparison operators below raise raw instead of comparing
+        # (bool is already excluded by the exact-type check).
+        raw_values = (
+            self.density,
+            self.dynamic_viscosity,
+            self.cp,
+            self.conductivity,
+        )
+        for parameter, raw_value in zip(self.parameters(), raw_values, strict=True):
+            if type(raw_value) not in (int, float):
                 raise ValueError(f"{parameter.name}: expected finite real")
             try:
                 parameter.validate()

@@ -161,15 +161,23 @@ def ingest(db, report):
                 raise ValueError("successful provider requires a nonnegative count")
         elif count is not None and (type(count) is not int or count != 0):
             raise ValueError("failed provider cannot report candidates")
-        if item["status"] == "ok" and (
-            item["config"] is not None
-            or item["split"] is not None
-            or item["scope"] == "first_listed_split_first_page"
-        ):
+        coverage = ("config", "split", "partial", "reported_matches", "scope")
+        has_coverage = any(item[key] is not None for key in coverage)
+        if has_coverage:
+            if item["status"] != "ok":
+                raise ValueError("failed provider cannot report dataset coverage")
             dataset_locators[name] = split_locator(item)
+            if item["scope"] not in (None, "first_listed_split_first_page"):
+                raise ValueError("invalid dataset coverage scope")
+            if item["partial"] is not None and type(item["partial"]) is not bool:
+                raise ValueError("invalid dataset partial indicator")
+            reported = item["reported_matches"]
+            if reported is not None and (type(reported) is not int or reported < count):
+                raise ValueError("invalid dataset reported match count")
         names.add(name)
     successful = {item["name"] for item in statuses if item["status"] == "ok"}
     candidates = [scalar_metadata(item, FIELDS) for item in records]
+    dataset_rows = set()
     for item in candidates:
         if item["source"] not in successful or not isinstance(item["id"], str):
             raise ValueError("candidate lacks successful source provenance")
@@ -184,8 +192,28 @@ def ingest(db, report):
             or item["source"] in dataset_locators
             or item["config"] is not None
             or item["split"] is not None
-        ) and split_locator(item) != dataset_locators.get(item["source"]):
-            raise ValueError("candidate dataset locator differs from provider coverage")
+        ):
+            if item["evidence_kind"] != "dataset_row_unverified":
+                raise ValueError("dataset row has incompatible evidence kind")
+            locator = split_locator(item)
+            if locator != dataset_locators.get(item["source"]):
+                raise ValueError(
+                    "candidate dataset locator differs from provider coverage"
+                )
+            row_id = item["id"]
+            # The producer's identifier is str(nonnegative integer).
+            # Reject aliases (leading zero, Unicode numeral, signs) rather
+            # than silently merging or duplicating a dataset row.
+            if (
+                not row_id.isascii()
+                or not row_id.isdecimal()
+                or (len(row_id) > 1 and row_id.startswith("0"))
+            ):
+                raise ValueError("invalid dataset row identifier")
+            identity = (item["source"], *locator, row_id)
+            if identity in dataset_rows:
+                raise ValueError("duplicate dataset row identifier in run")
+            dataset_rows.add(identity)
         if item["title"] is not None and not isinstance(item["title"], str):
             raise ValueError("invalid title")
     # Search reports count the retrieved records per successful provider,

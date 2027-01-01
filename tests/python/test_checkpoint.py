@@ -164,3 +164,90 @@ def test_save_checkpoint_validates_before_creating_dirs(tmp_path: Path) -> None:
     with pytest.raises(ValueError, match="time"):
         save_checkpoint(Checkpoint(0, 0, 0, 0, 0, -1.0), path)
     assert not (tmp_path / "a").exists()
+
+
+def test_checkpoint_path_rejects_hostile_text_and_pathlike(tmp_path: Path) -> None:
+    import os
+
+    class EvilStr(str):
+        def strip(self, *args: object) -> str:
+            raise RuntimeError("evil strip")
+
+    class EvilPath(os.PathLike):  # type: ignore[type-arg]
+        def __fspath__(self) -> str:
+            raise RuntimeError("evil fspath")
+
+    checkpoint = Checkpoint(1, 2, 3, 4, 5, 0.5)
+    # Hostile str hooks are bypassed via the C slot: the stored text is
+    # judged and used, never the subclass methods.
+    save_checkpoint(checkpoint, EvilStr(str(tmp_path / "cp.json")))  # type: ignore[arg-type]
+    assert load_checkpoint(tmp_path / "cp.json") == checkpoint
+    with pytest.raises((TypeError, ValueError), match="checkpoint path"):
+        load_checkpoint(EvilPath())  # type: ignore[arg-type]
+
+
+@pytest.mark.parametrize(
+    "name", ["evil\u202e.json", "evil\nname.json", "x" * 300 + ".json"]
+)
+def test_checkpoint_path_rejects_unclean_or_overlong_names(
+    tmp_path: Path, name: str
+) -> None:
+    with pytest.raises(ValueError, match="checkpoint path"):
+        save_checkpoint(Checkpoint(1, 2, 3, 4, 5, 0.5), tmp_path / name)
+    with pytest.raises(ValueError, match="checkpoint path"):
+        load_checkpoint(tmp_path / name)
+
+
+def test_checkpoint_roundtrip_at_name_max(tmp_path: Path) -> None:
+    import os
+
+    name_max = os.pathconf(tmp_path, "PC_NAME_MAX")
+    path = tmp_path / ("x" * (name_max - 5) + ".json")
+    original = Checkpoint(2, 3, 4, 5, 120, 1.25)
+    save_checkpoint(original, path)
+    assert load_checkpoint(path) == original
+
+
+def test_checkpoint_rejects_non_regular_file(tmp_path: Path) -> None:
+    import os
+
+    if not hasattr(os, "mkfifo"):
+        pytest.skip("mkfifo unavailable")
+    fifo = tmp_path / "cp.json"
+    os.mkfifo(fifo)
+    with pytest.raises(ValueError, match="regular file"):
+        load_checkpoint(fifo)
+    with pytest.raises(ValueError, match="regular file"):
+        save_checkpoint(Checkpoint(1, 2, 3, 4, 5, 0.5), fifo)
+    assert fifo.exists()
+
+
+def test_save_checkpoint_normalizes_hostile_numeric_subclasses(
+    tmp_path: Path,
+) -> None:
+    class EvilInt(int):
+        def __lt__(self, other: object) -> bool:
+            raise RuntimeError("evil lt")
+
+        def __gt__(self, other: object) -> bool:
+            raise RuntimeError("evil gt")
+
+    class EvilFloat(float):
+        def __float__(self) -> float:
+            raise RuntimeError("evil float")
+
+    checkpoint = Checkpoint(1, 2, 3, 4, 5, 0.5)
+    object.__setattr__(checkpoint, "iteration", EvilInt(5))
+    object.__setattr__(checkpoint, "time", EvilFloat(0.5))
+    path = tmp_path / "cp.json"
+    save_checkpoint(checkpoint, path)
+    assert load_checkpoint(path) == Checkpoint(1, 2, 3, 4, 5, 0.5)
+
+
+def test_save_checkpoint_requires_exact_checkpoint_type(tmp_path: Path) -> None:
+    class SubCheckpoint(Checkpoint):
+        pass
+
+    with pytest.raises(TypeError, match="Checkpoint"):
+        save_checkpoint(SubCheckpoint(1, 2, 3, 4, 5, 0.5), tmp_path / "cp.json")
+    assert not list(tmp_path.iterdir())

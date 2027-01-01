@@ -452,3 +452,85 @@ def test_case_pathlike_returning_non_text_uses_value_error_contract(
         read_case(BadPath())
     with pytest.raises(ValueError, match="must be a path"):
         save_case_with_dat(make_session(), tmp_path / "channel.cfdx.h5", BadPath())
+
+
+def test_case_io_writer_never_persists_unreadable_case_and_reader_fails_closed(
+    tmp_path: Path,
+) -> None:
+    # Writer/reader contract: save_case accepted a name over the reader's
+    # 4096-char cap and a configuration over the reader's 64 MiB cap, so a
+    # "successful" save produced an artifact read_case then refused. The
+    # reader likewise accepted values the writer rejects (1e999 -> inf,
+    # integers beyond int64, over-long keys) and leaked RecursionError on
+    # deeply nested JSON; hostile subclasses/PathLikes leaked raw errors.
+    import os
+
+    long_name = make_session()
+    long_name.case.name = "x" * 5000
+    path = tmp_path / "long.cfdx.h5"
+    with pytest.raises(ValueError):
+        save_case(long_name, path)
+    assert not path.exists()
+
+    huge = make_session()
+    huge.case.physics = {f"k{i}": "y" * (1024 * 1024) for i in range(70)}
+    huge_path = tmp_path / "huge.cfdx.h5"
+    with pytest.raises(ValueError):
+        save_case(huge, huge_path)
+    assert not huge_path.exists()
+
+    def craft(name: str, payload: str) -> Path:
+        target = save_case(make_session(), tmp_path / name)
+        with h5py.File(target, "a") as h5:
+            del h5["case/config"]
+            h5["case"].create_dataset("config", data=payload)
+        return target
+
+    base = json.dumps(
+        {
+            "name": "c",
+            "physics": {},
+            "numerics": {},
+            "boundaries": {},
+            "materials": {},
+            "execution": {},
+            "probes": [],
+        }
+    )
+    for label, payload in [
+        ("inf", base.replace('"physics": {}', '"physics": {"x": 1e999}')),
+        ("bigint", base.replace('"physics": {}', f'"physics": {{"x": {10**30}}}')),
+        ("longkey", base.replace('"physics": {}', f'"physics": {{"{"k" * 5000}": 1}}')),
+        (
+            "deep",
+            '{"name": "c", "physics": {"x": '
+            + "[" * 20000
+            + "]" * 20000
+            + '}, "numerics": {}, "boundaries": {}, "execution": {}, "probes": []}',
+        ),
+    ]:
+        with pytest.raises(ValueError):
+            read_case(craft(f"{label}.cfdx.h5", payload))
+
+    class HostilePath(os.PathLike):
+        def __fspath__(self) -> str:
+            raise RuntimeError("boom")
+
+    with pytest.raises(ValueError, match="must be a path"):
+        read_case(HostilePath())
+
+    class BadInt(int):
+        def __le__(self, other: object) -> bool:
+            raise RuntimeError("boom")
+
+    hostile = make_session()
+    hostile.case_revision = BadInt(3)  # type: ignore[assignment]
+    saved = save_case(hostile, tmp_path / "hostile.cfdx.h5")
+    assert read_case(saved).case_revision == 3
+
+    loop = tmp_path / "loop.cfdx.h5"
+    loop.symlink_to(loop)
+    dat = tmp_path / "source.dat.h5"
+    dat.write_bytes(b"x")
+    with pytest.raises(ValueError):
+        save_case_with_dat(make_session(), loop, dat)

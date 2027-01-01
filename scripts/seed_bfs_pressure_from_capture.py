@@ -14,7 +14,11 @@ from __future__ import annotations
 import argparse
 import hashlib
 import json
+import math
+import os
+import re
 import shutil
+import stat
 import struct
 from pathlib import Path
 
@@ -23,58 +27,217 @@ import numpy as np
 from scipy.sparse import csr_matrix
 from scipy.sparse.linalg import splu
 
+# Exact producer contract of src/cfdx/core/linalg/linear_system_capture.h:
+# canonical decimal metadata/dimensions, canonical lowercase hex (no leading
+# zeroes, no 0x), sorted CSR columns, and a trailing FNV-1a fingerprint line.
+_DECIMAL = re.compile(r"0|[1-9][0-9]*")
+_HEX = re.compile(r"0|[1-9a-f][0-9a-f]*")
+_MAX_ROWS = 2_000_000
+_MAX_NNZ = 100_000_000
+_MAX_BUDGET = 100_000_000
+_MAX_LINE = 64
+
+
+def _as_path(value, label: str) -> Path:
+    if not isinstance(value, (str, os.PathLike)):
+        raise TypeError(f"{label} must be a path")
+    return Path(value)
+
+
+def _open_regular(path: Path, label: str) -> int:
+    """Open a bounded-identity regular file; never a symlink/FIFO/device."""
+    try:
+        before = path.lstat()
+    except OSError as exc:
+        raise OSError(f"cannot inspect {label}: {path}") from exc
+    if stat.S_ISLNK(before.st_mode) or not stat.S_ISREG(before.st_mode):
+        raise ValueError(f"{label} must be a regular file, not a symlink: {path}")
+    flags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_NONBLOCK", 0)
+    try:
+        fd = os.open(path, flags)
+    except OSError as exc:
+        raise OSError(f"cannot open {label}: {path}") from exc
+    opened = os.fstat(fd)
+    if (opened.st_dev, opened.st_ino) != (before.st_dev, before.st_ino) or not (
+        stat.S_ISREG(opened.st_mode)
+    ):
+        os.close(fd)
+        raise ValueError(f"{label} changed while opening it: {path}")
+    return fd
+
 
 def sha256(path: Path) -> str:
-    return hashlib.sha256(path.read_bytes()).hexdigest()
+    path = _as_path(path, "file to hash")
+    digest = hashlib.sha256()
+    with os.fdopen(_open_regular(path, "file to hash"), "rb") as stream:
+        for block in iter(lambda: stream.read(1024 * 1024), b""):
+            digest.update(block)
+    return digest.hexdigest()
 
 
-def _double_from_hex(token: str) -> float:
-    return struct.unpack("=d", struct.pack("=Q", int(token, 16)))[0]
+def _double_from_bits(bits: int) -> float:
+    return struct.unpack("<d", struct.pack("<Q", bits))[0]
+
+
+class _CaptureReader:
+    """Single-pass capture reader: parsed bytes are the hashed bytes."""
+
+    def __init__(self, stream) -> None:
+        self._stream = stream
+        self.digest = hashlib.sha256()
+        self._fingerprint = 14695981039346656037
+
+    def line(self) -> str:
+        raw = self._stream.readline(_MAX_LINE + 2)
+        if not raw:
+            raise ValueError("truncated pressure CSR capture")
+        if len(raw) > _MAX_LINE + 1 or not raw.endswith(b"\n"):
+            raise ValueError("pressure capture line is too long or unterminated")
+        self.digest.update(raw)
+        try:
+            return raw[:-1].decode("ascii")
+        except UnicodeDecodeError as exc:
+            raise ValueError("pressure capture is not ASCII") from exc
+
+    def finish(self) -> None:
+        if self._stream.readline(_MAX_LINE + 2):
+            raise ValueError("unexpected trailing data in pressure capture")
+
+    def add_word(self, word: int) -> None:
+        for byte in int(word).to_bytes(8, "little"):
+            self._fingerprint = ((self._fingerprint ^ byte) * 1099511628211) & (
+                (1 << 64) - 1
+            )
+
+    @property
+    def fingerprint(self) -> int:
+        return self._fingerprint
+
+
+def _decimal(token: str) -> int:
+    if len(token) > 10 or _DECIMAL.fullmatch(token) is None:
+        raise ValueError("non-canonical decimal token in pressure capture")
+    return int(token)
+
+
+def _hex(token: str) -> int:
+    if len(token) > 16 or _HEX.fullmatch(token) is None:
+        raise ValueError("non-canonical hex token in pressure capture")
+    return int(token, 16)
+
+
+def _finite_double(bits: int, label: str) -> float:
+    value = _double_from_bits(bits)
+    if not math.isfinite(value):
+        raise ValueError(f"non-finite {label} in pressure capture")
+    return value
 
 
 def read_capture(path: Path) -> tuple[csr_matrix, np.ndarray, dict]:
-    with path.open(encoding="ascii") as stream:
-        if stream.readline().strip() != "CFDX_LINEAR_REPLAY_V1":
+    path = _as_path(path, "capture")
+    with os.fdopen(_open_regular(path, "capture"), "rb") as stream:
+        reader = _CaptureReader(stream)
+        if reader.line() != "CFDX_LINEAR_REPLAY_V1":
             raise ValueError("not a CFDX pressure CSR capture")
-        metadata = list(map(int, stream.readline().split()))
-        rows, columns, nnz, _budget = map(int, stream.readline().split())
-        tolerance = _double_from_hex(stream.readline().strip())
-        if rows <= 0 or rows != columns or nnz < rows or nnz > rows * 64:
+        metadata_tokens = reader.line().split(" ")
+        if len(metadata_tokens) != 3:
+            raise ValueError("invalid pressure capture metadata")
+        metadata = [_decimal(token) for token in metadata_tokens]
+        problem, null_space, scaling = metadata
+        if not (0 <= problem <= 5 and 0 <= null_space <= 1 and 0 <= scaling <= 4):
+            raise ValueError("invalid pressure capture metadata")
+        dimension_tokens = reader.line().split(" ")
+        if len(dimension_tokens) != 4:
             raise ValueError("invalid pressure capture dimensions")
-        row_offsets = np.fromiter(
-            (int(stream.readline().strip(), 16) for _ in range(rows + 1)),
-            dtype=np.int64,
-            count=rows + 1,
-        )
+        rows, columns, nnz, budget = (_decimal(token) for token in dimension_tokens)
+        if (
+            rows <= 0
+            or rows > _MAX_ROWS
+            or rows != columns
+            or nnz < rows
+            or nnz > min(64 * rows, _MAX_NNZ)
+            or budget <= 0
+            or budget > _MAX_BUDGET
+        ):
+            raise ValueError("invalid pressure capture dimensions")
+        tolerance_bits = _hex(reader.line())
+        tolerance = _finite_double(tolerance_bits, "target tolerance")
+        if tolerance <= 0.0:
+            raise ValueError("pressure capture tolerance must be positive")
+        for word in (rows, columns, nnz, problem, null_space, scaling, budget):
+            reader.add_word(word)
+        reader.add_word(tolerance_bits)
+
+        row_offsets = np.empty(rows + 1, dtype=np.int64)
+        previous_offset = 0
+        for index in range(rows + 1):
+            offset = _hex(reader.line())
+            if offset > nnz or offset < previous_offset:
+                raise ValueError("invalid CSR row offsets in pressure capture")
+            if index == 0 and offset != 0:
+                raise ValueError("invalid CSR row offsets in pressure capture")
+            row_offsets[index] = offset
+            previous_offset = offset
+            reader.add_word(offset)
+        if row_offsets[-1] != nnz:
+            raise ValueError("invalid CSR row offsets in pressure capture")
+
         column_ids = np.empty(nnz, dtype=np.int32)
         matrix_values = np.empty(nnz, dtype=np.float64)
-        for j in range(nnz):
-            column, value = stream.readline().split()
-            column_ids[j] = int(column, 16)
-            matrix_values[j] = _double_from_hex(value)
+        for row in range(rows):
+            previous_column = -1
+            for index in range(row_offsets[row], row_offsets[row + 1]):
+                tokens = reader.line().split(" ")
+                if len(tokens) != 2:
+                    raise ValueError("invalid CSR entry in pressure capture")
+                column = _hex(tokens[0])
+                value_bits = _hex(tokens[1])
+                if column >= rows or column <= previous_column:
+                    raise ValueError(
+                        "CSR columns must be sorted and in range in pressure capture"
+                    )
+                column_ids[index] = column
+                matrix_values[index] = _finite_double(value_bits, "matrix value")
+                previous_column = column
+                reader.add_word(column)
+                reader.add_word(value_bits)
+
         rhs = np.empty(rows, dtype=np.float64)
         initial = np.empty(rows, dtype=np.float64)
-        for j in range(rows):
-            bvalue, xvalue = stream.readline().split()
-            rhs[j] = _double_from_hex(bvalue)
-            initial[j] = _double_from_hex(xvalue)
-        if (
-            row_offsets[0] != 0
-            or row_offsets[-1] != nnz
-            or np.any(row_offsets[1:] < row_offsets[:-1])
-            or np.any(column_ids < 0)
-            or np.any(column_ids >= rows)
-            or not np.isfinite(matrix_values).all()
-            or not np.isfinite(rhs).all()
-            or not np.isfinite(initial).all()
+        for index in range(rows):
+            tokens = reader.line().split(" ")
+            if len(tokens) != 2:
+                raise ValueError("invalid RHS entry in pressure capture")
+            rhs_bits = _hex(tokens[0])
+            initial_bits = _hex(tokens[1])
+            rhs[index] = _finite_double(rhs_bits, "right-hand side")
+            initial[index] = _finite_double(initial_bits, "initial guess")
+            reader.add_word(rhs_bits)
+            reader.add_word(initial_bits)
+
+        checksum = reader.line()
+        if _hex(checksum) != reader.fingerprint or checksum != (
+            f"{reader.fingerprint:x}"
         ):
-            raise ValueError("invalid or non-finite pressure CSR capture")
+            raise ValueError("pressure capture checksum mismatch")
+        reader.finish()
         matrix = csr_matrix(
             (matrix_values, column_ids, row_offsets), shape=(rows, rows)
         )
-        # Do not silently treat a non-pressure or incompatible capture as a
-        # certificate. Metadata is retained for later provenance checks.
-        return matrix, rhs, {"metadata": metadata, "target_tolerance": tolerance}
+        # Metadata is retained for provenance; the hash covers exactly the
+        # bytes parsed above, so a capture swapped afterwards cannot make
+        # the report describe different data than it audited.
+        return (
+            matrix,
+            rhs,
+            {
+                "metadata": metadata,
+                "target_tolerance": tolerance,
+                "max_iterations": budget,
+                "checksum": checksum,
+                "capture_sha256": reader.digest.hexdigest(),
+            },
+        )
 
 
 def build_seed(case: Path, capture: Path, output: Path, *, blend: float = 1.0) -> dict:

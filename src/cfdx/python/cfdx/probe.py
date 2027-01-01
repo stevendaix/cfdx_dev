@@ -15,6 +15,7 @@ introducing import cycles.
 from __future__ import annotations
 
 import math
+import unicodedata
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass, field
 from enum import Enum
@@ -27,11 +28,23 @@ from typing import Any
 _MAX_NAME_BYTES = 4096
 
 
+def _exact_text(value: object) -> str | None:
+    """Return the stored text of a ``str`` (subclass) without dispatching
+    to overridden methods, or ``None`` for non-text values."""
+    if not isinstance(value, str):
+        return None
+    return str.__str__(value)
+
+
 def _finite_number(value: object, name: str) -> float:
     if isinstance(value, bool) or not isinstance(value, (int, float)):
         raise ValueError(f"{name} must be a finite real number")  # noqa: TRY004
     try:
-        number = float(value)
+        # Exact slots: a hostile int/float subclass must be judged on its
+        # stored value, never leak its own __float__ exception.
+        number = (
+            float.__float__(value) if isinstance(value, float) else int.__float__(value)
+        )
     except OverflowError as exc:
         raise ValueError(f"{name} must be a finite real number") from exc
     if not math.isfinite(number):
@@ -39,12 +52,19 @@ def _finite_number(value: object, name: str) -> float:
     return number
 
 
-def _sequence(value: object, name: str) -> Sequence[object]:
+def _sequence(value: object, name: str) -> tuple[object, ...]:
     if isinstance(value, (str, bytes, bytearray, Mapping)) or not isinstance(
         value, Sequence
     ):
         raise ValueError(f"{name} must be a sequence")  # noqa: TRY004
-    return value
+    if isinstance(value, list):
+        return tuple(list.__iter__(value))
+    if isinstance(value, tuple):
+        return tuple(tuple.__iter__(value))
+    try:
+        return tuple(value)
+    except Exception as exc:
+        raise ValueError(f"{name} must be a sequence") from exc
 
 
 def nearest_probe(
@@ -116,9 +136,10 @@ class ProbeField(Enum):
 
     @classmethod
     def from_cli(cls, token: str) -> ProbeField:
-        if not isinstance(token, str):
-            raise ValueError("--probe field must be text")  # noqa: TRY004
-        token = token.strip()
+        exact = _exact_text(token)
+        if exact is None:
+            raise ValueError("--probe field must be text")
+        token = exact.strip()
         for member in cls:
             if member.cli == token:
                 return member
@@ -138,54 +159,62 @@ class Probe:
     field: ProbeField = ProbeField.PRESSURE
 
     def __post_init__(self) -> None:
+        # Normalize to exact stored values first: a hostile str/float
+        # subclass must neither leak its own exceptions here nor break
+        # spec()/to_dict() later through an overridden __format__.
+        name = _exact_text(self.name)
         if (
-            not isinstance(self.name, str)
-            or not self.name.strip()
-            or self.name != self.name.strip()
-            or self.name.startswith("#")
+            name is None
+            or not name.strip()
+            or name != name.strip()
+            or name.startswith("#")
             or any(
-                character in ",:\u2028\u2029"
-                or ord(character) < 32
+                character in ",:"
+                or unicodedata.category(character) in {"Cc", "Cf", "Cs", "Zl", "Zp"}
                 or 127 <= ord(character) <= 159
-                for character in self.name
+                for character in name
             )
         ):
             # ':' and ',' are the --probe spec separators, a leading '#'
-            # would turn the CSV data row into a comment, and control or
-            # line-separator characters would break the CSV/stream
-            # framing (the stream contract rejects the C1 range too).
+            # would turn the CSV data row into a comment, and control,
+            # format (bidi/ZWSP) or line-separator characters would break
+            # or spoof the CSV/stream framing (the stream contract
+            # rejects the C1 range too).
             raise ValueError(
                 "probe name must be non-blank, unpadded, not start with "
                 "'#', and be free of commas, colons and control "
-                f"characters: {self.name!r}"
+                f"characters: {name!r}"
             )
         try:
-            encoded_name = self.name.encode("utf-8")
+            encoded_name = name.encode("utf-8")
         except UnicodeEncodeError as exc:
-            raise ValueError(
-                f"probe name must be UTF-8 encodable: {self.name!r}"
-            ) from exc
+            raise ValueError(f"probe name must be UTF-8 encodable: {name!r}") from exc
         if len(encoded_name) > _MAX_NAME_BYTES:
             raise ValueError(
-                f"probe name must be at most {_MAX_NAME_BYTES} UTF-8 bytes: "
-                f"{self.name!r}"
+                f"probe name must be at most {_MAX_NAME_BYTES} UTF-8 bytes: {name!r}"
             )
         if not isinstance(self.field, ProbeField):
-            raise ValueError(f"probe {self.name!r} field must be a ProbeField")  # noqa: TRY004
-        for axis_name, coordinate in (("x", self.x), ("y", self.y), ("z", self.z)):
+            raise ValueError(f"probe {name!r} field must be a ProbeField")  # noqa: TRY004
+        object.__setattr__(self, "name", name)
+        for axis_name in ("x", "y", "z"):
             try:
-                _finite_number(coordinate, f"{axis_name} coordinate")
+                coordinate = _finite_number(
+                    getattr(self, axis_name), f"{axis_name} coordinate"
+                )
             except ValueError as exc:
                 raise ValueError(
-                    f"probe {self.name!r} has a non-finite {axis_name} coordinate"
+                    f"probe {name!r} has a non-finite {axis_name} coordinate"
                 ) from exc
+            object.__setattr__(self, axis_name, coordinate)
 
     def spec(self) -> str:
         """Serialize to the token accepted by the solver ``--probe`` option."""
+        self.__post_init__()
         return f"{self.name}:{self.x},{self.y},{self.z}:{self.field.cli}"
 
     def to_dict(self) -> dict[str, Any]:
         """Serialize to the case-file representation."""
+        self.__post_init__()
         return {
             "name": self.name,
             "x": self.x,
@@ -199,18 +228,37 @@ class Probe:
         """Rebuild a probe from its case-file representation."""
         if not isinstance(data, Mapping):
             raise ValueError("probe definition must be a mapping")  # noqa: TRY004
-        unknown = [key for key in data if key not in {"name", "x", "y", "z", "field"}]
+        # Snapshot once, judging stored contents: dict subclasses via
+        # exact slots, other mappings fail-closed on any hostile access.
+        if isinstance(data, dict):
+            raw_items = [
+                (key, dict.__getitem__(data, key)) for key in dict.__iter__(data)
+            ]
+        else:
+            try:
+                raw_items = list(data.items())
+            except Exception as exc:
+                raise ValueError("probe definition must be a mapping") from exc
+        snapshot: dict[str, Any] = {}
+        for key, value in raw_items:
+            exact_key = _exact_text(key)
+            if exact_key is None:
+                raise ValueError("unknown probe definition field")
+            snapshot[exact_key] = value
+        unknown = [
+            key for key in snapshot if key not in {"name", "x", "y", "z", "field"}
+        ]
         if unknown:
             raise ValueError(f"unknown probe definition field: {unknown[0]!r}")
-        missing = [key for key in ("name", "x", "y", "z") if key not in data]
+        missing = [key for key in ("name", "x", "y", "z") if key not in snapshot]
         if missing:
             raise ValueError(f"probe definition is missing {missing[0]!r}")
         return cls(
-            name=data["name"],
-            x=_finite_number(data["x"], "x coordinate"),
-            y=_finite_number(data["y"], "y coordinate"),
-            z=_finite_number(data["z"], "z coordinate"),
-            field=ProbeField.from_cli(data.get("field", ProbeField.PRESSURE.cli)),
+            name=snapshot["name"],
+            x=_finite_number(snapshot["x"], "x coordinate"),
+            y=_finite_number(snapshot["y"], "y coordinate"),
+            z=_finite_number(snapshot["z"], "z coordinate"),
+            field=ProbeField.from_cli(snapshot.get("field", ProbeField.PRESSURE.cli)),
         )
 
 
@@ -232,8 +280,9 @@ class ProbeCatalog:
         if not isinstance(self.probes, (list, tuple)):
             raise ValueError("probe catalogue must contain a list of probes")  # noqa: TRY004
         # Copy so catalogue edits never alias the caller's list (e.g. the
-        # case probe list handed in by the application layer).
-        self.probes = list(self.probes)
+        # case probe list handed in by the application layer), judging a
+        # hostile list/tuple subclass on its stored items.
+        self.probes = list(_sequence(self.probes, "probe catalogue"))
         self.validate()
 
     def add(self, probe: Probe) -> None:
@@ -241,33 +290,42 @@ class ProbeCatalog:
         self.probes.append(probe)
 
     def remove(self, name: str) -> bool:
-        if not isinstance(name, str):
+        exact = _exact_text(name)
+        if exact is None:
             return False
+        self.validate()
         before = len(self.probes)
-        self.probes = [probe for probe in self.probes if probe.name != name]
+        self.probes = [probe for probe in self.probes if probe.name != exact]
         return len(self.probes) != before
 
     def specs(self) -> list[str]:
         """Return the ``--probe`` payloads, one per probe, in declaration order."""
+        # Revalidate: the list is public, so a catalogue mutated behind
+        # add() must not serialize duplicates or non-probes to argv.
+        self.validate()
         return [probe.spec() for probe in self.probes]
 
     def names(self) -> list[str]:
+        self.validate()
         return [probe.name for probe in self.probes]
 
     def has(self, name: str) -> bool:
-        return isinstance(name, str) and any(
-            probe.name == name for probe in self.probes
-        )
+        exact = _exact_text(name)
+        if exact is None:
+            return False
+        self.validate()
+        return any(probe.name == exact for probe in self.probes)
 
     def csv_path(self, project_path: str | Path) -> Path:
         """Resolve the ``--probe-csv`` target next to a saved case file."""
-        if isinstance(project_path, str) and (
-            not project_path.strip() or "\x00" in project_path
-        ):
-            raise ValueError("probe CSV project path must be a non-empty path")
+        exact_path = _exact_text(project_path)
+        if exact_path is not None:
+            if not exact_path.strip() or "\x00" in exact_path:
+                raise ValueError("probe CSV project path must be a non-empty path")
+            project_path = exact_path
         try:
             case_path = Path(project_path)
-        except (TypeError, ValueError) as exc:
+        except Exception as exc:
             raise ValueError("probe CSV project path must be a path") from exc
         if not case_path.name or case_path.stem in {"", ".", ".."}:
             raise ValueError("probe CSV project path must name a case file")
@@ -283,8 +341,12 @@ class ProbeCatalog:
             raise ValueError(f"probe name must be unique: {probe.name!r}")
 
     def validate(self) -> None:
-        if not isinstance(self.probes, list):
+        if not isinstance(self.probes, (list, tuple)):
             raise ValueError("probe catalogue must contain a list of probes")  # noqa: TRY004
+        # Snapshot through exact slots so a hostile list assigned after
+        # construction is judged on its stored items, and later reads
+        # never dispatch to its overridden methods.
+        self.probes = list(_sequence(self.probes, "probe catalogue"))
         seen: set[str] = set()
         for probe in self.probes:
             if not isinstance(probe, Probe):

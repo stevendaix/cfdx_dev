@@ -127,3 +127,82 @@ def test_probe_stream_sample_hostile_index_raises_type_error() -> None:
 
     with pytest.raises(TypeError, match="must be an integer"):
         ProbeStreamSample("p", "p", "Pa", BoomIndex(), 0.0, 1.0)
+
+
+class _HostileStr(str):
+    def __hash__(self):
+        raise RuntimeError("hash boom")
+
+    def __eq__(self, other):
+        raise RuntimeError("eq boom")
+
+
+def test_probe_stream_sample_normalizes_hostile_text_subclasses() -> None:
+    sample = ProbeStreamSample(
+        _HostileStr("probe"), _HostileStr("p"), _HostileStr("Pa"), 1, 0.0, 1.0
+    )
+
+    assert type(sample.name) is str
+    assert type(sample.field) is str
+    assert type(sample.unit) is str
+    assert hash(sample) == hash(ProbeStreamSample("probe", "p", "Pa", 1, 0.0, 1.0))
+
+
+def test_probe_stream_sample_lying_text_subclass_cannot_bypass_checks() -> None:
+    class LyingStr(str):
+        def __len__(self):
+            return 1
+
+        def __iter__(self):
+            return iter("p")
+
+        def encode(self, *args, **kwargs):
+            return b"p"
+
+    with pytest.raises(ValueError):
+        ProbeStreamSample(LyingStr("a\x01b" + "x" * 5000), "p", "Pa", 1, 0.0, 1.0)
+
+
+def test_parse_probe_stream_line_normalizes_hostile_line_subclass() -> None:
+    class SplitLie(str):
+        def split(self, *args, **kwargs):
+            return ["CFDX_PROBE_SAMPLE_V1", "70", _HostileStr("p"), "Pa", "1", "0", "2"]
+
+    # The stored text is unrelated solver output: it must be ignored, not
+    # parsed through the overridden split().
+    assert parse_probe_stream_line(SplitLie("hello world")) is None
+    parsed = parse_probe_stream_line(
+        SplitLie("CFDX_PROBE_SAMPLE_V1\t70\tp\tPa\t1\t0.0\t2.0")
+    )
+    assert parsed == ProbeStreamSample("p", "p", "Pa", 1, 0.0, 2.0)
+    assert type(parsed.field) is str
+
+
+@pytest.mark.parametrize(
+    "line",
+    [
+        _line(name="61e280ae62"),  # U+202E bidi override inside the name
+        _line(name="61e280a862"),  # U+2028 line separator inside the name
+        _line(name="efbbbf70"),  # U+FEFF BOM prefixing the name
+        _line(field="p\u200bq"),  # zero-width space inside the field token
+        _line(unit="Pa\u202e"),  # bidi override inside the unit token
+    ],
+)
+def test_parse_probe_stream_line_rejects_format_characters(line: str) -> None:
+    with pytest.raises(ValueError):
+        parse_probe_stream_line(line)
+
+
+def test_probe_stream_sample_hostile_number_subclasses_fail_closed() -> None:
+    class EvilFloat(float):
+        def __float__(self):
+            raise RuntimeError("float boom")
+
+    class EvilInt(int):
+        def __float__(self):
+            raise RuntimeError("int float boom")
+
+    # Judged on the stored value, like probe.py/validation.py: no raw
+    # RuntimeError leaks out of the constructor.
+    assert ProbeStreamSample("p", "p", "Pa", 1, EvilFloat(0.5), 1.0).time == 0.5
+    assert ProbeStreamSample("p", "p", "Pa", 1, 0.0, EvilInt(2)).value == 2.0

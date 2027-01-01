@@ -29,6 +29,7 @@ from __future__ import annotations
 
 import os
 import re
+import unicodedata
 from collections.abc import Iterator
 from pathlib import Path
 from typing import BinaryIO
@@ -79,6 +80,28 @@ _STARCCM_PHYSICS_PATTERNS: dict[str, str] = {
 }
 
 _CASE_SENSITIVE_PATTERNS = frozenset({"LES", "DES", "RSM", "VOF"})
+
+# Bounds aligned with the neighbouring io modules (schema/converter:
+# path/text 4096, collections and gap findings 100_000). A .sim scan
+# must stay a bounded intermediate representation: distinct zone names
+# in a hostile or corrupted file cannot grow the setup past the schema
+# cap, repeated detections are not retained, and the supported gap
+# findings leave room for the truncation note and the blocking
+# findings that must always be recorded.
+_MAX_PATH_CHARS = 4096
+_MAX_ZONES = 100_000
+_MAX_GAP_SUPPORTED = 99_990
+_MAX_CHUNK_SIZE = 16 * 1024 * 1024
+_MAX_CANDIDATE_NAMES = 20
+_UNCLEAN_CATEGORIES = frozenset({"Cc", "Cf", "Cs", "Zl", "Zp"})
+
+
+def _type_name(value: object) -> str:
+    name = type(value).__name__
+    if type(name) is str and len(name) <= 64 and name.isprintable():
+        return name
+    return "object"
+
 
 # Only these detections may set the turbulence model; a time mode
 # ("steady"), a multiphase model ("vof") or a flow regime
@@ -162,16 +185,76 @@ def _classify_zone(name: str, rules: MappingRules) -> tuple[BCType, BCValueType]
     return rules.map_boundary_type(name), rules.map_bc_value_type(name)
 
 
-def _checked_case_path(case_path: str | Path) -> Path:
-    # str(bytes) would silently turn b"/tmp/x.sim" into the literal
-    # path "b'/tmp/x.sim'"; reject non-path types instead.
-    if not isinstance(case_path, (str, Path)):
-        raise TypeError(
-            f"case_path must be a string or Path, got {type(case_path).__name__}"
-        )
-    if isinstance(case_path, str) and not case_path:
-        raise ValueError("case_path must not be empty")
-    return Path(case_path)
+def _is_clean_path_text(raw: str) -> bool:
+    """Path text the setup schema can store and a report can print.
+
+    Control/format/line-separator characters and lone surrogates are
+    rejected by the schema's text contract, so accepting them here
+    only moved the failure to a raw ``ValidationError`` when the
+    resolved file was recorded (or a raw gap-report ``ValueError``
+    when it was not found).
+    """
+    return (
+        len(raw) <= _MAX_PATH_CHARS
+        and bool(raw.strip())
+        and not any(unicodedata.category(char) in _UNCLEAN_CATEGORIES for char in raw)
+    )
+
+
+def _checked_case_path(case_path: str | Path, name: str = "case_path") -> Path:
+    """Resolve a path argument exactly once, fail closed.
+
+    Exact text only: a ``str`` subclass can hook the operations
+    ``Path`` performs on it, and a hostile ``__fspath__`` must surface
+    as a clean ``TypeError``, never as whatever it raises.
+    ``str(bytes)`` would silently turn b"/tmp/x.sim" into the literal
+    path "b'/tmp/x.sim'"; reject non-path types instead. The value is
+    never echoed: it can be arbitrarily long.
+    """
+    if type(case_path) is str:
+        raw = case_path
+    elif isinstance(case_path, os.PathLike):
+        try:
+            raw = os.fspath(case_path)
+        except Exception:  # noqa: BLE001 - hostile hook, fail closed
+            raise TypeError(
+                f"{name} must be a string or path, got {_type_name(case_path)}"
+            ) from None
+        if type(raw) is not str:
+            raise TypeError(f"{name} must be a text path, not bytes")
+    else:
+        raise TypeError(f"{name} must be a string or path, got {_type_name(case_path)}")
+    if not raw.strip():
+        raise ValueError(f"{name} must not be empty")
+    if len(raw) > _MAX_PATH_CHARS:
+        raise ValueError(f"{name} exceeds {_MAX_PATH_CHARS} characters")
+    if not _is_clean_path_text(raw):
+        raise ValueError(f"{name} contains control or format characters")
+    return Path(raw)
+
+
+def _safe_name(name: str) -> str:
+    """A directory entry name that can always enter a gap detail."""
+    return "".join(
+        char
+        if unicodedata.category(char) not in _UNCLEAN_CATEGORIES
+        else f"\\u{ord(char):04x}"
+        for char in name
+    )
+
+
+def _record(gap: GapAnalysis, method: str, *args: str) -> bool:
+    """Record a finding; recording must never itself crash the adapter.
+
+    A gap report already at the findings cap (reused result, or tens
+    of thousands of zones) used to make the recording raise
+    ``ValueError`` and lose the conversion entirely.
+    """
+    try:
+        getattr(gap, method)(*args)
+    except (AttributeError, TypeError, ValueError):
+        return False
+    return True
 
 
 def _sim_candidates(directory: Path) -> list[Path]:
@@ -179,9 +262,15 @@ def _sim_candidates(directory: Path) -> list[Path]:
         entries = list(directory.iterdir())
     except OSError:
         return []
-    return sorted(
-        entry for entry in entries if entry.is_file() and entry.suffix.lower() == ".sim"
-    )
+    candidates = []
+    for entry in entries:
+        try:
+            is_file = entry.is_file()
+        except OSError:
+            is_file = False
+        if is_file and entry.suffix.lower() == ".sim":
+            candidates.append(entry)
+    return sorted(candidates)
 
 
 def _resolve_sim_file(
@@ -190,28 +279,41 @@ def _resolve_sim_file(
     """Resolve a case path to its single .sim file.
 
     Returns ``(sim_file, status, candidates)`` with status one of
-    ``"ok"``, ``"multiple"``, ``"none"``, ``"not_sim"`` or
-    ``"not_found"``. The suffix match is case-insensitive (``.SIM``
-    is the same format, as pipeline detection already assumed), a
-    directory holding exactly one .sim resolves to it, and an
-    extensionless path resolves to a sibling ``<name>.sim``. A path
-    with another solver's extension never resolves to a sibling .sim:
-    claiming a Fluent ``.cas`` case as STAR-CCM+ because a .sim sits
-    next to it would misidentify the source.
+    ``"ok"``, ``"multiple"``, ``"none"``, ``"not_sim"``,
+    ``"not_found"`` or ``"unrepresentable"`` (the single .sim found
+    in a directory has a name the setup schema cannot store). The
+    suffix match is case-insensitive (``.SIM`` is the same format, as
+    pipeline detection already assumed), a directory holding exactly
+    one .sim resolves to it, and an extensionless path resolves to a
+    sibling ``<name>.sim``. A path with another solver's extension
+    never resolves to a sibling .sim: claiming a Fluent ``.cas`` case
+    as STAR-CCM+ because a .sim sits next to it would misidentify the
+    source.
     """
     base = _checked_case_path(case_path)
-    if base.is_file():
+
+    def _probe(method: str) -> bool:
+        # A component longer than the filesystem limit raises
+        # ENAMETOOLONG from stat instead of answering False.
+        try:
+            return bool(getattr(base, method)())
+        except OSError:
+            return False
+
+    if _probe("is_file"):
         if base.suffix.lower() == ".sim":
             return base, "ok", [base]
         return None, "not_sim", []
-    if base.is_dir():
+    if _probe("is_dir"):
         candidates = _sim_candidates(base)
         if len(candidates) == 1:
+            if not _is_clean_path_text(str(candidates[0])):
+                return None, "unrepresentable", candidates
             return candidates[0], "ok", candidates
         if candidates:
             return None, "multiple", candidates
         return None, "none", []
-    if base.exists():
+    if _probe("exists"):
         return None, "not_sim", []
     if base.suffix.lower() == ".sim":
         return None, "not_found", []
@@ -224,6 +326,8 @@ def _resolve_sim_file(
         if candidate.stem == base.name
     ]
     if len(siblings) == 1:
+        if not _is_clean_path_text(str(siblings[0])):
+            return None, "unrepresentable", siblings
         return siblings[0], "ok", siblings
     if siblings:
         return None, "multiple", siblings
@@ -235,12 +339,14 @@ class StarCCMAdapter(SolverAdapter):
     format_name = "sim"
 
     def __init__(self, rules: MappingRules | None = None) -> None:
-        if rules is not None and not isinstance(rules, MappingRules):
+        if rules is not None and type(rules) is not MappingRules:
             # A wrong-typed rules object used to be accepted here and
             # crash mid-scan on the first unclassified zone; a falsy
-            # one was silently replaced by the defaults.
+            # one was silently replaced by the defaults. Exact type
+            # only: a subclass can override the lookups and leak its
+            # own error (or a wrong-typed mapping) mid-scan.
             raise TypeError(
-                f"rules must be a MappingRules or None, got {type(rules).__name__}"
+                f"rules must be a MappingRules or None, got {_type_name(rules)}"
             )
         self.rules = rules if rules is not None else MappingRules.load_default()
         self._reset_state()
@@ -254,10 +360,13 @@ class StarCCMAdapter(SolverAdapter):
         self._physics: dict[str, str] = {}
         self._header_info: dict = {}
         self._all_strings: list[str] = []
+        self._zones_truncated = False
 
     def detect_source(self, case_path: str, info: SourceInfo) -> bool:
-        if not isinstance(info, SourceInfo):
-            raise TypeError(f"info must be a SourceInfo, got {type(info).__name__}")
+        # Exact type only: a subclass can hook assignment and leak
+        # its own error instead of recording the detection.
+        if type(info) is not SourceInfo:
+            raise TypeError(f"info must be a SourceInfo, got {_type_name(info)}")
         sim_file, status, _candidates = _resolve_sim_file(case_path)
         if status != "ok" or sim_file is None:
             return False
@@ -269,27 +378,53 @@ class StarCCMAdapter(SolverAdapter):
         return True
 
     def convert(self, case_path: str | Path, result: ConversionResult) -> bool:
-        if not isinstance(result, ConversionResult):
+        # Exact type only, like detect_source's info.
+        if type(result) is not ConversionResult:
             raise TypeError(
-                f"result must be a ConversionResult, got {type(result).__name__}"
+                f"result must be a ConversionResult, got {_type_name(result)}"
             )
         # Reset before resolving: a failed conversion after a
         # successful one must not leave the previous file's zones,
-        # materials and setup visible on the adapter.
+        # materials and setup visible on the adapter or the result.
         self._reset_state()
         base = _checked_case_path(case_path)
+        result.setup = None
+        result.source = SourceInfo(solver="STAR-CCM+", format="sim", version="unknown")
         sim_file, status, candidates = _resolve_sim_file(base)
         if status == "multiple":
-            result.gap_report.unsupported_blocking(
+            # Bounded, sanitised names: joining every candidate in a
+            # large directory overflowed the gap detail limit (and a
+            # surrogate name crashed recording the finding at all).
+            shown = ", ".join(
+                _safe_name(candidate.name)
+                for candidate in candidates[:_MAX_CANDIDATE_NAMES]
+            )
+            if len(candidates) > _MAX_CANDIDATE_NAMES:
+                shown += f", and {len(candidates) - _MAX_CANDIDATE_NAMES} more"
+            _record(
+                result.gap_report,
+                "unsupported_blocking",
                 "mesh",
                 "starccm_sim",
-                f"Multiple STAR-CCM+ .sim files in {base}: "
-                + ", ".join(candidate.name for candidate in candidates),
+                f"Multiple STAR-CCM+ .sim files in {base}: {shown}",
                 "Pass the intended .sim file explicitly",
             )
             return False
+        if status == "unrepresentable":
+            _record(
+                result.gap_report,
+                "unsupported_blocking",
+                "mesh",
+                "starccm_sim",
+                f"STAR-CCM+ .sim file name in {base} is not representable "
+                "in the case setup (control, format or surrogate characters)",
+                "Rename the .sim file and try again",
+            )
+            return False
         if status == "not_sim":
-            result.gap_report.unsupported_blocking(
+            _record(
+                result.gap_report,
+                "unsupported_blocking",
                 "mesh",
                 "starccm_sim",
                 f"Not a STAR-CCM+ .sim file: {base}",
@@ -297,7 +432,9 @@ class StarCCMAdapter(SolverAdapter):
             )
             return False
         if status != "ok" or sim_file is None:
-            result.gap_report.unsupported_blocking(
+            _record(
+                result.gap_report,
+                "unsupported_blocking",
                 "mesh",
                 "starccm_sim",
                 f"No STAR-CCM+ .sim file found at: {base}",
@@ -308,7 +445,9 @@ class StarCCMAdapter(SolverAdapter):
         # Read and scan
         ok = self._scan_sim(str(sim_file))
         if not ok:
-            result.gap_report.unsupported_blocking(
+            _record(
+                result.gap_report,
+                "unsupported_blocking",
                 "mesh",
                 "starccm_sim",
                 f"Cannot read STAR-CCM+ .sim file: {sim_file} (binary corruption or permissions)",
@@ -316,20 +455,28 @@ class StarCCMAdapter(SolverAdapter):
             )
             return False
 
-        result.source = self.setup.source
+        # Copies, not aliases: mutating the adapter (or reusing it)
+        # must not rewrite a result already handed out.
+        result.source = self.setup.source.model_copy(deep=True)
         result.setup = self.setup.model_copy(deep=True)
 
         # No mesh is populated — .sim binary topology is NOT
         # reconstructed. _populate_gap_report records that blocking
         # gap (once; it used to be added here as well, duplicating
-        # the sim_topology finding).
+        # the sim_topology finding), so a scanned .sim never converts
+        # successfully, even if a full gap report could not record it.
         self._populate_gap_report(result.gap_report)
-        return not result.gap_report.has_blocking()
+        return False
 
     def _scan_sim(self, sim_path: str) -> bool:
         # Reset per-scan state: reusing an adapter must not accumulate
         # zones, materials or boundary conditions from a previous file.
         self._reset_state()
+        if type(self.rules) is not MappingRules:
+            raise TypeError(
+                f"rules must be a MappingRules, got {_type_name(self.rules)}"
+            )
+        sim_path = str(_checked_case_path(sim_path))
         try:
             with open(sim_path, "rb") as stream:
                 try:
@@ -388,9 +535,15 @@ class StarCCMAdapter(SolverAdapter):
                             and _ZONE_CANDIDATE_TOKENS.intersection(_name_tokens(text))
                             and text.lower() not in seen_zones
                         ):
-                            seen_zones.add(text.lower())
-                            self._zones.append({"name": text})
-                            retained = True
+                            if len(self._zones) >= _MAX_ZONES:
+                                # Bounded setup: further distinct zones
+                                # are reported as truncated, not stored
+                                # (seen_zones stays bounded with them).
+                                self._zones_truncated = True
+                            else:
+                                seen_zones.add(text.lower())
+                                self._zones.append({"name": text})
+                                retained = True
                         # Generic property words ("constant", "ideal",
                         # "real", "material") are not material names and
                         # must not be reported as detected materials.
@@ -414,10 +567,13 @@ class StarCCMAdapter(SolverAdapter):
                         if "k-omega sst" in matched:
                             matched.discard("k-omega")
                         for pattern, mapped, _regex in compiled:
-                            if pattern in matched:
+                            # Only a first detection is retained: a file
+                            # repeating "steady" a million times used to
+                            # retain a million strings.
+                            if pattern in matched and pattern not in self._physics:
                                 self._physics[pattern] = mapped
                                 retained = True
-                        if retained:
+                        if retained and len(text) <= _MAX_PATH_CHARS:
                             self._all_strings.append(text)
                 except OSError:
                     return False
@@ -456,11 +612,17 @@ class StarCCMAdapter(SolverAdapter):
         return True
 
     def import_results(self, results_path: str, result: ConversionResult) -> bool:
-        if not isinstance(result, ConversionResult):
+        if type(result) is not ConversionResult:
             raise TypeError(
-                f"result must be a ConversionResult, got {type(result).__name__}"
+                f"result must be a ConversionResult, got {_type_name(result)}"
             )
-        result.gap_report.unsupported_blocking(
+        # Validate even though nothing is read: accepting any type
+        # silently hid caller bugs (an int path "imported" as
+        # unsupported instead of failing at the call site).
+        _checked_case_path(results_path, "results_path")
+        _record(
+            result.gap_report,
+            "unsupported_blocking",
             "results",
             "sim_results",
             "STAR-CCM+ .sim results cannot be directly parsed",
@@ -469,51 +631,109 @@ class StarCCMAdapter(SolverAdapter):
         return False
 
     def _populate_gap_report(self, gap: GapAnalysis) -> None:
-        gap.supported(
+        # Supported findings are budgeted and every recording is
+        # fail-closed: tens of thousands of zones (two findings
+        # each) used to crash on the gap findings cap, losing the
+        # conversion and its blocking findings.
+        budget = _MAX_GAP_SUPPORTED
+        gap_truncated = False
+
+        def supported(category: str, feature: str, detail: str) -> bool:
+            nonlocal budget, gap_truncated
+            if budget <= 0:
+                gap_truncated = True
+                return False
+            if not _record(gap, "supported", category, feature, detail):
+                gap_truncated = True
+                return False
+            budget -= 1
+            return True
+
+        recording = supported(
             "mesh",
             "header",
             f"Scanned STAR-CCM+ .sim header ({self._header_info.get('file_size', 0)} bytes)",
         )
+        if recording:
+            for z in self._zones:
+                if not supported(
+                    "boundary_zone",
+                    z["name"],
+                    f"Detected boundary zone '{z['name']}'",
+                ):
+                    recording = False
+                    break
+        if recording:
+            for m in self._materials:
+                if not supported(
+                    "material", m["name"], f"Detected material '{m['name']}'"
+                ):
+                    recording = False
+                    break
+        if recording:
+            for pattern, mapped in self._physics.items():
+                if not supported(
+                    "physics",
+                    pattern,
+                    f"Detected physics model '{pattern}' → '{mapped}'",
+                ):
+                    recording = False
+                    break
+        if recording:
+            for bc in self.setup.boundary_conditions:
+                if not supported(
+                    "boundary_condition",
+                    bc.patch_name,
+                    f"Mapped STAR-CCM+ zone '{bc.source_zone_name}' to {bc.type.value}",
+                ):
+                    break
 
-        for z in self._zones:
-            gap.supported(
-                "boundary_zone", z["name"], f"Detected boundary zone '{z['name']}'"
+        if self._zones_truncated or gap_truncated:
+            reasons = []
+            if self._zones_truncated:
+                reasons.append(
+                    f"boundary zones beyond the {_MAX_ZONES} cap were not stored"
+                )
+            if gap_truncated:
+                reasons.append(
+                    "supported findings beyond the gap report cap were omitted"
+                )
+            _record(
+                gap,
+                "approximated",
+                "boundary_zone",
+                "zone_truncation",
+                "STAR-CCM+ scan truncated: " + "; ".join(reasons),
+                "Export the mesh via a documented format to recover every zone",
             )
 
-        for m in self._materials:
-            gap.supported("material", m["name"], f"Detected material '{m['name']}'")
-
-        for pattern, mapped in self._physics.items():
-            gap.supported(
-                "physics", pattern, f"Detected physics model '{pattern}' → '{mapped}'"
-            )
-
-        for bc in self.setup.boundary_conditions:
-            gap.supported(
-                "boundary_condition",
-                bc.patch_name,
-                f"Mapped STAR-CCM+ zone '{bc.source_zone_name}' to {bc.type.value}",
-            )
-
-        gap.unsupported_blocking(
+        _record(
+            gap,
+            "unsupported_blocking",
             "mesh",
             "sim_topology",
             "STAR-CCM+ .sim binary mesh topology (faces, cells, owner/neighbour) not reconstructed",
             "Export mesh via: File → Export → Mesh (.plt, .cgns, .vtk, or .msh)",
         )
-        gap.unsupported_blocking(
+        _record(
+            gap,
+            "unsupported_blocking",
             "results",
             "field_data",
             "STAR-CCM+ .sim field results cannot be directly parsed",
             "Export results via: Tools → Export → Results File (.enc, .plt, .vtk)",
         )
-        gap.unsupported_nonblocking(
+        _record(
+            gap,
+            "unsupported_nonblocking",
             "features",
             "udfs",
             "User-Defined Functions (UDFs) and custom models not detectable",
             "Document UDFs manually and verify in CFDX setup",
         )
-        gap.unsupported_nonblocking(
+        _record(
+            gap,
+            "unsupported_nonblocking",
             "features",
             "overset",
             "Overset (chimera) mesh information not extractable from .sim",
@@ -522,17 +742,40 @@ class StarCCMAdapter(SolverAdapter):
 
 
 def _checked_min_len(min_len: int) -> int:
-    if isinstance(min_len, bool) or not isinstance(min_len, int) or min_len < 1:
-        raise ValueError(f"min_len must be a positive integer, got {min_len!r}")
+    # Exact int only, never echoed: a subclass can hook __lt__ /
+    # __index__ / __repr__ (a lying 0-as-3 used to make the pattern
+    # match empty strings, a hostile one leaked its own error).
+    if type(min_len) is not int or min_len < 1:
+        raise ValueError(
+            f"min_len must be a positive integer, got {_type_name(min_len)}"
+        )
     return min_len
 
 
 def _extract_ascii_strings(data: bytes, min_len: int = 4) -> list[str]:
     """Extract printable ASCII strings from binary data."""
-    if not isinstance(data, (bytes, bytearray, memoryview)):
-        raise TypeError(f"data must be bytes-like, got {type(data).__name__}")
-    pattern = re.compile(rb"[\x20-\x7e]{%d,}" % _checked_min_len(min_len))
-    return [m.group().decode("ascii") for m in pattern.finditer(bytes(data))]
+    checked = _checked_min_len(min_len)
+    if type(data) is memoryview:
+        try:
+            byte_view = data.format in (None, "B", "b", "c") and data.ndim == 1
+            raw = data.tobytes() if byte_view else b""
+        except ValueError:  # released memoryview
+            raise TypeError(
+                "data must be bytes-like, got released memoryview"
+            ) from None
+        if not byte_view:
+            raise TypeError("data must be a byte memoryview")
+    elif type(data) in (bytes, bytearray):
+        raw = bytes(data)
+    else:
+        raise TypeError(f"data must be bytes-like, got {_type_name(data)}")
+    # Filter by length instead of a {min_len,} quantifier: a huge
+    # min_len overflowed the regex compiler instead of matching none.
+    return [
+        match.group().decode("ascii")
+        for match in re.finditer(rb"[\x20-\x7e]+", raw)
+        if match.end() - match.start() >= checked
+    ]
 
 
 def _iter_ascii_strings(
@@ -549,26 +792,35 @@ def _iter_ascii_strings(
     invent or lose a name.
     """
     _checked_min_len(min_len)
-    if (
-        isinstance(chunk_size, bool)
-        or not isinstance(chunk_size, int)
-        or chunk_size < 256
-    ):
-        raise ValueError(f"chunk_size must be an integer >= 256, got {chunk_size!r}")
+    if type(chunk_size) is not int or not 256 <= chunk_size <= _MAX_CHUNK_SIZE:
+        raise ValueError(
+            f"chunk_size must be an integer in [256, {_MAX_CHUNK_SIZE}], "
+            f"got {_type_name(chunk_size)}"
+        )
     run_pattern = re.compile(rb"[\x20-\x7e]+")
     carry = b""
     while True:
-        chunk = stream.read(chunk_size)
+        try:
+            chunk = stream.read(chunk_size)
+        except Exception:  # noqa: BLE001 - hostile stream, fail closed
+            raise TypeError("stream is not readable") from None
+        if type(chunk) is not bytes:
+            raise TypeError(f"stream.read must return bytes, got {_type_name(chunk)}")
         if not chunk:
             break
+        if len(chunk) > chunk_size:
+            raise TypeError("stream.read returned more than requested")
         data = carry + chunk
         matches = list(run_pattern.finditer(data))
         carry = b""
         if matches and matches[-1].end() == len(data):
-            # The trailing run may continue in the next chunk.
+            # The trailing run may continue in the next chunk. Only
+            # segment it once the segment itself reaches min_len: a
+            # run longer than the chunk used to be dropped piece by
+            # piece when min_len exceeded the chunk size.
             carry = matches[-1].group()
             matches = matches[:-1]
-            if len(carry) > chunk_size:
+            if len(carry) > max(chunk_size, min_len + 128):
                 segment, carry = carry[:-128], carry[-128:]
                 if len(segment) >= min_len:
                     yield segment.decode("ascii")

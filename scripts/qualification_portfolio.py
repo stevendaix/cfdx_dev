@@ -15,9 +15,13 @@ from __future__ import annotations
 import argparse
 import csv
 import hashlib
+import io
 import json
 import os
+import stat
 import sys
+import tempfile
+import unicodedata
 import xml.etree.ElementTree as ET
 from collections import Counter
 from datetime import datetime, timezone
@@ -30,151 +34,361 @@ ROOT = Path(__file__).resolve().parents[1]
 REGISTRY = ROOT / "docs/validation/CFDX_QUALIFICATION_REGISTRY.json"
 LINKS = ROOT / "docs/validation/QUALIFICATION_PORTFOLIO_LINKS.json"
 SCHEMA = "cfdx-qualification-portfolio/v1"
+REPORT_FILES = (
+    "qualification_portfolio.json",
+    "physical_evidence_gate.json",
+    "qualification_portfolio.md",
+    "qualification_portfolio.csv",
+)
+MAX_TEXT = 4096
+MAX_COLLECTION = 1024
+MAX_MANIFEST_TESTS = 20_000
+MAX_JUNIT_CASES = 100_000
+MAX_JSON_BYTES = 4 * 1024 * 1024
+MAX_MANIFEST_BYTES = 16 * 1024 * 1024
+MAX_JUNIT_BYTES = 64 * 1024 * 1024
+MAX_JSON_DEPTH = 64
+MAX_JSON_NODES = 500_000
+_BAD_CATEGORIES = frozenset({"Cc", "Cf", "Cs", "Zl", "Zp"})
+_TEST_STATES = frozenset(
+    {"PASS", "FAIL", "SKIPPED", "DUPLICATE", "NOT_REGISTERED", "DISABLED", "NOT_RUN"}
+)
 
 
 class PortfolioError(ValueError):
     """Input sources or the explicit qualification mapping are inconsistent."""
 
 
-def read_json(path: Path) -> dict[str, Any]:
-    obj = json.loads(path.read_text(encoding="utf-8"))
-    if not isinstance(obj, dict):
-        raise PortfolioError(f"expected JSON object: {path}")
+def _clean_text(value: Any, context: str, *, max_length: int = MAX_TEXT) -> str:
+    if (
+        type(value) is not str
+        or not value
+        or len(value) > max_length
+        or value != value.strip()
+        or any(unicodedata.category(char) in _BAD_CATEGORIES for char in value)
+    ):
+        raise PortfolioError(f"invalid {context}")
+    return value
+
+
+def _clean_path_text(path: Path, context: str) -> str:
+    if not isinstance(path, Path):
+        raise PortfolioError(f"invalid {context}")
+    return _clean_text(str(path), context)
+
+
+def _exact_dict(value: Any, context: str) -> dict:
+    if type(value) is not dict:
+        raise PortfolioError(f"invalid {context}")
+    return value
+
+
+def _exact_list(value: Any, context: str, *, max_length: int = MAX_COLLECTION) -> list:
+    if type(value) is not list or len(value) > max_length:
+        raise PortfolioError(f"invalid {context}")
+    return value
+
+
+def _clean_name_list(value: Any, context: str) -> list[str]:
+    items = _exact_list(value, context)
+    names = [_clean_text(item, context) for item in items]
+    if len(names) != len(set(names)):
+        raise PortfolioError(f"duplicated {context}")
+    return names
+
+
+def _read_bounded(path: Path, cap: int, context: str) -> bytes:
+    """Read one regular file as a bounded snapshot, never blocking on a FIFO."""
+    _clean_path_text(path, context)
+    flags = os.O_RDONLY | getattr(os, "O_NONBLOCK", 0)
+    try:
+        fd = os.open(path, flags)
+    except OSError as exc:
+        raise PortfolioError(f"cannot open {context}") from exc
+    try:
+        before = os.fstat(fd)
+        if not stat.S_ISREG(before.st_mode) or before.st_size > cap:
+            raise PortfolioError(f"invalid {context}")
+        chunks: list[bytes] = []
+        remaining = cap + 1
+        while remaining > 0:
+            chunk = os.read(fd, min(1024 * 1024, remaining))
+            if not chunk:
+                break
+            chunks.append(chunk)
+            remaining -= len(chunk)
+        data = b"".join(chunks)
+        after = os.fstat(fd)
+        signature = lambda info: (
+            info.st_dev,
+            info.st_ino,
+            info.st_size,
+            info.st_mtime_ns,
+        )
+        if len(data) > cap or signature(before) != signature(after):
+            raise PortfolioError(f"invalid {context}")
+        return data
+    finally:
+        os.close(fd)
+
+
+def _check_json_structure(value: Any) -> None:
+    nodes = 0
+    stack: list[tuple[Any, int]] = [(value, 0)]
+    while stack:
+        node, depth = stack.pop()
+        nodes += 1
+        if nodes > MAX_JSON_NODES or depth > MAX_JSON_DEPTH:
+            raise PortfolioError("JSON document is too large or too deeply nested")
+        if type(node) is dict:
+            stack.extend((item, depth + 1) for item in node.values())
+        elif type(node) is list:
+            stack.extend((item, depth + 1) for item in node)
+
+
+def read_json(path: Path, *, max_bytes: int = MAX_JSON_BYTES) -> dict[str, Any]:
+    data = _read_bounded(path, max_bytes, "JSON input")
+
+    def reject_duplicates(pairs: list[tuple[str, Any]]) -> dict[str, Any]:
+        obj: dict[str, Any] = {}
+        for key, item in pairs:
+            if key in obj:
+                raise PortfolioError("duplicated JSON key")
+            obj[key] = item
+        return obj
+
+    def reject_constant(_name: str) -> Any:
+        raise PortfolioError("non-standard JSON constant")
+
+    try:
+        obj = json.loads(
+            data.decode("utf-8"),
+            object_pairs_hook=reject_duplicates,
+            parse_constant=reject_constant,
+        )
+    except PortfolioError:
+        raise
+    except (UnicodeDecodeError, json.JSONDecodeError, RecursionError) as exc:
+        raise PortfolioError("invalid JSON input") from exc
+    if type(obj) is not dict:
+        raise PortfolioError("expected a JSON object")
+    _check_json_structure(obj)
     return obj
 
 
 def validate_links(registry: dict, mapping: dict) -> None:
-    cases = registry.get("cases")
-    links = mapping.get("cases")
-    if mapping.get("schema_version") != 1 or not isinstance(links, dict):
+    _exact_dict(registry, "registry")
+    _exact_dict(mapping, "case-link catalog")
+    cases = _exact_list(registry.get("cases"), "registry cases")
+    links = _exact_dict(mapping.get("cases"), "case links")
+    if type(mapping.get("schema_version")) is not int or mapping["schema_version"] != 1:
         raise PortfolioError("invalid case-link catalog schema")
-    if not isinstance(cases, list) or not cases:
-        raise PortfolioError("empty registry")
-    ids = [entry.get("id") for entry in cases]
-    if any(not isinstance(i, str) for i in ids) or len(ids) != len(set(ids)):
-        raise PortfolioError("registry case IDs missing or duplicated")
+    if not cases or len(links) > MAX_COLLECTION:
+        raise PortfolioError("empty or oversized registry")
+    ids: list[str] = []
+    for entry in cases:
+        _exact_dict(entry, "registry case")
+        ids.append(_clean_text(entry.get("id"), "registry case id"))
+        if "case" in entry:
+            _clean_text(entry["case"], "registry case name")
+        if "status" in entry:
+            _clean_text(entry["status"], "registry case status")
+    if len(ids) != len(set(ids)):
+        raise PortfolioError("registry case IDs duplicated")
     if set(ids) != set(evidence_gate.REQUIRED_QOI):
         raise PortfolioError(
             "physical-evidence verifier no longer covers every case ID"
         )
-    if set(ids) != set(links):
-        raise PortfolioError(
-            f"case mapping drift: missing={sorted(set(ids) - set(links))}; "
-            f"extra={sorted(set(links) - set(ids))}"
+    link_ids = [_clean_text(case_id, "case link id") for case_id in links]
+    if set(ids) != set(link_ids):
+        raise PortfolioError("case mapping drift")
+    workflows_dir = (ROOT / ".github/workflows").resolve()
+    for case_id in ids:
+        link = _exact_dict(links[case_id], "case mapping")
+        contract = _clean_name_list(link.get("contract_tests"), "contract tests")
+        campaign = _clean_name_list(link.get("campaign_tests"), "campaign tests")
+        workflows = _clean_name_list(
+            link.get("reference_workflows"), "reference workflows"
         )
-    for case_id, link in links.items():
-        if not isinstance(link, dict):
-            raise PortfolioError(f"invalid mapping for {case_id}")
-        for field in ("contract_tests", "campaign_tests", "reference_workflows"):
-            items = link.get(field)
-            if (
-                not isinstance(items, list)
-                or any(not isinstance(n, str) or not n for n in items)
-                or len(items) != len(set(items))
-            ):
-                raise PortfolioError(f"invalid {field} for {case_id}")
-        if set(link["contract_tests"]) & set(link["campaign_tests"]):
-            raise PortfolioError(f"duplicate contract/campaign test for {case_id}")
-        if (
-            not link["contract_tests"]
-            or not isinstance(link.get("next_action"), str)
-            or not link["next_action"].strip()
-        ):
-            raise PortfolioError(f"missing contract or action for {case_id}")
-        if not isinstance(link.get("domain_group"), str) or not link["domain_group"]:
-            raise PortfolioError(f"missing domain_group for {case_id}")
-        for workflow in link["reference_workflows"]:
+        if set(contract) & set(campaign):
+            raise PortfolioError("duplicate contract/campaign test")
+        if not contract:
+            raise PortfolioError("missing contract tests")
+        _clean_text(link.get("next_action"), "next action")
+        _clean_text(link.get("domain_group"), "domain group")
+        for workflow in workflows:
+            candidate = ROOT / ".github/workflows" / workflow
             if (
                 Path(workflow).name != workflow
                 or not workflow.endswith(".yml")
-                or not (ROOT / ".github/workflows" / workflow).is_file()
+                or len(workflow) <= len(".yml")
+                or not candidate.is_file()
+                or candidate.resolve().parent != workflows_dir
             ):
-                raise PortfolioError(
-                    f"invalid or missing reference workflow {workflow} for {case_id}"
-                )
-    backlog = mapping.get("unregistered_backlog")
-    if not isinstance(backlog, list):
-        raise PortfolioError("unregistered_backlog must be a list")
-    extras = [row.get("id") for row in backlog if isinstance(row, dict)]
-    if (
-        len(extras) != len(backlog)
-        or len(extras) != len(set(extras))
-        or set(extras) & set(ids)
-    ):
-        raise PortfolioError("backlog IDs missing, duplicated, or registered already")
+                raise PortfolioError("invalid or missing reference workflow")
+    backlog = _exact_list(mapping.get("unregistered_backlog"), "unregistered backlog")
+    backlog_ids: list[str] = []
     for item in backlog:
-        if not isinstance(item.get("reason"), str) or not item["reason"]:
-            raise PortfolioError(f"backlog missing reason: {item!r}")
-        if not isinstance(item.get("existing_checks"), list):
-            raise PortfolioError(f"backlog missing checks: {item!r}")
+        _exact_dict(item, "backlog item")
+        backlog_ids.append(_clean_text(item.get("id"), "backlog id"))
+        _clean_text(item.get("domain"), "backlog domain")
+        _clean_text(item.get("reason"), "backlog reason")
+        _clean_name_list(item.get("existing_checks"), "backlog checks")
+    if len(backlog_ids) != len(set(backlog_ids)) or set(backlog_ids) & set(ids):
+        raise PortfolioError("backlog IDs duplicated or registered already")
+
+
+def _cmake_boolean(value: Any) -> bool:
+    if type(value) is bool:
+        return value
+    if type(value) is int and value in (0, 1):
+        return bool(value)
+    if type(value) is str:
+        lowered = value.lower()
+        if lowered in ("1", "on", "yes", "true", "y"):
+            return True
+        if lowered in ("0", "off", "no", "false", "n", "ignore", "notfound", "") or (
+            lowered.endswith("-notfound")
+        ):
+            return False
+    raise PortfolioError("invalid DISABLED property value")
 
 
 def read_manifest(path: Path | None) -> dict[str, bool] | None:
     if path is None:
         return None
-    doc = read_json(path)
-    tests = doc.get("tests")
-    if not isinstance(tests, list) or not tests:
+    doc = read_json(path, max_bytes=MAX_MANIFEST_BYTES)
+    tests = _exact_list(
+        doc.get("tests"), "CTest manifest tests", max_length=MAX_MANIFEST_TESTS
+    )
+    if not tests:
         raise PortfolioError("CTest JSON manifest is empty or invalid")
-    names = [item.get("name") for item in tests if isinstance(item, dict)]
-    if (
-        len(names) != len(tests)
-        or any(not isinstance(n, str) or not n for n in names)
-        or len(names) != len(set(names))
-    ):
-        raise PortfolioError("CTest manifest has empty or duplicated test names")
     # CTest accepts DISABLED tests in --show-only. They must not be counted as
     # executable or even a valid mandatory anchor in the strict inventory.
     enabled: dict[str, bool] = {}
     for item in tests:
-        properties = {p.get("name"): p.get("value") for p in item.get("properties", [])}
-        enabled[item["name"]] = properties.get("DISABLED") not in (
-            True,
-            "TRUE",
-            "ON",
-            "1",
-            1,
-        )
+        _exact_dict(item, "CTest manifest test")
+        name = _clean_text(item.get("name"), "CTest manifest test name")
+        if name in enabled:
+            raise PortfolioError("CTest manifest has duplicated test names")
+        properties = _exact_list(item.get("properties", []), "CTest test properties")
+        seen: set[str] = set()
+        disabled = False
+        for prop in properties:
+            _exact_dict(prop, "CTest test property")
+            prop_name = _clean_text(prop.get("name"), "CTest property name")
+            if prop_name in seen:
+                raise PortfolioError("CTest manifest has duplicated properties")
+            seen.add(prop_name)
+            if prop_name == "DISABLED":
+                disabled = _cmake_boolean(prop.get("value"))
+        enabled[name] = not disabled
     return enabled
 
 
 def read_junits(paths: list[Path]) -> dict[str, str]:
+    if type(paths) is not list or len(paths) > MAX_COLLECTION:
+        raise PortfolioError("invalid JUnit file list")
     results: dict[str, str] = {}
     for path in paths:
-        root = ET.parse(path).getroot()
+        data = _read_bounded(path, MAX_JUNIT_BYTES, "JUnit input")
+        if b"<!DOCTYPE" in data:
+            raise PortfolioError("JUnit DOCTYPE is not accepted")
+        try:
+            root = ET.fromstring(data)
+        except ET.ParseError as exc:
+            raise PortfolioError("invalid JUnit XML") from exc
         if root.tag not in ("testsuite", "testsuites"):
-            raise PortfolioError(f"invalid JUnit XML root in {path}")
-        for node in root.iter("testcase"):
-            name = node.get("name")
-            if not name:
-                raise PortfolioError(f"unnamed JUnit testcase in {path}")
-            if node.find("failure") is not None or node.find("error") is not None:
-                state = "FAIL"
-            elif node.find("skipped") is not None or node.get("status") in (
-                "notrun",
-                "skipped",
+            raise PortfolioError("invalid JUnit XML root")
+        nodes = list(root.iter("testcase"))
+        if not nodes or len(nodes) > MAX_JUNIT_CASES:
+            raise PortfolioError("JUnit file has no testcases or too many")
+        for node in nodes:
+            if any(child is not node for child in node.iter("testcase")):
+                raise PortfolioError("nested JUnit testcase")
+            name = _clean_text(node.get("name"), "JUnit testcase name")
+            tags = {child.tag for child in node.iter() if child is not node}
+            status = node.get("status")
+            if (
+                "failure" in tags
+                or "error" in tags
+                or status
+                in (
+                    "fail",
+                    "failed",
+                    "failure",
+                    "error",
+                )
             ):
+                state = "FAIL"
+            elif "skipped" in tags or status in ("notrun", "skipped"):
                 state = "SKIPPED"
-            else:
+            elif status in (None, "run"):
                 state = "PASS"
-            if name in results:
-                results[name] = "DUPLICATE"
             else:
-                results[name] = state
+                raise PortfolioError("unrecognized JUnit testcase status")
+            results[name] = "DUPLICATE" if name in results else state
     return results
+
+
+def _validate_registered(
+    registered: dict[str, bool] | set[str] | None,
+) -> dict[str, bool] | set[str] | None:
+    if registered is None:
+        return None
+    if type(registered) is set:
+        if len(registered) > MAX_MANIFEST_TESTS:
+            raise PortfolioError("CTest inventory is too large")
+        for name in registered:
+            _clean_text(name, "CTest test name")
+        return registered
+    if type(registered) is dict:
+        if len(registered) > MAX_MANIFEST_TESTS:
+            raise PortfolioError("CTest inventory is too large")
+        for name, enabled in registered.items():
+            _clean_text(name, "CTest test name")
+            if type(enabled) is not bool:
+                raise PortfolioError("invalid CTest enabled state")
+        return registered
+    raise PortfolioError("invalid CTest inventory")
+
+
+def _validate_junit(junit: dict[str, str]) -> dict[str, str]:
+    if type(junit) is not dict or len(junit) > MAX_JUNIT_CASES:
+        raise PortfolioError("invalid JUnit results")
+    for name, state in junit.items():
+        _clean_text(name, "JUnit testcase name")
+        if state not in _TEST_STATES:
+            raise PortfolioError("invalid JUnit testcase state")
+    return junit
+
+
+def _test_state(
+    name: str, registered: dict[str, bool] | set[str] | None, junit: dict[str, str]
+) -> str:
+    if registered is not None and name not in registered:
+        return "NOT_REGISTERED"
+    if type(registered) is dict and registered.get(name) is False:
+        return "DISABLED"
+    return junit.get(name, "NOT_RUN")
 
 
 def test_state(
     name: str, registered: dict[str, bool] | set[str] | None, junit: dict[str, str]
 ) -> str:
-    if registered is not None and name not in registered:
-        return "NOT_REGISTERED"
-    if isinstance(registered, dict) and registered.get(name) is False:
-        return "DISABLED"
-    return junit.get(name, "NOT_RUN")
+    _clean_text(name, "test name")
+    _validate_registered(registered)
+    _validate_junit(junit)
+    return _test_state(name, registered, junit)
 
 
 def aggregate_status(records: dict[str, str]) -> str:
+    if type(records) is not dict or len(records) > MAX_COLLECTION:
+        raise PortfolioError("invalid test records")
+    for name, state in records.items():
+        _clean_text(name, "test name")
+        if state not in _TEST_STATES:
+            raise PortfolioError("invalid test state")
     if not records:
         return "NO_DEDICATED_TEST"
     all_statuses = set(records.values())
@@ -196,11 +410,32 @@ def aggregate_status(records: dict[str, str]) -> str:
 
 
 def file_sha256(path: Path) -> str:
-    digest = hashlib.sha256()
-    with path.open("rb") as stream:
-        while chunk := stream.read(1024 * 1024):
+    """Hash one regular file; a FIFO or directory is an input error, not a hang."""
+    _clean_path_text(path, "source archive")
+    flags = os.O_RDONLY | getattr(os, "O_NONBLOCK", 0)
+    try:
+        fd = os.open(path, flags)
+    except OSError as exc:
+        raise PortfolioError("cannot open source archive") from exc
+    try:
+        before = os.fstat(fd)
+        if not stat.S_ISREG(before.st_mode):
+            raise PortfolioError("source archive is not a regular file")
+        digest = hashlib.sha256()
+        while chunk := os.read(fd, 1024 * 1024):
             digest.update(chunk)
-    return digest.hexdigest()
+        after = os.fstat(fd)
+        signature = lambda info: (
+            info.st_dev,
+            info.st_ino,
+            info.st_size,
+            info.st_mtime_ns,
+        )
+        if signature(before) != signature(after):
+            raise PortfolioError("source archive changed while hashing")
+        return digest.hexdigest()
+    finally:
+        os.close(fd)
 
 
 def make_portfolio(
@@ -213,6 +448,13 @@ def make_portfolio(
     source_revision: str | None = None,
 ) -> tuple[dict, dict]:
     validate_links(registry, mapping)
+    _validate_registered(registered)
+    _validate_junit(junit)
+    _clean_path_text(evidence_dir, "evidence directory")
+    if source_archive is not None:
+        _clean_path_text(source_archive, "source archive")
+    if source_revision is not None:
+        _clean_text(source_revision, "declared source revision")
     evidence = evidence_gate.evaluate_registry(registry, evidence_dir)
     ev_by_id = {row["id"]: row for row in evidence["cases"]}
     rows: list[dict[str, Any]] = []
@@ -220,10 +462,10 @@ def make_portfolio(
         ident = case["id"]
         linked = mapping["cases"][ident]
         contract = {
-            n: test_state(n, registered, junit) for n in linked["contract_tests"]
+            n: _test_state(n, registered, junit) for n in linked["contract_tests"]
         }
         campaign = {
-            n: test_state(n, registered, junit) for n in linked["campaign_tests"]
+            n: _test_state(n, registered, junit) for n in linked["campaign_tests"]
         }
         physical = ev_by_id[ident]
         physical_ok = physical["verification_status"] == "EVIDENCE_GATES_PASS"
@@ -254,7 +496,7 @@ def make_portfolio(
     backlog = []
     for item in mapping["unregistered_backlog"]:
         checks = {
-            name: test_state(name, registered, junit)
+            name: _test_state(name, registered, junit)
             for name in item["existing_checks"]
         }
         backlog.append(
@@ -333,7 +575,38 @@ def make_portfolio(
 
 
 def markdown_table_cell(value: Any) -> str:
-    return str(value).replace("|", "\\|").replace("\n", " ")
+    text = "".join(
+        char for char in str(value) if unicodedata.category(char) not in _BAD_CATEGORIES
+    )
+    text = text.replace("\r", " ").replace("\n", " ")
+    return (
+        text.replace("\\", "\\\\")
+        .replace("|", "\\|")
+        .replace("`", "\\`")
+        .replace("<", "&lt;")
+        .replace(">", "&gt;")
+    )
+
+
+def _validate_previous(previous: dict) -> dict[str, dict]:
+    _exact_dict(previous, "previous portfolio report")
+    cases = _exact_list(previous.get("cases"), "previous portfolio cases")
+    by_id: dict[str, dict] = {}
+    for row in cases:
+        _exact_dict(row, "previous portfolio case")
+        ident = _clean_text(row.get("id"), "previous portfolio case id")
+        if ident in by_id:
+            raise PortfolioError("previous portfolio case IDs duplicated")
+        for key in (
+            "registry_status",
+            "contract_status",
+            "campaign_status",
+            "physical_evidence_status",
+        ):
+            if key in row:
+                _clean_text(row[key], "previous portfolio status")
+        by_id[ident] = row
+    return by_id
 
 
 def markdown_report(report: dict, previous: dict | None = None) -> str:
@@ -401,16 +674,30 @@ def markdown_report(report: dict, previous: dict | None = None) -> str:
         line = [f"- **`{row['id']}`** :"]
         line.append(
             "contrats "
-            + (", ".join(f"`{n}`={s}" for n, s in row["contracts"].items()) or "aucun")
+            + (
+                ", ".join(
+                    f"`{markdown_table_cell(n)}`={s}"
+                    for n, s in row["contracts"].items()
+                )
+                or "aucun"
+            )
         )
         line.append(
             "campagnes "
-            + (", ".join(f"`{n}`={s}" for n, s in row["campaigns"].items()) or "aucune")
+            + (
+                ", ".join(
+                    f"`{markdown_table_cell(n)}`={s}"
+                    for n, s in row["campaigns"].items()
+                )
+                or "aucune"
+            )
         )
         if row["reference_workflows"]:
             line.append(
                 "workflows référence uniquement "
-                + ", ".join(f"`{w}`" for w in row["reference_workflows"])
+                + ", ".join(
+                    f"`{markdown_table_cell(w)}`" for w in row["reference_workflows"]
+                )
             )
         out.append(" ".join(line))
     out += [
@@ -422,7 +709,7 @@ def markdown_report(report: dict, previous: dict | None = None) -> str:
     ]
     for row in report["unregistered_backlog"]:
         out.append(
-            f"| `{row['id']}` | {row['checks_status']} | {markdown_table_cell(row['reason'])} |"
+            f"| `{markdown_table_cell(row['id'])}` | {row['checks_status']} | {markdown_table_cell(row['reason'])} |"
         )
     missed = summary["registered_missing_ctest_anchors"]
     out += [
@@ -430,7 +717,11 @@ def markdown_report(report: dict, previous: dict | None = None) -> str:
         "## Contrat de suivi et de promotion",
         "",
         f"- Ancrages CTest déclarés, absents ou désactivés : **{len(missed)}**"
-        + (f" ({', '.join(missed)})" if missed else "")
+        + (
+            f" ({', '.join(markdown_table_cell(name) for name in missed)})"
+            if missed
+            else ""
+        )
         + ".",
         "- Le dossier `qualification_evidence/<CAS>/` doit contenir des preuves réelles d'au moins trois maillages, la configuration, le binaire, le journal, la référence et les oracles hashés.",
         "- Chaque campagne en échec ou non exécutée reste visible : jamais de `PASS` par absence de résultat ni par héritage de la CI.",
@@ -438,7 +729,7 @@ def markdown_report(report: dict, previous: dict | None = None) -> str:
         "- Relancer le même tableau après chaque groupe de campagnes sur le même état du code; les tests de référence seuls ne changent pas les preuves du solveur.",
     ]
     if previous is not None:
-        prev = {r["id"]: r for r in previous["cases"]}
+        prev = _validate_previous(previous)
         out += ["", "## Changements depuis le précédent bilan", ""]
         changed = []
         for cur in report["cases"]:
@@ -454,7 +745,7 @@ def markdown_report(report: dict, previous: dict | None = None) -> str:
             ):
                 if before.get(key) != cur.get(key):
                     changed.append(
-                        f"- `{cur['id']}` {key}: `{before.get(key)}` → `{cur.get(key)}`"
+                        f"- `{cur['id']}` {key}: `{markdown_table_cell(before.get(key))}` → `{markdown_table_cell(cur.get(key))}`"
                     )
         out += (
             changed
@@ -466,41 +757,88 @@ def markdown_report(report: dict, previous: dict | None = None) -> str:
 
 
 def atomic_write(path: Path, payload: str) -> None:
+    _clean_path_text(path, "output path")
+    if type(payload) is not str:
+        raise PortfolioError("invalid output payload")
     path.parent.mkdir(parents=True, exist_ok=True)
-    tmp = path.with_name(path.name + ".tmp")
-    tmp.write_text(payload, encoding="utf-8")
-    os.replace(tmp, path)
+    fd, tmp_name = tempfile.mkstemp(
+        dir=path.parent, prefix=path.name + ".", suffix=".tmp"
+    )
+    tmp = Path(tmp_name)
+    try:
+        with os.fdopen(fd, "w", encoding="utf-8", newline="") as stream:
+            stream.write(payload)
+            stream.flush()
+            os.fsync(stream.fileno())
+        os.chmod(tmp, 0o644)
+        os.replace(tmp, path)
+    except BaseException:
+        tmp.unlink(missing_ok=True)
+        raise
+
+
+def _csv_cell(value: Any) -> str:
+    text = _clean_text(value, "CSV cell")
+    # A spreadsheet must never execute a tracker cell as a formula.
+    if text.lstrip()[:1] in ("=", "+", "-", "@"):
+        return "'" + text
+    return text
+
+
+def _csv_payload(rows: list[dict]) -> str:
+    if type(rows) is not list or len(rows) > MAX_COLLECTION:
+        raise PortfolioError("invalid CSV rows")
+    buffer = io.StringIO(newline="")
+    writer = csv.writer(buffer)
+    writer.writerow(
+        (
+            "case_id",
+            "domain",
+            "registry_status",
+            "contract_status",
+            "campaign_status",
+            "physical_evidence_status",
+            "next_action",
+        )
+    )
+    for row in rows:
+        _exact_dict(row, "CSV row")
+        writer.writerow(
+            [
+                _csv_cell(row[key])
+                for key in (
+                    "id",
+                    "domain_group",
+                    "registry_status",
+                    "contract_status",
+                    "campaign_status",
+                    "physical_evidence_status",
+                    "next_action",
+                )
+            ]
+        )
+    return buffer.getvalue()
 
 
 def write_csv(path: Path, rows: list[dict]) -> None:
-    path.parent.mkdir(parents=True, exist_ok=True)
-    tmp = path.with_name(path.name + ".tmp")
-    with tmp.open("w", encoding="utf-8", newline="") as stream:
-        writer = csv.writer(stream)
-        writer.writerow(
-            (
-                "case_id",
-                "domain",
-                "registry_status",
-                "contract_status",
-                "campaign_status",
-                "physical_evidence_status",
-                "next_action",
-            )
-        )
-        for row in rows:
-            writer.writerow(
-                (
-                    row["id"],
-                    row["domain_group"],
-                    row["registry_status"],
-                    row["contract_status"],
-                    row["campaign_status"],
-                    row["physical_evidence_status"],
-                    row["next_action"],
-                )
-            )
-    os.replace(tmp, path)
+    atomic_write(path, _csv_payload(rows))
+
+
+def _remove_stale_reports(out: Path) -> None:
+    for name in REPORT_FILES:
+        candidate = out / name
+        try:
+            if candidate.is_symlink() or candidate.is_file():
+                candidate.unlink()
+        except OSError:
+            pass
+
+
+def _safe_error(exc: BaseException) -> str:
+    text = "".join(
+        char for char in str(exc) if unicodedata.category(char) not in _BAD_CATEGORIES
+    )
+    return text[:500] or type(exc).__name__
 
 
 def main(argv: list[str] | None = None) -> int:
@@ -543,17 +881,50 @@ def main(argv: list[str] | None = None) -> int:
         help="fail if any registered case lacks independent physical evidence",
     )
     args = parser.parse_args(argv)
+    out = args.output_dir
+    outputs_checked = False
     try:
+        _clean_path_text(out, "output directory")
+        inputs = [args.registry, args.links, *args.junit]
+        for optional in (
+            args.ctest_manifest,
+            args.previous_report,
+            args.source_archive,
+        ):
+            if optional is not None:
+                inputs.append(optional)
+        resolved_outputs = {(out / name).resolve() for name in REPORT_FILES}
+        if resolved_outputs & {path.resolve() for path in inputs}:
+            raise PortfolioError("output directory would overwrite an input file")
+        evidence_resolved = args.evidence_dir.resolve()
+        out_resolved = out.resolve()
+        if (
+            out_resolved == evidence_resolved
+            or evidence_resolved in out_resolved.parents
+        ):
+            raise PortfolioError("output directory is inside the evidence directory")
+        summary_path = os.environ.get("GITHUB_STEP_SUMMARY")
+        if summary_path:
+            _clean_text(summary_path, "step summary path")
+            if Path(summary_path).resolve() in resolved_outputs | {
+                path.resolve() for path in inputs
+            }:
+                raise PortfolioError("step summary would overwrite an input or report")
+        outputs_checked = True
+        if args.strict_links and args.ctest_manifest is None:
+            raise PortfolioError("--strict-links requires a CTest manifest")
         registry, mapping = read_json(args.registry), read_json(args.links)
         registered = read_manifest(args.ctest_manifest)
         junit = read_junits(args.junit)
         previous = (
-            read_json(args.previous_report)
+            read_json(args.previous_report, max_bytes=MAX_MANIFEST_BYTES)
             if args.previous_report is not None
             else None
         )
-        if previous is not None and previous.get("schema") != SCHEMA:
-            raise PortfolioError("incompatible previous portfolio report")
+        if previous is not None:
+            if previous.get("schema") != SCHEMA:
+                raise PortfolioError("incompatible previous portfolio report")
+            _validate_previous(previous)
         report, physical = make_portfolio(
             registry,
             mapping,
@@ -563,22 +934,35 @@ def main(argv: list[str] | None = None) -> int:
             args.source_archive,
             args.source_revision,
         )
-        out = args.output_dir
         md = markdown_report(report, previous)
-        atomic_write(
-            out / "qualification_portfolio.json",
-            json.dumps(report, indent=2, ensure_ascii=False, allow_nan=False) + "\n",
-        )
-        atomic_write(
-            out / "physical_evidence_gate.json",
-            json.dumps(physical, indent=2, ensure_ascii=False, allow_nan=False) + "\n",
-        )
-        atomic_write(out / "qualification_portfolio.md", md)
-        write_csv(out / "qualification_portfolio.csv", report["cases"])
-        summary_path = os.environ.get("GITHUB_STEP_SUMMARY")
+        payloads = {
+            "qualification_portfolio.json": json.dumps(
+                report, indent=2, ensure_ascii=False, allow_nan=False
+            )
+            + "\n",
+            "physical_evidence_gate.json": json.dumps(
+                physical, indent=2, ensure_ascii=False, allow_nan=False
+            )
+            + "\n",
+            "qualification_portfolio.md": md,
+            "qualification_portfolio.csv": _csv_payload(report["cases"]),
+        }
+        for name in REPORT_FILES:
+            atomic_write(out / name, payloads[name])
         if summary_path:
-            with Path(summary_path).open("a", encoding="utf-8") as stream:
-                stream.write(md.split("## Tests réellement fournis")[0] + "\n")
+            flags = (
+                os.O_WRONLY | os.O_APPEND | os.O_CREAT | getattr(os, "O_NONBLOCK", 0)
+            )
+            fd = os.open(summary_path, flags, 0o644)
+            try:
+                if not stat.S_ISREG(os.fstat(fd).st_mode):
+                    raise PortfolioError("step summary is not a regular file")
+                os.write(
+                    fd,
+                    (md.split("## Tests réellement fournis")[0] + "\n").encode("utf-8"),
+                )
+            finally:
+                os.close(fd)
         print(
             f"CFDX_PORTFOLIO: {report['summary']['registered_cases']} registered, "
             f"{report['summary']['unregistered_backlog']} backlog, "
@@ -591,8 +975,18 @@ def main(argv: list[str] | None = None) -> int:
         if args.require_evidence and not physical["all_evidence_gates_pass"]:
             return 2
         return 0
-    except (OSError, ValueError, TypeError, KeyError, ET.ParseError) as exc:
-        print(f"CFDX_PORTFOLIO: INPUT_ERROR {exc}", file=sys.stderr)
+    except (
+        OSError,
+        ValueError,
+        TypeError,
+        KeyError,
+        ET.ParseError,
+        RecursionError,
+    ) as exc:
+        if outputs_checked:
+            # A failed run must not leave a stale board for an always() upload.
+            _remove_stale_reports(out)
+        print(f"CFDX_PORTFOLIO: INPUT_ERROR {_safe_error(exc)}", file=sys.stderr)
         return 2
 
 

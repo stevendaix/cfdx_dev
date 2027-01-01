@@ -175,3 +175,50 @@ def test_derived_magnitude_rejects_duplicate_component_names() -> None:
 
     with pytest.raises(ValueError, match="duplicates"):
         derived_magnitude(DuplicateMapping())
+
+
+def test_derived_rejects_unbounded_dimensions_and_infinite_iterables() -> None:
+    from collections.abc import Sequence
+
+    def infinite_values():
+        while True:
+            yield 1.0
+
+    def infinite_cells():
+        while True:
+            yield [1.0]
+
+    class LyingSequence(Sequence):
+        """Declares one item but iterates forever."""
+
+        def __len__(self) -> int:
+            return 1
+
+        def __getitem__(self, index):  # type: ignore[override]
+            return 1.0
+
+        def __iter__(self):  # type: ignore[override]
+            return infinite_values()
+
+    # A bare iterable has no declared length: an infinite one must fail
+    # fast instead of hanging, and a sequence whose iterator disagrees
+    # with len() is rejected after the declared number of items.
+    for call in (
+        lambda: derived_sum(infinite_values()),
+        lambda: derived_magnitude({"x": infinite_values()}),
+        lambda: derived_vector_magnitude(infinite_cells()),
+        lambda: derived_sum(LyingSequence()),
+        lambda: derived_vector_magnitude(LyingSequence()),
+    ):
+        with pytest.raises(ValueError):
+            call()
+
+    # Dimension counts are bounded like the other post-processing
+    # contracts; field length (a mesh cell count) is not.
+    with pytest.raises(ValueError, match="at most 4096"):
+        derived_magnitude({f"c{i}": (0.0,) for i in range(4097)})
+    with pytest.raises(ValueError, match="at most 4096"):
+        derived_vector_magnitude([[0.0] * 4097])
+    with pytest.raises(ValueError, match="at most 4096"):
+        derived_sum(*[(0.0,)] * 4097)
+    assert derived_sum((1.0,) * 100_000) == (1.0,) * 100_000

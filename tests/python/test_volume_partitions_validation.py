@@ -1,5 +1,8 @@
 """Volume tile reader rejects degenerate/inverted cells and malformed types."""
 
+import os
+from dataclasses import replace
+
 import h5py
 import numpy as np
 import pytest
@@ -376,3 +379,62 @@ def test_hostile_arguments_and_direct_construction(tmp_path):
     ):
         with pytest.raises(ValueError, match="volume partition"):
             VolumePartition(**{**base, **change})
+
+
+def test_volume_partition_preserves_pre_epoch_mtime(tmp_path):
+    path = _write(
+        tmp_path / "archived.h5", [(0, 0, 0), (1, 0, 0), (0, 1, 0), (0, 0, 1)]
+    )
+    timestamp = -86400 * 10**9
+    try:
+        os.utime(path, ns=(timestamp, timestamp))
+    except (OSError, OverflowError):
+        pytest.skip("filesystem does not permit pre-epoch timestamps")
+    source_stat = path.stat()
+    if source_stat.st_mtime_ns >= 0:
+        pytest.skip("filesystem does not preserve pre-epoch timestamps")
+    tile = read_volume_partition(path, 0, count=1, field="/fields/scalar/T")
+    assert tile.source_identity == (
+        source_stat.st_dev,
+        source_stat.st_ino,
+        source_stat.st_size,
+        source_stat.st_mtime_ns,
+    )
+    assert tile.total_cells == 1
+    assert np.array_equal(tile.field_values, [1.0])
+
+
+@pytest.mark.parametrize("mtime", [-(2**63), -1, 0, 2**63 - 1])
+def test_volume_partition_source_identity_accepts_signed_mtime(tmp_path, mtime):
+    path = _write(
+        tmp_path / "identity.h5", [(0, 0, 0), (1, 0, 0), (0, 1, 0), (0, 0, 1)]
+    )
+    tile = read_volume_partition(path, 0, count=1)
+    assert replace(tile, source_identity=(1, 2, 3, mtime)).source_identity == (
+        1,
+        2,
+        3,
+        mtime,
+    )
+
+
+@pytest.mark.parametrize(
+    "identity",
+    [
+        (-1, 2, 3, -1),
+        (1, -2, 3, -1),
+        (1, 2, -3, -1),
+        (2**63, 2, 3, 0),
+        (1, 2**63, 3, 0),
+        (1, 2, 2**63, 0),
+        (1, 2, 3, -(2**63) - 1),
+        (1, 2, 3, 2**63),
+    ],
+)
+def test_volume_partition_source_identity_rejects_bad_component(tmp_path, identity):
+    path = _write(
+        tmp_path / "bad-identity.h5", [(0, 0, 0), (1, 0, 0), (0, 1, 0), (0, 0, 1)]
+    )
+    tile = read_volume_partition(path, 0, count=1)
+    with pytest.raises(ValueError, match="source identity"):
+        replace(tile, source_identity=identity)

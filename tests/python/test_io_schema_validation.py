@@ -151,3 +151,50 @@ def test_recorded_unmapped_convection_is_not_double_reported():
     assert validate_numerical_selection(scheme) == [
         "unmapped numerical setting for convection: 'JST'"
     ]
+
+
+def test_hostile_numeric_hooks_and_unbounded_text_fail_closed():
+    class HostileFloat(float):
+        def __float__(self):
+            raise RuntimeError("boom")
+
+    class HostileIndex:
+        def __index__(self):
+            raise RuntimeError("boom")
+
+    with pytest.raises(ValidationError):
+        MaterialSpec(density=HostileFloat(1.2))
+    with pytest.raises(ValidationError):
+        NumericalScheme(max_iterations=HostileIndex())
+    # Native int/size_t fields cannot hold these; the JSON cast would
+    # overflow instead of failing at construction.
+    with pytest.raises(ValidationError):
+        NumericalScheme(max_iterations=2**31)
+    with pytest.raises(ValidationError):
+        MeshMetadata(n_cells=2**63)
+    # Identifier text: no format/control characters, bounded length.
+    with pytest.raises(ValidationError):
+        BoundarySpec(patch_name="in\u202elet\nx")
+    with pytest.raises(ValidationError):
+        CaseSetup(physics_model="x" * 5000)
+    with pytest.raises(ValidationError):
+        CaseSetup(initial_condition={"scalar_fields": {"k\u202e": 1.0}})
+    # Collections are bounded like the neighbouring setup schema.
+    with pytest.raises(ValidationError):
+        MeshMetadata(cell_types=["tet"] * 100_001)
+    with pytest.raises(ValidationError):
+        CaseSetup(source_metadata={f"k{i}": "v" for i in range(100_001)})
+    # Python float() spellings the native parser rejects whole.
+    with pytest.raises(ValidationError):
+        NumericalScheme(residual_target="1_0")
+    with pytest.raises(ValidationError):
+        NumericalScheme(residual_target=" 1e-5")
+    with pytest.raises(ValidationError):
+        CaseSetup(gravity_vector="1_0 0 0")
+    with pytest.raises(ValidationError):
+        CaseSetup(gravity_vector="   ")
+    assert CaseSetup(gravity_vector="0\t0 -9.81").gravity_vector
+    # Free-form metadata values stay free: adapters store whole source
+    # dictionaries as JSON text there.
+    setup = CaseSetup(source_metadata={"raw": "line1\nline2 \u202e" + "x" * 5000})
+    assert setup.source_metadata["raw"].startswith("line1")

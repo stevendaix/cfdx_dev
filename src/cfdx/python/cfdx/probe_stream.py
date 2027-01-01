@@ -5,6 +5,7 @@ from __future__ import annotations
 import math
 import operator
 import re
+import unicodedata
 from dataclasses import dataclass
 
 _MARKER = "CFDX_PROBE_SAMPLE_V1"
@@ -16,22 +17,38 @@ _MAX_TOKEN_CHARS = 256
 _MAX_ITERATION = 2**64 - 1  # native size_t iteration counter
 
 
-def _validate_text(value: object, label: str, *, max_chars: int) -> str:
+def _exact_text(value: object) -> str | None:
+    """Return the stored text of a ``str`` (subclass) without dispatching
+    to overridden methods, or ``None`` for non-text values."""
     if not isinstance(value, str):
+        return None
+    return str.__str__(value)
+
+
+def _validate_text(value: object, label: str, *, max_chars: int) -> str:
+    # Judge and return the exact stored text: a hostile str subclass must
+    # neither bypass the checks through overridden __len__/__iter__/encode
+    # nor be stored as-is in the frozen sample (hash/eq would leak later).
+    text = _exact_text(value)
+    if text is None:
         raise TypeError(f"probe stream {label} must be a string")
-    if not value:
+    if not text:
         raise ValueError(f"probe stream {label} must not be empty")
-    if len(value) > max_chars:
+    if len(text) > max_chars:
         raise ValueError(f"probe stream {label} is too long")
     if any(
-        ord(character) < 0x20 or 0x7F <= ord(character) <= 0x9F for character in value
+        unicodedata.category(character) in {"Cc", "Cf", "Cs", "Zl", "Zp"}
+        for character in text
     ):
+        # Control, format (bidi override, zero-width, BOM) and line/paragraph
+        # separator characters would break or spoof the framing and the
+        # line-oriented consumers; the probe catalogue rejects them too.
         raise ValueError(f"probe stream {label} must not contain control characters")
     try:
-        value.encode("utf-8")
+        text.encode("utf-8")
     except UnicodeEncodeError as exc:
         raise ValueError(f"probe stream {label} must be valid UTF-8 text") from exc
-    return value
+    return text
 
 
 def _validate_token(value: object, label: str) -> str:
@@ -53,11 +70,12 @@ class ProbeStreamSample:
     value: float
 
     def __post_init__(self) -> None:
-        _validate_text(self.name, "name", max_chars=_MAX_NAME_BYTES)
-        if len(self.name.encode("utf-8")) > _MAX_NAME_BYTES:
+        name = _validate_text(self.name, "name", max_chars=_MAX_NAME_BYTES)
+        if len(name.encode("utf-8")) > _MAX_NAME_BYTES:
             raise ValueError("probe stream name is too long")
-        _validate_token(self.field, "field")
-        _validate_token(self.unit, "unit")
+        object.__setattr__(self, "name", name)
+        object.__setattr__(self, "field", _validate_token(self.field, "field"))
+        object.__setattr__(self, "unit", _validate_token(self.unit, "unit"))
         if isinstance(self.iteration, bool):
             raise TypeError("probe stream iteration must be an integer")
         try:
@@ -74,7 +92,13 @@ class ProbeStreamSample:
             if isinstance(raw, bool) or not isinstance(raw, (int, float)):
                 raise TypeError(f"probe stream {label} must be a real number")
             try:
-                number = float(raw)
+                # Exact slots: a hostile int/float subclass is judged on its
+                # stored value, never leaks its own __float__ exception.
+                number = (
+                    float.__float__(raw)
+                    if isinstance(raw, float)
+                    else int.__float__(raw)
+                )
             except OverflowError as exc:
                 raise ValueError(f"probe stream {label} must be finite") from exc
             if not math.isfinite(number):
@@ -90,8 +114,13 @@ def parse_probe_stream_line(line: str) -> ProbeStreamSample | None:
     Probe names are UTF-8 hex-encoded by the native solver so spaces, tabs and
     other text characters cannot alter the tab-delimited transport framing.
     """
-    if not isinstance(line, str):
+    # Normalize first: an overridden endswith/startswith/split on a str
+    # subclass must not turn unrelated output into a sample or inject
+    # hostile column objects.
+    exact_line = _exact_text(line)
+    if exact_line is None:
         raise TypeError("probe stream line must be a string")
+    line = exact_line
     # Tolerate one transport line terminator; embedded controls stay malformed.
     if line.endswith("\r\n"):
         line = line[:-2]

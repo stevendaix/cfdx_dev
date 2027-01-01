@@ -70,14 +70,14 @@ def test_asymmetric_operator_is_rejected():
 def test_split_rejects_stale_checksum_and_invalid_rows(tmp_path):
     path = tmp_path / "p.split"
     path.write_text(
-        "CFDX_PRESSURE_SPLIT_V1\n2 abcdef1234567890\n0x1p+0 0x0p+0\n0x2p+0 0x0p+0\n"
+        "CFDX_PRESSURE_SPLIT_V1\n2 abcdef1234567890\n0x1.0000000000000p+0 0x0.0p+0\n0x1.0000000000000p+1 0x0.0p+0\n"
     )
     with pytest.raises(ValueError, match="different captured CSR"):
         read_split(path, 2, "deadbeef12345678")
     high, low = read_split(path, 2, "abcdef1234567890")
     assert np.array_equal(high, [1.0, 2.0])
     assert np.array_equal(low, [0.0, 0.0])
-    path.write_text(path.read_text() + "0x1p+0 0x0p+0\n")
+    path.write_text(path.read_text() + "0x1.0000000000000p+0 0x0.0p+0\n")
     with pytest.raises(ValueError, match="extra"):
         read_split(path, 2, "abcdef1234567890")
 
@@ -112,20 +112,19 @@ def test_native_capture_checksum_is_recomputed_not_trusted(tmp_path):
     state = 14695981039346656037
     for byte in raw:
         state = ((state ^ byte) * 1099511628211) & ((1 << 64) - 1)
-    footer = f"{state:016x}"
+    footer = f"{state:x}"
     path = tmp_path / "case.cfdxlin"
-    lines = ["CFDX_LINEAR_REPLAY_V1", "1 0 0", "2 2 4 100", f"{bits(tolerance):016x}"]
+    lines = ["CFDX_LINEAR_REPLAY_V1", "1 0 0", "2 2 4 100", f"{bits(tolerance):x}"]
     lines.extend(f"{v:x}" for v in [0, 2, 4])
-    lines.extend(f"{col:x} {bits(value):016x}" for col, value in zip(columns, data))
-    lines.extend(f"{bits(b):016x} {bits(x):016x}" for b, x in zip(rhs, guess))
+    lines.extend(f"{col:x} {bits(value):x}" for col, value in zip(columns, data))
+    lines.extend(f"{bits(b):x} {bits(x):x}" for b, x in zip(rhs, guess))
     lines.append(footer)
     path.write_text("\n".join(lines) + "\n", encoding="ascii")
     a, b, _ = read_capture(path)
     verify_capture_checksum(path, a, b, footer)
     # A malicious/stale footer copied from the original must be rejected.
-    path.write_text(
-        path.read_text().replace(f"{bits(-1.0):016x}", f"{bits(-2.0):016x}", 1)
-    )
-    bad, bad_rhs, _ = read_capture(path)
+    path.write_text(path.read_text().replace(f"{bits(-1.0):x}", f"{bits(-2.0):x}", 1))
+    # The shared reader itself now verifies the fingerprint, so the
+    # tampered capture is rejected before any consumer can trust it.
     with pytest.raises(ValueError, match="checksum mismatch"):
-        verify_capture_checksum(path, bad, bad_rhs, footer)
+        read_capture(path)

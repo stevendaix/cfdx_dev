@@ -2814,18 +2814,42 @@ if(CFDX_BUILD_TESTS AND CFDX_ENABLE_BFS_V77_NATIVE_DIAGNOSTIC_TESTS)
     set_tests_properties(test_bfs_geometry_comparability_v78 PROPERTIES
         WORKING_DIRECTORY ${CMAKE_SOURCE_DIR}
         LABELS "bfs;v78;mesh;reference;fail-closed" TIMEOUT 25)
+    add_test(NAME test_bfs_geometry_comparability_v78_validation
+        COMMAND ${Python3_EXECUTABLE} -m unittest -q
+            tests.python.test_bfs_geometry_comparability_v78_validation)
+    set_tests_properties(test_bfs_geometry_comparability_v78_validation PROPERTIES
+        WORKING_DIRECTORY ${CMAKE_SOURCE_DIR}
+        LABELS "bfs;v78;mesh;reference;fail-closed;validation" TIMEOUT 60)
+    add_test(NAME test_bfs_mesh_comparison_plots_v78_validation
+        COMMAND ${Python3_EXECUTABLE} -m unittest -q
+            tests.python.test_bfs_mesh_comparison_plots_v78_validation)
+    set_tests_properties(test_bfs_mesh_comparison_plots_v78_validation PROPERTIES
+        WORKING_DIRECTORY ${CMAKE_SOURCE_DIR}
+        LABELS "bfs;v78;mesh;fail-closed;validation" TIMEOUT 60)
     add_test(NAME test_bfs_native_diagnostic_comparison_v77
         COMMAND ${Python3_EXECUTABLE} -m unittest -q
             tests.python.test_bfs_native_diagnostic_comparison_v77)
     set_tests_properties(test_bfs_native_diagnostic_comparison_v77 PROPERTIES
         WORKING_DIRECTORY ${CMAKE_SOURCE_DIR}
         LABELS "bfs;v77;native;comparison;fail-closed" TIMEOUT 35)
+    add_test(NAME test_bfs_native_diagnostic_comparison_v77_validation
+        COMMAND ${Python3_EXECUTABLE} -m unittest -q
+            tests.python.test_bfs_native_diagnostic_comparison_v77_validation)
+    set_tests_properties(test_bfs_native_diagnostic_comparison_v77_validation PROPERTIES
+        WORKING_DIRECTORY ${CMAKE_SOURCE_DIR}
+        LABELS "bfs;v77;native;comparison;fail-closed;validation" TIMEOUT 180)
     add_test(NAME test_bfs_wall_family_preflight_v77
         COMMAND ${Python3_EXECUTABLE} -m unittest -q
             tests.python.test_bfs_wall_family_preflight_v77)
     set_tests_properties(test_bfs_wall_family_preflight_v77 PROPERTIES
         WORKING_DIRECTORY ${CMAKE_SOURCE_DIR}
         LABELS "bfs;v77;wall;qualification;fail-closed" TIMEOUT 35)
+    add_test(NAME test_bfs_wall_family_preflight_v77_validation
+        COMMAND ${Python3_EXECUTABLE} -m unittest -q
+            tests.python.test_bfs_wall_family_preflight_v77_validation)
+    set_tests_properties(test_bfs_wall_family_preflight_v77_validation PROPERTIES
+        WORKING_DIRECTORY ${CMAKE_SOURCE_DIR}
+        LABELS "bfs;v77;wall;qualification;fail-closed;validation" TIMEOUT 60)
 endif()
 
 if(CFDX_BUILD_TESTS AND CFDX_ENABLE_BFS_V77_NATIVE_DIAGNOSTIC_TESTS AND Python3_Interpreter_FOUND)
@@ -2863,12 +2887,24 @@ if(CFDX_BUILD_TESTS AND CFDX_ENABLE_BFS_V79_PRECISION_AUDIT)
     set_tests_properties(test_bfs_pressure_precision_oracle_v79 PROPERTIES
         WORKING_DIRECTORY ${CMAKE_SOURCE_DIR}
         LABELS "bfs;v79;pressure;precision;fail-closed" TIMEOUT 30)
+    add_test(NAME test_bfs_pressure_precision_oracle_v79_validation
+        COMMAND ${Python3_EXECUTABLE} -m unittest -q
+            tests.python.test_bfs_pressure_precision_oracle_v79_validation)
+    set_tests_properties(test_bfs_pressure_precision_oracle_v79_validation PROPERTIES
+        WORKING_DIRECTORY ${CMAKE_SOURCE_DIR}
+        LABELS "bfs;v79;pressure;precision;fail-closed" TIMEOUT 30)
 endif()
 if(CFDX_BUILD_TESTS AND CFDX_ENABLE_BFS_V79_PRECISION_AUDIT)
     add_test(NAME test_bfs_pressure_face_defect_refine_v79
         COMMAND ${Python3_EXECUTABLE} -m unittest -q
             tests.python.test_bfs_pressure_face_defect_refine_v79)
     set_tests_properties(test_bfs_pressure_face_defect_refine_v79 PROPERTIES
+        WORKING_DIRECTORY ${CMAKE_SOURCE_DIR}
+        LABELS "bfs;v79;pressure;physical-face;fail-closed" TIMEOUT 30)
+    add_test(NAME test_bfs_pressure_face_defect_refine_v79_validation
+        COMMAND ${Python3_EXECUTABLE} -m unittest -q
+            tests.python.test_bfs_pressure_face_defect_refine_v79_validation)
+    set_tests_properties(test_bfs_pressure_face_defect_refine_v79_validation PROPERTIES
         WORKING_DIRECTORY ${CMAKE_SOURCE_DIR}
         LABELS "bfs;v79;pressure;physical-face;fail-closed" TIMEOUT 30)
 endif()
@@ -2879,6 +2915,20 @@ if(CFDX_BUILD_TESTS AND CFDX_ENABLE_BFS_V79_PRECISION_AUDIT)
     set_tests_properties(test_plot_bfs_pressure_v79 PROPERTIES
         WORKING_DIRECTORY ${CMAKE_SOURCE_DIR}
         LABELS "bfs;v79;pressure;comparison;fail-closed" TIMEOUT 30)
+    add_test(NAME test_plot_bfs_pressure_v79_validation
+        COMMAND ${Python3_EXECUTABLE} -m unittest -q
+            tests.python.test_plot_bfs_pressure_v79_validation)
+    set_tests_properties(test_plot_bfs_pressure_v79_validation PROPERTIES
+        WORKING_DIRECTORY ${CMAKE_SOURCE_DIR}
+        LABELS "bfs;v79;pressure;comparison;fail-closed" TIMEOUT 30)
+endif()
+if(CFDX_BUILD_TESTS AND CFDX_ENABLE_BFS_V79_PRECISION_AUDIT)
+    add_test(NAME test_plot_bfs_pressure_cell_defects_v79_validation
+        COMMAND ${Python3_EXECUTABLE} -m unittest -q
+            tests.python.test_plot_bfs_pressure_cell_defects_v79_validation)
+    set_tests_properties(test_plot_bfs_pressure_cell_defects_v79_validation PROPERTIES
+        WORKING_DIRECTORY ${CMAKE_SOURCE_DIR}
+        LABELS "bfs;v79;pressure;physical-face;fail-closed" TIMEOUT 30)
 endif()
 
 # V80: opt-in native high/low pressure defect refinement; simple algebraic
@@ -2905,6 +2955,12 @@ if(CFDX_BUILD_TESTS AND Python3_Interpreter_FOUND)
     set_tests_properties(test_bfs_native_v80_evidence PROPERTIES
         WORKING_DIRECTORY "${CMAKE_SOURCE_DIR}"
         LABELS "bfs;pressure;v80;physical;fail-closed" TIMEOUT 20)
+    add_test(NAME test_plot_bfs_native_v80_validation
+        COMMAND ${Python3_EXECUTABLE} -m unittest -q
+            tests.python.test_plot_bfs_native_v80_validation)
+    set_tests_properties(test_plot_bfs_native_v80_validation PROPERTIES
+        WORKING_DIRECTORY "${CMAKE_SOURCE_DIR}"
+        LABELS "bfs;pressure;v80;physical;fail-closed" TIMEOUT 60)
 endif()
 
 # V81 optional read-only SST progress instrumentation.
@@ -2922,6 +2978,18 @@ if(CFDX_BUILD_TESTS AND Python3_Interpreter_FOUND)
     set_tests_properties(test_bfs_sst_v81_evidence PROPERTIES
         WORKING_DIRECTORY "${CMAKE_SOURCE_DIR}"
         LABELS "sst;bfs;v81;provenance;fail-closed" TIMEOUT 20)
+    add_test(NAME test_plot_bfs_sst_v81_validation
+        COMMAND ${Python3_EXECUTABLE} -m unittest -q
+            tests.python.test_plot_bfs_sst_v81_validation)
+    set_tests_properties(test_plot_bfs_sst_v81_validation PROPERTIES
+        WORKING_DIRECTORY "${CMAKE_SOURCE_DIR}"
+        LABELS "sst;bfs;v81;provenance;fail-closed" TIMEOUT 60)
+    add_test(NAME test_run_bfs_sst_sensitivity_v81_validation
+        COMMAND ${Python3_EXECUTABLE} -m unittest -q
+            tests.python.test_run_bfs_sst_sensitivity_v81_validation)
+    set_tests_properties(test_run_bfs_sst_sensitivity_v81_validation PROPERTIES
+        WORKING_DIRECTORY "${CMAKE_SOURCE_DIR}"
+        LABELS "sst;bfs;v81;provenance;fail-closed" TIMEOUT 60)
 endif()
 
 # V82 opt-in SST spatial block trial, standalone fail-closed proof.
@@ -2938,6 +3006,18 @@ if(CFDX_BUILD_TESTS AND Python3_Interpreter_FOUND)
     set_tests_properties(test_bfs_sst_v82_evidence PROPERTIES
         WORKING_DIRECTORY "${CMAKE_CURRENT_SOURCE_DIR}"
         LABELS "sst;bfs;v82;provenance;fail-closed" TIMEOUT 20)
+    add_test(NAME test_plot_bfs_sst_v82_validation
+        COMMAND ${Python3_EXECUTABLE} -m unittest -q
+            tests.python.test_plot_bfs_sst_v82_validation)
+    set_tests_properties(test_plot_bfs_sst_v82_validation PROPERTIES
+        WORKING_DIRECTORY "${CMAKE_CURRENT_SOURCE_DIR}"
+        LABELS "sst;bfs;v82;provenance;fail-closed" TIMEOUT 60)
+    add_test(NAME test_run_bfs_sst_v82_first_transaction_validation
+        COMMAND ${Python3_EXECUTABLE} -m unittest -q
+            tests.python.test_run_bfs_sst_v82_first_transaction_validation)
+    set_tests_properties(test_run_bfs_sst_v82_first_transaction_validation PROPERTIES
+        WORKING_DIRECTORY "${CMAKE_CURRENT_SOURCE_DIR}"
+        LABELS "sst;bfs;v82;provenance;fail-closed" TIMEOUT 60)
 endif()
 
 # V83 bounded inexact outer-progress policy: never a final convergence certificate.

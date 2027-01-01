@@ -10,6 +10,10 @@ from dataclasses import dataclass
 
 _MAX_NAME = 1024
 _MAX_ITERATION = 2**64 - 1  # native size_t iteration counter
+# A solver line reports a handful of residuals; bound the distinct names so
+# a flooded line or direct construction cannot grow the monitor/session
+# artifacts without limit (same bound as the convergence-evidence metrics).
+_MAX_RESIDUALS = 4096
 
 
 def _valid_name(value: object) -> bool:
@@ -44,7 +48,8 @@ def _finite_number(value: object, label: str, *, non_negative: bool) -> float:
     if not math.isfinite(number) or (non_negative and number < 0):
         qualifier = "non-negative " if non_negative else ""
         raise ValueError(f"{label} must be a {qualifier}finite number")
-    return number
+    # Normalize -0.0 so artifacts never carry a signed zero.
+    return 0.0 if number == 0 else number
 
 
 @dataclass(frozen=True)
@@ -89,6 +94,8 @@ class SolverMetrics:
             name, value = pair
             if not _valid_name(name):
                 raise ValueError("residual name must be a non-empty token")
+            if name not in residuals and len(residuals) >= _MAX_RESIDUALS:
+                raise ValueError("residuals must contain at most 4096 names")
             residuals[name] = _finite_number(
                 value, f"residual {name!r}", non_negative=False
             )
@@ -127,8 +134,12 @@ class SolverMetricsParser:
     # Production solver completion reports "Iterations N" (plural), while
     # progress lines use "Iteration N". Accept both forms so the final
     # authoritative solver iteration is not lost by the monitor parser.
+    # A separator is required between the label and the digits: a glued
+    # token such as "iteration5" is a variable name, not a report (the
+    # time/CFL/residual labels likewise require '=' or ':').
     _ITERATION = re.compile(
-        r"\b(?:iterations?|iter)\s*(?:=|:)?\s*" + _ITERATION_VALUE, re.IGNORECASE
+        r"\b(?:iterations?|iter)(?:\s*(?:=|:)\s*|\s+)" + _ITERATION_VALUE,
+        re.IGNORECASE,
     )
     _TIME = re.compile(
         rf"\b(?:time|physical\s+time)\s*(?:=|:)\s*({_NUMBER}){_NUMBER_END}",
@@ -158,24 +169,42 @@ class SolverMetricsParser:
     )
 
     # "wall time", "cpu time" and "elapsed time" report run duration,
-    # not the physical time the session/monitor state tracks.
-    _NON_PHYSICAL_TIME_PREFIXES = ("wall", "cpu", "elapsed")
+    # not the physical time the session/monitor state tracks. The same
+    # words joined to "time" by a hyphen or through "clock"
+    # ("wall-clock time", "cpu-time") are the same duration report.
+    _DURATION_WORDS = frozenset({"wall", "cpu", "elapsed"})
+    _CLOCK_SEPARATOR = re.compile(r"[-_\s]")
 
     def parse(self, line: str) -> SolverMetrics | None:
         """Parse one line and return metrics when at least one is present."""
         if type(line) is not str:
             raise TypeError("line must be a string")
-        iteration = self._match_int(self._ITERATION, line)
+        # The last iteration report on the line wins, across both the
+        # generic label and the production trace token: an earlier
+        # "iter=N" must not shadow a later completion count
+        # ("Iterations N"), nor the reverse. Track match positions.
+        iteration: int | None = None
+        iteration_at = -1
+        for match in self._ITERATION.finditer(line):
+            iteration = int(match.group(1))
+            iteration_at = match.start()
         time = self._match_time(line)
         cfl = self._match_float(self._CFL, line)
 
         # Last value wins for a repeated name, matching the dict the
         # runner builds from these residuals; residual() must not
-        # return a stale first occurrence.
+        # return a stale first occurrence. New names past the bound are
+        # dropped (fail soft inside the runner output loop); slots are
+        # reserved for the production vocabulary below so a flood of
+        # generic tokens cannot crowd out the convergence evidence.
         residuals_by_name: dict[str, float] = {}
+        generic_cap = _MAX_RESIDUALS - 9
         for match in self._RESIDUAL.finditer(line):
             value = self._to_float(match.group(2))
-            if math.isfinite(value):
+            if math.isfinite(value) and (
+                match.group(1) in residuals_by_name
+                or len(residuals_by_name) < generic_cap
+            ):
                 residuals_by_name[match.group(1)] = value
 
         # The production solver's structured trace carries its own convergence
@@ -184,21 +213,21 @@ class SolverMetricsParser:
         # solver reports, rather than silently dropping them.
         for match in self._PROD_TRACE.finditer(line):
             if match.group("iteration") is not None:
-                iteration = int(match.group("iteration"))
+                if match.start() > iteration_at:
+                    iteration = int(match.group("iteration"))
+                    iteration_at = match.start()
             elif match.group("key") is not None:
                 value = self._to_float(match.group("value"))
-                if math.isfinite(value):
-                    residuals_by_name[match.group("key").lower()] = value
+                key = match.group("key").lower()
+                if math.isfinite(value) and (
+                    key in residuals_by_name or len(residuals_by_name) < _MAX_RESIDUALS
+                ):
+                    residuals_by_name[key] = value
 
         residuals = tuple(residuals_by_name.items())
         if iteration is None and time is None and cfl is None and not residuals:
             return None
         return SolverMetrics(iteration, time, cfl, residuals)
-
-    @staticmethod
-    def _match_int(pattern: re.Pattern[str], line: str) -> int | None:
-        match = pattern.search(line)
-        return int(match.group(1)) if match else None
 
     @staticmethod
     def _to_float(token: str) -> float:
@@ -210,31 +239,78 @@ class SolverMetricsParser:
             return math.inf
         return float(token.replace("D", "E").replace("d", "E"))
 
+    @classmethod
+    def _trailing_word(cls, line: str, end: int) -> tuple[str, int] | None:
+        """ASCII word ending at ``end`` (lowered) and its start, if short.
+
+        Only the duration vocabulary matters, so a run longer than the
+        longest word ("elapsed") is reported as no word instead of
+        scanning an unbounded token for every match on the line.
+        """
+        start = end
+        while start > 0 and end - start <= len("elapsed"):
+            character = line[start - 1]
+            if not (character.isascii() and character.isalnum()):
+                break
+            start -= 1
+        if start == end or end - start > len("elapsed"):
+            return None
+        if start > 0:
+            # A preceding character that lowers to [a-z0-9] (including
+            # exotics such as the Kelvin sign) glues the word to a
+            # longer token, which is not a duration label.
+            before = line[start - 1].lower()
+            if len(before) == 1 and before.isascii() and before.isalnum():
+                return None
+        return line[start:end].lower(), start
+
+    @classmethod
+    def _is_duration_time(cls, line: str, start: int) -> bool:
+        # Bounded suffix check: copying/lowering the whole line prefix
+        # for every "time=" match made a long line quadratic in the
+        # runner output loop (12 s for 8 000 "wall time=1" reports).
+        end = start
+        while end > 0 and line[end - 1] in " \t-_":
+            end -= 1
+        trailing = cls._trailing_word(line, end)
+        if trailing is None:
+            return False
+        word, word_start = trailing
+        if word in cls._DURATION_WORDS:
+            return True
+        if word != "clock":
+            return False
+        separator_end = word_start
+        while separator_end > 0 and cls._CLOCK_SEPARATOR.match(line[separator_end - 1]):
+            separator_end -= 1
+        if separator_end == word_start:
+            return False
+        before = cls._trailing_word(line, separator_end)
+        return before is not None and before[0] in cls._DURATION_WORDS
+
     def _match_time(self, line: str) -> float | None:
+        # Last valid report wins, as for iteration and residuals; a
+        # negative or non-finite time is not physical evidence and must
+        # neither hide a later valid report nor erase an earlier one.
+        result: float | None = None
         for match in self._TIME.finditer(line):
-            prefix = line[: match.start()].rstrip().lower()
-            if any(
-                prefix.endswith(word)
-                and (len(prefix) == len(word) or not prefix[-len(word) - 1].isalnum())
-                for word in self._NON_PHYSICAL_TIME_PREFIXES
-            ):
+            if self._is_duration_time(line, match.start()):
                 continue
             value = self._to_float(match.group(1))
-            # A negative or non-finite time is not physical evidence;
-            # keep scanning so it cannot hide a later valid report or
-            # crash the monitor/session state that consumes it.
             if math.isfinite(value) and value >= 0:
-                return value
-        return None
+                result = value
+        return result
 
     @classmethod
     def _match_float(cls, pattern: re.Pattern[str], line: str) -> float | None:
+        # Last valid report wins, as for iteration and residuals.
+        # Overflow such as 1e999 parses to inf and a negative CFL is
+        # meaningless; never propagate either into the
+        # session/monitor state, and do not let one hide or erase a
+        # valid report on the same line.
+        result: float | None = None
         for match in pattern.finditer(line):
             value = cls._to_float(match.group(1))
-            # Overflow such as 1e999 parses to inf and a negative CFL is
-            # meaningless; never propagate either into the
-            # session/monitor state, and do not let one hide a later
-            # valid report on the same line.
             if math.isfinite(value) and value >= 0:
-                return value
-        return None
+                result = value
+        return result
