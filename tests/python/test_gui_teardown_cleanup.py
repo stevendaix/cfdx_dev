@@ -79,3 +79,74 @@ def test_teardown_leaves_plain_widgets_and_menus_alone():
     plain.deleteLater()
     menu.deleteLater()
     app.processEvents()
+
+
+def test_teardown_survives_close_event_deleting_another_widget():
+    from conftest import _destroy_retained_top_level_widgets
+    from PySide6.QtWidgets import QMessageBox, QWidget
+    from shiboken6 import delete, isValid
+
+    app = _app()
+
+    class Window(QWidget):
+        victim = None
+
+        def closeEvent(self, event):
+            if self.victim is not None:
+                delete(self.victim)
+            super().closeEvent(event)
+
+    first, victim, last = Window(), Window(), Window()
+    first.victim = victim
+
+    class OrderedSnapshot:
+        """Use real Qt widgets and event processing with a deterministic order."""
+
+        def topLevelWidgets(self):
+            return [first, victim, last]
+
+        def processEvents(self):
+            app.processEvents()
+
+        def sendPostedEvents(self, *args):
+            app.sendPostedEvents(*args)
+
+    original_question = QMessageBox.question
+    _destroy_retained_top_level_widgets(OrderedSnapshot())
+
+    assert not any(isValid(widget) for widget in (first, victim, last))
+    assert QMessageBox.question is original_question
+
+
+def test_teardown_skips_core_application_in_isolated_process():
+    import os
+    import subprocess
+    import sys
+    from pathlib import Path
+
+    # QCoreApplication and QApplication cannot coexist in one process.
+    code = """
+from PySide6.QtCore import QCoreApplication
+from PySide6.QtWidgets import QApplication
+from conftest import _qt_top_level_cleanup
+app = QCoreApplication([])
+assert QApplication.instance() is app
+fixture = _qt_top_level_cleanup.__wrapped__()
+next(fixture)
+try:
+    next(fixture)
+except StopIteration:
+    pass
+else:
+    raise AssertionError("cleanup fixture did not finish")
+"""
+    process = subprocess.run(
+        [sys.executable, "-c", code],
+        cwd=Path(__file__).parent,
+        env=os.environ.copy(),
+        capture_output=True,
+        text=True,
+        timeout=30,
+        check=False,
+    )
+    assert process.returncode == 0, process.stderr

@@ -39,11 +39,13 @@ def _destroy_retained_top_level_widgets(app) -> None:
     """
     from PySide6.QtCore import QEvent, QTimer
     from PySide6.QtWidgets import QFrame, QMenu, QMessageBox, QWidget
+    from shiboken6 import isValid
 
     targets = [
         widget
         for widget in app.topLevelWidgets()
-        if widget.parent() is None
+        if isValid(widget)
+        and widget.parent() is None
         and type(widget) not in (QWidget, QMenu, QFrame)
         and type(widget).__name__ != "ViewBoxMenu"
     ]
@@ -65,8 +67,26 @@ def _destroy_retained_top_level_widgets(app) -> None:
     QMessageBox.question = staticmethod(_teardown_answer)
     try:
         for widget in targets:
-            for timer in widget.findChildren(QTimer):
-                timer.stop()
+            # A previous closeEvent or timer callback can destroy other Qt
+            # objects retained in the snapshot; never invoke dead wrappers.
+            if not isValid(widget):
+                continue
+            try:
+                timers = widget.findChildren(QTimer)
+            except RuntimeError:
+                if isValid(widget):
+                    raise
+                continue
+            for timer in timers:
+                if not isValid(timer):
+                    continue
+                try:
+                    timer.stop()
+                except RuntimeError:
+                    if isValid(timer):
+                        raise
+            if not isValid(widget):
+                continue
             try:
                 widget.close()
             except Exception:  # noqa: BLE001, S110 - teardown must not mask the test
@@ -89,10 +109,11 @@ def _qt_top_level_cleanup():
     yield
     # Only touch Qt when the test itself loaded it: non-GUI runs must
     # not import PySide6 (or fail where its system libraries are absent).
-    if "PySide6.QtWidgets" not in sys.modules:
+    widgets = sys.modules.get("PySide6.QtWidgets")
+    application = getattr(widgets, "QApplication", None)
+    if application is None:
         return
-    from PySide6.QtWidgets import QApplication
 
-    app = QApplication.instance()
-    if app is not None:
+    app = application.instance()
+    if isinstance(app, application):
         _destroy_retained_top_level_widgets(app)
