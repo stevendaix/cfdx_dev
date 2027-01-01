@@ -59,8 +59,11 @@ def test_native_sst_mismatch_blocks_reattachment(native_case):
 def test_pressure_pass_does_not_become_sst_pass(native_case):
     log = (
         "PRESSURE_HILO_PHYSICAL_FLUX iteration=1 corrector=0 "
-        "exact_relative=8.4e-14 stored_fp64_relative=8.5e-14 "
-        "alpha_p=0.1 accepted_iteration=0\n"
+        "exact_relative=8.4000000000000000e-14 "
+        "stored_fp64_relative=8.5000000000000000e-14 "
+        "alpha_p=1.0000000000000000e-01 "
+        "physical_pressure_low_max=1.0000000000000000e-16 "
+        "accepted_iteration=0\n"
     )
     result = mod.inspect(native_case, log, {"converged": False})
     assert result["pressure_substeps_pass_original_1e_11"]
@@ -75,10 +78,17 @@ def test_solver_claim_converged_without_wall_evidence_still_blocked(native_case)
 
 
 def test_bad_flux_or_nonfinite_is_not_promoted(native_case):
-    bad = "PRESSURE_HILO_PHYSICAL_FLUX exact_relative=3e-10 stored_fp64_relative=2e-10"
+    bad = (
+        "PRESSURE_HILO_PHYSICAL_FLUX iteration=1 corrector=0 "
+        "exact_relative=3.0000000000000000e-10 "
+        "stored_fp64_relative=2.0000000000000000e-10 "
+        "alpha_p=1.0000000000000000e-01 "
+        "physical_pressure_low_max=1.0000000000000000e-16 "
+        "accepted_iteration=0"
+    )
     assert not mod.inspect(native_case, bad)["pressure_substeps_pass_original_1e_11"]
     with pytest.raises(mod.BFSWallContractError):
-        mod.inspect(native_case, bad.replace("3e-10", "nan"))
+        mod.inspect(native_case, bad.replace("3.0000000000000000e-10", "nan"))
 
 
 def test_missing_walls_is_rejected(native_case):

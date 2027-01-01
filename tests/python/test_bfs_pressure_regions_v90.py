@@ -5,6 +5,15 @@ from pathlib import Path
 from scripts.audit_bfs_pressure_regions_v90 import accepted_iterations
 
 
+def commit(iteration, converged=0, qualified=0):
+    return (
+        f"GLOBAL_PROGRESS_COMMITTED_V85 iteration={iteration} "
+        f"committed={iteration} k_debt=0 omega_debt=0 merit=0.99 U=0.5 "
+        f"U_global=0.4 k=0.2 omega=0.01 p_continuity=1e-05 "
+        f"converged={converged} qualified={qualified}\n"
+    )
+
+
 class TestV90PressureAudit(unittest.TestCase):
     def write(self, text):
         tmp = tempfile.TemporaryDirectory()
@@ -19,8 +28,8 @@ class TestV90PressureAudit(unittest.TestCase):
         self.assertEqual(
             self.write(
                 "GLOBAL_PROGRESS_TRIAL_V85 iteration=1 accepted=1\n"
-                "GLOBAL_PROGRESS_COMMITTED_V85 iteration=1 committed=1 converged=0 qualified=0\n"
-                "GLOBAL_PROGRESS_COMMITTED_V85 iteration=2 committed=2 converged=0 qualified=0\n"
+                + commit(1)
+                + commit(2)
             ),
             [1, 2],
         )
@@ -31,15 +40,11 @@ class TestV90PressureAudit(unittest.TestCase):
 
     def test_reject_nonmonotone(self):
         with self.assertRaises(ValueError):
-            self.write(
-                "GLOBAL_PROGRESS_COMMITTED_V85 committed=1 converged=0 qualified=0\nGLOBAL_PROGRESS_COMMITTED_V85 committed=1 converged=0 qualified=0\n"
-            )
+            self.write(commit(1) + commit(1))
 
     def test_reject_certification(self):
         with self.assertRaises(ValueError):
-            self.write(
-                "GLOBAL_PROGRESS_COMMITTED_V85 committed=1 converged=1 qualified=1\n"
-            )
+            self.write(commit(1, converged=1, qualified=1))
 
 
 if __name__ == "__main__":

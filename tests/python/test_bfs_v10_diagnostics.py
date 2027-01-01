@@ -2,7 +2,6 @@
 
 from __future__ import annotations
 
-import csv
 import sys
 from pathlib import Path
 
@@ -98,43 +97,56 @@ def test_no_false_physical_result_when_not_converged(tmp_path):
     assert record["reynolds_shear_stresses"] == "NOT_EXPORTED_FROM_PRODUCTION_SOLVER"
 
 
+_FACE_HEADER = (
+    "face_id,owner,neighbour,patch,x_m,y_m,z_m,area_x_m2,area_y_m2,area_z_m2,"
+    "area_m2,mass_flux_kg_s,wall_normal_distance_m,wall_shear_x_Pa,"
+    "wall_shear_y_Pa,wall_shear_z_Pa,wall_shear_method,wall_y_plus_estimate,"
+    "owner_nu_t_over_nu"
+)
+
+
+def _face_row(face_id, *, x_m, area_x, area_y, tau_x):
+    """One producer-form lowerWall face row (thermohydraulic_observables.h)."""
+    return ",".join(
+        [
+            str(face_id),
+            "0",
+            "-1",
+            '"lowerWall"',
+            repr(x_m),
+            "0",
+            "0",
+            repr(area_x),
+            repr(area_y),
+            "0",
+            "1",
+            "0",
+            "0.0001",
+            repr(tau_x),
+            "0",
+            "0",
+            "first_order_one_sided_diagnostic",
+            "1.5",
+            "10",
+        ]
+    )
+
+
+def _write_faces(path, rows):
+    path.write_text("\n".join([_FACE_HEADER, *rows]) + "\n", encoding="utf-8")
+
+
 def test_downstream_horizontal_wall_crossing_only(tmp_path):
     faces = tmp_path / "faces.csv"
-    with faces.open("w", newline="") as f:
-        writer = csv.DictWriter(
-            f,
-            fieldnames=[
-                "patch",
-                "x_m",
-                "area_y_m2",
-                "area_m2",
-                "wall_shear_x_Pa",
-                "wall_shear_method",
-            ],
+    # A vertical face at x=0 must never create spurious reattachment.
+    rows = [_face_row(0, x_m=0, area_x=-1, area_y=0, tau_x=0)]
+    rows += [
+        _face_row(i, x_m=x * 0.0127, area_x=0, area_y=-1, tau_x=tau)
+        for i, (x, tau) in enumerate(
+            [(3, -3), (4, -2), (5, -1), (6, 1), (7, 2)], start=1
         )
-        writer.writeheader()
-        # A vertical face at x=0 must never create spurious reattachment.
-        writer.writerow(
-            {
-                "patch": "lowerWall",
-                "x_m": 0,
-                "area_y_m2": 0,
-                "area_m2": 1,
-                "wall_shear_x_Pa": 0,
-                "wall_shear_method": "first_order_one_sided_diagnostic",
-            }
-        )
-        for x, tau in [(3, -3), (4, -2), (5, -1), (6, 1), (7, 2)]:
-            writer.writerow(
-                {
-                    "patch": "lowerWall",
-                    "x_m": x * 0.0127,
-                    "area_y_m2": 1,
-                    "area_m2": 1,
-                    "wall_shear_x_Pa": tau,
-                    "wall_shear_method": "first_order_one_sided_diagnostic",
-                }
-            )
+    ]
+    _write_faces(faces, rows)
     r = cf_and_reattachment(faces, rho=1.2, u_ref=44.2, step_height=0.0127)
     assert r["reattachment_x_over_h_diagnostic"] == pytest.approx(5.5)
     assert len(r["cf_series"]) == 5
@@ -143,30 +155,13 @@ def test_downstream_horizontal_wall_crossing_only(tmp_path):
 
 def test_missing_reattachment_is_not_assumed(tmp_path):
     faces = tmp_path / "faces.csv"
-    with faces.open("w", newline="") as f:
-        writer = csv.DictWriter(
-            f,
-            fieldnames=[
-                "patch",
-                "x_m",
-                "area_y_m2",
-                "area_m2",
-                "wall_shear_x_Pa",
-                "wall_shear_method",
-            ],
-        )
-        writer.writeheader()
-        for x in (1, 2, 3, 4):
-            writer.writerow(
-                {
-                    "patch": "lowerWall",
-                    "x_m": x * 0.0127,
-                    "area_y_m2": 1,
-                    "area_m2": 1,
-                    "wall_shear_x_Pa": -2,
-                    "wall_shear_method": "first_order_one_sided_diagnostic",
-                }
-            )
+    _write_faces(
+        faces,
+        [
+            _face_row(i, x_m=x * 0.0127, area_x=0, area_y=-1, tau_x=-2)
+            for i, x in enumerate((1, 2, 3, 4))
+        ],
+    )
     r = cf_and_reattachment(faces, rho=1.2, u_ref=44.2, step_height=0.0127)
     assert r["reattachment_x_over_h_diagnostic"] is None
 
