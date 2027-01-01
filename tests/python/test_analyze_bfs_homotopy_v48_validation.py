@@ -28,7 +28,7 @@ import tempfile
 import unittest
 from pathlib import Path
 
-sys.path.insert(0, str(Path(__file__).resolve().parents[2] / "scripts"))
+sys.path.append(str(Path(__file__).resolve().parents[2] / "scripts"))
 from analyze_bfs_homotopy_v48 import inspect, main
 
 SCRIPT = Path(__file__).resolve().parents[2] / "scripts" / "analyze_bfs_homotopy_v48.py"

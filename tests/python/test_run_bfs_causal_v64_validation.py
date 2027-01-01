@@ -120,14 +120,14 @@ CAUSAL = [
 
 
 def load_module():
-    sys.path.insert(0, str(ROOT / "scripts"))
+    sys.path.append(str(ROOT / "scripts"))
     try:
         spec = importlib.util.spec_from_file_location("run_bfs_causal_v64", SCRIPT)
         module = importlib.util.module_from_spec(spec)
         spec.loader.exec_module(module)
         return module
     finally:
-        sys.path.pop(0)
+        sys.path.pop()
 
 
 class RunBfsCausalV64ValidationTest(unittest.TestCase):

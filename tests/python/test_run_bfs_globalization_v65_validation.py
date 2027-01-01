@@ -182,7 +182,7 @@ sys.exit(codes[kind])
 def load_module():
     # The historical script imports its sibling auditor by bare name, so
     # loading it the way `python3 scripts/...` does needs scripts/ on path.
-    sys.path.insert(0, str(ROOT / "scripts"))
+    sys.path.append(str(ROOT / "scripts"))
     try:
         spec = importlib.util.spec_from_file_location(
             "run_bfs_globalization_v65", SCRIPT
@@ -191,7 +191,7 @@ def load_module():
         spec.loader.exec_module(module)
         return module
     finally:
-        sys.path.pop(0)
+        sys.path.pop()
 
 
 def valid_setup():
