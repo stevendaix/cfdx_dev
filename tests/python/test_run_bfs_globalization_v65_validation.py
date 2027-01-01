@@ -22,6 +22,7 @@ from unittest import mock
 
 try:
     import h5py
+    import numpy as np
 except ImportError:  # pragma: no cover - exercised only without h5py
     h5py = None
 
@@ -294,6 +295,108 @@ class RunBfsGlobalizationV65ValidationTest(unittest.TestCase):
         return out
 
     # -- valid paths -----------------------------------------------------
+    @staticmethod
+    def native_attr(handle, name, payload):
+        """Use exactly case_write_attr_str's H5S_SCALAR / H5T_C_S1 + NUL."""
+        if name in handle.attrs:
+            del handle.attrs[name]
+        dtype = h5py.h5t.C_S1.copy()
+        dtype.set_size(len(payload) + 1)
+        space = h5py.h5s.create(h5py.h5s.SCALAR)
+        attr = h5py.h5a.create(handle.id, name.encode("ascii"), dtype, space)
+        attr.write(np.asarray(payload, dtype=f"S{len(payload) + 1}"), mtype=dtype)
+
+    def native_case(self):
+        with h5py.File(self.case, "r+") as handle:
+            for name in list(handle.attrs):
+                payload = handle.attrs[name].encode("utf-8")
+                self.native_attr(handle, name, payload)
+            handle.create_dataset("independent_sentinel", data=np.arange(12))
+        with h5py.File(self.case, "r") as handle:
+            for name in handle.attrs:
+                self.assertIs(type(handle.attrs[name]), np.bytes_)
+                self.assertEqual(handle.attrs.get_id(name).shape, ())
+        return hashlib.sha256(self.case.read_bytes()).hexdigest()
+
+    def test_native_scalar_case_preparation_preserves_other_data(self):
+        original = self.native_case()
+        for steps in (1, 40, 200):
+            for flag in (False, True):
+                with self.subTest(steps=steps, flag=flag):
+                    dest = self.root / f"native-{steps}-{flag}.h5"
+                    self.module.prepare_case(self.case, dest, steps, flag)
+                    self.assertEqual(
+                        hashlib.sha256(self.case.read_bytes()).hexdigest(), original
+                    )
+                    with h5py.File(dest) as handle, h5py.File(self.case) as source:
+                        for name in source.attrs:
+                            if name != "case_setup_json":
+                                self.assertEqual(handle.attrs[name], source.attrs[name])
+                                self.assertEqual(
+                                    handle.attrs.get_id(name).dtype,
+                                    source.attrs.get_id(name).dtype,
+                                )
+                        np.testing.assert_array_equal(
+                            handle["independent_sentinel"][:],
+                            source["independent_sentinel"][:],
+                        )
+                        setup = json.loads(handle.attrs["case_setup_json"])
+                        expected = valid_setup()
+                        expected["numerics"]["max_iterations"] = steps
+                        if flag:
+                            expected["numerics"]["raw_settings"].update(
+                                self.module.FLAGS
+                            )
+                        self.assertEqual(setup, expected)
+
+    def test_native_scalar_case_campaign(self):
+        original = self.native_case()
+        code, out = self.run_main(self.make_solver())
+        self.assertEqual(code, 0)
+        self.assertEqual(hashlib.sha256(self.case.read_bytes()).hexdigest(), original)
+        result = json.loads((out / "audit.json").read_text())
+        self.assertEqual(result["iterations_committed"], 40)
+        self.assertFalse(result["physical_qualification"])
+
+    def test_malformed_native_counts_and_nonscalar_counts_rejected(self):
+        for name, expected in (("n_cells", b"152"), ("n_faces", b"634")):
+            for bad in (
+                b"0" + expected,
+                b"+" + expected,
+                expected + b" ",
+                b" " + expected,
+                b"\xff",
+                expected + b".0",
+                b"0",
+                b"",
+            ):
+                with self.subTest(name=name, bad=bad):
+                    self.write_case(self.case)
+                    with h5py.File(self.case, "r+") as handle:
+                        self.native_attr(handle, name, bad)
+                    self.assert_rejected(execute=False)
+            # A native NULLTERM HDF5 value ends at its first NUL, so a
+            # suffix after that terminator is not exposed as part of the
+            # string. Use h5py's NULLPAD bytes for a genuinely visible
+            # interior NUL and verify that the parser refuses that value.
+            self.write_case(self.case)
+            with h5py.File(self.case, "r+") as handle:
+                handle.attrs[name] = np.bytes_(expected + b"\x00x")
+                self.assertEqual(handle.attrs[name], expected + b"\x00x")
+            self.assert_rejected(execute=False)
+            for bad in (
+                np.array([int(expected)], dtype=np.int64),
+                np.array([[int(expected)]], dtype=np.uint64),
+                np.array([expected], dtype="S4"),
+                np.bool_(True),
+                np.float64(int(expected)),
+            ):
+                with self.subTest(name=name, bad=repr(bad)):
+                    self.write_case(self.case)
+                    with h5py.File(self.case, "r+") as handle:
+                        handle.attrs[name] = bad
+                    self.assert_rejected(execute=False)
+
     def test_valid_prepare_only(self):
         code, out = self.run_main(execute=False)
         self.assertEqual(code, 0)

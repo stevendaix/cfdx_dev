@@ -207,11 +207,16 @@ def _attr_text(value: object, label: str) -> str:
 
 
 def _attr_count(value: object, label: str, expected: int) -> None:
-    # The C++ writer stores these as decimal strings; an exact integer
-    # attribute is the only other producer shape.  Floats such as 152.9
-    # must never truncate into the BFS152 topology.
-    if isinstance(value, bool):
-        raise ValueError(f"case attribute {label} is not an exact count")  # noqa: TRY004
+    # case_write_attr_str stores scalar fixed-length H5T_C_S1 strings.
+    # h5py exposes them as numpy.bytes_ (a bytes subclass); compare the
+    # canonical ASCII representation exactly, without numeric coercion.
+    # An exact scalar integer is the only other producer shape.
+    if isinstance(value, bool) or getattr(value, "shape", ()) != ():
+        raise ValueError(f"case attribute {label} is not an exact count")
+    if isinstance(value, bytes):
+        if value != str(expected).encode("ascii"):
+            raise ValueError("V65 currently only qualified for BFS152 topology")
+        return
     if isinstance(value, str):
         if value != str(expected):
             raise ValueError("V65 currently only qualified for BFS152 topology")

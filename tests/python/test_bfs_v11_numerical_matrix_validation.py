@@ -8,6 +8,7 @@ import sys
 from pathlib import Path
 
 import h5py
+import numpy as np
 import pytest
 
 ROOT = Path(__file__).resolve().parents[2]
@@ -372,3 +373,83 @@ def test_main_prepare_only_writes_bound_matrix(reference, tmp_path):
     assert payload["results"][0]["prepared"]["case_sha256"] == sha(
         out / "cases" / "simple_baseline.cfdx.h5"
     )
+
+
+def _native_scalar_attribute(handle, key, payload):
+    """Match case_write_attr_str: scalar, H5T_C_S1, length + NUL."""
+    if key in handle.attrs:
+        del handle.attrs[key]
+    dtype = h5py.h5t.C_S1.copy()
+    dtype.set_size(len(payload) + 1)
+    space = h5py.h5s.create(h5py.h5s.SCALAR)
+    attr = h5py.h5a.create(handle.id, key.encode("ascii"), dtype, space)
+    memory = np.asarray(payload, dtype=f"S{len(payload) + 1}")
+    attr.write(memory, mtype=dtype)
+
+
+@pytest.fixture
+def native_reference(reference, tmp_path):
+    import shutil
+
+    native = tmp_path / "native.cfdx.h5"
+    shutil.copy2(reference, native)
+    with h5py.File(native, "r+") as handle:
+        for key in list(handle.attrs):
+            value = handle.attrs[key]
+            if isinstance(value, str):
+                _native_scalar_attribute(handle, key, value.encode("utf-8"))
+    with h5py.File(native) as handle:
+        assert type(handle.attrs["case_setup_json"]) is np.bytes_
+        assert isinstance(handle.attrs["case_setup_json"], bytes)
+    return native
+
+
+@pytest.mark.parametrize("profile", list(v11.PROFILES))
+def test_native_fixed_length_case_preserves_physics(
+    native_reference, tmp_path, profile
+):
+    original_sha = sha(native_reference)
+    original_signature = case_physics_signature(native_reference)
+    output = tmp_path / f"{profile}.h5"
+    result = prepare_case(native_reference, output, profile, 1, sst_inner_budget=800)
+    assert result["physics_signature_sha256"] == original_signature
+    assert case_physics_signature(output) == original_signature
+    assert sha(native_reference) == original_sha
+    with h5py.File(native_reference) as before, h5py.File(output) as after:
+        for name in before.attrs:
+            if name != "case_setup_json":
+                assert before.attrs[name] == after.attrs[name]
+        for name in before:
+            assert np.array_equal(before[name][()], after[name][()])
+
+
+@pytest.mark.parametrize(
+    "payload",
+    [
+        b"\xff",
+        b'{"a":1,"a":2}',
+        b'{"a":NaN}',
+        b'{"a":1e999}',
+        b"[]",
+        b"",
+        b'{"a":',
+    ],
+)
+def test_native_fixed_length_invalid_setup_still_fails(native_reference, payload):
+    with h5py.File(native_reference, "r+") as handle:
+        _native_scalar_attribute(handle, "case_setup_json", payload)
+    with pytest.raises(ValueError):
+        case_physics_signature(native_reference)
+
+
+def test_native_fixed_length_compare_rewrites_only_settings(native_reference):
+    from compare_th03_v11 import _patch_case_setup
+
+    before = case_physics_signature(native_reference)
+    _patch_case_setup(str(native_reference), 100, True)
+    assert case_physics_signature(native_reference) == before
+    with h5py.File(native_reference) as handle:
+        setup = json.loads(handle.attrs["case_setup_json"])
+    raw = setup["numerics"]["raw_settings"]
+    assert raw["sst_transport_max_iterations"] == "100"
+    assert raw["sst_scale_aware_convergence"] == "true"
