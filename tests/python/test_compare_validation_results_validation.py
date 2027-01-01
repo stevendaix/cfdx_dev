@@ -110,6 +110,45 @@ class CompareValidationResultsTest(unittest.TestCase):
         # Non-numeric values in non-provenance columns stay rejected.
         self.assert_rejected(computed="case,Cd,notes\na,0.12,hello\n")
 
+    def test_nonzero_decimal_must_not_silently_underflow_to_zero(self):
+        for value in (
+            "1e-400",
+            "-1e-400",
+            "+2e-324",
+            "-2e-324",
+            ".01e-400",
+            "-9e-999999",
+        ):
+            with self.subTest(value=value, input="computed"):
+                self.assert_rejected(
+                    computed=f"case,Cd\na,{value}\n", reference="case,Cd\na,0\n"
+                )
+            with self.subTest(value=value, input="reference"):
+                self.assert_rejected(
+                    computed="case,Cd\na,0\n", reference=f"case,Cd\na,{value}\n"
+                )
+
+    def test_exact_zero_and_representable_subnormal_remain_valid(self):
+        for value in (
+            "0",
+            "-0.0",
+            "+0e-999999",
+            "0.000e500",
+            "5e-324",
+            "-5e-324",
+            "3e-324",
+        ):
+            with self.subTest(value=value), tempfile.TemporaryDirectory() as directory:
+                computed, reference = self.make_inputs(
+                    directory, f"case,Cd\na,{value}\n", "case,Cd\na,0\n"
+                )
+                result = self.run_cmp(computed, reference)
+                self.assertEqual(result.returncode, 0, result.stderr)
+                row = json.loads(result.stdout)["results"][0]
+                self.assertEqual(row["computed"], float(value))
+                self.assertEqual(row["absolute_error"], abs(float(value)))
+                self.assertIsNone(row["relative_error"])
+
     def test_bom_nul_non_utf8_and_bad_quoting_rejected_cleanly(self):
         for content in (
             b"\xef\xbb\xbfcase,Cd\na,0.12\n",

@@ -106,6 +106,15 @@ def read_csv(path: Path) -> dict[str, dict[str, float]]:
                 number = float(value)
                 if not math.isfinite(number):
                     raise ValueError(f"{path}:{row_number}: QoI '{name}' is not finite")
+                # A nonzero source decimal rounded all the way to binary64 zero
+                # would erase an error or change the zero-reference convention.
+                mantissa = value.lower().partition("e")[0]
+                if number == 0.0 and any(
+                    digit.isdecimal() and int(digit) != 0 for digit in mantissa
+                ):
+                    raise ValueError(
+                        f"{path}:{row_number}: QoI '{name}' underflows to zero"
+                    )
                 values[name] = number
             result[case] = values
     except csv.Error as exc:
