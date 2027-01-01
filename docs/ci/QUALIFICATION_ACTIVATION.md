@@ -6,8 +6,8 @@ Pour **suivre tous les cas en parallèle**, consulter aussi [le portefeuille tra
 
 1. Ouvrir **Actions > CFDX qualification - activate a profile**.
 2. Cliquer **Run workflow** et choisir **la branche / le HEAD a qualifier**.
-3. Choisir un **profil** (`naca`, `momentum`, `sst`, `thermal`, `wall-distance`,
-   `linalg`, `n9`, `ghia`, `smoke` ou `total`).
+3. Choisir un **profil** (`naca`, `bfs`, `momentum`, `sst`, `thermal`,
+   `wall-distance`, `linalg`, `n9`, `ghia`, `smoke` ou `total`).
 4. Choisir la **portee** : `quick` ou `extended`.
 5. Lancer. Les fichiers `plan.json`, `tests.txt`, `ctest.xml` et `timings.json`
    sont disponibles dans les **artifacts** du run cible.
@@ -33,6 +33,7 @@ Ajouter ensuite **une seule** etiquette au choix :
 |---|---|---|
 | `qualification:smoke` | Sentinelles numeriques | `extended` (= court pour smoke) |
 | `qualification:naca` | NACA 2D/3D, paroi, efforts/GCI | `extended` |
+| `qualification:bfs` | Backward-facing step, comparaison Armaly | `extended` |
 | `qualification:momentum` | Pression, Rhie-Chow, momentum | `extended` |
 | `qualification:sst` | k-omega SST et turbulence | `extended` |
 | `qualification:thermal` | Energie, CHT, P1/S2S, convection | `extended` |
@@ -128,6 +129,12 @@ reduit pas a `ctest` : utiliser le workflow complet pour les preuves finales.
 
 - `plan.json` consigne les tests primaires, prerequis, tests longs et le perimetre.
 - `tests.regex` contient des noms echappes et ancres (`^...$`).
+- Catalogue, manifeste CTest et evenement PR malformes (cles dupliquees,
+  proprietes dupliquees, `DISABLED` illisible, etiquettes absentes) =>
+  **FAIL** code 2, jamais une selection reduite ou un `none` devine. Un
+  profil inconnu est refuse avant tout `build`, y compris en `extended`.
+  Les tests `FIXTURES_CLEANUP` des fixtures requises sont selectionnes
+  comme prerequis, pour que plan et couverture JUnit concordent.
 - `ctest.xml` et `timings.json` recensent les tests reels ; un test attendu
   manque, passe en `skipped`, echoue ou est duplique => **FAIL**.
 - La selection d'un test de qualification n'est **pas** sa validation physique.

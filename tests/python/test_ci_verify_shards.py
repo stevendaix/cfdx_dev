@@ -24,9 +24,11 @@ def evidence(
         "suite_label": "long",
         "number_of_lanes": 2,
         "total_selected": 3,
+        "cost_policy": "observed CTestCostData when present, otherwise TIMEOUT "
+        "upper bound / 180s heuristic; not a runtime estimate",
         "lanes": [
-            {"index": 0, "test_count": 2, "tests": ["a", "b"]},
-            {"index": 1, "test_count": 1, "tests": ["c"]},
+            {"index": 0, "test_count": 2, "planning_weight": 2.0, "tests": ["a", "b"]},
+            {"index": 1, "test_count": 1, "planning_weight": 1.0, "tests": ["c"]},
         ],
     }
     for shard, names in enumerate((["a", "b"], ["c"])):

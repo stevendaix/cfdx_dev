@@ -119,6 +119,7 @@ class ValidateFichesContractTests(unittest.TestCase):
 
     def test_v9_bfs_campaign_report_is_exempt_from_method_fiche_template(self):
         with tempfile.TemporaryDirectory() as tmp:
+            write_fiche(Path(tmp))
             write_fiche(
                 Path(tmp),
                 name="50-bfs-multi-schur-qualification-v9.md",
@@ -128,6 +129,7 @@ class ValidateFichesContractTests(unittest.TestCase):
 
     def test_v10_bfs_diagnostics_report_is_exempt_from_method_fiche_template(self):
         with tempfile.TemporaryDirectory() as tmp:
+            write_fiche(Path(tmp))
             write_fiche(
                 Path(tmp),
                 name="51-bfs-six-schur-production-diagnostics-v10.md",
@@ -145,6 +147,7 @@ class ValidateFichesContractTests(unittest.TestCase):
         )
         for name in report_names:
             with self.subTest(name=name), tempfile.TemporaryDirectory() as tmp:
+                write_fiche(Path(tmp))
                 write_fiche(
                     Path(tmp), name=name, text="# BFS campaign evidence report\n"
                 )
@@ -177,6 +180,7 @@ class ValidateFichesContractTests(unittest.TestCase):
         )
         for name in report_names:
             with self.subTest(name=name), tempfile.TemporaryDirectory() as tmp:
+                write_fiche(Path(tmp))
                 write_fiche(
                     Path(tmp), name=name, text="# Historical campaign report\\n"
                 )
@@ -225,13 +229,14 @@ class RuleOfGoldOneContractTests(unittest.TestCase):
         self.assertIn(NUMERIC_CORE, errors[0])
 
     def test_numeric_change_with_changed_fiche_is_accepted(self):
+        # The referenced fiche must exist in the checked-out tree.
         changed = [NUMERIC_CORE, "docs/audits/11-rayonnement.md"]
-        errors = GATE.check_audit_gate(Path("/nonexistent"), changed, "")
+        errors = GATE.check_audit_gate(ROOT, changed, "")
         self.assertEqual(errors, [])
 
     def test_numeric_change_with_fiche_reference_in_body_is_accepted(self):
         body = "Audit reference: docs/audits/10-thermique-cht.md (approved)."
-        errors = GATE.check_audit_gate(Path("/nonexistent"), [NUMERIC_CORE], body)
+        errors = GATE.check_audit_gate(ROOT, [NUMERIC_CORE], body)
         self.assertEqual(errors, [])
 
     def test_invalid_fiche_reference_in_body_is_rejected(self):

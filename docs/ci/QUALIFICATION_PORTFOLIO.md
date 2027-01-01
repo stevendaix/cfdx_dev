@@ -92,10 +92,24 @@ python3 scripts/qualification_portfolio.py \
 ```
 
 L'option `--previous-report` affiche chaque changement de statut entre deux
-captures. `--strict-links` sert à contrôler les ancrages de test sur une
-configuration CMake **avec** les campagnes longues; `--require-evidence` est
-réservée à une porte de promotion de qualification physique, et doit échouer
-si un seul cas n'a pas ses preuves complètes.
+captures, y compris un cas retiré du registre. `--strict-links` sert à
+contrôler les ancrages de test sur une configuration CMake **avec** les
+campagnes longues, ancrages `existing_checks` du backlog compris;
+`--require-evidence` est réservée à une porte de promotion de qualification
+physique, et doit échouer si un seul cas n'a pas ses preuves complètes.
+
+Les entrées sont validées fail-closed : manifeste `ctestInfo` version 1,
+JUnit CTest réel (`status="disabled"` sans enfant résultat importé comme
+`DISABLED`, jamais comme erreur ni comme `PASS`; comptes déclarés
+`tests`/`failures`/`errors`/`skipped`/`disabled` cohérents avec les
+`testcase` présents quand ils sont déclarés; aucun `DOCTYPE`, quelle que
+soit l'encodage), registre schéma `1.0` et statuts de la `status_policy`,
+catalogue de liens à forme exacte. Les fichiers d'entrée, le dossier de
+preuves, le dossier de sortie et le résumé GitHub ne sont jamais suivis à
+travers un symlink; la CLI refuse abréviations, doublons d'options et
+valeurs vides. Un échec supprime l'ancien tableau du dossier de sortie
+(ou nomme les rapports périmés impossibles à supprimer) pour qu'un upload
+`always()` ne publie pas un `PASS` périmé.
 
 ## Plan de travail parallèle (sans attendre NACA)
 

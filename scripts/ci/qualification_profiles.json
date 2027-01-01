@@ -47,7 +47,7 @@
     {
       "id": "bfs",
       "label": "qualification:bfs",
-      "description": "Backward-facing-step: same mesh family and Armaly comparison only when physical gate runs; CTest alone is not qualification",
+      "description": "Backward-facing step, same mesh family; Armaly gate only, CTest alone is not qualification",
       "quick": [
         "test_bfs_quick"
       ],

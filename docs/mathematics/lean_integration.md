@@ -27,7 +27,9 @@ evidence on tested inputs; they are not a universal proof of all C++ executions.
   of Mathlib and all transitive Lake dependencies.
 - `formal/lean/CFDX/`: CFDX-owned formal definitions and theorems.
 - `scripts/check_lean_placeholders.py`: rejects explicit `sorry`, `admit`,
-  and local `axiom` declarations in CFDX-owned Lean source.
+  direct `sorryAx` use, and local `axiom` declarations in CFDX-owned Lean
+  source (`formal/lean/CFDX.lean` and `formal/lean/CFDX/**/*.lean`);
+  mentions inside comments and string literals are not violations.
 - `.github/workflows/lean-verification.yml`: independent GitHub Actions job.
 
 ## Local build

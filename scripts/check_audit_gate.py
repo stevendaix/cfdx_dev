@@ -4,26 +4,39 @@ Modes
 -----
 1. --validate-fiches
    Structural validation of every docs/audits/*.md fiche methode:
-   numbered sections 1..7, evidence header, at least one DOI/ISBN reference.
-   Numerical-method fiches must additionally carry the exact math-section
-   titles (2: formulation continue, 3: discretisation Volume Fini, 4:
-   traitement des frontieres, 5: pieges connus). Non-method fiches
-   (oracles/benchmark catalogue, reference-code policy) are exempt from the
-   math-title check but keep the numbered structure, Statut header and
-   DOI/ISBN requirements.
+   numbered sections 1..7 as line-anchored headings, in order, exactly
+   once, outside fenced code blocks; an anchored Statut header line; at
+   least one DOI/ISBN reference. Numerical-method fiches must
+   additionally carry the exact math-section titles (2: formulation
+   continue, 3: discretisation Volume Fini, 4: traitement des
+   frontieres, 5: pieges connus) as heading prefixes (a free suffix
+   after the title is accepted, as in the current fiches). Non-method
+   fiches (oracles/benchmark catalogue, reference-code policy) are
+   exempt from the math-title check but keep the numbered structure,
+   Statut header and DOI/ISBN requirements. Only README.md and
+   _FICHE_METHODE_TEMPLATE.md are exempt by name, plus the consolidated
+   reports in NON_FICHE_REPORTS; at least one fiche methode must remain
+   after those exemptions, and fiches must be regular, non-symlink,
+   lowercase-.md files directly under docs/audits/.
 2. --changed-files <file-list> [--pr-body <file>]
-   Rule of Gold 1: any change under src/ (numerical core) must be accompanied
-   by a reference to an approved fiche in docs/audits/ (either a changed
-   docs/audits/*.md file in the same PR, or an explicit docs/audits/... path
-   mentioned in the PR body).
+   Rule of Gold 1: any change under the numerical core must be
+   accompanied by a reference to an approved fiche methode in
+   docs/audits/ (either a changed fiche in the same PR, or an explicit
+   docs/audits/... path mentioned in the PR body). The referenced
+   fiche must exist as a regular file in the checked-out tree and be a
+   method fiche: a nonexistent, deleted, report, README, template or
+   non-method path does not satisfy the rule.
 
+At least one mode is required; --pr-body requires --changed-files.
 Exit code 1 on any violation (CI gate). Pure stdlib, Python >= 3.9.
 """
 
 from __future__ import annotations
 
 import argparse
+import posixpath
 import re
+import stat
 import sys
 from pathlib import Path
 
@@ -52,6 +65,13 @@ SECTION7_VARIANTS = (
 NON_METHOD_FICHES = {
     "07-benchmarks-references.md",
     "08-codes-de-reference.md",
+}
+# The only non-fiche Markdown files allowed directly under docs/audits/.
+# Any other README-like or underscore-prefixed name is validated as a
+# fiche, so a draft cannot hide from the gate behind a naming trick.
+EXEMPT_NON_FICHES = {
+    "README.md",
+    "_FICHE_METHODE_TEMPLATE.md",
 }
 
 # Consolidated audit dossiers and active tracking registers are reports, not
@@ -106,61 +126,231 @@ NON_FICHE_REPORTS = {
 # backslash escapes ([.] for the dot, [0-9] for digits, etc.) so the
 # pattern cannot be damaged again by transport layers that strip raw
 # escape characters; matching behaviour is identical to the escaped form.
-REF_PATTERN = re.compile(
-    r"(10[.][0-9]{4,9}/[0-9A-Za-z._()/-]+|ISBN[s: ]*[-0-9][0-9 -]{8,16})",
-    re.IGNORECASE,
+# A DOI suffix must contain at least one alphanumeric character (a
+# punctuation-only suffix such as "10.1016/." is not a reference), and
+# an ISBN must carry exactly 10 or 13 digits (checked in _has_reference;
+# checksums are not verified, some fiches carry ISBN typos).
+DOI_PATTERN = re.compile(
+    r"(?<![0-9A-Za-z])10[.][0-9]{4,9}/"
+    r"(?=[0-9A-Za-z._()/-]*[0-9A-Za-z])[0-9A-Za-z._()/-]+"
 )
+ISBN_PATTERN = re.compile(r"ISBN[s: ]*[-0-9][0-9 -]{8,16}", re.IGNORECASE)
+REF_PATTERN = DOI_PATTERN
 NUMERIC_PREFIXES = (
     "src/cfdx/core/numerics/",
     "src/cfdx/core/linalg/",
     "src/cfdx/physics/",
 )
+NUMERIC_EXTENSIONS = (
+    ".h",
+    ".hpp",
+    ".hxx",
+    ".cpp",
+    ".cc",
+    ".cxx",
+    ".c",
+    ".cu",
+    ".cuh",
+    ".inl",
+    ".tpp",
+)
+# Bounded reads: the largest current fiche is under 1 MiB, a GitHub PR
+# body is capped at 65536 characters, and a changed-files list is a
+# plain path list. Anything larger is not a legitimate producer output.
+MAX_FICHE_BYTES = 16 * 1024 * 1024
+MAX_CHANGED_BYTES = 16 * 1024 * 1024
+MAX_BODY_BYTES = 4 * 1024 * 1024
+
+_NUMBERED_HEADING = re.compile(r"## ([1-7])[.]")
+_STATUT_HEADER = re.compile(r"(- )?([*][*])?Statut ?:")
+_BODY_FICHE_REF = re.compile(r"docs/audits/([A-Za-z0-9_.–-]+[.]md)(?![A-Za-z0-9_.-])")
+
+
+def _require_root(root: object) -> Path:
+    if not isinstance(root, (str, Path)):
+        raise TypeError("root must be a str or Path")
+    return Path(root)
+
+
+def _read_bounded(path: Path, limit: int) -> str:
+    """Read a regular, non-symlink UTF-8 file with a hard size bound.
+
+    Raises ValueError with a gate-readable message on any problem, so a
+    FIFO, symlink, directory or oversized input fails closed instead
+    of hanging or crashing the gate.
+    """
+    try:
+        info = path.lstat()
+    except OSError as exc:
+        raise ValueError(f"cannot read {path}: {exc.strerror or exc}") from exc
+    if stat.S_ISLNK(info.st_mode) or not stat.S_ISREG(info.st_mode):
+        raise ValueError(f"{path} is not a regular file")
+    if info.st_size > limit:
+        raise ValueError(f"{path} exceeds the {limit}-byte limit")
+    try:
+        raw = path.read_bytes()
+    except OSError as exc:
+        raise ValueError(f"cannot read {path}: {exc.strerror or exc}") from exc
+    if len(raw) > limit:
+        raise ValueError(f"{path} exceeds the {limit}-byte limit")
+    try:
+        return raw.decode("utf-8-sig")
+    except UnicodeDecodeError as exc:
+        raise ValueError(f"{path} is not valid UTF-8") from exc
+
+
+def _content_lines(text: str) -> list[str]:
+    """Lines outside fenced code blocks (``` or ~~~ fences)."""
+    lines: list[str] = []
+    in_fence = False
+    for line in text.splitlines():
+        if line.startswith(("```", "~~~")):
+            in_fence = not in_fence
+            continue
+        if not in_fence:
+            lines.append(line)
+    return lines
+
+
+def _has_reference(text: str) -> bool:
+    if DOI_PATTERN.search(text):
+        return True
+    for match in ISBN_PATTERN.finditer(text):
+        # Count only the identifier part after the ISBN label.
+        identifier = re.sub(r"^ISBN[s: ]*", "", match.group(0), flags=re.IGNORECASE)
+        digits = [c for c in identifier if c.isdigit() or c in "Xx"]
+        if len(digits) in (10, 13):
+            return True
+    return False
 
 
 def validate_fiches(root: Path) -> list[str]:
+    root = _require_root(root)
     errors: list[str] = []
     audit_dir = root / "docs" / "audits"
-    fiches = sorted(
-        p
-        for p in audit_dir.glob("*.md")
-        if not p.name.startswith("README") and not p.name.startswith("_")
-    )
-    if not fiches:
+    for component in (root / "docs", audit_dir):
+        if component.is_symlink():
+            return [f"{component} is a symlink, not a directory in the repository"]
+    if not audit_dir.is_dir():
         return ["docs/audits contains no fiche methode"]
-    for fiche in fiches:
-        if fiche.name in NON_FICHE_REPORTS:
+    validated = 0
+    for entry in sorted(audit_dir.iterdir(), key=lambda p: p.name):
+        if entry.is_dir() and not entry.is_symlink():
+            for nested in sorted(entry.rglob("*")):
+                if nested.name.lower().endswith(".md"):
+                    errors.append(
+                        f"{nested.relative_to(root)}: fiche methode files must "
+                        "live directly under docs/audits/"
+                    )
             continue
-        text = fiche.read_text(encoding="utf-8").replace(NBSP, " ")
+        if not entry.name.lower().endswith(".md"):
+            continue
+        if not entry.name.endswith(".md"):
+            errors.append(f"{entry.name}: fiche files must use a lowercase .md name")
+            continue
+        if entry.name in EXEMPT_NON_FICHES or entry.name in NON_FICHE_REPORTS:
+            continue
+        validated += 1
+        try:
+            text = _read_bounded(entry, MAX_FICHE_BYTES).replace(NBSP, " ")
+        except ValueError as exc:
+            errors.append(f"{entry.name}: {exc}")
+            continue
+        lines = _content_lines(text)
+        numbered = [
+            int(match.group(1))
+            for line in lines
+            if (match := _NUMBERED_HEADING.match(line))
+        ]
         for section in REQUIRED_NUMBERED_SECTIONS:
-            if section not in text:
-                errors.append(f"{fiche.name}: missing numbered section '{section}'")
-        if fiche.name not in NON_METHOD_FICHES:
-            for title in MATH_SECTION_TITLES:
-                if title not in text:
-                    errors.append(f"{fiche.name}: missing math section '{title}'")
-        if not any(variant in text for variant in SECTION7_VARIANTS):
-            errors.append(f"{fiche.name}: missing section 7 'Statut d'implémentation'")
-        if not REF_PATTERN.search(text):
+            if int(section[3]) not in numbered:
+                errors.append(f"{entry.name}: missing numbered section '{section}'")
+        if numbered != list(range(1, 8)) and all(n in numbered for n in range(1, 8)):
             errors.append(
-                f"{fiche.name}: no DOI or ISBN reference found (Rule of Gold 1)"
+                f"{entry.name}: numbered sections 1..7 must appear exactly "
+                f"once, in order (found {numbered})"
             )
-        if "Statut :" not in text and "Statut:" not in text:
-            errors.append(f"{fiche.name}: missing evidence header 'Statut'")
+        if entry.name not in NON_METHOD_FICHES:
+            for title in MATH_SECTION_TITLES:
+                if not any(line.startswith(title) for line in lines):
+                    errors.append(f"{entry.name}: missing math section '{title}'")
+        if not any(
+            line.startswith(variant) for line in lines for variant in SECTION7_VARIANTS
+        ):
+            errors.append(f"{entry.name}: missing section 7 'Statut d'implémentation'")
+        if not _has_reference(text):
+            errors.append(
+                f"{entry.name}: no DOI or ISBN reference found (Rule of Gold 1)"
+            )
+        if not any(_STATUT_HEADER.match(line) for line in lines):
+            errors.append(f"{entry.name}: missing evidence header 'Statut'")
+    if validated == 0:
+        errors.append("docs/audits contains no fiche methode")
     return errors
 
 
+def _is_approved_fiche(root: Path, name: str) -> bool:
+    """True when docs/audits/<name> is an existing method fiche."""
+    if (
+        not name.endswith(".md")
+        or "/" in name
+        or name in EXEMPT_NON_FICHES
+        or name in NON_METHOD_FICHES
+        or name in NON_FICHE_REPORTS
+    ):
+        return False
+    fiche = root / "docs" / "audits" / name
+    try:
+        info = fiche.lstat()
+    except OSError:
+        return False
+    return stat.S_ISREG(info.st_mode) and not stat.S_ISLNK(info.st_mode)
+
+
+def _normalise_changed_path(path: str) -> str:
+    """Normalise one git-diff path: unquote, then collapse ./ and ../."""
+    path = path.strip()
+    if len(path) >= 2 and path.startswith('"') and path.endswith('"'):
+        # git quotes paths containing special characters (core.quotepath)
+        # with C-style octal escapes, e.g. "src/.../caf\303\251.h".
+        raw = path[1:-1].encode("utf-8", "surrogateescape")
+        decoded = re.sub(
+            rb"\\([0-7]{3})",
+            lambda m: bytes([int(m.group(1), 8)]),
+            raw,
+        )
+        decoded = decoded.replace(b'\\"', b'"').replace(b"\\\\", b"\\")
+        path = decoded.decode("utf-8", "surrogateescape")
+    return posixpath.normpath(path)
+
+
 def check_audit_gate(root: Path, changed: list[str], body: str) -> list[str]:
+    root = _require_root(root)
+    if isinstance(changed, (str, bytes)) or not isinstance(changed, (list, tuple)):
+        raise TypeError("changed must be a list of paths")
+    if not all(isinstance(c, str) for c in changed):
+        raise TypeError("changed must be a list of paths")
+    if not isinstance(body, str):
+        raise TypeError("body must be a string")
     errors: list[str] = []
+    normalised = [_normalise_changed_path(c) for c in changed if c.strip()]
     numeric = [
         c
-        for c in changed
-        if c.startswith(NUMERIC_PREFIXES) and c.endswith((".h", ".cpp", ".cu", ".hpp"))
+        for c in normalised
+        if c.startswith(NUMERIC_PREFIXES) and c.lower().endswith(NUMERIC_EXTENSIONS)
     ]
     if not numeric:
         return errors
-    audit_files = [c for c in changed if c.startswith("docs/audits/")]
-    body_refs = re.findall(r"docs/audits/[A-Za-z0-9_.–-]+.md", body)
-    if not audit_files and not body_refs:
+    changed_fiches = [
+        c[len("docs/audits/") :]
+        for c in normalised
+        if c.startswith("docs/audits/")
+        and _is_approved_fiche(root, c[len("docs/audits/") :])
+    ]
+    body_fiches = [
+        name for name in _BODY_FICHE_REF.findall(body) if _is_approved_fiche(root, name)
+    ]
+    if not changed_fiches and not body_fiches:
         errors.append(
             "Rule of Gold 1 violation: this PR modifies the numerical core ("
             + ", ".join(numeric[:3])
@@ -171,15 +361,40 @@ def check_audit_gate(root: Path, changed: list[str], body: str) -> list[str]:
     return errors
 
 
-def main() -> int:
-    parser = argparse.ArgumentParser(description="CFDX audit gate")
-    parser.add_argument("--root", default=".", help="repository root")
-    parser.add_argument("--validate-fiches", action="store_true")
+class _OnceAction(argparse.Action):
+    """argparse action that rejects a repeated option instead of
+    silently keeping the last value."""
+
+    def __call__(self, parser, namespace, values, option_string=None):
+        if getattr(namespace, self.dest + "_seen", False):
+            parser.error(f"option {option_string} given more than once")
+        setattr(namespace, self.dest + "_seen", True)
+        if self.nargs == 0:
+            setattr(namespace, self.dest, True)
+        else:
+            setattr(namespace, self.dest, values)
+
+
+def main(argv: list[str] | None = None) -> int:
+    parser = argparse.ArgumentParser(description="CFDX audit gate", allow_abbrev=False)
     parser.add_argument(
-        "--changed-files", help="file containing one changed path per line"
+        "--root", default=".", action=_OnceAction, help="repository root"
     )
-    parser.add_argument("--pr-body", help="file containing the PR description")
-    args = parser.parse_args()
+    parser.add_argument("--validate-fiches", action=_OnceAction, nargs=0, default=False)
+    parser.add_argument(
+        "--changed-files",
+        action=_OnceAction,
+        help="file containing one changed path per line",
+    )
+    parser.add_argument(
+        "--pr-body", action=_OnceAction, help="file containing the PR description"
+    )
+    args = parser.parse_args(argv)
+
+    if not args.validate_fiches and not args.changed_files:
+        parser.error("no mode selected: pass --validate-fiches and/or --changed-files")
+    if args.pr_body and not args.changed_files:
+        parser.error("--pr-body requires --changed-files")
 
     root = Path(args.root)
     errors: list[str] = []
@@ -188,10 +403,20 @@ def main() -> int:
         errors.extend(validate_fiches(root))
 
     if args.changed_files:
-        raw_changed = Path(args.changed_files).read_text(encoding="utf-8")
-        changed = [line.strip() for line in raw_changed.splitlines() if line.strip()]
-        body = Path(args.pr_body).read_text(encoding="utf-8") if args.pr_body else ""
-        errors.extend(check_audit_gate(root, changed, body))
+        try:
+            raw_changed = _read_bounded(Path(args.changed_files), MAX_CHANGED_BYTES)
+            body = (
+                _read_bounded(Path(args.pr_body), MAX_BODY_BYTES)
+                if args.pr_body
+                else ""
+            )
+        except ValueError as exc:
+            errors.append(str(exc))
+        else:
+            changed = [
+                line.strip() for line in raw_changed.splitlines() if line.strip()
+            ]
+            errors.extend(check_audit_gate(root, changed, body))
 
     if errors:
         print("AUDIT GATE FAILED")

@@ -212,7 +212,7 @@ class ProfileTests(unittest.TestCase):
             ):
                 with self.subTest(status=raw):
                     junit.write_text(
-                        f'<testsuite><testcase name="a" status="{raw}"/></testsuite>'
+                        f'<testsuite><testcase name="a" time="1" status="{raw}"/></testsuite>'
                     )
                     guarded = subprocess.run(
                         [*cmd, "--require-names-file", str(names)],

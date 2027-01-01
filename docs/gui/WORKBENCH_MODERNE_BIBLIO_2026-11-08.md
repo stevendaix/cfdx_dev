@@ -30,7 +30,7 @@ python scripts/cfdx_qualification_status.py --status DIAGNOSTIC
 python scripts/cfdx_qualification_status.py --format json --query SST
 ```
 
-Le JSON expose `head_evidence: "unverified"`, sans inventer une exécution scientifique.
+Le JSON expose `head_evidence: "unverified"`, sans inventer une exécution scientifique. La CLI est stricte : options non abrégées et non dupliquées, valeurs non vides, registre fichier régulier (un lien symbolique vers un fichier régulier reste accepté ; FIFO/périphérique/répertoire refusés sans blocage), sortie UTF-8 même sous encodage ASCII.
 
 ### 1.2 Pipeline moderne non destructif
 

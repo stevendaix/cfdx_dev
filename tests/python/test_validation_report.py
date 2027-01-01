@@ -201,7 +201,7 @@ def test_latex_escape_does_not_reescape_generated_commands() -> None:
 def test_parse_vmfl036_reads_named_groups_and_last_result() -> None:
     output = """
 VMFL036_AXISYM RESULT level=coarse converged=false iterations=10 continuity=1e-4 momentum=2e-3 pcorr=3e-4 Cd_pressure=0.4 Cd_viscous=0.6 Cd_total=1.0 Cd_reference=1.2
-VMFL036_AXISYM RESULT level=medium converged=true iterations=25 continuity=1e-10 momentum=2e-9 pcorr=3e-8 Cd_pressure=0.5 Cd_viscous=0.7 Cd_total=1.2 Cd_reference=1.25
+VMFL036_AXISYM RESULT level=medium converged=true iterations=25 continuity=1e-10 momentum=2e-9 pcorr=3e-8 Cd_pressure=0.5 Cd_viscous=0.6 Cd_total=1.1 Cd_reference=1.0895
 VMFL036_AXISYMMETRIC_VALIDATION: PASS
 """.strip()
 
@@ -215,10 +215,10 @@ VMFL036_AXISYMMETRIC_VALIDATION: PASS
     assert result["momentum"] == 2e-9
     assert result["pressure_correction"] == 3e-8
     assert result["cd_pressure"] == 0.5
-    assert result["cd_viscous"] == 0.7
-    assert result["cd_total"] == 1.2
-    assert result["cd_reference"] == 1.25
-    assert abs(result["cd_relative_error"] - 0.04) < 1e-15
+    assert result["cd_viscous"] == 0.6
+    assert result["cd_total"] == 1.1
+    assert result["cd_reference"] == 1.0895
+    assert abs(result["cd_relative_error"] - 0.0105 / 1.0895) < 1e-15
     assert result["status"] == "PASS"
 
 

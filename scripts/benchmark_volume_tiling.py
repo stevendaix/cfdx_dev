@@ -9,7 +9,10 @@ from __future__ import annotations
 
 import argparse
 import json
+import os
+import re
 import resource
+import sys
 import tempfile
 import time
 from pathlib import Path
@@ -34,6 +37,8 @@ _FACES = np.asarray(
 
 
 def write_synthetic_grid(path: Path, n: int):
+    if isinstance(n, bool) or not isinstance(n, int):
+        raise TypeError("synthetic benchmark size must be an integer")
     if not 1 <= n <= 100_000:
         raise ValueError("synthetic benchmark size outside 1..100000")
     x = np.arange(n, dtype=np.float64)
@@ -93,27 +98,78 @@ def run_sizes(sizes: list[int], tile: int):
     return data
 
 
+_INT = re.compile(r"(0|[1-9][0-9]*)\Z")
+
+
+def _parse_sizes(raw: str) -> list[int]:
+    parts = raw.split(",")
+    if not parts or any(_INT.fullmatch(part) is None for part in parts):
+        raise ValueError("sizes must be canonical comma-separated integers")
+    sizes = [int(part) for part in parts]
+    if len(set(sizes)) != len(sizes):
+        raise ValueError("sizes must not contain duplicates")
+    return sizes
+
+
+def _write_output(path: Path, payload: str) -> None:
+    parent = path.parent
+    if parent != Path("."):
+        parent.mkdir(parents=True, exist_ok=True)
+        if parent.is_symlink() or not parent.is_dir():
+            raise ValueError("output parent must be a real directory")
+    if path.is_symlink() or path.exists():
+        raise ValueError("output already exists; refusing to overwrite")
+    fd, tmp_name = tempfile.mkstemp(dir=parent, prefix=".cfdx-tiles-", suffix=".tmp")
+    tmp = Path(tmp_name)
+    try:
+        with os.fdopen(fd, "w", encoding="utf-8") as stream:
+            stream.write(payload)
+        os.link(tmp, path)
+    finally:
+        tmp.unlink(missing_ok=True)
+
+
 def main(argv=None):
-    parser = argparse.ArgumentParser()
+    parser = argparse.ArgumentParser(allow_abbrev=False)
     parser.add_argument("--sizes", default="1000,10000")
-    parser.add_argument("--tile", type=int, default=128)
+    parser.add_argument("--tile", default="128")
     parser.add_argument("--output", type=Path)
-    args = parser.parse_args(argv)
-    sizes = [int(x) for x in args.sizes.split(",")]
-    if not sizes or any(n < args.tile or n > 100_000 for n in sizes):
-        parser.error("all synthetic sizes must satisfy tile <= size <= 100000")
-    data = {
-        "kind": "CFDX-VOLUME-TILE-IO-BENCHMARK",
-        "scope": "synthetic CPU I/O only",
-        "complete_gpu_certification": False,
-        "results": run_sizes(sizes, args.tile),
-    }
-    payload = json.dumps(data, indent=2, allow_nan=False) + "\n"
-    if args.output:
-        args.output.parent.mkdir(parents=True, exist_ok=True)
-        args.output.write_text(payload, encoding="utf-8")
-    else:
-        print(payload, end="")
+    argv = list(sys.argv[1:] if argv is None else argv)
+    seen = set()
+    for token in argv:
+        if token.startswith("--"):
+            name = token[2:].split("=", 1)[0]
+            if name in seen:
+                print(f"error: duplicate option --{name}", file=sys.stderr)
+                return 2
+            seen.add(name)
+    try:
+        args = parser.parse_args(argv)
+    except SystemExit as exc:
+        return int(exc.code or 0) if exc.code != 0 else 0
+    try:
+        if _INT.fullmatch(args.tile) is None:
+            raise ValueError("tile must be a canonical integer")
+        tile = int(args.tile)
+        if not 1 <= tile <= 512:
+            raise ValueError("tile must satisfy 1 <= tile <= 512")
+        sizes = _parse_sizes(args.sizes)
+        if any(n < tile or n > 100_000 for n in sizes):
+            raise ValueError("all synthetic sizes must satisfy tile <= size <= 100000")
+        data = {
+            "kind": "CFDX-VOLUME-TILE-IO-BENCHMARK",
+            "scope": "synthetic CPU I/O only",
+            "complete_gpu_certification": False,
+            "results": run_sizes(sizes, tile),
+        }
+        payload = json.dumps(data, indent=2, allow_nan=False) + "\n"
+        if args.output:
+            _write_output(args.output, payload)
+        else:
+            print(payload, end="")
+    except (OSError, RuntimeError, TypeError, ValueError) as exc:
+        print(f"error: {exc}", file=sys.stderr)
+        return 2
     return 0
 
 

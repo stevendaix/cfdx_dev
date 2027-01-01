@@ -141,7 +141,10 @@ acceptance benchmark is at least 1M, 10M and 50M cells, recording load latency,
 peak RSS, GPU memory, frame rate and selection/cut latency.
 
 The GUI CI also runs `scripts/benchmark_cfdx_hdf5_inspector.py` at logical
-sizes of 1M, 10M and 50M cells. The benchmark resolves the source package
+sizes of 1M, 10M and 50M cells. Sizes must be canonical, distinct cell
+counts of at least 16,667 (below that the fixture no longer exceeds the
+metadata-only preview limit), and `--output` must not already exist:
+rerunning onto an existing artifact is refused instead of overwriting it. The benchmark resolves the source package
 explicitly because `scripts/cfdx.py` otherwise shadows the importable `cfdx`
 package when Python executes scripts directly. It records metadata-inspection
 latency, bounded-sample latency, peak RSS, logical dataset bytes, physical
@@ -210,7 +213,9 @@ The GUI workflow also runs a deterministic 128 × 128 warped-quad probe and
 publishes `cfdx-surface-quality-report` as a JSON artifact. It verifies that
 all 16,384 faces are processed and that the known warped surface produces a
 nonzero warpage indicator. Its elapsed time is a CI smoke measurement, not a
-cross-machine performance claim.
+cross-machine performance claim. The probe accepts resolutions from 2 to 141
+(the analyzer's 20,000-face budget) and refuses to overwrite an existing
+output file, so a local rerun must remove the previous artifact first.
 
 ## Mesh Intelligence: volumetric mesh quality and local inspection
 
