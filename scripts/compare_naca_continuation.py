@@ -1,3 +1,4 @@
+#!/usr/bin/env python3
 """Validate independently produced CFDX NACA run summaries.
 
 The CSV is user-supplied (no in-repo producer), so it is parsed strictly

@@ -1,3 +1,4 @@
+#!/usr/bin/env python3
 """Independent sparse LU + iterative refinement precision audit, NOT a pressure solver patch.
 
 The certificate is the unscaled true Euclidean residual ||A*x-b||2/||b||2.

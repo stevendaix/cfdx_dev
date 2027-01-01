@@ -1,5 +1,6 @@
 import os
 import signal
+import subprocess
 import tempfile
 import unittest
 from pathlib import Path
@@ -23,6 +24,32 @@ class ValidationTest(unittest.TestCase):
     def assert_rejected(self, text):
         with tempfile.TemporaryDirectory() as directory, self.assertRaises(ValueError):
             analyze(write(directory, text))
+
+    @unittest.skipUnless(os.name == "posix", "POSIX executable script contract")
+    def test_executable_audit_cli_entrypoints(self):
+        root = Path(__file__).resolve().parents[2]
+        for name in (
+            "audit_pressure_precision_v15.py",
+            "audit_v17_pressure_wall.py",
+            "compare_naca_continuation.py",
+        ):
+            with self.subTest(script=name):
+                script = root / "scripts" / name
+                self.assertTrue(
+                    os.access(script, os.X_OK), "script lost executable mode"
+                )
+                self.assertEqual(
+                    script.read_bytes().splitlines()[0], b"#!/usr/bin/env python3"
+                )
+                result = subprocess.run(
+                    [str(script), "--help"],
+                    check=False,
+                    capture_output=True,
+                    text=True,
+                    timeout=30,
+                )
+                self.assertEqual(result.returncode, 0, result.stderr)
+                self.assertIn("usage:", result.stdout.lower())
 
     def test_valid_and_crlf(self):
         with tempfile.TemporaryDirectory() as directory:

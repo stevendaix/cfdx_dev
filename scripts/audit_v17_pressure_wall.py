@@ -1,3 +1,4 @@
+#!/usr/bin/env python3
 """CFDX V17: independent Rhie-Chow/patch and SST-wall evidence parser.
 
 Reports diagnostics ONLY. It never emits a physical convergence certificate.
