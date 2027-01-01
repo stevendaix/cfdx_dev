@@ -95,6 +95,36 @@ class AggregateValidationRunsTest(unittest.TestCase):
             with self.subTest(content=content):
                 self.assert_rejected({"a.csv": content})
 
+    def test_truncated_quoted_value_cannot_become_valid_evidence(self):
+        for content in (
+            'case,Cd\na,"0.1',
+            'case,Cd\na,"0.1"x\n',
+            '"case,Cd\na,0.1',
+        ):
+            with self.subTest(content=content):
+                self.assert_rejected({"a.csv": content}, needle="invalid CSV")
+        with tempfile.TemporaryDirectory() as directory:
+            runs = self.make_runs(directory, {"a.csv": 'case,Cd\na,"0.1'})
+            output = Path(directory) / "all.csv"
+            output.write_text("unchanged\n", encoding="utf-8")
+            result = self.run_agg(runs, output)
+            self.assertNotEqual(result.returncode, 0)
+            self.assertEqual(output.read_text(encoding="utf-8"), "unchanged\n")
+
+    def test_valid_quoted_fields_remain_supported(self):
+        with tempfile.TemporaryDirectory() as directory:
+            runs = self.make_runs(
+                directory,
+                {"a.csv": 'case,Cd,note\n"a","0.1","quoted ""text"", comma"\n'},
+            )
+            output = Path(directory) / "all.csv"
+            result = self.run_agg(runs, output)
+            self.assertEqual(result.returncode, 0, result.stderr)
+            self.assertEqual(
+                output.read_text(encoding="utf-8"),
+                'case,Cd,note,source_file\na,0.1,"quoted ""text"", comma",a.csv\n',
+            )
+
     def test_pattern_cannot_escape_input_dir(self):
         self.assert_rejected(
             {"a.csv": "case\na\n"},

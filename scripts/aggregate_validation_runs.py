@@ -40,7 +40,7 @@ def read_rows(path: Path) -> tuple[list[str], list[dict[str, str]]]:
     if "\x00" in text:
         raise ValueError(f"{path}: NUL byte in CSV input")
     try:
-        reader = csv.DictReader(io.StringIO(text, newline=""))
+        reader = csv.DictReader(io.StringIO(text, newline=""), strict=True)
         fieldnames = reader.fieldnames
         if not fieldnames or any(
             not name or name != name.strip() for name in fieldnames
