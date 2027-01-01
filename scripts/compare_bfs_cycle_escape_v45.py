@@ -3,6 +3,23 @@
 This is evidence for a bounded experimental Picard continuation, never a
 certificate of a fully converged BFS/NASA case. Each log must contain the
 initial A,b,x0 fingerprint and an explicit final execution marker.
+
+Only exact producer records are counted, in producer order. The V40
+fingerprint, V43 field samples, V44 trigger/predictor pair, V13 commits and
+the execution summary are validated by ``compare_bfs_period4_v44.extract``.
+On top of that, the trial log must carry, for every attempt of every
+iteration of one bounded window opened at the first four-cycle candidate:
+
+  COUPLED_PHASE_ESCAPE_V45 iteration=<> retry=<> triggered=<0|1>
+      remaining=<> beta=<> linear_candidate_certified=1
+      updated_linear_solution_certified=0 physical_qualified=0
+
+emitted after the V44 predictor of the same attempt and before that
+iteration's V43 field sample and V13 commit. ``triggered=1`` only on the
+attempts of the opening iteration (retries included); the baseline must
+contain no V45 event and no V44 intervention outside that opening
+iteration. The V13 merit may exceed every printed component: it also
+maxes the unprinted momentum global relative residual.
 """
 
 from __future__ import annotations
@@ -10,15 +27,115 @@ from __future__ import annotations
 import argparse
 import json
 import math
+import os
 import re
-from pathlib import Path
+import sys
 
-from compare_bfs_period4_v44 import extract, parse_pairs
+import compare_bfs_period4_v44 as _v44
+from compare_bfs_period4_v44 import extract
 
-_COMMITTED = re.compile(r"^GLOBAL_NONLINEAR_COMMITTED_V13\s+(.*)$", re.MULTILINE)
-_ESCAPE = re.compile(r"^COUPLED_PHASE_ESCAPE_V45\s+(.*)$", re.MULTILINE)
-_PERIOD = re.compile(r"^COUPLED_PERIOD4_FULL_V44\s+(.*)$", re.MULTILINE)
-_FINGERPRINT = re.compile(r"^COUPLED_MATRIX_FINGERPRINT_V40\s+(.*)$", re.MULTILINE)
+_MARKER = "COUPLED_PHASE_ESCAPE_V45"
+_EVENT_KEYS = (
+    "iteration",
+    "retry",
+    "triggered",
+    "remaining",
+    "beta",
+    "linear_candidate_certified",
+    "updated_linear_solution_certified",
+    "physical_qualified",
+)
+_COMPONENTS = ("U", "p_continuity", "k", "omega", "nut_closure", "merit")
+_PRINT_SLACK = 2e-5
+_BETA_RE = re.compile(r"(?:0|[1-9][0-9]*)(?:\.[0-9]+)?(?:[eE][+-]?[0-9]+)?\Z")
+_STEPS_RE = re.compile(r"(?:0|[1-9][0-9]*)\Z")
+
+
+def _physical_rows(text: str) -> dict[int, tuple[float, ...]]:
+    rows: dict[int, tuple[float, ...]] = {}
+    for line in text.split("\n"):
+        if not line.startswith("GLOBAL_NONLINEAR_COMMITTED_V13 "):
+            continue
+        raw = _v44._parse_record(
+            line, "GLOBAL_NONLINEAR_COMMITTED_V13", _v44._COMMITTED_KEYS
+        )
+        iteration = _v44._int_token(
+            raw["iteration"], "iteration", 1, _v44.MAX_ITERATION
+        )
+        vals = tuple(_v44._float_token(raw[key], key) for key in _COMPONENTS)
+        # Producer merit also maxes an unprinted component: it may exceed
+        # every printed component but must never hide one (rounding slack).
+        if vals[-1] + 1e-12 < (1 - 1e-5) * max(vals[:-1]):
+            raise ValueError("merit hides a reassembled physical component")
+        if iteration in rows:
+            raise ValueError("duplicate physical component row")
+        rows[iteration] = vals
+    return rows
+
+
+def _scan_events(text: str) -> list[dict]:
+    """Exact V45 records in producer position relative to other evidence."""
+    events: list[dict] = []
+    fingerprint = False
+    commits = 0
+    sampled: set[int] = set()
+    predictor_attempts: set[tuple[int, int]] = set()
+    summary = False
+    for line in text.split("\n"):
+        if _MARKER in line:
+            if summary or not fingerprint:
+                raise ValueError("V45 event outside the executed evidence")
+            raw = _v44._parse_record(line, _MARKER, _EVENT_KEYS)
+            if (
+                raw["linear_candidate_certified"] != "1"
+                or raw["updated_linear_solution_certified"] != "0"
+                or raw["physical_qualified"] != "0"
+            ):
+                raise ValueError(
+                    "V45 claimed a damped candidate was a linear/physical certificate"
+                )
+            event = {
+                "iteration": _v44._int_token(
+                    raw["iteration"], "iteration", 1, _v44.MAX_ITERATION
+                ),
+                "retry": _v44._int_token(raw["retry"], "retry", 0, 10_000),
+                "triggered": _v44._int_token(raw["triggered"], "triggered", 0, 1),
+                "remaining": _v44._int_token(raw["remaining"], "remaining", 1, 128),
+                "beta": _v44._float_token(raw["beta"], "beta", high=1.0),
+            }
+            if event["beta"] <= 0:
+                raise ValueError("V45 trial beta is not a bounded nonlinear damping")
+            if event["iteration"] != commits + 1:
+                raise ValueError("V45 window event out of producer order")
+            if event["iteration"] in sampled:
+                raise ValueError("V45 event after its field sample")
+            if (
+                event["triggered"]
+                and (
+                    event["iteration"],
+                    event["retry"],
+                )
+                not in predictor_attempts
+            ):
+                raise ValueError(
+                    "V45 damping not tied to coherent V44 full-phase predictor"
+                )
+            events.append(event)
+            continue
+        if line.startswith("COUPLED_MATRIX_FINGERPRINT_V40 "):
+            fingerprint = True
+        elif line.startswith("GLOBAL_NONLINEAR_COMMITTED_V13 "):
+            commits += 1
+        elif line.startswith("OUTER_FIELD_PERIOD_V43 "):
+            raw = _v44._parse_record(line, "OUTER_FIELD_PERIOD_V43", _v44._FIELD_KEYS)
+            sampled.add(
+                _v44._int_token(raw["iteration"], "iteration", 1, _v44.MAX_ITERATION)
+            )
+        elif line.startswith("COUPLED_PERIOD4_PREDICTOR_V43 "):
+            predictor_attempts.add(_v44._parse_predictor(line))
+        elif _v44._SUMMARY_RE.fullmatch(line):
+            summary = True
+    return events
 
 
 def compare(
@@ -29,60 +146,44 @@ def compare(
     steps: int,
     require_window: bool = True,
 ) -> dict:
-    if not (0.0 < requested_beta <= 1.0 and math.isfinite(requested_beta)):
+    if type(require_window) is not bool:
+        raise ValueError("invalid require_window argument")
+    if (
+        type(requested_beta) not in (int, float)
+        or not math.isfinite(requested_beta)
+        or not 0.0 < requested_beta <= 1.0
+    ):
         raise ValueError("requested V45 beta must be in (0,1]")
-    if not (1 <= steps <= 128):
+    requested_beta = float(requested_beta)
+    if type(steps) is not int or not 1 <= steps <= 128:
         raise ValueError("requested V45 window outside 1..128")
     a, b = extract(baseline), extract(variant)
     if a["initial"] != b["initial"]:
         raise ValueError("initial A,b,x0/shape fingerprint mismatch")
+    if _scan_events(baseline):
+        raise ValueError("baseline already used V45 cycle-escape damping")
+    physical_a, physical_b = _physical_rows(baseline), _physical_rows(variant)
+    if set(physical_a) != set(a["commits"]) or set(physical_b) != set(b["commits"]):
+        raise ValueError("physical component rows do not match committed states")
 
-    # Verify every independent physical component, not only max(components).
-    def physical_rows(text):
-        rows = {}
-        for match in _COMMITTED.finditer(text):
-            pairs = parse_pairs(match.group(1))
-            i = int(pairs["iteration"])
-            vals = tuple(
-                float(pairs[k])
-                for k in ("U", "p_continuity", "k", "omega", "nut_closure", "merit")
-            )
-            if i in rows or any(not math.isfinite(x) or x < 0 for x in vals):
-                raise ValueError("duplicate/nonfinite physical component row")
-            if not math.isclose(vals[-1], max(vals[:-1]), rel_tol=1e-9, abs_tol=1e-12):
-                raise ValueError(
-                    "merit inconsistent with reassembled physical components"
-                )
-            rows[i] = vals
-        return rows
-
-    physical_a, physical_b = physical_rows(baseline), physical_rows(variant)
-    events = [parse_pairs(m.group(1)) for m in _ESCAPE.finditer(variant)]
+    events = _scan_events(variant)
     if require_window and not events:
         raise ValueError("no V45 carrier window was actually executed")
-    triggered = [e for e in events if e.get("triggered") == "1"]
-    if require_window and not triggered:
+    triggered = [e for e in events if e["triggered"]]
+    if events and not triggered:
         raise ValueError("V45 damping was not triggered by a full committed orbit")
-    start = int(triggered[0]["iteration"]) if triggered else None
-    if len(triggered) > 1:
-        raise ValueError("multi-trigger V45 run requires window-by-window evidence")
+    start = triggered[0]["iteration"] if triggered else None
     if start is not None:
-        if start not in b["trigger_iterations"]:
+        if any(e["iteration"] != start for e in triggered):
+            raise ValueError("multi-trigger V45 run requires window-by-window evidence")
+        if set(b["trigger_iterations"]) != {start}:
             raise ValueError(
                 "V45 damping not tied to coherent V44 full-phase predictor"
             )
-        sample = b["commits"]
-        period = re.search(
-            r"^OUTER_FIELD_PERIOD_V43 iteration=" + str(start - 1) + r"\b([^\n]*)$",
-            variant,
-            re.MULTILINE,
-        )
-        if not period or "period_four_candidate=1" not in period.group(1):
-            raise ValueError(
-                "V45 trigger without preceding COMMITTED eight-field cycle"
-            )
+        if any(i != start for i in a["trigger_iterations"]):
+            raise ValueError("baseline V44 intervention outside the V45 window")
         if not all(i in a["commits"] for i in range(1, start)) or not all(
-            i in sample for i in range(1, start)
+            i in b["commits"] for i in range(1, start)
         ):
             raise ValueError("missing pre-intervention history")
         for i in range(1, start):
@@ -91,30 +192,27 @@ def compare(
                 raise ValueError(
                     "V45 changed a physical state BEFORE full-cycle detection"
                 )
+        # Every attempt of every committed window iteration is emitted.
+        last_window = min(start + steps - 1, max(b["commits"]))
+        covered = {e["iteration"] for e in events}
+        if covered != set(range(start, last_window + 1)):
+            raise ValueError("V45 carrier window coverage is incomplete")
+        attempts: dict[int, list[int]] = {}
+        for event in events:
+            attempts.setdefault(event["iteration"], []).append(event["retry"])
+        for retries in attempts.values():
+            if retries != list(range(len(retries))):
+                raise ValueError("V45 attempt sequence is not producer-coherent")
     for event in events:
-        if (
-            event.get("linear_candidate_certified") != "1"
-            or event.get("updated_linear_solution_certified") != "0"
-            or event.get("physical_qualified") != "0"
-        ):
-            raise ValueError(
-                "V45 claimed a damped candidate was a linear/physical certificate"
-            )
-        i = int(event["iteration"])
-        beta = float(event["beta"])
-        remaining = int(event["remaining"])
-        if not math.isfinite(beta) or not 0 < beta <= requested_beta:
+        i, beta = event["iteration"], event["beta"]
+        if beta > requested_beta * (1 + _PRINT_SLACK):
             raise ValueError("V45 trial beta is not a bounded nonlinear damping")
         if start is None or i < start or i >= start + steps:
             raise ValueError("V45 carrier damping leaked outside bounded window")
-        if remaining != start + steps - i:
+        if event["remaining"] != start + steps - i:
             raise ValueError("V45 remaining window contradicts accepted-state count")
-        if i > start and event.get("triggered") != "0":
-            raise ValueError("V45 re-trigger was not accounted for")
-        if (
-            i in b["commits"]
-            and event.get("retry") == "0"
-            and not math.isclose(beta, requested_beta, rel_tol=1e-12, abs_tol=1e-15)
+        if event["retry"] == 0 and abs(beta - requested_beta) > (
+            _PRINT_SLACK * requested_beta
         ):
             raise ValueError("first-attempt V45 beta differs from requested value")
     if require_window and start not in b["commits"]:
@@ -146,27 +244,74 @@ def compare(
     }
 
 
-def main() -> None:
-    p = argparse.ArgumentParser(description=__doc__)
-    p.add_argument("--baseline", type=Path, required=True)
-    p.add_argument("--trial", type=Path, required=True)
-    p.add_argument("--beta", type=float, required=True)
-    p.add_argument("--steps", type=int, required=True)
-    p.add_argument("--output", type=Path, required=True)
-    a = p.parse_args()
-    report = compare(
-        a.baseline.read_text(),
-        a.trial.read_text(),
-        requested_beta=a.beta,
-        steps=a.steps,
-    )
-    a.output.parent.mkdir(parents=True, exist_ok=True)
-    a.output.write_text(json.dumps(report, indent=2, sort_keys=True) + "\n")
+def _beta_argument(token: str) -> float:
+    if len(token) > 40 or _BETA_RE.fullmatch(token) is None:
+        raise argparse.ArgumentTypeError(f"invalid beta {token!r}")
+    return float(token)
+
+
+def _steps_argument(token: str) -> int:
+    if len(token) > 16 or _STEPS_RE.fullmatch(token) is None:
+        raise argparse.ArgumentTypeError(f"invalid steps {token!r}")
+    return int(token)
+
+
+def main(argv: list[str] | tuple[str, ...] | None = None) -> int:
+    if argv is not None and (
+        type(argv) not in (list, tuple) or not all(type(item) is str for item in argv)
+    ):
+        print("V45_COMPARE_ERROR: invalid argument list", file=sys.stderr)
+        return 2
+    tokens = list(sys.argv[1:] if argv is None else argv)
+    parser = _v44._Parser(description=__doc__, allow_abbrev=False)
+    parser.add_argument("--baseline", required=True)
+    parser.add_argument("--trial", required=True)
+    parser.add_argument("--beta", type=_beta_argument, required=True)
+    parser.add_argument("--steps", type=_steps_argument, required=True)
+    parser.add_argument("--output", required=True)
+    try:
+        seen: set[str] = set()
+        for token in tokens:
+            name = token.split("=", 1)[0]
+            if name.startswith("--"):
+                if name in seen:
+                    raise ValueError(f"duplicate option {name}")
+                seen.add(name)
+        args = parser.parse_args(tokens)
+        baseline_path = _v44._clean_path(args.baseline, "baseline")
+        trial_path = _v44._clean_path(args.trial, "trial")
+        output_path = _v44._clean_path(args.output, "output")
+        if os.path.abspath(baseline_path) == os.path.abspath(trial_path):
+            raise ValueError("baseline and trial must be distinct logs")
+        try:
+            baseline_info = baseline_path.lstat()
+            trial_info = trial_path.lstat()
+        except OSError as exc:
+            raise ValueError("missing or empty CFDX production log") from exc
+        if (baseline_info.st_dev, baseline_info.st_ino) == (
+            trial_info.st_dev,
+            trial_info.st_ino,
+        ):
+            raise ValueError("baseline and trial must be distinct logs")
+        report = compare(
+            _v44._read_log(baseline_path),
+            _v44._read_log(trial_path),
+            requested_beta=args.beta,
+            steps=args.steps,
+        )
+        payload = json.dumps(report, indent=2, sort_keys=True, allow_nan=False) + "\n"
+        _v44._write_output(output_path, (baseline_path, trial_path), payload)
+    except SystemExit as exc:  # --help
+        return int(exc.code or 0)
+    except (ValueError, OSError) as exc:
+        print(f"V45_COMPARE_ERROR: {exc}", file=sys.stderr)
+        return 2
     print(
         f"V45_COMPARE status={report['status']} first_trigger={report['first_trigger']} "
         f"trial_commits={report['trial_commits']} merit={report['trial_final_merit']:.8g}"
     )
+    return 0
 
 
 if __name__ == "__main__":
-    main()
+    sys.exit(main())
