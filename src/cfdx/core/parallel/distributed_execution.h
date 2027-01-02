@@ -5,6 +5,7 @@
 #include "cfdx/core/parallel/mesh_partitioner.h"
 
 #include <algorithm>
+#include <cmath>
 #include <cstdint>
 #include <limits>
 #include <stdexcept>
@@ -436,7 +437,7 @@ inline void write_dataset(hid_t file, const char* name,
 }
 
 inline void read_dataset(hid_t file, const char* name,
-                         DistributedCellField& state)
+                         DistributedCellField& state, MPI_Comm comm)
 {
     hid_t ds = H5Dopen2(file, name, H5P_DEFAULT);
     if (ds < 0) throw std::runtime_error(std::string("distributed HDF5: missing ") + name);
@@ -483,8 +484,16 @@ inline void read_dataset(hid_t file, const char* name,
     H5Sclose(ms);
     H5Sclose(fs);
     H5Dclose(ds);
-    if (status < 0)
+    // Resolve read status and finiteness collectively before any rank
+    // publishes values to the destination. A read failure takes precedence.
+    const int local_status = status < 0 ? 2 : (std::any_of(values.begin(), values.end(),
+        [](double value) { return !std::isfinite(value); }) ? 1 : 0);
+    int collective_status = 0;
+    MPI_Allreduce(&local_status, &collective_status, 1, MPI_INT, MPI_MAX, comm);
+    if (collective_status == 2)
         throw std::runtime_error(std::string("distributed HDF5: failed to read ") + name);
+    if (collective_status == 1)
+        throw std::runtime_error("distributed HDF5: nonfinite checkpoint field");
     for (std::size_t comp = 0; comp < state.dimension(); ++comp)
         for (std::size_t i = 0; i < state.local_size(); ++i)
             state(i, comp) = values[comp * state.local_size() + i];
@@ -572,7 +581,12 @@ inline void read_distributed_checkpoint(
     H5Sclose(ids_fs);
     H5Dclose(ids_ds);
 
-    detail::read_dataset(file, "field", state);
+    try {
+        detail::read_dataset(file, "field", state, comm);
+    } catch (...) {
+        H5Fclose(file);
+        throw;
+    }
     H5Fclose(file);
 }
 
