@@ -11,17 +11,25 @@ from analyze_bfs_fphys_v51 import audit
 class Evidence(unittest.TestCase):
     @classmethod
     def setUpClass(cls):
-        cls.baseline = "\n".join(
-            f"GLOBAL_NONLINEAR_COMMITTED_V13 iteration={i} merit={1 / i}"
-            for i in range(1, 4)
-        )
+        def v13(i):
+            return (
+                f"GLOBAL_NONLINEAR_COMMITTED_V13 iteration={i} U=0.4 "
+                "p_continuity=0.3 k=0.02 omega=0.03 nut_closure=0.1 "
+                "merit=0.4 converged=0 qualified=0"
+            )
+
+        cls.baseline = "\n".join(v13(i) for i in range(1, 4))
         cls.candidate = (
             "FPHYS_CANDIDATE_V51 iteration=1 retry=0 cells=2 entries=12 "
             "closed=1 replay_identical=1 flux_defect=1e-12 merit=0.2 "
             "continuity=0.1 k=0.02 omega=0.03 raw_u=1 raw_k=2 raw_omega=3 "
-            "qualified=0 committed=0"
+            "fingerprint=12345 qualified=0 committed=0"
         )
-        cls.parity = "FPHYS_PARITY_V51 iteration=1 max_normalized_gap=1e-14 qualified=0"
+        cls.parity = (
+            "FPHYS_PARITY_V51 iteration=1 max_normalized_gap=1e-14 "
+            "worst_block=0 worst_cell=1 legacy_fingerprint=12344 "
+            "candidate_fingerprint=12345 qualified=0"
+        )
         cls.cross = [
             (
                 f"FPHYS_CROSS_V51 iteration=1 column={i:d} Ux=1 Uy=1 Uz=0 "
@@ -29,11 +37,15 @@ class Evidence(unittest.TestCase):
             )
             for i in range(6)
         ]
-        cls.observed = (
-            cls.baseline
-            + "\n"
-            + "\n".join([cls.candidate] * 4 + [cls.parity] + cls.cross)
-        )
+        lines = []
+        for i in range(1, 4):
+            lines.append(cls.parity.replace("iteration=1", f"iteration={i}"))
+            lines.append(cls.candidate.replace("iteration=1", f"iteration={i}"))
+            lines += [
+                line.replace("iteration=1", f"iteration={i}") for line in cls.cross
+            ]
+            lines.append(v13(i))
+        cls.observed = "\n".join(lines)
 
     def test_valid(self):
         report = audit(self.observed, self.baseline, 3, True)
@@ -74,7 +86,7 @@ class Evidence(unittest.TestCase):
         )
 
     def test_mutation_baseline(self):
-        self.reject(self.observed.replace("iteration=3 merit=", "iteration=3 merit=9"))
+        self.reject(self.observed.replace("iteration=3 U=0.4", "iteration=3 U=0.9"))
 
     def reject(self, trial):
         with self.assertRaises(ValueError):

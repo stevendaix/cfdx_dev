@@ -132,10 +132,10 @@ class V39Orientations(unittest.TestCase):
                     ]
                 ),
             )
-            h5.create_dataset("cell_offsets", data=np.array([0, 1, 2]))
-            h5.create_dataset("cell_faces", data=np.array([0, 1]))
-            h5.create_dataset("face_offsets", data=np.array([0, 4, 8]))
-            h5.create_dataset("face_vertices", data=np.arange(8))
+            h5.create_dataset("cell_offsets", data=np.array([0, 1, 2], dtype=np.uint64))
+            h5.create_dataset("cell_faces", data=np.array([0, 1], dtype=np.uint64))
+            h5.create_dataset("face_offsets", data=np.array([0, 4, 8], dtype=np.uint64))
+            h5.create_dataset("face_vertices", data=np.arange(8, dtype=np.uint64))
         j = analyze(self.A, self.b, self.mp, self.kp, self.fp, mesh_file=mesh)
         self.assertTrue(j["mesh_geometry_used"])
         for row in j["largest_S_vs_Fp_row_norm_ratios"]:

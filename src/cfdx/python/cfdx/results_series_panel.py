@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import math
 import operator
+import unicodedata
 from pathlib import Path
 
 from PySide6.QtCore import Qt, QTimer, Signal
@@ -19,44 +20,58 @@ from PySide6.QtWidgets import (
 
 from .results_series import ResultFrame, ResultSeries
 
+# Same clean/bounded name contract as results_series: field names are
+# shown in the combo and status label, so format characters (bidi
+# overrides, zero-width) are rejected like control characters, and the
+# count/length caps keep a crafted file from flooding the combo box.
+_MAX_FIELD_NAME_CHARS = 1024
+_MAX_FIELDS = 4096
+_MAX_SOURCE_NAME_CHARS = 4096
+_MAX_ITERATION = 2**64 - 1
+_UNCLEAN_CATEGORIES = frozenset({"Cc", "Cf", "Cs", "Zl", "Zp"})
 
-def _clean_field(value: object) -> str:
+
+def _clean_field(value: object, max_chars: int = _MAX_FIELD_NAME_CHARS) -> str:
     if (
-        not isinstance(value, str)
+        type(value) is not str
         or not value.strip()
-        or any(ord(char) < 0x20 or ord(char) == 0x7F for char in value)
+        or len(value) > max_chars
+        or any(unicodedata.category(char) in _UNCLEAN_CATEGORIES for char in value)
     ):
-        raise ValueError(f"invalid result field name: {value!r}")
-    try:
-        value.encode("utf-8")
-    except UnicodeEncodeError as exc:
-        raise ValueError(f"invalid result field name: {value!r}") from exc
+        raise ValueError("invalid result field name")
     return value
 
 
 def _fields(values: object) -> tuple[str, ...]:
-    if isinstance(values, (str, bytes)) or not isinstance(values, (list, tuple)):
+    if type(values) not in (list, tuple):
         raise TypeError("result fields must be a list or tuple of names")
+    if len(values) > _MAX_FIELDS:
+        raise ValueError("too many result field names")
     fields = tuple(_clean_field(value) for value in values)
     if len(fields) != len(set(fields)):
         raise ValueError("result field names must be unique")
     return fields
 
 
-def _non_negative_int(value: object, what: str) -> int:
+def _non_negative_int(value: object, what: str, maximum: int | None = None) -> int:
     if isinstance(value, bool):
         raise TypeError(f"{what} must be an integer, not bool")
     try:
         result = operator.index(value)  # type: ignore[arg-type]
-    except TypeError as exc:
+    except Exception as exc:
         raise TypeError(f"{what} must be an integer") from exc
+    if type(result) is bool:
+        raise TypeError(f"{what} must be an integer, not bool")
+    result = int(result)
     if result < 0:
         raise ValueError(f"{what} must not be negative")
+    if maximum is not None and result > maximum:
+        raise ValueError(f"{what} is too large")
     return result
 
 
 def _physical_time(value: object, what: str = "result time") -> float:
-    if isinstance(value, bool) or not isinstance(value, (int, float)):
+    if type(value) not in (int, float):
         raise TypeError(f"{what} must be a finite non-negative number")
     try:
         result = float(value)
@@ -64,35 +79,55 @@ def _physical_time(value: object, what: str = "result time") -> float:
         raise ValueError(f"{what} must be a finite non-negative number") from exc
     if not math.isfinite(result) or result < 0:
         raise ValueError(f"{what} must be a finite non-negative number")
-    return result
+    return 0.0 if result == 0 else result
 
 
-def _validate_series(series: object) -> ResultSeries:
-    """Reject a malformed series before any widget or timer is mutated."""
+def _validate_series(series: object) -> tuple[ResultSeries, tuple[str, ...]]:
+    """Reject a malformed series before any widget or timer is mutated.
+
+    Returns the series with its field-name union, computed here from the
+    validated frames so loading never calls back into the series object
+    after the panel state has been swapped.
+    """
     if not isinstance(series, ResultSeries):
         raise TypeError("result series must be a ResultSeries")
-    if not isinstance(series.frames, tuple):
+    if type(series.frames) is not tuple:
         raise TypeError("result series frames must be a tuple")
+    paths: set[Path] = set()
+    names: set[str] = set()
     for position, frame in enumerate(series.frames):
         if not isinstance(frame, ResultFrame):
             raise TypeError("result series frames must be ResultFrame values")
         if not isinstance(frame.path, Path) or not frame.path.name:
             raise TypeError("result frame path must be a Path with a file name")
-        _clean_field(frame.path.name)
-        if _non_negative_int(frame.sequence, "result frame sequence") != position:
+        _clean_field(frame.path.name, _MAX_SOURCE_NAME_CHARS)
+        if frame.path in paths:
+            raise ValueError("result series frames must not contain duplicate paths")
+        paths.add(frame.path)
+        # Exact int, as ResultFrame construction enforces: a subclass
+        # stored past that contract could crash the status label format
+        # after the panel state has been swapped.
+        if type(frame.sequence) is not int or frame.sequence != position:
             raise ValueError("result frame sequence must match its position")
         if frame.time is not None:
             _physical_time(frame.time)
         if not isinstance(frame.complete, bool):
             raise TypeError("result frame complete flag must be a bool")
-        _fields(frame.fields)
+        names.update(_fields(frame.fields))
+        if len(names) > _MAX_FIELDS:
+            raise ValueError("too many result field names")
         if frame.iteration is not None:
-            _non_negative_int(frame.iteration, "result frame iteration")
-        if frame.time_source not in (None, "metadata", "filename"):
-            raise ValueError(f"unsupported result time source: {frame.time_source!r}")
+            if type(frame.iteration) is not int:
+                raise TypeError("result frame iteration must be an integer")
+            _non_negative_int(frame.iteration, "result frame iteration", _MAX_ITERATION)
+        if frame.time_source is not None and (
+            type(frame.time_source) is not str
+            or frame.time_source not in ("metadata", "filename")
+        ):
+            raise ValueError("unsupported result time source")
         if frame.time_source is not None and frame.time is None:
             raise ValueError("result time source requires a time value")
-    return series
+    return series, tuple(sorted(names))
 
 
 class ResultsSeriesPanel(QWidget):
@@ -127,11 +162,10 @@ class ResultsSeriesPanel(QWidget):
         self._sync_controls()
 
     def set_series(self, series: ResultSeries) -> None:
-        series = _validate_series(series)
+        series, names = _validate_series(series)
         previous_field = self.field.currentText()
         self.series = series
         self._checkpoint_status = None
-        names = series.field_names()
         self.field.blockSignals(True)
         try:
             self.field.clear()
@@ -166,9 +200,14 @@ class ResultsSeriesPanel(QWidget):
     ) -> None:
         """Expose fields from a standalone CFDX DAT checkpoint."""
         names = _fields(fields)
-        iteration = _non_negative_int(iteration, "checkpoint iteration")
+        iteration = _non_negative_int(iteration, "checkpoint iteration", _MAX_ITERATION)
         moment = _physical_time(time, "checkpoint time")
-        source = _clean_field(source_name)
+        source = _clean_field(source_name, _MAX_SOURCE_NAME_CHARS)
+        # Resolve the status text before mutating any widget, so a
+        # rejected checkpoint leaves the previous state intact.
+        checkpoint_status = (
+            f"Checkpoint — iteration={iteration}, t={moment!r} — {source}"
+        )
         # A checkpoint is a single frame: playback of the previous
         # series must not keep running over it.
         self._stop_playback()
@@ -187,9 +226,7 @@ class ResultsSeriesPanel(QWidget):
             self.slider.setValue(0)
         finally:
             self.slider.blockSignals(blocked)
-        self._checkpoint_status = (
-            f"Checkpoint — iteration={iteration}, t={moment!r} — {source}"
-        )
+        self._checkpoint_status = checkpoint_status
         self.status.setText(self._checkpoint_status)
         self._sync_controls()
 
@@ -201,11 +238,15 @@ class ResultsSeriesPanel(QWidget):
             and 0 <= index < len(self.series.frames)
         ):
             self.status.setText(self._label(index))
-            self.frame_changed.emit(self.series.frame(index))
+            self.frame_changed.emit(self.series.frames[index])
 
     def _label(self, index: int) -> str:
-        frame = self.series.frame(index)
-        time = f"t={float(frame.time)!r}" if frame.time is not None else "time=unknown"
+        frame = self.series.frames[index]
+        time = (
+            f"t={_physical_time(frame.time)!r}"
+            if frame.time is not None
+            else "time=unknown"
+        )
         if frame.time_source == "filename":
             time += " (filename fallback)"
         if frame.iteration is not None:
@@ -256,7 +297,11 @@ class ResultsSeriesPanel(QWidget):
             speed = 1.0
         if not math.isfinite(speed) or speed <= 0:
             speed = 1.0
-        return max(25, int(500 / speed))
+        try:
+            interval = int(500 / speed)
+        except OverflowError:
+            interval = 3_600_000
+        return max(25, min(3_600_000, interval))
 
     def _advance(self) -> None:
         if self.series is None or not self.series.frames:

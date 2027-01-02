@@ -682,3 +682,204 @@ def test_volume_skewness_view_ties_and_threshold_validation(tmp_path):
         # must still close cleanly.
         bare = object.__new__(view.VolumeSkewnessDialog)
         bare.closeEvent(None)
+
+
+def test_volume_skewness_view_fails_closed_on_hostile_inputs(tmp_path):
+    # Same contract as volume_mesh_quality/mesh_health: the view kept
+    # the older validation scheme, so hostile __fspath__/__index__/
+    # __float__ leaked raw RuntimeErrors, a bool-returning __index__
+    # was laundered to 1 by operator.index, signature components
+    # outside int64 were accepted, and blank/control/surrogate paths
+    # reached the file open.
+    import os
+    from fractions import Fraction
+
+    view, installed = _volume_skewness_view_doubles()
+    path = tmp_path / "two-tets.cfdx.h5"
+    signature = _write_two_tetrahedra(path)
+
+    class HostilePath(os.PathLike):
+        def __fspath__(self):
+            raise RuntimeError("boom")
+
+    class BoolIndex:
+        def __index__(self):
+            return True  # noqa: PLE0305 - hostile bool result
+
+    class HostileIndex:
+        def __index__(self):
+            raise RuntimeError("boom")
+
+    class LyingTuple(tuple):
+        def __iter__(self):
+            raise RuntimeError("boom")
+
+    class HostileFloat(Fraction):
+        def __float__(self):
+            raise RuntimeError("boom")
+
+    class HostileStr(str):
+        def __eq__(self, other):
+            raise RuntimeError("boom")
+
+        __hash__ = str.__hash__
+
+    class HostileInt(int):
+        def __int__(self):
+            raise RuntimeError("boom")
+
+    with installed():
+        for malformed_path in (
+            HostilePath(),
+            "   ",
+            "mesh\n.h5",
+            "mesh\ud800.h5",
+            "mesh\u2028.h5",
+        ):
+            with pytest.raises(ValueError, match="non-empty string path"):
+                view.VolumeSkewnessDialog(malformed_path)
+        for malformed in (
+            (BoolIndex(), *signature[1:]),
+            (HostileIndex(), *signature[1:]),
+            (10**30, *signature[1:]),
+            (*signature[:3], -(10**30)),
+            LyingTuple(signature),
+        ):
+            with pytest.raises(ValueError, match="invalid expected signature"):
+                view.VolumeSkewnessDialog(path, expected_signature=malformed)
+
+        dialog = view.VolumeSkewnessDialog(path, expected_signature=signature)
+        threshold = dialog._threshold
+        with pytest.raises(ValueError, match="positive finite"):
+            dialog._update_threshold(HostileFloat(1, 2))
+        assert dialog._threshold == threshold
+        # Legitimate exact forms still work: a Fraction threshold, a
+        # metric name and a cell id whose subclasses lie in the
+        # conversions the view must not use.
+        dialog._update_threshold(Fraction(1, 2))
+        assert dialog._threshold == 0.5
+        dialog._switch_metric(HostileStr("non-orthogonality"))
+        assert dialog._quality_metric == "non-orthogonality"
+        assert type(dialog._quality_metric) is str
+        dialog._switch_metric("skewness")
+        text, _data = dialog._cell_selector._items[0]
+        dialog._cell_selector._items[0] = (text, HostileInt(0))
+        dialog._show_selected_cell()
+        assert dialog._details.text().startswith("Cell 0 ")
+
+
+def test_volume_skewness_snapshots_inputs_and_bounds_counts():
+    # Same contract as mesh_quality/mesh_topology: traversing the input
+    # twice let a list subclass present clean values first and bools
+    # second, np.asarray silently dropped a masked array's mask, and a
+    # broadcast view's logical size drove unbounded allocation (points
+    # had no element bound at all, even with default entity limits).
+    class LyingList(list):
+        def __init__(self, clean, dirty):
+            super().__init__(clean)
+            self._dirty = dirty
+            self._calls = 0
+
+        def __iter__(self):
+            self._calls += 1
+            source = self._dirty if self._calls > 1 else list(super().__iter__())
+            return iter(source)
+
+    arrays = list(two_tetrahedra())
+    clean = arrays[3].tolist()
+    dirty = list(clean)
+    dirty[0] = False  # coerces to the clean 0 if laundered
+    arrays[3] = LyingList(clean, dirty)
+    with pytest.raises(ValueError, match="one-dimensional integer"):
+        analyze_volume_skewness(*arrays)
+    for index in (0, 3):
+        arrays = list(two_tetrahedra())
+        arrays[index] = np.ma.masked_array(arrays[index])
+        with pytest.raises(ValueError):
+            analyze_volume_skewness(*arrays)
+
+    class ArrayLike:
+        def __init__(self, values):
+            self._values = values
+
+        def __array__(self, dtype=None):
+            return np.asarray(self._values, dtype=dtype)
+
+    arrays = list(two_tetrahedra())
+    arrays[3] = ArrayLike(arrays[3])
+    with pytest.raises(ValueError, match="one-dimensional integer"):
+        analyze_volume_skewness(*arrays)
+    arrays = list(two_tetrahedra())
+    arrays[0] = np.broadcast_to(arrays[0][:1], (40_000_000, 3))
+    with pytest.raises(ValueError, match="safety budget"):
+        analyze_volume_skewness(*arrays)
+    arrays = list(two_tetrahedra())
+    arrays[3] = np.broadcast_to(arrays[3][:1], (100_000_001,))
+    with pytest.raises(ValueError, match="safety budget"):
+        analyze_volume_skewness(*arrays)
+    # Legitimate forms stay accepted: tuples, numeric memoryviews and
+    # NumPy scalars in plain sequences.
+    arrays = list(two_tetrahedra())
+    arrays[0] = tuple(tuple(row) for row in arrays[0].tolist())
+    arrays[3] = [np.int64(value) for value in arrays[3]]
+    assert analyze_volume_skewness(*arrays).internal_face_count == 1
+    arrays = list(two_tetrahedra())
+    arrays[0] = memoryview(arrays[0].tobytes()).cast("d", shape=arrays[0].shape)
+    assert analyze_volume_skewness(*arrays).internal_face_count == 1
+
+
+def test_volume_skewness_rejects_hostile_limits_signature_path_threshold(tmp_path):
+    from fractions import Fraction
+
+    class Index:
+        def __init__(self, value):
+            self._value = value
+
+        def __index__(self):
+            if isinstance(self._value, Exception):
+                raise self._value
+            return self._value
+
+    # operator.index laundered a bool __index__ result to 1, accepted
+    # counts beyond int64, and let a hostile __index__ raise raw.
+    for bad_limit in (Index(True), Index(10**30), Index(RuntimeError("boom")), 10**30):
+        with pytest.raises(ValueError, match="max_cells must be an integer"):
+            analyze_volume_skewness(*two_tetrahedra(), max_cells=bad_limit)
+
+    class BadFraction(Fraction):
+        def __float__(self):
+            raise RuntimeError("boom")
+
+    with pytest.raises(ValueError, match="threshold must be finite"):
+        analyze_volume_skewness(*two_tetrahedra(), threshold=BadFraction(1, 2))
+    assert (
+        analyze_volume_skewness(*two_tetrahedra(), threshold=Fraction(1, 2)).threshold
+        == 0.5
+    )
+
+    path = tmp_path / "two-tets.cfdx.h5"
+    _write_two_tetrahedra(path)
+
+    class LyingTuple(tuple):
+        def __iter__(self):
+            raise RuntimeError("boom")
+
+    for bad_signature in (
+        (Index(True), 0, 0, 0),
+        (10**30, 0, 0, 0),
+        (0, 0, 0, -(10**30)),
+        (Index(RuntimeError("boom")), 0, 0, 0),
+        LyingTuple((0, 0, 0, 0)),
+    ):
+        with pytest.raises(ValueError, match="invalid expected signature"):
+            analyze_cfdx_volume_skewness(path, expected_signature=bad_signature)
+
+    import os
+
+    class BadPath(os.PathLike):
+        def __fspath__(self):
+            raise RuntimeError("boom")
+
+    for bad_path in (BadPath(), "   ", "a\nb.h5", "a\ud800.h5"):
+        with pytest.raises(ValueError, match="non-empty string path"):
+            analyze_cfdx_volume_skewness(bad_path)

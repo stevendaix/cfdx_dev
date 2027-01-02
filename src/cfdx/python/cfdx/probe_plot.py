@@ -11,6 +11,14 @@ from .probe_validation import ProbeSample, ProbeSeries
 from .theme import DEFAULT_THEME, style_scientific_plot, theme_tokens
 
 _MAX_ITERATION = 2**64 - 1  # native size_t iteration counter
+# Drawing bounds, as in metrics/monitors/plot: an unbounded series or
+# sample iterable (or a mutated flood) must not be materialized and
+# drawn without limit. The live panel retains 2000 samples per probe;
+# a loaded history may legitimately carry far more, hence the generous
+# total-points bound rather than a per-series one.
+_MAX_SERIES = 4096
+_MAX_TOTAL_POINTS = 1_000_000
+_MAX_LABEL_CHARS = 4096  # same label bound as the live probe stream name
 
 
 def _pyqtgraph():
@@ -33,6 +41,8 @@ def _validate_label(value: object, label: str, *, required: bool) -> None:
         raise TypeError(f"probe plot {label} must be a string")
     if required and not value:
         raise ValueError(f"probe plot {label} must not be empty")
+    if len(value) > _MAX_LABEL_CHARS:
+        raise ValueError(f"probe plot {label} is too long")
     # Mirror _checked_label (Cc/Cf/Cs plus U+2028/U+2029, i.e. Zl/Zp):
     # a mutated series must not reach the legend/axis labels carrying
     # format characters such as a bidi override that upstream rejects.
@@ -66,18 +76,41 @@ _ValidatedSeries = tuple[
 ]
 
 
+def _bounded_items(iterable: object, limit: int, type_label: str) -> tuple:
+    """Materialize at most ``limit`` items, rejecting a longer iterable.
+
+    Consumption stops one item past the limit, so an endless generator
+    is rejected instead of being drained into memory.
+    """
+    items: list = []
+    try:
+        iterator = iter(iterable)  # type: ignore[arg-type]
+    except Exception:  # noqa: BLE001 - a hostile iterator is invalid input
+        raise TypeError(type_label) from None
+    while True:
+        try:
+            item = next(iterator)
+        except StopIteration:
+            return tuple(items)
+        except Exception:  # noqa: BLE001 - a hostile iterator is invalid input
+            raise TypeError(type_label) from None
+        items.append(item)
+        if len(items) > limit:
+            raise ValueError("probe plot has too many series or samples to draw")
+
+
 def _validate_series(
     series: Sequence[ProbeSeries] | Iterable[ProbeSeries],
 ) -> tuple[_ValidatedSeries, ...]:
     """Materialize and validate every series before the plot is touched."""
     if isinstance(series, (str, bytes, Mapping)) or series is None:
         raise TypeError("probe plot series must be a sequence of ProbeSeries")
-    try:
-        items = tuple(series)
-    except Exception:  # noqa: BLE001 - a hostile iterator is invalid input
-        raise TypeError("probe plot series must be a sequence of ProbeSeries") from None
+    items = _bounded_items(
+        series, _MAX_SERIES, "probe plot series must be a sequence of ProbeSeries"
+    )
     validated: list[_ValidatedSeries] = []
-    group: tuple[str | None, str | None] | None = None
+    group: tuple[str, str] | None = None
+    total_points = 0
     for probe in items:
         if not isinstance(probe, ProbeSeries):
             raise TypeError("probe plot series must contain only ProbeSeries items")
@@ -89,21 +122,29 @@ def _validate_series(
         _validate_label(name, "series name", required=True)
         _validate_label(field, "field", required=False)
         _validate_label(unit, "unit", required=False)
+        # Group exactly like probes_panel._probe_group: a legacy series
+        # (field/unit None) and one spelling the defaults out ("value",
+        # "") are one panel group, so the plot must draw them together
+        # instead of raising inside the panel slot. Empty field/unit
+        # normalize to None for the axis label.
+        field = field or None
+        unit = unit or None
+        canonical = (field or "value", unit or "")
         if group is None:
-            group = (field, unit)  # type: ignore[assignment]
-        elif (field, unit) != group:
+            group = canonical
+        elif canonical != group:
             raise ValueError(
                 "probe plot series must share one field/unit group; "
                 "plot other groups separately"
             )
         if isinstance(raw_samples, (str, bytes, Mapping)) or raw_samples is None:
             raise TypeError("probe plot samples must be a sequence of ProbeSample")
-        try:
-            samples = tuple(raw_samples)  # type: ignore[arg-type]
-        except Exception:  # noqa: BLE001 - a hostile iterator is invalid input
-            raise TypeError(
-                "probe plot samples must be a sequence of ProbeSample"
-            ) from None
+        samples = _bounded_items(
+            raw_samples,
+            _MAX_TOTAL_POINTS - total_points,
+            "probe plot samples must be a sequence of ProbeSample",
+        )
+        total_points += len(samples)
         points: list[tuple[int, float, float]] = []
         previous: tuple[int, float] | None = None
         for sample in samples:
@@ -138,7 +179,8 @@ def _validate_series(
                     ) from exc
                 if not math.isfinite(number):
                     raise ValueError(f"probe plot {number_label} must be finite")
-                numbers[number_label] = number
+                # Normalize -0.0, as in metrics/plot.
+                numbers[number_label] = number if number else 0.0
             if numbers["time"] < 0:
                 raise ValueError("probe plot time must not be negative")
             if previous is not None:
@@ -209,8 +251,11 @@ def update_probe_plot(
     else:
         plot.setLabel("bottom", "Iteration")
     if validated:
-        _name, field, unit, _points = validated[0]
-        plot.setLabel("left", field or "Probe value", units=unit or None)
+        # An explicit field/unit spelling anywhere in the group wins the
+        # axis label over the legacy default (field/unit None).
+        field = next((item[1] for item in validated if item[1]), None)
+        unit = next((item[2] for item in validated if item[2]), None)
+        plot.setLabel("left", field or "Probe value", units=unit)
     else:
         plot.setLabel("left", "Value")
     for index, (name, _field, _unit, points) in enumerate(validated):

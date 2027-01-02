@@ -5,6 +5,7 @@ from __future__ import annotations
 import json
 import os
 import re
+import unicodedata
 from pathlib import Path
 
 from PySide6.QtCore import Qt
@@ -30,6 +31,131 @@ from .qualification_center import (
     discover_qualification_registry,
     read_qualification_registry,
 )
+
+_MAX_EVIDENCE_BYTES = 2 * 1024 * 1024
+_MAX_PATH_CHARS = 4096
+_PROOF_STATUSES = ("PASS_EVIDENCED", "UNVERIFIED")
+# Exact schema emitted by qualification_evidence_manifest; anything else is
+# not a manifest this panel may present as CI proof.
+_EVIDENCE_KEYS = frozenset(
+    {
+        "format",
+        "schema_version",
+        "commit_sha",
+        "cases",
+        "physically_evidenced",
+        "total",
+    }
+)
+_EVIDENCE_CASE_KEYS = frozenset(
+    {"case_id", "declared_status", "proof_status", "reason", "evidence_sha256"}
+)
+_COMMIT_RE = re.compile(r"[0-9a-f]{40}")
+_SHA256_RE = re.compile(r"[0-9a-f]{64}")
+
+
+def _clean_text(text: str, *, keep_newlines: bool = False) -> str:
+    """Display text that cannot forge lines or reorder itself (bidi)."""
+    kept = {"\t", "\n"} if keep_newlines else set()
+    return "".join(
+        "�"
+        if (
+            unicodedata.category(char) in {"Cc", "Cf", "Cs", "Zl", "Zp"}
+            and char not in kept
+        )
+        else char
+        for char in text
+    )
+
+
+def _display_text(text: str) -> str:
+    """Bounded, spoof-proof label text (bound applied before scanning)."""
+    cleaned = _clean_text(text[:512])
+    return cleaned if len(text) <= 512 else cleaned[:511] + "…"
+
+
+def _exact_text(value: object) -> object:
+    return str.__str__(value) if isinstance(value, str) else value
+
+
+def _validated_registry(registry: object) -> QualificationRegistry:
+    """Rebuild an exact, validated registry or raise a labelled error.
+
+    ``self.registry`` is a public attribute: a tampered instance must not
+    be rendered as qualification evidence, and hostile fields must fail
+    closed instead of leaking raw errors into Qt slots.
+    """
+    if type(registry) is not QualificationRegistry:
+        raise ValueError("invalid qualification registry state")
+    try:
+        cases = registry.cases
+        if type(cases) is not tuple:
+            raise ValueError("invalid qualification registry state")
+        rebuilt_cases = []
+        for case in cases:
+            if type(case) is not QualificationCase:
+                raise ValueError("invalid qualification registry state")
+            details = case.details
+            if type(details) is not tuple or any(
+                type(pair) is not tuple or len(pair) != 2 for pair in details
+            ):
+                raise ValueError("invalid qualification registry state")
+            rebuilt_cases.append(
+                QualificationCase(
+                    _exact_text(case.id),  # type: ignore[arg-type]
+                    _exact_text(case.domain),  # type: ignore[arg-type]
+                    _exact_text(case.name),  # type: ignore[arg-type]
+                    _exact_text(case.status),  # type: ignore[arg-type]
+                    tuple(
+                        (_exact_text(key), _exact_text(value)) for key, value in details
+                    ),  # type: ignore[arg-type]
+                )
+            )
+        policy = registry.policy
+        if type(policy) is not tuple or any(
+            type(pair) is not tuple or len(pair) != 2 for pair in policy
+        ):
+            raise ValueError("invalid qualification registry state")
+        signature = registry.source_signature
+        if type(signature) is not tuple:
+            raise ValueError("invalid qualification registry state")
+        return QualificationRegistry(
+            registry.source,
+            _exact_text(registry.campaign),  # type: ignore[arg-type]
+            tuple(rebuilt_cases),
+            tuple((_exact_text(status), _exact_text(text)) for status, text in policy),  # type: ignore[arg-type]
+            tuple(
+                int.__int__(value)
+                if isinstance(value, int) and not isinstance(value, bool)
+                else value
+                for value in signature
+            ),  # type: ignore[arg-type]
+        )
+    except Exception:  # noqa: BLE001 - hostile registry is invalid input
+        raise ValueError("invalid qualification registry state") from None
+
+
+def _validated_proofs(
+    proofs: object, commit: object, registry: QualificationRegistry
+) -> tuple[dict[str, str], str | None]:
+    """Exact proof state bound to known cases and one commit SHA."""
+    if type(proofs) is not dict or len(proofs) > len(registry.cases):
+        raise ValueError("invalid CI evidence state")
+    if commit is not None and (
+        type(commit) is not str or not _COMMIT_RE.fullmatch(commit)
+    ):
+        raise ValueError("invalid CI evidence state")
+    allowed = {case.id for case in registry.cases}
+    validated: dict[str, str] = {}
+    for key, value in proofs.items():
+        if type(key) is not str or key not in allowed:
+            raise ValueError("invalid CI evidence state")
+        if type(value) is not str or value not in _PROOF_STATUSES:
+            raise ValueError("invalid CI evidence state")
+        validated[key] = value
+    if validated and commit is None:
+        raise ValueError("invalid CI evidence state")
+    return validated, commit  # type: ignore[return-value]
 
 
 class QualificationCenterPanel(QWidget):
@@ -124,26 +250,44 @@ class QualificationCenterPanel(QWidget):
             try:
                 self.load_registry(candidate)
             except (OSError, TypeError, UnicodeError, ValueError, RuntimeError) as exc:
-                self.message.setText(f"Registry could not be loaded: {exc}")
+                self._set_message(f"Registry could not be loaded: {exc}")
+
+    def _set_message(self, text: str) -> None:
+        self.message.setText(_display_text(text))
 
     def load_registry(self, path: str | Path) -> None:
         """Parse before replacing displayed state; failure is transactional."""
-        new_registry = read_qualification_registry(path)
-        previous = self.registry
+        new_registry = _validated_registry(read_qualification_registry(path))
         previous_domain = self.domain_filter.currentData()
+        if isinstance(previous_domain, str):
+            previous_domain = str.__str__(previous_domain)
         # CI proofs are bound to the registry snapshot they were checked
         # against; they must not carry over to another registry (or to a
-        # changed file) that happens to reuse the same case IDs.
-        proofs_cleared = bool(self._proofs) and (
-            previous is None
-            or previous.source != new_registry.source
-            or previous.source_signature != new_registry.source_signature
-        )
+        # changed file) that happens to reuse the same case IDs. Tampered
+        # previous state is discarded rather than trusted or crashed on.
+        had_proofs = not (type(self._proofs) is dict and len(self._proofs) == 0)
+        proofs: dict[str, str] = {}
+        proof_commit: str | None = None
+        proofs_cleared = had_proofs
+        if self.registry is not None:
+            try:
+                previous = _validated_registry(self.registry)
+                proofs, proof_commit = _validated_proofs(
+                    self._proofs, self._proof_commit, previous
+                )
+            except ValueError:
+                proofs, proof_commit = {}, None
+            else:
+                proofs_cleared = bool(proofs or proof_commit) and (
+                    previous.source != new_registry.source
+                    or previous.source_signature != new_registry.source_signature
+                )
+                if proofs_cleared:
+                    proofs, proof_commit = {}, None
         self.registry = new_registry
-        if proofs_cleared:
-            self._proofs = {}
-            self._proof_commit = None
-        self.path_label.setText(f"Source: {new_registry.source}")
+        self._proofs = proofs
+        self._proof_commit = proof_commit
+        self.path_label.setText(_display_text(f"Source: {new_registry.source}"))
         self.reload_button.setEnabled(True)
         domains = sorted({case.domain for case in new_registry.cases})
         was_blocked = self.domain_filter.blockSignals(True)
@@ -151,7 +295,7 @@ class QualificationCenterPanel(QWidget):
             self.domain_filter.clear()
             self.domain_filter.addItem("All domains", "")
             for domain in domains:
-                self.domain_filter.addItem(domain, domain)
+                self.domain_filter.addItem(_clean_text(domain), domain)
             if previous_domain in domains:
                 self.domain_filter.setCurrentIndex(
                     self.domain_filter.findData(previous_domain)
@@ -174,30 +318,55 @@ class QualificationCenterPanel(QWidget):
         if filename:
             try:
                 self.load_evidence_manifest(filename)
-            except (
-                OSError,
-                ValueError,
-                TypeError,
-                KeyError,
-                json.JSONDecodeError,
-            ) as exc:
-                self.message.setText(f"CI evidence rejected: {exc}")
+            except (OSError, ValueError, TypeError, RuntimeError) as exc:
+                self._set_message(f"CI evidence rejected: {exc}")
 
     def load_evidence_manifest(self, source: str | Path) -> None:
         if self.registry is None:
             raise ValueError("load the case registry before evidence")
-        if not isinstance(source, (str, os.PathLike)):
+        registry = _validated_registry(self.registry)
+        # Judge a path by its exact text, resolved once: a hostile str or
+        # PathLike subclass must not crash the slot with its own methods.
+        if isinstance(source, str):
+            text = str.__str__(source)
+        elif isinstance(source, os.PathLike):
+            try:
+                raw = os.fspath(source)
+            except Exception:  # noqa: BLE001 - hostile path is invalid input
+                raise TypeError(
+                    "CI evidence manifest must be a string or path"
+                ) from None
+            if not isinstance(raw, str):
+                raise TypeError("CI evidence manifest must be a string or path")
+            text = str.__str__(raw)
+        else:
             raise TypeError("CI evidence manifest must be a string or path")
-        text = os.fspath(source)
-        if not isinstance(text, str) or not text.strip() or "\x00" in text:
+        if not text.strip() or "\x00" in text or len(text) > _MAX_PATH_CHARS:
             raise ValueError("CI evidence manifest must be a non-empty text path")
-        source = Path(text)
-        if (
-            source.is_symlink()
-            or not source.is_file()
-            or source.stat().st_size > 2 * 1024 * 1024
-        ):
+        path = Path(text)
+        if path.is_symlink() or not path.is_file():
             raise ValueError("unsafe or oversized CI manifest")
+
+        def _signature() -> tuple[int, int, int, int]:
+            stat = path.stat()
+            return (
+                int(stat.st_dev),
+                int(stat.st_ino),
+                int(stat.st_size),
+                int(stat.st_mtime_ns),
+            )
+
+        before = _signature()
+        if before[2] > _MAX_EVIDENCE_BYTES:
+            raise ValueError("unsafe or oversized CI manifest")
+        with path.open("rb") as handle:
+            payload = handle.read(_MAX_EVIDENCE_BYTES + 1)
+        if len(payload) != before[2] or _signature() != before:
+            raise ValueError("CI manifest changed during reading")
+        try:
+            decoded = payload.decode("utf-8")
+        except UnicodeDecodeError:
+            raise ValueError("CI manifest must be UTF-8 JSON") from None
 
         def unique_keys(pairs):
             result = {}
@@ -210,39 +379,66 @@ class QualificationCenterPanel(QWidget):
         def reject_constant(value):
             raise ValueError(f"non-finite JSON constant: {value}")
 
-        data = json.loads(
-            source.read_text(encoding="utf-8"),
-            object_pairs_hook=unique_keys,
-            parse_constant=reject_constant,
-        )
-        if not isinstance(data, dict):
-            raise ValueError("CI manifest must be a JSON object")  # noqa: TRY004
+        try:
+            data = json.loads(
+                decoded,
+                object_pairs_hook=unique_keys,
+                parse_constant=reject_constant,
+            )
+        except RecursionError:
+            raise ValueError("CI manifest JSON is nested too deeply") from None
+        if not isinstance(data, dict) or set(data) != _EVIDENCE_KEYS:
+            raise ValueError("invalid CI manifest schema or commit")
         sha = data.get("commit_sha")
         if (
             data.get("format") != "CFDX-CI-QUALIFICATION-EVIDENCE"
             or type(data.get("schema_version")) is not int
             or data.get("schema_version") != 1
-            or not isinstance(sha, str)
-            or not re.fullmatch(r"[0-9a-f]{40}", sha)
+            or type(sha) is not str
+            or not _COMMIT_RE.fullmatch(sha)
         ):
             raise ValueError("invalid CI manifest schema or commit")
         entries = data.get("cases")
-        if not isinstance(entries, list):
-            raise ValueError("missing case evidence list")  # noqa: TRY004
-        proofs = {}
-        allowed = {case.id for case in self.registry.cases}
+        if not isinstance(entries, list) or len(entries) > len(registry.cases):
+            raise ValueError("missing case evidence list")
+        proofs: dict[str, str] = {}
+        cases_by_id = {case.id: case for case in registry.cases}
         for item in entries:
-            if not isinstance(item, dict):
-                raise ValueError("case evidence must be an object")  # noqa: TRY004
+            if not isinstance(item, dict) or not set(item) <= _EVIDENCE_CASE_KEYS:
+                raise ValueError("case evidence must be an object")
             key = item.get("case_id")
-            if not isinstance(key, str) or key not in allowed:
+            if type(key) is not str or key not in cases_by_id:
                 raise ValueError("unknown qualification case")
-            if key in proofs or item.get("proof_status") not in (
-                "PASS_EVIDENCED",
-                "UNVERIFIED",
-            ):
+            if key in proofs or item.get("proof_status") not in _PROOF_STATUSES:
                 raise ValueError("duplicate or invalid case proof")
+            declared = item.get("declared_status")
+            if declared is not None and declared != cases_by_id[key].status:
+                raise ValueError("case evidence declared status mismatch")
+            reason = item.get("reason")
+            if reason is not None and (
+                type(reason) is not str
+                or len(reason) > 8192
+                or _clean_text(reason) != reason
+            ):
+                raise ValueError("invalid case evidence reason")
+            evidence_hash = item.get("evidence_sha256")
+            if evidence_hash is not None and (
+                type(evidence_hash) is not str
+                or not _SHA256_RE.fullmatch(evidence_hash)
+            ):
+                raise ValueError("invalid case evidence hash")
             proofs[key] = item["proof_status"]
+        # Counters are part of the producer schema: a manifest that lies
+        # about its own totals is not presented as proof at all.
+        if (
+            type(data.get("total")) is not int
+            or data.get("total") != len(entries)
+            or type(data.get("physically_evidenced")) is not int
+            or data.get("physically_evidenced")
+            != sum(status == "PASS_EVIDENCED" for status in proofs.values())
+        ):
+            raise ValueError("CI manifest counters do not match its cases")
+        self.registry = registry
         self._proofs = proofs
         self._proof_commit = sha
         self.message.setText(
@@ -258,19 +454,23 @@ class QualificationCenterPanel(QWidget):
             self._try_load(filename)
 
     def reload(self) -> None:
-        if self.registry is not None:
-            self._try_load(self.registry.source)
+        if self.registry is None:
+            return
+        try:
+            source = _validated_registry(self.registry).source
+        except ValueError as exc:
+            self._set_message(f"Reload rejected; previous snapshot retained: {exc}")
+            return
+        self._try_load(source)
 
     def _try_load(self, path: str | Path) -> None:
         try:
             self.load_registry(path)
         except (OSError, TypeError, UnicodeError, ValueError, RuntimeError) as exc:
             if self.registry is None:
-                self.message.setText(f"Registry could not be loaded: {exc}")
+                self._set_message(f"Registry could not be loaded: {exc}")
             else:
-                self.message.setText(
-                    f"Reload rejected; previous snapshot retained: {exc}"
-                )
+                self._set_message(f"Reload rejected; previous snapshot retained: {exc}")
 
     def selected_case_id(self) -> str | None:
         row = self.table.currentRow()
@@ -278,12 +478,14 @@ class QualificationCenterPanel(QWidget):
             return None
         item = self.table.item(row, 0)
         value = item.data(Qt.ItemDataRole.UserRole) if item is not None else None
-        return value if isinstance(value, str) else None
+        return str.__str__(value) if isinstance(value, str) else None
 
     def refresh(self, *_args) -> None:
         previous = self.selected_case_id()
         if self.registry is None:
             self._visible_cases = {}
+            self._proofs = {}
+            self._proof_commit = None
             self.table.setRowCount(0)
             self.table.setSortingEnabled(True)
             self.summary.setText("0 cases — no registry loaded")
@@ -294,22 +496,28 @@ class QualificationCenterPanel(QWidget):
         try:
             if not isinstance(domain, str) or not isinstance(status, str):
                 raise TypeError("qualification filters must be strings")
-            cases = self.registry.filter(
-                self.search.text(), domain=domain, status=status
+            registry = _validated_registry(self.registry)
+            proofs, proof_commit = _validated_proofs(
+                self._proofs, self._proof_commit, registry
             )
-        except (TypeError, ValueError) as exc:
+            query = self.search.text()
+            if not isinstance(query, str):
+                raise TypeError("qualification filters must be strings")
+            cases = registry.filter(
+                str.__str__(query),
+                domain=str.__str__(domain),
+                status=str.__str__(status),
+            )
+        except (TypeError, ValueError, RuntimeError) as exc:
             # Keep the previously displayed rows instead of clearing the
             # table and leaving sorting disabled.
             self.table.setSortingEnabled(True)
-            self.message.setText(f"Filter rejected; previous cases retained: {exc}")
+            self._set_message(f"Filter rejected; previous cases retained: {exc}")
             return
-        rows = [
-            (
-                case,
-                self._proofs.get(case.id, "UNVERIFIED"),
-            )
-            for case in cases
-        ]
+        self.registry = registry
+        self._proofs = proofs
+        self._proof_commit = proof_commit
+        rows = [(case, proofs.get(case.id, "UNVERIFIED")) for case in cases]
         self._visible_cases = {case.id: case for case in cases}
         self.table.setSortingEnabled(False)
         try:
@@ -318,7 +526,7 @@ class QualificationCenterPanel(QWidget):
                 for col, value in enumerate(
                     (case.id, case.name, case.domain, case.status, proof)
                 ):
-                    item = QTableWidgetItem(value)
+                    item = QTableWidgetItem(_clean_text(value))
                     if col == 0:
                         item.setData(Qt.ItemDataRole.UserRole, case.id)
                     if col == 3:
@@ -327,17 +535,17 @@ class QualificationCenterPanel(QWidget):
                         )
                     if col == 4:
                         item.setToolTip(
-                            f"Claimed external CI proof at {self._proof_commit or 'unknown SHA'}; reverify artifacts on exact HEAD"
+                            f"Claimed external CI proof at {proof_commit or 'unknown SHA'}; reverify artifacts on exact HEAD"
                         )
                     self.table.setItem(row, col, item)
         finally:
             self.table.setSortingEnabled(True)
-        counts = self.registry.counts()
+        counts = registry.counts()
         count_text = " · ".join(
             f"{key}: {count}" for key, count in counts.items() if count
         )
         self.summary.setText(
-            f"Showing {len(cases)} / {len(self.registry.cases)} cases · "
+            f"Showing {len(cases)} / {len(registry.cases)} cases · "
             f"Registry declarations: {count_text}"
         )
         target_row = next(
@@ -360,19 +568,36 @@ class QualificationCenterPanel(QWidget):
 
     def _show_details(self) -> None:
         case_id = self.selected_case_id()
-        case = self._visible_cases.get(case_id) if case_id else None
-        if case is None or self.registry is None:
+        if case_id is None or self.registry is None:
+            self.details.clear()
+            return
+        try:
+            registry = _validated_registry(self.registry)
+        except ValueError as exc:
+            self.details.clear()
+            self._set_message(f"Qualification state rejected: {exc}")
+            return
+        # Details come from the validated registry, never from the
+        # visible-case cache, which may have been tampered with.
+        case = next((c for c in registry.cases if c.id == case_id), None)
+        if case is None:
             self.details.clear()
             return
         lines = [
-            f"{case.id} — {case.name}",
-            f"Domain: {case.domain}",
+            _clean_text(f"{case.id} — {case.name}"),
+            _clean_text(f"Domain: {case.domain}"),
             f"Registry status: {case.status} (DECLARED, NOT CURRENT-HEAD CERTIFIED)",
-            f"Definition: {self.registry.policy_for(case.status)}",
+            _clean_text(
+                f"Definition: {registry.policy_for(case.status)}",
+                keep_newlines=True,
+            ),
             "",
         ]
         lines.extend(
-            f"{key.replace('_', ' ').capitalize()}: {value}"
+            _clean_text(
+                f"{key.replace('_', ' ').capitalize()}: {value}",
+                keep_newlines=True,
+            )
             for key, value in case.details
         )
         self.details.setPlainText("\n".join(lines))

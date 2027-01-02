@@ -18,7 +18,8 @@ def fake_log(v34=False, merit=0.889):
     if v34:
         common += (
             "SST_BRANCH_PRECOND_V34 iteration=10 evaluated=10 "
-            "corrected=0 skipped_nonsmooth=0 max_difference=0.002 "
+            "corrected=0 skipped_switch=0 skipped_nonsmooth=0 "
+            "skipped_singular=0 max_difference=0.002 "
             "max_unilateral_gap=0.001 cells=341,329 qualified=0\n"
         )
     return common + "CFDX nonlinear iteration 1 rejected; retry=1\n"

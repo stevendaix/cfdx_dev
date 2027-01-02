@@ -117,3 +117,91 @@ def test_tui_rejects_mutated_invalid_state():
     session.state = "READY"
     with pytest.raises(ValueError, match="state"):
         TuiRenderer.render(session)
+
+
+def test_tui_name_cannot_inject_format_or_separator_characters():
+    # Bidi overrides, zero-width/BOM, soft hyphen and line/paragraph
+    # separators must not reach the terminal either: they can reorder
+    # the displayed name or forge extra status lines (splitlines).
+    for char in ("\u202e", "\u200b", "\ufeff", "\u00ad", "\u2028", "\u2029"):
+        session = CFDXSession(case=Case(name=f"evil{char}name"))
+        rendered = TuiRenderer.render(session)
+        assert char not in rendered
+        assert len(rendered.splitlines()) == 5
+        assert "Case: evil?name" in rendered
+
+
+def test_tui_judges_hostile_subclasses_on_the_stored_value():
+    class EvilStr(str):
+        def __iter__(self):
+            raise RuntimeError("iter boom")
+
+        def strip(self, *args, **kwargs):
+            raise RuntimeError("strip boom")
+
+    class LyingInt(int):
+        def __new__(cls, value):
+            return super().__new__(cls, value)
+
+        def __lt__(self, other):
+            return False
+
+        def __gt__(self, other):
+            return False
+
+        def __format__(self, spec=""):
+            return "999"
+
+    class LyingFloat(float):
+        def __new__(cls, value):
+            return super().__new__(cls, value)
+
+        def __float__(self):
+            return 1.0
+
+    session = CFDXSession()
+    session.case.name = EvilStr("hello")
+    assert "Case: hello" in TuiRenderer.render(session)
+    for value in (-5, 2**70):
+        session = CFDXSession()
+        session.iteration = LyingInt(value)
+        with pytest.raises(ValueError, match="iteration"):
+            TuiRenderer.render(session)
+    for value in (float("inf"), -3.0, float("nan")):
+        session = CFDXSession()
+        session.time = LyingFloat(value)
+        with pytest.raises(ValueError, match="time"):
+            TuiRenderer.render(session)
+
+
+def test_tui_mutated_case_fails_cleanly():
+    for case in (None, object()):
+        session = CFDXSession()
+        session.case = case
+        with pytest.raises(ValueError, match="case"):
+            TuiRenderer.render(session)
+
+    class HostileCase:
+        @property
+        def name(self):
+            raise RuntimeError("name boom")
+
+    session = CFDXSession()
+    session.case = HostileCase()
+    with pytest.raises(ValueError, match="case"):
+        TuiRenderer.render(session)
+
+
+def test_tui_negative_zero_time_and_long_name_bounds():
+    session = CFDXSession()
+    session.time = -0.0
+    assert "Time: 0" in TuiRenderer.render(session)
+    assert "Time: -0" not in TuiRenderer.render(session)
+    # Leading blanks do not eat the display budget, and a name that
+    # fits after trimming trailing blanks is not truncated.
+    session = CFDXSession(case=Case(name=" " * 100_000 + "x" * 5_000))
+    first = TuiRenderer.render(session).splitlines()[0]
+    assert first.endswith("…") and len(first) < 230
+    session = CFDXSession(case=Case(name="x" * 200 + " " * 100_000))
+    first = TuiRenderer.render(session).splitlines()[0]
+    assert first == "CFDX | Case: " + "x" * 200

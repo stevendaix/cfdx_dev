@@ -11,15 +11,27 @@ module = importlib.util.module_from_spec(spec)
 spec.loader.exec_module(module)
 FINGERPRINT = (
     "COUPLED_MATRIX_FINGERPRINT_V40 A=aa670a634d0fee97 "
-    "b=cbcfa394bfde5d1d x0=bca7010f84b2cdef rows=608 nnz=7080\n"
+    "b=cbcfa394bfde5d1d x0=bca7010f84b2cdef rows=608 nnz=7080 "
+    "fnv64_not_sha256=1 physical_converged=0\n"
 )
-BAD = "COUPLED_BLOCK_TRUE_RESIDUAL_V16 full_relative=6.27493e-3 krylov_status=1\n"
+BAD = (
+    "COUPLED_BLOCK_TRUE_RESIDUAL_V16 momentum_l2=0.00627493 "
+    "momentum_rhs_l2=1 momentum_relative_block=0.00627493 "
+    "momentum_worst_row=10 momentum_linf=0.001 continuity_l2=0 "
+    "continuity_rhs_l2=0 continuity_relative_block=0 "
+    "continuity_worst_row=0 continuity_linf=0 "
+    "momentum_squared_defect_fraction=1 full_relative=0.00627493 "
+    "krylov_status=1 iterations=300\n"
+)
 RECOVER = (
     "COUPLED_PCD_BLOCKLOCAL_RECOVERY_V42 attempted=1 adopted=1 "
     "primary_model=PCD recovery_model=BlockLocal primary_status=1 "
     "primary_iterations=300 primary_budget=300 recovery_status=0 "
     "recovery_iterations=40 true_relative=5.201229499689e-13 "
-    "unchanged_tolerance=1e-12 original_A_unchanged=1 physical_qualified=0\n"
+    "momentum_relative=6.000000000000e-13 "
+    "continuity_and_gauge_relative=4.000000000000e-13 "
+    "unchanged_tolerance=1.000000000000e-12 original_A_unchanged=1 "
+    "physical_qualified=0\n"
 )
 
 
@@ -52,7 +64,9 @@ class TestV42Recovery(unittest.TestCase):
             module.audit(self.b, self.r)
 
     def test_false_convergence_rejected(self):
-        self.r.write_text(self.r.read_text().replace("5.201229499689e-13", "2e-12"))
+        self.r.write_text(
+            self.r.read_text().replace("5.201229499689e-13", "2.000000000000e-12")
+        )
         with self.assertRaisesRegex(ValueError, "true-residual"):
             module.audit(self.b, self.r)
 

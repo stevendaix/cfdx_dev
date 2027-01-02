@@ -13,8 +13,10 @@ import h5py
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[2] / "scripts"))
 from audit_v52_six_schur import audit, file_sha256
-from bfs_schur_fingerprint_v40 import parse_fingerprint
+from bfs_schur_fingerprint_v40 import compare_six_fingerprints, parse_fingerprint
+from qualify_bfs_schur_evidence import validate_bfs_evidence
 from run_bfs_six_schur_v37 import SCHUR_MODELS, prepare_cases
+from test_bfs_schur_evidence_validation import _evidence, _write
 
 
 class TestSixSchurAudit(unittest.TestCase):
@@ -63,12 +65,34 @@ class TestSixSchurAudit(unittest.TestCase):
             self.campaign["results"].append(
                 {
                     "schur": method,
+                    "requested_pc": "coupled_block_schur",
+                    "exit_code": 0,
+                    "execution": "EXIT_ZERO",
+                    "command": ["solver"],
+                    "run_dir": str(self.folder / method),
+                    "physical_validation": "NOT_QUALIFIED",
+                    "wall_seconds": 1.0,
+                    "first_blocker": {"first_blocker": "NONE"},
+                    "nonlinear_convergence_proven": False,
+                    "full_operator_captured": True,
                     "operator_capture": capture,
                     "operator_fingerprint_v40": parse_fingerprint(self.fp),
                     "log": str(log),
                     "log_sha256": file_sha256(log),
                 }
             )
+
+        self.campaign.update(
+            all_six_nonlinear_converged=False,
+            all_six_original_operators_captured=True,
+            all_six_identical_original_operator=True,
+        )
+        self.update_fingerprints()
+
+    def update_fingerprints(self):
+        self.campaign["operator_fingerprint_v40_comparison"] = compare_six_fingerprints(
+            self.campaign["results"], tuple(SCHUR_MODELS)
+        )
 
     def test_equal_negative_campaign_is_comparable_not_physically_qualified(self):
         result = audit(self.campaign)
@@ -91,6 +115,7 @@ class TestSixSchurAudit(unittest.TestCase):
     def test_nonlinear_report_without_run_dir_is_unverified(self):
         item = self.campaign["results"][0]
         item["nonlinear_convergence_proven"] = True
+        item.pop("run_dir")
         row = next(
             r for r in audit(self.campaign)["methods"] if r["schur"] == item["schur"]
         )
@@ -105,65 +130,23 @@ class TestSixSchurAudit(unittest.TestCase):
         item.update(
             nonlinear_convergence_proven=True, exit_code=0, run_dir=str(directory)
         )
-        summary = {
-            "format": "CFDX-EXECUTION",
-            "process_exit_code": 0,
-            "converged": True,
-        }
-        certificate = {
-            "evaluated": True,
-            "algorithm": "coupled",
-            "schur": method,
-            **dict.fromkeys(
-                (
-                    "sst",
-                    "sst_transport_committed",
-                    "bounded",
-                    "all_finite",
-                    "converged",
-                ),
-                True,
-            ),
-            **dict.fromkeys(
-                (
-                    "momentum_global_relative",
-                    "momentum_max_active_component_relative",
-                    "continuity",
-                    "k",
-                    "omega",
-                    "eddy_viscosity_closure",
-                    "merit",
-                ),
-                0.0,
-            ),
-            "momentum_component_relative": [0.0, 0.0, 0.0],
-        }
-        history = {
-            "format": "CFDX-CONVERGENCE",
-            "converged": True,
-            "iterations": 1,
-            "linear_plan": {
-                "coupled": {
-                    "resolved": True,
-                    "krylov": "fgmres",
-                    "preconditioner": "coupled_block_schur",
-                },
-                "schur_resolved": True,
-                "requested_schur": method,
-                "resolved_schur": method,
-            },
-            "history": [
-                {
-                    "iteration": 1,
-                    "full_order_eligible": True,
-                    "high_order_fraction": 1,
-                    "global_nonlinear_v8": certificate,
-                    "mass_normalized_imbalance": 0.0,
-                }
-            ],
-        }
-        (directory / "execution.json").write_text(json.dumps(summary))
-        (directory / "convergence.json").write_text(json.dumps(history))
+        summary, history = _evidence()
+        history["linear_plan"]["requested_schur"] = method
+        history["linear_plan"]["resolved_schur"] = method
+        history["linear_plan"]["coupled"]["preconditioner"] = "coupled_block_schur"
+        certificate = history["history"][-1]["global_nonlinear_v8"]
+        certificate["schur"] = method
+        _write(directory, (summary, history))
+        physical = self.campaign["cases"][method]
+        item["v8_evidence"] = validate_bfs_evidence(
+            directory,
+            0,
+            algorithm="coupled",
+            schur=method,
+            preconditioner="coupled_block_schur",
+            case_sha256=physical["case_sha256"],
+            case_path=Path(physical["case"]),
+        )
         result = audit(self.campaign)
         row = next(r for r in result["methods"] if r["schur"] == method)
         self.assertTrue(row["nonlinear_converged"])
@@ -267,11 +250,16 @@ class TestSixSchurAudit(unittest.TestCase):
         log.write_text(updated, encoding="utf-8")
         item["log_sha256"] = file_sha256(log)
         item["operator_fingerprint_v40"] = parse_fingerprint(updated)
+        self.campaign["all_six_identical_original_operator"] = False
+        self.update_fingerprints()
         self.assertEqual(audit(self.campaign)["status"], "INCOMPARABLE_OR_INCOMPLETE")
 
     def test_unavailable_capture_never_comparable(self):
         incomplete = copy.deepcopy(self.campaign)
-        incomplete["results"][0].pop("operator_capture")
+        incomplete["results"][0]["operator_capture"] = {}
+        incomplete["results"][0]["full_operator_captured"] = False
+        incomplete["all_six_original_operators_captured"] = False
+        incomplete["all_six_identical_original_operator"] = False
         self.assertEqual(
             audit(incomplete, require_captures=False)["status"],
             "INCOMPARABLE_OR_INCOMPLETE",

@@ -357,6 +357,9 @@ def run_one(
     )
     if schur == "pcd" and pcd_inner_trace:
         result["nested_fp"] = summarize_pcd_nested_fp(log_text)
+    # The gate records SHA256 of the exact execution/convergence JSON bytes
+    # it evaluated. Persist the original receipt; never synthesize its hashes
+    # later from whichever files happen to be present in run_dir.
     result["v8_evidence"] = validate_bfs_evidence(
         run_dir,
         result["exit_code"],

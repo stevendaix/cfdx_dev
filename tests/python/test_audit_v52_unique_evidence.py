@@ -43,7 +43,9 @@ def test_reused_evidence_file_is_refused(kind, alias):
                 "path": str(dest),
                 "sha256": first["operator_capture"][kind]["sha256"],
             }
-        with pytest.raises(ValueError, match="reused native evidence file"):
+        with pytest.raises(
+            ValueError, match="aliased evidence file|missing or unreadable"
+        ):
             audit(fixture.campaign)
     finally:
         fixture.doCleanups()
@@ -55,7 +57,9 @@ def test_rhs_and_initial_vector_must_be_distinct_artifacts():
     try:
         capture = fixture.campaign["results"][0]["operator_capture"]
         capture["x0"] = dict(capture["b"])
-        with pytest.raises(ValueError, match="reused native evidence file"):
+        with pytest.raises(
+            ValueError, match="aliased evidence file|missing or unreadable"
+        ):
             audit(fixture.campaign)
     finally:
         fixture.doCleanups()

@@ -2,7 +2,9 @@
 
 from __future__ import annotations
 
+import hashlib
 import json
+import os
 import sys
 import tempfile
 import unittest
@@ -10,8 +12,7 @@ from pathlib import Path
 
 import h5py
 
-ROOT = Path(__file__).resolve().parents[2]
-sys.path.insert(0, str(ROOT / "scripts"))
+sys.path.insert(0, str(Path(__file__).resolve().parents[2] / "scripts"))
 from run_bfs_six_schur_v37 import (
     PRECONDITIONER,
     SCHUR_MODELS,
@@ -20,6 +21,9 @@ from run_bfs_six_schur_v37 import (
     run_one,
     summarize_pcd_nested_fp,
 )
+from test_bfs_schur_evidence_validation import _evidence
+
+ROOT = Path(__file__).resolve().parents[2]
 
 
 class TestBFSSixSchurV37(unittest.TestCase):
@@ -189,7 +193,47 @@ COUPLED_NESTED_PCD_FP status=1 iterations=100 original_true_relative_rhs=nan acc
             self.assertEqual(outcome["execution"], "FAILED_TO_START")
             self.assertIsNone(outcome["exit_code"])
             self.assertFalse(outcome["nonlinear_convergence_proven"])
+            self.assertIsNone(outcome["v8_evidence"]["returned_state_sha256"])
             self.assertNotEqual(outcome["v8_evidence"]["physical_validation"], "PASS")
+
+    @unittest.skipUnless(os.name == "posix", "POSIX synthetic executable fixture")
+    def test_run_one_records_exact_evaluated_state_digests(self):
+        # Actual V37 subprocess with a synthetic producer-shaped output. This
+        # tests the campaign contract, not a physical solver.
+        with tempfile.TemporaryDirectory() as tmp:
+            out = Path(tmp) / "work"
+            campaign = prepare_cases(
+                out,
+                iterations=1,
+                reference_case=None,
+                upstream=4,
+                downstream=12,
+                ny=10,
+                step_cells=2,
+                wall_stretch=0.0,
+            )
+            case = {**campaign["cases"]["pcd"], "iterations": 1}
+            summary, history = _evidence()
+            history["linear_plan"]["coupled"]["preconditioner"] = PRECONDITIONER
+            solver = Path(tmp) / "synthetic_solver"
+            solver.write_text(
+                f"#!{sys.executable}\n"
+                "import sys; from pathlib import Path\n"
+                "out=Path(sys.argv[sys.argv.index('--output-dir')+1])\n"
+                f"(out/'execution.json').write_text({json.dumps(summary)!r})\n"
+                f"(out/'convergence.json').write_text({json.dumps(history)!r})\n"
+            )
+            solver.chmod(0o755)
+            outcome = run_one(solver, out, "pcd", case, wall_timeout=10)
+            run = Path(outcome["run_dir"])
+            expected = {
+                name: hashlib.sha256((run / name).read_bytes()).hexdigest()
+                for name in ("execution.json", "convergence.json")
+            }
+            self.assertTrue(outcome["nonlinear_convergence_proven"])
+            self.assertEqual(outcome["v8_evidence"]["returned_state_sha256"], expected)
+            self.assertEqual(outcome["v8_evidence"]["case_sha256"], case["case_sha256"])
+            self.assertEqual(outcome["physical_validation"], "NOT_QUALIFIED")
 
 
 if __name__ == "__main__":

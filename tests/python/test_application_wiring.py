@@ -295,3 +295,79 @@ def test_application_normalizes_integer_like_mpi_ranks(tmp_path) -> None:
     application.session.case.execution.mpi_ranks = 3.5
     with pytest.raises(ValueError, match="mpi_ranks must be a positive integer"):
         application.ensure_controller()
+
+
+def test_application_facade_validates_before_mutating() -> None:
+    # Construction used to store a junk session / hostile or unbounded
+    # capabilities and only fail later in ``state``; replace_session,
+    # set_diagnostics, validate, set_project_path and attach_controller
+    # mutated (or closed the old run center) before the snapshot build
+    # rejected the candidate, leaving a bricked application behind.
+    import pytest
+
+    class HostileStr(str):
+        def strip(self, *args):
+            raise RuntimeError("hostile strip")
+
+    with pytest.raises(TypeError, match="session must be a CFDXSession"):
+        Application(session=42)
+    with pytest.raises(TypeError, match="session must be a CFDXSession"):
+        Application(session=0)
+    for bad_capabilities in (
+        [HostileStr("solver.steady")],
+        ["\u202esolver.steady"],
+        ["x" * 100_000],
+        [f"c{i}" for i in range(100_000)],
+        {"solver.steady": True},
+    ):
+        with pytest.raises(ValueError, match="capabilit"):
+            Application(capabilities=bad_capabilities)
+    assert Application(capabilities=["b", "a"]).state.capabilities == ("a", "b")
+
+    application = Application(CFDXSession(), project_path="case.cfdx.h5")
+    original_session = application.session
+    with pytest.raises(TypeError, match="session must be a CFDXSession"):
+        application.replace_session(42)
+    assert application.session is original_session
+    assert application.state.project.path.endswith("case.cfdx.h5")
+
+    with pytest.raises(ValueError, match="diagnostics"):
+        application.set_diagnostics([object()] * 100_000)
+    assert application.diagnostics == ()
+    assert application.state.diagnostics == ()
+
+    class HugeReport:
+        diagnostics = [object()] * 100_000
+
+    with pytest.raises(ValueError, match="diagnostics"):
+        application.validate(lambda case, mesh: HugeReport())
+    assert application.diagnostics == ()
+    assert application.state.validation_performed is False
+    with pytest.raises(TypeError, match="validator"):
+        application.validate(None)
+    with pytest.raises(TypeError, match="validator"):
+        application.validate(lambda case, mesh: None)
+    assert application.state.validation_performed is False
+
+    with pytest.raises(TypeError, match="dirty must be a bool"):
+        application.set_project_path(None, dirty="yes")
+    assert application.dirty is False
+    assert application.state.project.path.endswith("case.cfdx.h5")
+
+    with pytest.raises(TypeError, match="command must be a Command"):
+        application.execute(42)
+    assert application.state.project.dirty is False
+
+    controller = MinimalController(application.session)
+    application.attach_controller(controller)
+    run_center = application.run_center
+    with pytest.raises(TypeError):
+        application.attach_controller(42)
+    assert application.controller is controller
+    assert application.run_center is run_center
+    assert application.state.execution.monitor_sample_count == 0
+
+    # A hostile str subclass path is judged on its stored text, so a
+    # missing file is a plain FileNotFoundError, not a raw RuntimeError.
+    with pytest.raises(FileNotFoundError):
+        application.read_probe_results(HostileStr("no-such-probes-xyz.csv"))

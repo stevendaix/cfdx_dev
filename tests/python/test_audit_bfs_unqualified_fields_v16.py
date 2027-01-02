@@ -28,13 +28,47 @@ def _sample_vtu(path: Path, *, k: str = "1.0 2.0", omega: str = "4.0 5.0") -> No
         "wall_distance": "0.1 0.2",
     }
     arrays = "".join(
-        f'<DataArray Name="{key}" format="ascii">{value}</DataArray>'
+        f'<DataArray type="Float64" Name="{key}" format="ascii">{value}</DataArray>'
         for key, value in pairs.items()
     )
+    points = " ".join(
+        f"{x}.0 {y}.0 {z}.0" for x in (0, 1, 2) for y in (0, 1) for z in (0, 1)
+    )
+
+    def faces(base: int) -> list[int]:
+        quads = [
+            (0, 1, 3, 2),
+            (4, 6, 7, 5),
+            (0, 4, 5, 1),
+            (2, 3, 7, 6),
+            (0, 2, 6, 4),
+            (1, 5, 7, 3),
+        ]
+        out = [6]
+        for quad in quads:
+            out.append(4)
+            out.extend(base + i for i in quad)
+        return out
+
+    face_values = " ".join(str(v) for v in faces(0) + faces(4))
     path.write_text(
-        f'<VTKFile type="UnstructuredGrid"><UnstructuredGrid>'
-        f'<Piece NumberOfCells="2"><CellData>{arrays}</CellData>'
-        f"</Piece></UnstructuredGrid></VTKFile>",
+        '<?xml version="1.0"?>\n'
+        '<VTKFile type="UnstructuredGrid" version="1.0" '
+        'byte_order="LittleEndian" header_type="UInt64"><UnstructuredGrid>'
+        '<Piece NumberOfPoints="12" NumberOfCells="2">'
+        '<Points><DataArray type="Float64" NumberOfComponents="3" '
+        f'format="ascii">{points}</DataArray></Points>'
+        "<Cells>"
+        '<DataArray type="UInt64" Name="connectivity" format="ascii">'
+        "0 1 2 3 4 5 6 7 4 5 6 7 8 9 10 11</DataArray>"
+        '<DataArray type="UInt64" Name="offsets" format="ascii">8 16</DataArray>'
+        '<DataArray type="UInt8" Name="types" format="ascii">42 42</DataArray>'
+        '<DataArray type="UInt64" Name="faces" format="ascii">'
+        f"{face_values}</DataArray>"
+        '<DataArray type="UInt64" Name="faceoffsets" format="ascii">'
+        "31 62</DataArray></Cells>"
+        f"<CellData>{arrays}</CellData>"
+        "</Piece></UnstructuredGrid></VTKFile>",
         encoding="utf-8",
     )
 

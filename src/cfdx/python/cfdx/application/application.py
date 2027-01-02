@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import os
 import unicodedata
-from collections.abc import Iterable
+from collections.abc import Iterable, Mapping
 from pathlib import Path
 from typing import Any
 
@@ -50,6 +50,71 @@ from .results import ResultsState, build_results_state
 from .run_center import RunCenterModel
 from .state import ApplicationState, SelectionState, build_application_state
 
+_MAX_ENTRIES = 4096
+_MAX_TEXT_CHARS = 4096
+_UNCLEAN_CATEGORIES = frozenset({"Cc", "Cf", "Cs", "Zl", "Zp"})
+
+
+def _bounded_items(value: Iterable[Any], what: str) -> tuple[Any, ...]:
+    """Materialise a facade collection under the snapshot entry cap.
+
+    ``tuple(value)`` on an unbounded/hostile iterable materialised it
+    whole (100k capabilities/diagnostics were stored, then every
+    ``state`` build failed on the cap, bricking the application), and a
+    hostile iterator leaked its raw error. Judge at most cap+1 items.
+    """
+    if value is None or isinstance(value, (str, bytes, Mapping)):
+        raise ValueError(f"{what} must be an iterable of entries, not a string")
+    items: list[Any] = []
+    try:
+        for item in value:
+            items.append(item)
+            if len(items) > _MAX_ENTRIES:
+                break
+    except Exception:  # noqa: BLE001 - hostile iterator is invalid input
+        raise ValueError(f"{what} must be an iterable of entries") from None
+    if len(items) > _MAX_ENTRIES:
+        raise ValueError(f"{what} has too many entries")
+    return tuple(items)
+
+
+def _checked_capabilities(capabilities: Iterable[str]) -> tuple[str, ...]:
+    """Capability names under the snapshot text contract, at construction.
+
+    Only non-emptiness was checked (through the subclass ``strip``, so a
+    hostile subclass raised raw); bidi/over-long names and unbounded
+    collections were stored and failed only in ``state`` afterwards.
+    """
+    items = _bounded_items(capabilities, "capabilities")
+    for name in items:
+        if type(name) is not str or not name.strip():
+            raise ValueError("capabilities must be non-empty strings")
+        if len(name) > _MAX_TEXT_CHARS:
+            raise ValueError("capability is too long")
+        if any(unicodedata.category(char) in _UNCLEAN_CATEGORIES for char in name):
+            raise ValueError("capability must be clean text")
+    return items
+
+
+def _require_session(session: CFDXSession | None) -> CFDXSession:
+    """Exact session type, as the command layer already requires.
+
+    ``session or CFDXSession()`` stored a junk truthy value (42) that
+    failed only in ``state``, silently replaced a falsy one (0), and a
+    subclass would pass here yet be rejected by every command.
+    """
+    if session is None:
+        return CFDXSession()
+    if type(session) is not CFDXSession:
+        raise TypeError("session must be a CFDXSession")
+    return session
+
+
+def _require_bool(value: Any, what: str) -> bool:
+    if type(value) is not bool:
+        raise TypeError(f"{what} must be a bool")
+    return value
+
 
 def _checked_project_path(value: str | Path | None) -> Path | None:
     """Validate a project identity through the canonical Project boundary.
@@ -77,25 +142,34 @@ def _checked_path(value: str | Path, label: str) -> Path:
     if isinstance(value, (str, os.PathLike)):
         try:
             raw = os.fspath(value)
-        except TypeError:
+        except Exception:  # noqa: BLE001 - hostile __fspath__ is invalid input
             raise ValueError(f"{label} must be a string or path") from None
     else:
         raise ValueError(f"{label} must be a string or path")  # noqa: TRY004
-    if not isinstance(raw, str) or not raw.strip():
+    if not isinstance(raw, str):
+        raise ValueError(f"{label} must be a non-empty string path")  # noqa: TRY004
+    # Judge the stored text through the C slot: a hostile str subclass
+    # overriding strip/iteration must not raise raw from validation.
+    raw = str.__str__(raw)
+    if not raw.strip():
         raise ValueError(f"{label} must be a non-empty string path")
-    if len(raw) > 4096:
+    if len(raw) > _MAX_TEXT_CHARS:
         raise ValueError(f"{label} is too long")
-    if any(unicodedata.category(char) in {"Cc", "Cf", "Cs"} for char in raw):
+    if any(unicodedata.category(char) in _UNCLEAN_CATEGORIES for char in raw):
         raise ValueError(f"{label} must be clean text")
     return Path(raw)
 
 
 def _clean_execution_text(value: object, label: str) -> str:
     """Solver text as stored on the execution config (stripped, clean)."""
-    if not isinstance(value, str) or not value.strip():
+    if not isinstance(value, str):
+        raise ValueError(f"a bare DAT restart requires a non-empty {label}")  # noqa: TRY004
+    text = str.__str__(value).strip()
+    if not text:
         raise ValueError(f"a bare DAT restart requires a non-empty {label}")
-    text = value.strip()
-    if any(unicodedata.category(char) in {"Cc", "Cf", "Cs"} for char in text):
+    if len(text) > _MAX_TEXT_CHARS or any(
+        unicodedata.category(char) in _UNCLEAN_CATEGORIES for char in text
+    ):
         raise ValueError(f"a bare DAT restart requires a clean-text {label}")
     return text
 
@@ -105,13 +179,18 @@ def _checked_execution_path(value: str | Path, label: str) -> str:
     if isinstance(value, (str, os.PathLike)):
         try:
             raw = os.fspath(value)
-        except TypeError:
+        except Exception:  # noqa: BLE001 - hostile __fspath__ is invalid input
             raw = None
     else:
         raw = None
-    if not isinstance(raw, str) or not raw.strip():
+    if not isinstance(raw, str):
+        raise ValueError(f"a bare DAT restart requires a non-empty {label}")  # noqa: TRY004  # noqa: TRY004
+    raw = str.__str__(raw)
+    if not raw.strip():
         raise ValueError(f"a bare DAT restart requires a non-empty {label}")
-    if any(unicodedata.category(char) in {"Cc", "Cf", "Cs"} for char in raw):
+    if len(raw) > _MAX_TEXT_CHARS or any(
+        unicodedata.category(char) in _UNCLEAN_CATEGORIES for char in raw
+    ):
         raise ValueError(f"a bare DAT restart requires a clean-text {label}")
     return str(Path(raw))
 
@@ -127,15 +206,9 @@ class Application:
         project_path: str | Path | None = None,
         capabilities: Iterable[str] = (),
     ) -> None:
-        if isinstance(capabilities, (str, bytes)):
-            raise ValueError("capabilities must be an iterable of names, not a string")  # noqa: TRY004 - ValueError contract
-        self.capabilities = tuple(capabilities)
-        if any(
-            not isinstance(name, str) or not name.strip() for name in self.capabilities
-        ):
-            raise ValueError("capabilities must be non-empty strings")
+        self.capabilities = _checked_capabilities(capabilities)
         checked_project_path = _checked_project_path(project_path)
-        self.session = session or CFDXSession()
+        self.session = _require_session(session)
         self.controller = controller
         self._controller_signature: tuple | None = None
         self.project_path: Path | None = checked_project_path
@@ -157,6 +230,15 @@ class Application:
         self.run_center = RunCenterModel(controller) if controller is not None else None
         if self.run_center is not None:
             self._wire_run_center(self.run_center)
+        # A duck-typed controller whose snapshot inputs are unreadable
+        # must fail construction (detaching the run center again), not
+        # produce an application whose every ``state`` build raises.
+        try:
+            self._trial_state()
+        except Exception:
+            if self.run_center is not None:
+                self.run_center.close()
+            raise
 
     def _case_signature(self) -> tuple[int, int, int, int, int, int]:
         session = self.session
@@ -187,12 +269,43 @@ class Application:
             validation_with_mesh=self._validation_with_mesh if checked else False,
         )
 
+    def _trial_state(self, **overrides: Any) -> ApplicationState:
+        """Build the snapshot a candidate mutation would publish.
+
+        Mutators validate through this before committing, so a rejected
+        candidate leaves the application exactly as it was instead of
+        storing a value every later ``state`` build rejects.
+        """
+        checked = self._validation_signature is not None
+        values: dict[str, Any] = {
+            "session": self.session,
+            "project_path": self.project_path,
+            "dirty": self.dirty,
+            "selection": self.selection,
+            "controller": self.controller,
+            "capabilities": self.capabilities,
+            "diagnostics": self.diagnostics,
+            "results": self.results,
+            "validation_performed": checked,
+            "validation_current": checked
+            and self._validation_signature == self._case_signature(),
+            "validation_with_mesh": self._validation_with_mesh if checked else False,
+        }
+        values.update(overrides)
+        session = values.pop("session")
+        return build_application_state(session, **values)
+
     def _check_controller_session(self, controller: ExecutionController) -> None:
-        controller_session = getattr(controller, "session", None)
+        try:
+            controller_session = getattr(controller, "session", None)
+        except Exception:  # noqa: BLE001 - hostile property is invalid input
+            raise TypeError("controller session must be readable") from None
         if controller_session is not None and controller_session is not self.session:
             raise ValueError("controller is bound to a different session")
 
     def execute(self, command: Command) -> ApplicationState:
+        if not isinstance(command, Command):
+            raise TypeError("command must be a Command")
         command.execute(self)
         if isinstance(command, (ConfigureProbes, SetNumericalOption, SetProperty)):
             self.dirty = True
@@ -212,28 +325,56 @@ class Application:
         run_center.on_probe_sample = self._publish_probe_sample
 
     def attach_controller(self, controller: ExecutionController) -> ApplicationState:
+        # Build and validate the replacement before closing the current
+        # run center: a junk controller previously left the old model
+        # closed, the junk stored, and ``ensure_controller`` returning it.
         self._check_controller_session(controller)
+        run_center = RunCenterModel(controller)
+        self._wire_run_center(run_center)
+        try:
+            self._trial_state(controller=controller)
+        except Exception:
+            run_center.close()
+            raise
         if self.run_center is not None:
             self.run_center.close()
         self.controller = controller
         self._controller_signature = None
-        self.run_center = RunCenterModel(controller)
-        self._wire_run_center(self.run_center)
+        self.run_center = run_center
         return self._publish_state()
 
     def replace_session(
         self, session: CFDXSession, *, project_path: str | Path | None = None
     ) -> ApplicationState:
         # Validate before touching the current session/controller/history:
-        # a rejected path must leave the application exactly as it was.
+        # a rejected path or session must leave the application exactly
+        # as it was (a junk session previously replaced the old one and
+        # cleared the history before ``state`` rejected it).
         checked_project_path = _checked_project_path(project_path)
-        runner = (
-            getattr(self.controller, "runner", None)
-            if self.controller is not None
-            else None
-        )
-        if getattr(runner, "running", False):
+        session = _require_session(session)
+        try:
+            runner = (
+                getattr(self.controller, "runner", None)
+                if self.controller is not None
+                else None
+            )
+            running = getattr(runner, "running", False)
+        except Exception:  # noqa: BLE001 - hostile property is invalid input
+            raise TypeError("controller runner must be readable") from None
+        if running:
             raise RuntimeError("cannot replace an active session")
+        self._trial_state(
+            session=session,
+            project_path=checked_project_path,
+            dirty=False,
+            selection=SelectionState(),
+            controller=None,
+            diagnostics=(),
+            results=ResultsState(),
+            validation_performed=False,
+            validation_current=False,
+            validation_with_mesh=False,
+        )
         if self.run_center is not None:
             self.run_center.close()
         self.session = session
@@ -268,6 +409,7 @@ class Application:
         dat_path: str | Path | None = None,
     ) -> ApplicationState:
         """Open a canonical CFDX project through the shared case lifecycle."""
+        _require_bool(with_dat, "with_dat")
         if dat_path is not None and not with_dat:
             raise ValueError("dat_path requires with_dat=True")
         project = Project(path)
@@ -320,6 +462,7 @@ class Application:
         self, path: str | Path, *, use_for_restart: bool = False
     ) -> DatRestart:
         """Read a numerical DAT artifact without involving a frontend renderer."""
+        _require_bool(use_for_restart, "use_for_restart")
         if self.project_path is None:
             raise ValueError("load a CFDX case before loading a DAT file")
         # Resolve once under the dat_io ValueError contract: pre-wrapping in
@@ -511,8 +654,15 @@ class Application:
         # edit (dirty=True); it must not re-stat an artifact that may have
         # vanished since it was validated. Any new identity is validated
         # before assignment, so a rejection changes nothing.
+        if dirty is not None:
+            _require_bool(dirty, "dirty")
         if path is not self.project_path:
             path = _checked_project_path(path)
+        # A non-bool dirty was stored before the snapshot rejected it,
+        # bricking every later state build; validate the candidate first.
+        self._trial_state(
+            project_path=path, dirty=self.dirty if dirty is None else dirty
+        )
         self.project_path = path
         if dirty is not None:
             self.dirty = dirty
@@ -578,22 +728,39 @@ class Application:
         return description
 
     def set_diagnostics(self, diagnostics: Iterable[Any]) -> ApplicationState:
-        if isinstance(diagnostics, (str, bytes)):
-            raise ValueError("diagnostics must be an iterable of entries, not a string")  # noqa: TRY004 - ValueError contract
+        # Bounded and trial-built before committing: an over-cap or
+        # unreadable entry set was stored first, then every later
+        # ``state`` build failed on it.
+        entries = _bounded_items(diagnostics, "diagnostics")
+        self._trial_state(diagnostics=entries)
         # Unsolicited diagnostics are useful, but they are NOT evidence that
         # validate_case ran on the currently displayed setup.
-        self.diagnostics = tuple(diagnostics)
+        self.diagnostics = entries
         if self._validation_signature is not None:
             self._edit_generation += 1
         return self._publish_state()
 
     def validate(self, validator, mesh=None) -> ApplicationState:
+        if not callable(validator):
+            raise TypeError("validator must be callable")
         report = validator(self.session.case, mesh)
-        if isinstance(report.diagnostics, (str, bytes)):
-            raise ValueError("validator diagnostics must be entries, not a string")  # noqa: TRY004 - ValueError contract
+        try:
+            report_diagnostics = report.diagnostics
+        except Exception:  # noqa: BLE001 - hostile property is invalid input
+            raise TypeError("validator must return a report with diagnostics") from None
+        entries = _bounded_items(report_diagnostics, "validator diagnostics")
+        # Trial-build before committing diagnostics/provenance: a huge
+        # or unreadable report was stored with a fresh signature, then
+        # every later ``state`` build failed on it.
+        self._trial_state(
+            diagnostics=entries,
+            validation_performed=True,
+            validation_current=True,
+            validation_with_mesh=mesh is not None,
+        )
         # Commit diagnostics and provenance in the same event; no intermediate
         # snapshot may claim that a successful check is still pending.
-        self.diagnostics = tuple(report.diagnostics)
+        self.diagnostics = entries
         self._validation_signature = self._case_signature()
         self._validation_with_mesh = mesh is not None
         return self._publish_state()
