@@ -379,6 +379,90 @@ class HistoryTests(unittest.TestCase):
             self.assertEqual(ingest(db, report)["candidates"], 4)
             self.assertNotIn("never store", str(lookup(db)))
 
+    def test_registered_source_cannot_change_evidence_class(self):
+        # The exact current producer supplies registered source identifiers.
+        # Removing the complete locator must not turn its row into a paper.
+        from copy import deepcopy
+
+        from search import BASE, HF_DATASETS, arxiv, search
+
+        def make_report(dataset, row_ids):
+            def fetch(url, params, headers=None):
+                if url == BASE["openalex"]:
+                    return {"results": [{"id": "W1"}]}
+                if url == BASE["semantic_scholar"]:
+                    return {"data": [{"paperId": "S1"}]}
+                if url.endswith("/splits"):
+                    return {"splits": [{"config": "default", "split": "train"}]}
+                return {
+                    "rows": [{"row_idx": i, "row": {}} for i in row_ids],
+                    "partial": False,
+                    "num_rows_total": len(row_ids),
+                }
+
+            return search("finite volume", 2, [dataset], fetch)
+
+        def strip_coverage(source):
+            for field in ("config", "split", "partial", "reported_matches", "scope"):
+                source.pop(field)
+
+        for dataset in HF_DATASETS:
+            for row_ids in ([], [0, 7]):
+                with (
+                    self.subTest(dataset=dataset, row_ids=row_ids),
+                    closing(sqlite3.connect(":memory:")) as db,
+                ):
+                    report = make_report(dataset, row_ids)
+                    ingest(db, report)
+                    before = history(db), lookup(db)
+                    changed = deepcopy(report)
+                    strip_coverage(changed["sources"][-1])
+                    for record in changed["records"][2:]:
+                        record.pop("config")
+                        record.pop("split")
+                        record["evidence_kind"] = "bibliographic_metadata"
+                    with self.assertRaisesRegex(ValueError, "lacks provider coverage"):
+                        ingest(db, changed)
+                    self.assertEqual((history(db), lookup(db)), before)
+
+        report = make_report(HF_DATASETS[0], [0])
+        # Include an actual offline Atom conversion from the third provider.
+        preprint = arxiv(
+            "finite volume",
+            1,
+            lambda *_: (
+                b'<feed xmlns="http://www.w3.org/2005/Atom"><entry>'
+                b"<id>https://arxiv.org/abs/1234.5678</id>"
+                b"<title>Finite volume</title></entry></feed>"
+            ),
+        )
+        report["sources"].append({"name": "arxiv", "status": "ok", "count": 1})
+        report["records"].extend(preprint)
+        for index in (0, 1, 3):
+            with self.subTest(index=index), closing(sqlite3.connect(":memory:")) as db:
+                ingest(db, report)
+                before = history(db), lookup(db)
+                changed = deepcopy(report)
+                changed["records"][index]["evidence_kind"] = "verified_solution"
+                with self.assertRaisesRegex(
+                    ValueError, "differs from registered provider"
+                ):
+                    ingest(db, changed)
+                self.assertEqual((history(db), lookup(db)), before)
+                changed = deepcopy(report)
+                changed["sources"][index].update(config="default", split="train")
+                changed["records"][index].update(
+                    id="0",
+                    config="default",
+                    split="train",
+                    evidence_kind="dataset_row_unverified",
+                )
+                with self.assertRaisesRegex(
+                    ValueError, "cannot report dataset coverage"
+                ):
+                    ingest(db, changed)
+                self.assertEqual((history(db), lookup(db)), before)
+
     def test_archive_coverage_is_typed_and_bounded(self):
         def report():
             return {

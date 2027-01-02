@@ -10,6 +10,21 @@ from contextlib import closing
 from datetime import datetime, timezone
 from pathlib import Path
 
+if __package__:
+    from .search import HF_DATASETS
+else:
+    from search import HF_DATASETS
+
+# Known producers have fixed evidence classes. Keep generic schema-1 archive
+# providers extensible, but never let stripped coverage reclassify a registered
+# dataset as a paper, or a bibliographic source as a dataset.
+PROVIDER_EVIDENCE_KINDS = {
+    "openalex": "bibliographic_metadata",
+    "semantic_scholar": "abstract_and_metadata",
+    "arxiv": "preprint_abstract",
+    **dict.fromkeys(HF_DATASETS, "dataset_row_unverified"),
+}
+
 MAX_INPUT = 32 * 1024 * 1024
 MAX_FIELD_LENGTH = 2000
 # These values identify the source, record or dataset location. Never shorten
@@ -163,6 +178,14 @@ def ingest(db, report):
             raise ValueError("failed provider cannot report candidates")
         coverage = ("config", "split", "partial", "reported_matches", "scope")
         has_coverage = any(item[key] is not None for key in coverage)
+        expected_kind = PROVIDER_EVIDENCE_KINDS.get(name)
+        if item["status"] == "ok":
+            if expected_kind == "dataset_row_unverified" and not has_coverage:
+                raise ValueError("registered dataset lacks provider coverage")
+            if expected_kind not in (None, "dataset_row_unverified") and has_coverage:
+                raise ValueError(
+                    "bibliographic provider cannot report dataset coverage"
+                )
         if has_coverage:
             if item["status"] != "ok":
                 raise ValueError("failed provider cannot report dataset coverage")
@@ -187,6 +210,9 @@ def ingest(db, report):
             or not item["evidence_kind"].strip()
         ):
             raise ValueError("candidate lacks identifier or evidence kind")
+        expected_kind = PROVIDER_EVIDENCE_KINDS.get(item["source"])
+        if expected_kind is not None and item["evidence_kind"] != expected_kind:
+            raise ValueError("candidate evidence kind differs from registered provider")
         if (
             item["evidence_kind"] == "dataset_row_unverified"
             or item["source"] in dataset_locators

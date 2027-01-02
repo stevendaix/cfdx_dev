@@ -27,7 +27,12 @@ each candidate must preserve the exact pair declared for its own provider;
 a contradictory or missing locator rejects the report before any append.
 A candidate with a dataset locator must retain the producer's
 `dataset_row_unverified` evidence kind; a bibliographic or other evidence
-label cannot replace it.
+label cannot replace it. Registered archive providers must retain coverage
+even with zero returned rows; removing all coverage fields does not turn an
+archive row into bibliographic evidence. The three registered bibliographic
+providers retain their producer-specific evidence kinds and cannot claim
+dataset coverage. Unregistered schema-1 sources remain subject to the
+existing locator and evidence consistency checks.
 Coverage flags must be typed (Boolean or null), reported matches must be a
 nonnegative integer at least as large as the retained page count or null, and
 failed providers may not claim successful coverage. Missing remains unknown;

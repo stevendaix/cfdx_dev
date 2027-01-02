@@ -617,7 +617,7 @@ def write_case(
 
 def _attr_text(attrs, key: str, max_chars: int) -> str | None:
     value = attrs.get(key)
-    if type(value) is bytes:
+    if isinstance(value, bytes):
         try:
             value = value.decode("utf-8")
         except UnicodeDecodeError:
