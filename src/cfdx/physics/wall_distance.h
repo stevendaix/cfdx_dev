@@ -1012,14 +1012,26 @@ inline double eikonal_update(const std::array<double,3>& a,
         }
         v[j]=key;
     }
-    double A=0.0,B=0.0,C=-rhs*rhs;
+    // Work in differences relative to the next active neighbour.  The
+    // raw quadratic in distance loses the unit RHS for d >> spacing.
     double x=v[0].first+v[0].second*rhs;
-    for(std::size_t m=0;m<n;++m) {
-        const double ai=v[m].first, hi=v[m].second;
-        A+=1.0/(hi*hi); B+=-2.0*ai/(hi*hi); C+=ai*ai/(hi*hi);
-        const double disc=std::max(0.0,B*B-4.0*A*C);
-        x=(-B+std::sqrt(disc))/(2.0*A);
-        if(m+1==n || x<=v[m+1].first) return x;
+    for(std::size_t m=1;m<n;++m) {
+        const double anchor=v[m].first;
+        if(x<=anchor) return x;
+        double scale=v[0].second;
+        for(std::size_t j=1;j<=m;++j) scale=std::min(scale,v[j].second);
+        double A=0.0, B=0.0, norm2=0.0;
+        for(std::size_t j=0;j<=m;++j) {
+            const double weight=scale/v[j].second;
+            const double slope=(anchor-v[j].first)/v[j].second;
+            A+=weight*weight;
+            B+=slope*weight;
+            norm2+=slope*slope;
+        }
+        const double deficit=std::max(0.0,rhs*rhs-norm2);
+        // Rationalized root in units of the smallest active spacing.
+        const double denominator=B+std::sqrt(B*B+A*deficit);
+        x=anchor+(denominator>0.0?(deficit/denominator)*scale:0.0);
     }
     return x;
 }
