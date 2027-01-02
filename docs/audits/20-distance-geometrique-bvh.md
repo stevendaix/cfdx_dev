@@ -162,3 +162,14 @@ séparées. Aucun statut 'PASS' de validation physique n'est attribué ici.
 
 - 2026-11-04 — PR #1172 : contrats de propagation par point de mur, Eikonal
   d'ordre deux, garde d'exactitude et normales SST signées ajoutés.
+
+## 14. Expérimentation Eikonal multistencils (2026-12-16)
+
+Périmètre distinct de la qualification BVH existante : formulation monotone
+sur grille cartésienne avec 26 voisins admissibles, bases orthogonales,
+contrôle du point fixe retourné et fronts séparés par composante explicite.
+Contrat, dérivation, analyse des contre-exemples, résultats analytiques
+N17/N33/N65/N128 et protocole C++ dans
+[WALL_DISTANCE_EIKONAL_MULTISTENCIL.md](../development/WALL_DISTANCE_EIKONAL_MULTISTENCIL.md).
+Ce lot expérimental ne modifie ni le sélecteur de production ni le statut
+APPROVED du BVH, ni les seuils ou gates AD. Les erreurs brutes sont conservées.
