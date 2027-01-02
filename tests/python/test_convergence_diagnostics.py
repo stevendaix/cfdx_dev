@@ -152,3 +152,205 @@ def test_index_like_limits_are_accepted():
     assert rows[0].count == 6
     with pytest.raises(ValueError, match="window"):
         analyze_monitor_series(build_series([1.0]), window=True)
+
+
+def test_malformed_series_and_samples_raise_value_error():
+    # The run center only catches ValueError around analyze_monitor_series;
+    # a malformed series must not escape as AttributeError/TypeError.
+    for bad_series in ("nope", {"samples": []}, 42):
+        with pytest.raises(ValueError, match="monitor series"):
+            analyze_monitor_series(bad_series)
+    with pytest.raises(ValueError, match="monitor samples"):
+        analyze_monitor_series(MonitorSeries("solver", "abcd"))
+    with pytest.raises(ValueError, match="monitor sample"):
+        analyze_monitor_series(MonitorSeries("solver", [None]))
+    with pytest.raises(ValueError, match="monitor sample"):
+        analyze_monitor_series(MonitorSeries("solver", [(1, 0.0, {"r": 1.0})]))
+
+
+def test_huge_iteration_gap_does_not_overflow_slope():
+    series = MonitorSeries(
+        "solver",
+        [
+            MonitorSample(iteration, 0.0, {"momentum_residual_relative": value})
+            for iteration, value in [
+                (0, 1.0),
+                (1, 0.1),
+                (2, 0.01),
+                (10**400, 0.001),
+            ]
+        ],
+    )
+    row = analyze_monitor_series(series)[0]
+    assert math.isfinite(row.decades_per_iteration)
+
+
+def test_padded_names_are_normalized_before_classification():
+    # A padded CFL must still be skipped, a padded conservation metric must
+    # still group as Conservation, and padded duplicates must not split.
+    series = MonitorSeries(
+        "solver",
+        [
+            MonitorSample(
+                i,
+                0.0,
+                {
+                    " CFL ": 0.5,
+                    " continuity_normalized ": 1e-3,
+                    "momentum_residual_relative": 1.0,
+                    " momentum_residual_relative ": 0.5,
+                },
+            )
+            for i in range(1, 6)
+        ],
+    )
+    rows = {row.name: row for row in analyze_monitor_series(series)}
+    assert set(rows) == {"continuity_normalized", "momentum_residual_relative"}
+    assert rows["continuity_normalized"].group == "Conservation"
+    assert metric_group(" continuity_normalized ") == "Conservation"
+
+
+def test_control_and_surrogate_metric_names_are_rejected():
+    for bad_name in ("residual\x1b[31m", "residual\ud800", "x" * 1025):
+        with pytest.raises(ValueError, match="metric name"):
+            metric_group(bad_name)
+        with pytest.raises(ValueError, match="metric name"):
+            analyze_monitor_series(build_series([1.0], name=bad_name))
+
+
+def test_name_bound_matches_monitor_and_metrics_contracts():
+    # monitors/metrics accept names up to 1024 chars; a legitimately stored
+    # 300-char name must not make every trend vanish as invalid telemetry.
+    name = "residual_" + "x" * 291
+    assert metric_group(name) == "Nonlinear / equation"
+    rows = analyze_monitor_series(build_series([1.0], name=name))
+    assert rows[0].name == name
+    # Format characters (bidi override, zero-width space, BOM) would let a
+    # name display as a different metric; monitors/metrics reject them too.
+    for bad_name in ("residual\u202efoo", "residual\u200bfoo", "residual\ufefffoo"):
+        with pytest.raises(ValueError, match="metric name"):
+            metric_group(bad_name)
+
+
+def test_metric_trend_cannot_claim_a_verdict_or_non_finite_values():
+    from cfdx.convergence_diagnostics import MetricTrend
+
+    valid = {
+        "name": "momentum_residual_relative",
+        "group": "Nonlinear / equation",
+        "last": 1e-6,
+        "count": 5,
+        "trend": "DECREASING",
+        "decades_per_iteration": -1.0,
+        "sparkline": "█▅▃▂▁",
+    }
+    assert MetricTrend(**valid).trend == "DECREASING"
+    for override in (
+        {"trend": "CONVERGED"},
+        {"group": "Verdict"},
+        {"last": float("nan")},
+        {"decades_per_iteration": float("inf")},
+        {"count": 0},
+        {"count": True},
+        {"sparkline": "not a sparkline"},
+        {"name": "  "},
+    ):
+        with pytest.raises(ValueError, match="invalid metric"):
+            MetricTrend(**{**valid, **override})
+
+
+def test_recent_metrics_are_not_crowded_out_by_stale_ones():
+    # The panel shows current trends: a metric that only appeared in the
+    # oldest sample must not permanently occupy a slot while a metric the
+    # solver reports now is silently dropped.
+    rows = [{f"old_{i}": 1.0 for i in range(48)}] + [
+        {"new_residual": 1e-9} for _ in range(20)
+    ]
+    series = MonitorSeries(
+        "solver",
+        [MonitorSample(i, 0.0, values) for i, values in enumerate(rows, 1)],
+    )
+    result = analyze_monitor_series(series)
+    assert len(result) == 48
+    assert "new_residual" in {row.name for row in result}
+
+
+def test_analysis_work_is_bounded_at_legitimate_maxima():
+    # 4096 snapshots x 4097 values is within the monitors contract, but
+    # scanning all of it on every panel refresh froze the UI for ~50 s.
+    import time
+
+    values = {f"residual_{i}": 1.0 for i in range(4097)}
+    series = MonitorSeries(
+        "solver", [MonitorSample(i, 0.0, values) for i in range(4096)]
+    )
+    start = time.monotonic()
+    rows = analyze_monitor_series(series)
+    assert time.monotonic() - start < 10
+    assert len(rows) == 48
+    assert all(row.count == 12 for row in rows)
+
+
+def test_hostile_subclasses_raise_value_error_not_raw_errors():
+    # The run center only catches ValueError around analyze_monitor_series.
+    class BadStr(str):
+        def strip(self, *args):
+            raise RuntimeError("boom")
+
+    class BadFloat(float):
+        def __float__(self):
+            raise RuntimeError("boom")
+
+    class BadIndex:
+        def __index__(self):
+            raise RuntimeError("boom")
+
+    class BadDict(dict):
+        def items(self):
+            raise RuntimeError("boom")
+
+    def one(values):
+        return MonitorSeries("solver", [MonitorSample(1, 0.0, values)])
+
+    with pytest.raises(ValueError, match="metric name"):
+        analyze_monitor_series(one({BadStr("residual"): 1.0}))
+    with pytest.raises(ValueError, match="non-finite"):
+        analyze_monitor_series(one({"residual": BadFloat(1.0)}))
+    with pytest.raises(ValueError, match="window"):
+        analyze_monitor_series(one({"residual": 1.0}), window=BadIndex())
+    with pytest.raises(ValueError, match="monitor iteration"):
+        analyze_monitor_series(
+            MonitorSeries("solver", [MonitorSample(BadIndex(), 0.0, {"r": 1.0})])
+        )
+    with pytest.raises(ValueError, match="monitor values"):
+        analyze_monitor_series(one(BadDict(residual=1.0)))
+
+
+def test_metric_trend_must_be_internally_consistent():
+    from cfdx.convergence_diagnostics import MetricTrend
+
+    valid = {
+        "name": "continuity_normalized",
+        "group": "Conservation",
+        "last": 1e-6,
+        "count": 5,
+        "trend": "DECREASING",
+        "decades_per_iteration": -1.0,
+        "sparkline": "█▅▃▂▁",
+    }
+    row = MetricTrend(**{**valid, "name": "  continuity_normalized  ", "last": -0.0})
+    assert row.name == "continuity_normalized"
+    assert row.last == 0.0
+    assert str(row.last) == "0.0"
+    for override in (
+        {"group": "Linear solve"},  # misclassified conservation metric
+        {"count": 1},  # sparkline/trend claim five points
+        {"count": 300, "sparkline": "█" * 300},  # beyond the window bound
+        {"decades_per_iteration": None},  # DECREASING without a slope
+        {"decades_per_iteration": 1.0},  # slope sign contradicts the trend
+        {"trend": "INSUFFICIENT"},  # slope present but trend insufficient
+        {"source": "x" * 100_000},
+        {"source": "telemetry\x1b[31m"},
+    ):
+        with pytest.raises(ValueError, match="invalid metric"):
+            MetricTrend(**{**valid, **override})

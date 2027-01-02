@@ -221,3 +221,121 @@ def test_python_selectability_matches_canonical_qualification_matrix():
         for key, model in catalog_models.items()
         if model.status is TurbulenceStatus.SOLVER_READY
     } == set(expected_selectable)
+
+
+def test_default_turbulence_parameters_validate_and_choices_stay_on_model():
+    import pytest
+
+    params = default_parameters(physics_spec("turbulence"))
+    for parameter in params:
+        parameter.validate()
+        if parameter.name != "model":
+            assert parameter.choices == ()
+    assert turbulence_model(" sst ").key == "SST"
+    with pytest.raises(KeyError):
+        turbulence_model_requirements(123)  # type: ignore[arg-type]
+    for context in (
+        TurbulenceSelectionContext(dimensions=2.0),  # type: ignore[arg-type]
+        TurbulenceSelectionContext(target_y_plus=float("nan")),
+        TurbulenceSelectionContext(target_y_plus="10"),  # type: ignore[arg-type]
+    ):
+        with pytest.raises(ValueError):
+            recommend_turbulence_models(context)
+    for values in (
+        {"model": "LAMINAR", "corrections": [["a", 1]]},
+        {"model": "LAMINAR", "corrections": 123},
+        {"model": "LAMINAR", "wall_treatment": ["resolved"]},
+        {"model": "LAMINAR", "transition": "none"},
+    ):
+        with pytest.raises(ValueError):
+            validate_turbulence_selection(values)  # type: ignore[arg-type]
+    assert turbulence_model_from_case({"model": " laminar "})["model"] == "LAMINAR"
+
+
+def test_physics_specs_validate_on_construction():
+    import pytest
+    from cfdx.physics_setup import FieldSpec, PhysicsSpec, TurbulenceModelSpec
+
+    assert FieldSpec("density", ParameterType.REAL, "kg/m^3", 1.0).name == "density"
+    for build in (
+        lambda: FieldSpec(123, ParameterType.REAL),  # type: ignore[arg-type]
+        lambda: FieldSpec("has space", ParameterType.REAL),
+        lambda: FieldSpec("density", "real"),  # type: ignore[arg-type]
+        lambda: FieldSpec("density", ParameterType.REAL, unit=object()),  # type: ignore[arg-type]
+        lambda: FieldSpec("density", ParameterType.REAL, default=float("nan")),
+        lambda: FieldSpec("density", ParameterType.REAL, default="hot"),
+        lambda: FieldSpec("model", ParameterType.CHOICE, default=123),
+        lambda: PhysicsSpec(123, "Label"),  # type: ignore[arg-type]
+        lambda: PhysicsSpec("key", None),  # type: ignore[arg-type]
+        lambda: PhysicsSpec("key", "Label", fields="fields"),  # type: ignore[arg-type]
+        lambda: PhysicsSpec(
+            "key",
+            "Label",
+            fields=(
+                FieldSpec("density", ParameterType.REAL),
+                FieldSpec("density", ParameterType.REAL),
+            ),
+        ),
+        lambda: PhysicsSpec("key", "Label", requires="incompressible"),  # type: ignore[arg-type]
+        lambda: TurbulenceModelSpec(  # type: ignore[arg-type]
+            1, 2, "x", "y", "z", "a", "b", "c", "d", 3
+        ),
+    ):
+        with pytest.raises(ValueError):
+            build()
+
+
+def test_hostile_inputs_fail_closed_instead_of_leaking():
+    import pytest
+    from cfdx.physics_setup import physics_spec as _physics_spec
+
+    class EvilStr(str):
+        def strip(self, *args):  # type: ignore[override]
+            raise RuntimeError("strip boom")
+
+        def __hash__(self):  # type: ignore[override]
+            raise RuntimeError("hash boom")
+
+        def __eq__(self, other):  # type: ignore[override]
+            raise RuntimeError("eq boom")
+
+    class LyingDict(dict):
+        def get(self, key, default=None):  # type: ignore[override]
+            return "DES" if key == "model" else default
+
+    class EvilBool:
+        def __bool__(self):
+            raise RuntimeError("bool boom")
+
+    class EvilStrObj:
+        def __str__(self):
+            raise RuntimeError("str boom")
+
+    # A lying dict subclass is read on its stored contents, not invented ones.
+    assert turbulence_model_from_case(LyingDict(model="LAMINAR"))["model"] == "LAMINAR"
+    with pytest.raises(KeyError):
+        turbulence_model(EvilStr("SST"))  # type: ignore[arg-type]
+    with pytest.raises(KeyError):
+        _physics_spec(EvilStr("turbulence"))  # type: ignore[arg-type]
+    with pytest.raises(KeyError):
+        turbulence_model("x" * 100_000)
+    with pytest.raises(ValueError):
+        validate_turbulence_selection(
+            {"model": "LAMINAR", "wall_treatment": EvilStr("resolved")}  # type: ignore[dict-item]
+        )
+    with pytest.raises(ValueError):
+        validate_turbulence_selection(
+            {"model": "LAMINAR", "solver_type": EvilStrObj()}  # type: ignore[dict-item]
+        )
+    with pytest.raises(ValueError):
+        validate_turbulence_selection({"model": "LAMINAR", "solver_type": 123})  # type: ignore[dict-item]
+    with pytest.raises(ValueError):
+        recommend_turbulence_models(
+            TurbulenceSelectionContext(strong_separation=EvilBool())  # type: ignore[arg-type]
+        )
+    with pytest.raises(ValueError):
+        recommend_turbulence_models(None)  # type: ignore[arg-type]
+    with pytest.raises(ValueError):
+        recommend_turbulence_models(
+            TurbulenceSelectionContext(application=EvilStr("external"))  # type: ignore[arg-type]
+        )

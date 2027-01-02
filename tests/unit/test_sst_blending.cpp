@@ -807,6 +807,65 @@ int main()
         (void)mxcsr_variants;
     });
 
+    run_case("sst_strain_rate_low_end_preserves_stored_bits_and_rounding", [] {
+        std::fenv_t original;
+        EXPECT_TRUE(std::fegetenv(&original) == 0);
+        const struct RestoreFloatingPointEnvironment {
+            const std::fenv_t& saved;
+            ~RestoreFloatingPointEnvironment() { std::fesetenv(&saved); }
+        } restore{original};
+        const auto from_bits = [](std::uint64_t bits) {
+            double value;
+            std::memcpy(&value, &bits, sizeof value);
+            return value;
+        };
+        const auto bits = [](double value) {
+            std::uint64_t encoding;
+            std::memcpy(&encoding, &value, sizeof encoding);
+            return encoding;
+        };
+        unsigned variants[4] = {0, 0, 0, 0};
+        unsigned count = 1;
+#if defined(__x86_64__) && (defined(__GNUC__) || defined(__clang__))
+        struct alignas(16) FxState { unsigned char bytes[512]; } state{};
+        asm volatile("fxsave %0" : "=m"(state));
+        unsigned mask = 0;
+        std::memcpy(&mask, state.bytes + 28, sizeof mask);
+        for (const unsigned variant : {0x40u, 0x8000u, 0x8040u})
+            if ((mask & variant) == variant) variants[count++] = variant;
+        const unsigned csr = _mm_getcsr() & ~0x8040u;
+#endif
+        for (unsigned v = 0; v < count; ++v) {
+#if defined(__x86_64__) && (defined(__GNUC__) || defined(__clang__))
+            _mm_setcsr(csr | variants[v]);
+#endif
+            for (const int mode : {FE_TONEAREST, FE_UPWARD, FE_DOWNWARD, FE_TOWARDZERO}) {
+                EXPECT_TRUE(std::fesetround(mode) == 0);
+                std::array<double, 9> grad{};
+                volatile std::uint64_t tiny = 1;
+                grad[1] = from_bits(tiny);
+                EXPECT_TRUE(bits(sst_strain_rate_magnitude(grad)) == 1);
+                grad[3] = from_bits(tiny | (std::uint64_t{1} << 63));
+                EXPECT_TRUE(bits(sst_strain_rate_magnitude(grad)) == 0);
+                grad = {};
+                grad[0] = from_bits(tiny);
+                EXPECT_TRUE(bits(sst_strain_rate_magnitude(grad)) ==
+                            (mode == FE_UPWARD ? 2u : 1u));
+                grad[4] = from_bits(tiny | (std::uint64_t{1} << 63));
+                EXPECT_TRUE(bits(sst_strain_rate_magnitude(grad)) == 2);
+                // Integer oracle: sqrt(6*a*a+1), in units of 2^-1074.
+                // No subnormal floating-point comparison or calculation in the expectation.
+                volatile std::uint64_t a = (std::uint64_t{1} << 51) - 1;
+                grad = {};
+                grad[0] = grad[4] = grad[8] = from_bits(a);
+                grad[1] = from_bits(tiny);
+                EXPECT_TRUE(bits(sst_strain_rate_magnitude(grad)) ==
+                            (mode == FE_UPWARD ? 5515760546423085ull : 5515760546423084ull));
+            }
+        }
+        (void)variants;
+    });
+
     run_case("sst_strain_rate_magnitude_rejects_nonfinite_gradient", [] {
         const std::array<double, 9> grad{
             0.0, 0.0, 0.0,

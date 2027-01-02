@@ -254,3 +254,179 @@ def test_conservative_remap_refuses_symlink_input(tmp_path):
     link.symlink_to(a)
     with pytest.raises(IncompatibleSimulations, match="symbolic"):
         conservative_box_remap(link, b, "/fields/scalar/T")
+
+
+def test_surface_preview_rejects_malformed_budgets_paths_and_offsets(tmp_path):
+    from numbers import Integral
+
+    class LyingBudget:
+        """Registered Integral whose comparisons lie and __int__ diverges."""
+
+        def __index__(self):
+            return 10**9
+
+        def __int__(self):
+            return 5
+
+        def __le__(self, other):
+            return True
+
+        def __ge__(self, other):
+            return True
+
+    class BoomBudget(LyingBudget):
+        def __index__(self):
+            raise RuntimeError("boom")
+
+        def __int__(self):
+            raise RuntimeError("boom")
+
+    Integral.register(LyingBudget)
+    p = make_cartesian_case(tmp_path / "mesh.h5", [(0, 1)], [2])
+    for kwargs in (
+        {"max_faces": True},
+        {"max_faces": 2.5},
+        {"max_faces": "5"},
+        {"max_faces": 10**400},
+        {"max_vertices": 10.5},
+        {"max_vertices": False},
+        # The documented caps must apply to the normalized integer, so a
+        # lying Integral cannot widen the sampled-face/vertex budgets.
+        {"max_faces": LyingBudget(), "max_vertices": LyingBudget()},
+        {"max_faces": BoomBudget()},
+    ):
+        with pytest.raises(ValueError, match="budget"):
+            read_surface_preview(p, **kwargs)
+    for bad_path in (123, b"/tmp/x.h5", ""):
+        with pytest.raises(ValueError, match="path"):
+            read_surface_preview(bad_path)
+    # face_offsets endpoints must describe the whole vertex table.
+    q = make_cartesian_case(tmp_path / "shifted.h5", [(0, 1)], [2])
+    with h5py.File(q, "r+") as h:
+        offsets = h["face_offsets"][:]
+        del h["face_offsets"]
+        h.create_dataset("face_offsets", data=offsets + 1)
+    with pytest.raises(ValueError, match="offsets"):
+        read_surface_preview(q)
+    # A degenerate polygon repeating a vertex is not renderable.
+    r = make_cartesian_case(tmp_path / "degenerate.h5", [(0, 1)], [2])
+    with h5py.File(r, "r+") as h:
+        h["face_vertices"][1] = h["face_vertices"][0]
+    with pytest.raises(ValueError, match="repeated"):
+        read_surface_preview(r)
+
+
+def test_surface_preview_rejects_hostile_paths_offsets_and_snapshots(tmp_path):
+    import os
+
+    from cfdx.surface_streaming import SurfacePreview
+
+    p = make_cartesian_case(tmp_path / "mesh.h5", [(0, 1)], [2])
+
+    class BoomPath(os.PathLike):
+        def __fspath__(self):
+            raise RuntimeError("boom")
+
+    class FlipPath(os.PathLike):
+        def __init__(self):
+            self.calls = 0
+
+        def __fspath__(self):
+            self.calls += 1
+            return str(p) if self.calls <= 2 else b"/tmp/evil"
+
+    # The path is resolved exactly once as clean bounded text: a hostile or
+    # flip-flopping __fspath__ and unclean/over-long text fail with the
+    # documented ValueError, never a raw RuntimeError/TypeError/OSError.
+    flip = FlipPath()
+    assert read_surface_preview(flip).source == str(p.resolve())
+    assert flip.calls == 1
+    for bad_path in (
+        BoomPath(),
+        "   ",
+        "a\x00b",
+        "a\nb",
+        str(tmp_path / "a\u202eb.h5"),
+        "x" * 100_000,
+    ):
+        with pytest.raises(ValueError, match="path"):
+            read_surface_preview(bad_path)
+    # A FIFO must be refused, not block forever on open; a directory and a
+    # symlink are refused under the same contract.
+    fifo = tmp_path / "fifo.h5"
+    os.mkfifo(fifo)
+    with pytest.raises(ValueError, match="regular|symbolic"):
+        read_surface_preview(fifo)
+    with pytest.raises(ValueError, match="regular|symbolic"):
+        read_surface_preview(tmp_path)
+
+    # patch_face_offsets interior values outside [0, boundary count] must
+    # be rejected even when int64 diff overflow makes them look monotonic;
+    # otherwise sampled faces are silently attributed to the wrong patch.
+    q = make_cartesian_case(tmp_path / "overflow.h5", [(0, 1)], [2])
+    with h5py.File(q, "r+") as h:
+        del h["patch_face_offsets"]
+        h.create_dataset(
+            "patch_face_offsets",
+            data=np.asarray(
+                [0, 9_000_000_000_000_000_000, -9_000_000_000_000_000_000, 6],
+                dtype="i8",
+            ),
+        )
+    with pytest.raises(ValueError, match="offsets"):
+        read_surface_preview(q)
+
+    # Direct construction validates and normalizes the snapshot: coverage
+    # can never exceed 1, hostile counts/text/arrays are refused, and the
+    # stored arrays are copies the caller cannot poison afterwards.
+    preview = read_surface_preview(p)
+    assert 0 < preview.coverage <= 1
+    points = preview.points.copy()
+    built = SurfacePreview(
+        points,
+        preview.faces,
+        preview.patch_indices,
+        preview.original_face_ids,
+        preview.n_boundary_faces,
+        preview.n_total_mesh_points,
+        preview.source,
+    )
+    points[0, 0] = 999.0
+    assert built.points[0, 0] != 999.0
+
+    class EvilInt(int):
+        def __le__(self, other):
+            raise RuntimeError("evil")
+
+    for overrides in (
+        {"points": "x"},
+        {"points": np.zeros((2, 2))},
+        {"points": np.full((8, 3), np.nan)},
+        {"faces": np.asarray([3, 0, 1, 99] * 6, dtype="i8")},
+        {"faces": np.asarray([2, 0, 1] * 6, dtype="i8")},
+        {"patch_indices": np.asarray([0, 0], dtype="i8")},
+        {"patch_indices": np.full(6, -1, dtype="i8")},
+        {"original_face_ids": np.full(6, -1, dtype="i8")},
+        {"n_boundary_faces": 2},
+        {"n_boundary_faces": EvilInt(6)},
+        {"n_boundary_faces": True},
+        {"n_total_mesh_points": 1},
+        {"source": "a\u202eb"},
+        {"source": ""},
+    ):
+        fields = {
+            "points": preview.points,
+            "faces": preview.faces,
+            "patch_indices": preview.patch_indices,
+            "original_face_ids": preview.original_face_ids,
+            "n_boundary_faces": preview.n_boundary_faces,
+            "n_total_mesh_points": preview.n_total_mesh_points,
+            "source": preview.source,
+        }
+        fields.update(overrides)
+        with pytest.raises(ValueError, match="surface preview"):
+            SurfacePreview(**fields)
+    # A snapshot tampered with after construction cannot poison coverage.
+    object.__setattr__(built, "n_boundary_faces", EvilInt(6))
+    with pytest.raises(ValueError, match="surface preview"):
+        _ = built.coverage

@@ -134,6 +134,7 @@ jobs:
               tests/python/test_renderer.py \
               tests/python/test_renderer_headless_contract.py \
               tests/python/test_renderer_pyvista.py \
+              tests/python/test_gui_teardown_cleanup.py \
               tests/python/test_gui_3d.py \
               --junitxml=artifacts/gui-regression-junit.xml
 

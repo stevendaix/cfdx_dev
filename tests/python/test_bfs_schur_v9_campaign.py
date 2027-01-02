@@ -16,6 +16,8 @@ sys.path.insert(0, str(ROOT / "scripts"))
 sys.path.insert(0, str(ROOT / "src/cfdx/python"))
 from generate_th03_bfs_case import write_case
 from qualify_bfs_schur_evidence import strict_load, validate_bfs_evidence
+from test_bfs_schur_evidence_validation import _evidence as _producer_evidence
+from test_bfs_schur_evidence_validation import _plan
 
 spec = importlib.util.spec_from_file_location(
     "bfs_v9_campaign", ROOT / "scripts/run_cfdx_coupled_campaign.py"
@@ -95,45 +97,13 @@ def test_incompatible_selections_rejected_before_h5_write(
 
 
 def _evidence(schur="pcd", pc="pcd"):
-    v8 = {
-        "evaluated": True,
-        "algorithm": "coupled",
-        "schur": schur,
-        "momentum_global_relative": 1e-12,
-        "momentum_max_active_component_relative": 1e-12,
-        "momentum_component_relative": [1e-12, 1e-12, 0.0],
-        "continuity": 1e-12,
-        "k": 1e-12,
-        "omega": 1e-12,
-        "eddy_viscosity_closure": 1e-12,
-        "merit": 1e-12,
-        "sst": True,
-        "sst_transport_committed": True,
-        "bounded": True,
-        "all_finite": True,
-        "converged": True,
-    }
-    summary = {"format": "CFDX-EXECUTION", "process_exit_code": 0, "converged": True}
-    history = {
-        "format": "CFDX-CONVERGENCE",
-        "converged": True,
-        "iterations": 1,
-        "linear_plan": {
-            "schur_resolved": True,
-            "requested_schur": schur,
-            "resolved_schur": schur,
-            "coupled": {"resolved": True, "krylov": "fgmres", "preconditioner": pc},
-        },
-        "history": [
-            {
-                "iteration": 1,
-                "high_order_fraction": 1.0,
-                "full_order_eligible": True,
-                "mass_normalized_imbalance": 1e-12,
-                "global_nonlinear_v8": v8,
-            }
-        ],
-    }
+    # Producer-shaped fixture (execution_summary.h / convergence_history.h),
+    # shared with the fail-closed validation regressions.
+    summary, history = _producer_evidence()
+    v8 = history["history"][0]["global_nonlinear_v8"]
+    v8["schur"] = schur
+    history["linear_plan"].update(requested_schur=schur, resolved_schur=schur)
+    history["linear_plan"]["coupled"]["preconditioner"] = pc
     return summary, history
 
 
@@ -291,7 +261,12 @@ def test_invalid_segregated_resolved_plan_is_fail_closed(tmp_path):
     v8 = history["history"][0]["global_nonlinear_v8"]
     v8["algorithm"] = "simple"
     v8["schur"] = None
-    history["linear_plan"] = {"coupled": None}
+    history["linear_plan"].update(
+        schur_resolved=False,
+        requested_schur="block_local",
+        resolved_schur=None,
+        coupled=_plan(False),
+    )
     _write(tmp_path, (summary, history))
     result = validate_bfs_evidence(
         tmp_path, 0, algorithm="simple", schur=None, preconditioner=None

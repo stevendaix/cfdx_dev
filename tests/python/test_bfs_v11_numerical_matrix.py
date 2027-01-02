@@ -112,10 +112,28 @@ def test_guarded_profiles_do_not_qualify_unfinished_sst(reference, tmp_path):
 
 
 def test_nested_pcd_original_operator_trace_summary():
+    def fp(relative, accepted):
+        return (
+            "COUPLED_NESTED_PCD_FP status=1 iterations=12 "
+            "reported_residual=1e-09 reported_relative=1e-10 "
+            "original_initial_l2=2 original_true_l2=0.001 "
+            f"original_true_relative_rhs={relative} "
+            "original_true_relative_initial=0.0005 original_true_linf=1e-06 "
+            "bilateral_deflation=0 full_rank_action=0 "
+            "left_incompatible_floor=0 projected_original_true_relative=-1 "
+            "auxiliary_operator=original auxiliary_anchored=0 "
+            "preconditioner_anchored=0 auxiliary_true_relative_rhs=0.0005 "
+            f"auxiliary_anchors=0 accepted={accepted}\n"
+        )
+
     content = (
-        "COUPLED_NESTED_PCD_FP status=1 original_true_relative_rhs=0.325 accepted=1\n"
-        "COUPLED_NESTED_PCD_FP status=1 original_true_relative_rhs=0.0001 accepted=0\n"
-        "COUPLED_NESTED_PCD_KP status=0 independent_true_relative_rhs=1e-9 accepted=1\n"
+        fp("0.325", 1)
+        + fp("0.0001", 0)
+        + "COUPLED_NESTED_PCD_KP requested_tolerance=1e-08 "
+        "effective_tolerance=1e-08 status=0 iterations=9 "
+        "reported_residual=1e-09 reported_relative=1e-10 "
+        "independent_true_l2=0.001 independent_true_relative_rhs=1e-09 "
+        "independent_true_linf=1e-06 accepted=1\n"
     )
     metric = nested_pcd_summary(content)
     assert metric["COUPLED_NESTED_PCD_FP"]["count"] == 2
@@ -123,11 +141,11 @@ def test_nested_pcd_original_operator_trace_summary():
     assert metric["COUPLED_NESTED_PCD_FP"]["above_one_e_minus_three"] == 1
     assert metric["COUPLED_NESTED_PCD_FP"]["rejected_actions"] == 1
     assert metric["COUPLED_NESTED_PCD_KP"]["count"] == 1
-    with pytest.raises(ValueError, match="nonfinite"):
+    with pytest.raises(ValueError, match="malformed"):
         nested_pcd_summary(
             "COUPLED_NESTED_PCD_FP original_true_relative_rhs=nan accepted=1"
         )
-    with pytest.raises(ValueError, match="incomplete"):
+    with pytest.raises(ValueError, match="malformed"):
         nested_pcd_summary("COUPLED_NESTED_PCD_KP accepted=1")
 
 
@@ -144,8 +162,15 @@ def test_anchor_profile_preserves_all_physical_hdf5(reference, tmp_path):
 
 def test_auxiliary_fp_does_not_masquerade_as_original_inverse():
     trace = (
-        "COUPLED_NESTED_PCD_FP status=0 original_true_relative_rhs=0.11 "
-        "auxiliary_anchored=1 auxiliary_true_relative_rhs=6e-9 "
+        "COUPLED_NESTED_PCD_FP status=0 iterations=12 "
+        "reported_residual=1e-09 reported_relative=1e-10 "
+        "original_initial_l2=2 original_true_l2=0.001 "
+        "original_true_relative_rhs=0.11 "
+        "original_true_relative_initial=0.0005 original_true_linf=1e-06 "
+        "bilateral_deflation=0 full_rank_action=0 "
+        "left_incompatible_floor=0 projected_original_true_relative=-1 "
+        "auxiliary_operator=anchored auxiliary_anchored=1 "
+        "preconditioner_anchored=1 auxiliary_true_relative_rhs=6e-9 "
         "auxiliary_anchors=2 accepted=1\n"
     )
     metrics = nested_pcd_summary(trace)
@@ -156,17 +181,23 @@ def test_auxiliary_fp_does_not_masquerade_as_original_inverse():
         nested_pcd_summary(trace.replace("0.11", "1.0"))
     with pytest.raises(ValueError, match="violated"):
         nested_pcd_summary(trace.replace("6e-9", "1e-3"))
-    with pytest.raises(ValueError, match="incomplete"):
+    with pytest.raises(ValueError, match="malformed"):
         nested_pcd_summary(trace.replace(" auxiliary_anchors=2", ""))
 
 
 def test_joint_returned_residual_gate_does_not_promote_local_sst_or_pressure():
     lines = (
-        "PRESSURE_HILO_PRODUCTION iteration=1 final_face_relative=1e-16 "
-        "requested_tolerance=1e-11 true_face_converged=1\n"
-        "BFS_PHASE_V10 iteration=1 phase=SST_TRANSPORT_END committed=1 converged=1\n"
-        "GLOBAL_NONLINEAR_V8 iteration=1 U=0.5275 p_continuity=0.00176 "
-        "k=1e-13 omega=4e-14 nut_closure=0 merit=0.5275 accepted=0 qualified=0\n"
+        "PRESSURE_HILO_PRODUCTION iteration=1 corrector=0 "
+        "original_csr_relative=1e-12 initial_face_relative=1e-09 "
+        "final_face_relative=1e-16 refinements_attempted=1 "
+        "refinements_accepted=1 true_face_converged=1 "
+        "requested_tolerance=1e-11 qualified_bfs=0\n"
+        "BFS_PHASE_V10 iteration=1 phase=SST_TRANSPORT_END committed=1 "
+        "converged=1 iterations=42 k_residual=1e-09 omega_residual=2e-09 "
+        "k_floor_events=0 omega_floor_events=0\n"
+        "GLOBAL_NONLINEAR_V8 iteration=1 schur=pcd method=5 U=0.5275 "
+        "p_continuity=0.00176 k=1e-13 omega=4e-14 nut_closure=0 "
+        "merit=0.5275 accepted=0 v83_progress_only=0 qualified=0\n"
     )
     result = joint_returned_residual_summary(lines)
     assert result["sst_inner_completed_observations"] == 1
@@ -180,20 +211,22 @@ def test_joint_returned_residual_gate_does_not_promote_local_sst_or_pressure():
 def test_joint_gate_fails_closed_on_incomplete_or_forged_evidence():
     assert joint_returned_residual_summary("")["independent_global_observations"] == 0
     line = (
-        "GLOBAL_NONLINEAR_V8 iteration=1 U=0.2 p_continuity=0.01 "
-        "k=1e-13 omega=4e-14 nut_closure=0 merit=0.2 accepted=0 qualified=0"
+        "GLOBAL_NONLINEAR_V8 iteration=1 schur=pcd method=5 U=0.2 "
+        "p_continuity=0.01 k=1e-13 omega=4e-14 nut_closure=0 merit=0.2 "
+        "accepted=0 v83_progress_only=0 qualified=0"
     )
     for bad in (
         line.replace("U=0.2", "U=nan"),
         line.replace("merit=0.2", "merit=0.01"),
-        line.replace("accepted=0 qualified=0", "accepted=0 qualified=1"),
+        line.replace("qualified=0", "qualified=1"),
         line.replace("omega=4e-14 ", ""),
     ):
         with pytest.raises(ValueError):
             joint_returned_residual_summary(bad)
     assert (
         joint_returned_residual_summary(
-            "BFS_PHASE_V10 iteration=1 phase=SST_TRANSPORT_BEGIN budget=800"
+            "BFS_PHASE_V10 iteration=1 phase=SST_TRANSPORT_BEGIN budget=800 "
+            "target=1e-08"
         )["global_qualified_observations"]
         == 0
     )

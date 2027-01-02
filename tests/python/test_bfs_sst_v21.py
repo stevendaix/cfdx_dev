@@ -42,10 +42,19 @@ def test_nonfinite_or_missing_v21_trace_fails_closed():
 
 def test_unstable_or_rejected_or_absent_wall_projections_never_certify():
     assert not analyze("")["owner_projection_stable"]
-    for accept, relative in ((0, 0), (1, 1e-8)):
-        sample = (
+    # Producer form for a rejected step: the final sync report stays at
+    # its default (owners and trial/final gaps zero, qualified=0).
+    rejected = (
+        "SST_OWNER_SYNC_V21 iteration=3 owners=0 initial_gap=396.399 "
+        "trial_gap=0 final_gap=0 final_relative=0 worst_cell=357 "
+        "line_accepted=0 qualified=0"
+    )
+    assert not analyze(rejected)["owner_projection_stable"]
+    # An accepted row above the producer's 64*epsilon wall-target gate
+    # cannot be emitted (the producer throws); refuse it as forged.
+    with pytest.raises(ValueError):
+        analyze(
             "SST_OWNER_SYNC_V21 iteration=3 owners=69 initial_gap=1 "
-            "trial_gap=1 final_gap=1e-8 final_relative="
-            f"{relative} worst_cell=357 line_accepted={accept}"
+            "trial_gap=1 final_gap=1e-8 final_relative=1e-8 "
+            "worst_cell=357 line_accepted=1 qualified=0"
         )
-        assert not analyze(sample)["owner_projection_stable"]

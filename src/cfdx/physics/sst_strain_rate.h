@@ -16,8 +16,25 @@
 namespace cfdx::physics {
 
 namespace sst_strain_detail {
-// Compare exact |S|^2 against (p+q)^2 with no rounding of shear sums.
-inline int compare_strain_square(const std::array<double, 9>& g, double p, double q = 0.0)
+inline std::uint64_t encoding(double x)
+{
+    std::uint64_t bits;
+    static_assert(sizeof bits == sizeof x);
+    std::memcpy(&bits, &x, sizeof bits);
+    return bits;
+}
+
+inline double from_encoding(std::uint64_t bits)
+{
+    double x;
+    std::memcpy(&x, &bits, sizeof x);
+    return x;
+}
+
+// Compare weight*|S|^2 against (p+q)^2, without rounding shear sums.
+// weight=4 lets us compare at a midpoint whose half-ULP is unrepresentable.
+inline int compare_strain_square(const std::array<double, 9>& g, double p,
+                                 double q = 0.0, bool double_strain = false)
 {
     static_assert(std::numeric_limits<double>::is_iec559 &&
                   std::numeric_limits<double>::digits == 53 &&
@@ -26,15 +43,10 @@ inline int compare_strain_square(const std::array<double, 9>& g, double p, doubl
     // Signed base-2^16 digits in units of 2^-2252. Decode stored
     // coefficients as integers so DAZ cannot discard their subnormal bits.
     using I = std::int64_t;
+    const I weight = double_strain ? 4 : 1;
     constexpr I radix = 65536;
     constexpr std::uint64_t fraction_mask = (std::uint64_t{1} << 52) - 1;
     std::array<I, 270> bins{};
-    const auto encoding = [](double x) {
-        std::uint64_t bits;
-        static_assert(sizeof bits == sizeof x);
-        std::memcpy(&bits, &x, sizeof bits);
-        return bits;
-    };
     const auto product = [&](double x, double y, I weight) {
         const auto xb = encoding(x), yb = encoding(y);
         const auto xe = static_cast<int>((xb >> 52) & 2047);
@@ -57,10 +69,10 @@ inline int compare_strain_square(const std::array<double, 9>& g, double p, doubl
         product(y, y, sign);
         product(x, y, 2 * sign);
     };
-    for (unsigned i : {0u, 4u, 8u}) product(g[i], g[i], 2);
-    pair(g[1], g[3], 1);
-    pair(g[2], g[6], 1);
-    pair(g[5], g[7], 1);
+    for (unsigned i : {0u, 4u, 8u}) product(g[i], g[i], 2 * weight);
+    pair(g[1], g[3], weight);
+    pair(g[2], g[6], weight);
+    pair(g[5], g[7], weight);
     pair(p, q, -1);
 
     // Low to high, using mathematical floor even for negative values.
@@ -72,6 +84,44 @@ inline int compare_strain_square(const std::array<double, 9>& g, double p, doubl
         carry = v / radix - (v % radix < 0);
     }
     return carry < 0 ? -1 : (carry > 0 || nonzero ? 1 : 0);
+}
+// Exact low-end rounding even when DAZ/FTZ would erase a stored gradient or
+// the result. Positive binary64 encodings are ordered; the search is
+// bounded by a normal power of two, and compares original bits throughout.
+inline double round_small_strain(const std::array<double, 9>& g)
+{
+    constexpr auto sign = std::uint64_t{1} << 63;
+    const auto is_zero = [=](double x) { return (encoding(x) & ~sign) == 0; };
+    const auto cancel = [&](double x, double y) {
+        return (is_zero(x) && is_zero(y)) || (encoding(x) ^ encoding(y)) == sign;
+    };
+    if (is_zero(g[0]) && is_zero(g[4]) && is_zero(g[8]) &&
+        cancel(g[1], g[3]) && cancel(g[2], g[6]) && cancel(g[5], g[7]))
+        return 0.0;
+    std::uint64_t lo = 0;
+    // Put m=2^-1022. The caller's max rounded absolute term is below 8m.
+    // DAZ can hide <m per operand (both hidden gives <2m); FTZ can hide
+    // <m of an exact sum. Even allowing normal rounding, diagonals <8m
+    // and exact shear sums <10m give |S| < sqrt(6*64+3*100)m < 32m.
+    std::uint64_t hi = encoding(0x1p-1017);
+    if (compare_strain_square(g, from_encoding(hi)) >= 0)
+        throw std::invalid_argument("sst_strain_rate_magnitude: invalid low-end bracket");
+    while (hi - lo > 1) {
+        const auto mid = lo + (hi - lo) / 2;
+        const int cmp = compare_strain_square(g, from_encoding(mid));
+        if (cmp == 0) return from_encoding(mid);
+        if (cmp < 0) hi = mid;
+        else lo = mid;
+    }
+    const int rounding = std::fegetround();
+    if (rounding == FE_DOWNWARD || rounding == FE_TOWARDZERO)
+        return from_encoding(lo);
+    if (rounding == FE_UPWARD)
+        return from_encoding(hi);
+    const int cmp = compare_strain_square(g, from_encoding(lo), from_encoding(hi), true);
+    if (cmp > 0) return from_encoding(hi);
+    if (cmp < 0) return from_encoding(lo);
+    return from_encoding((lo & 1) == 0 ? lo : hi);
 }
 } // namespace sst_strain_detail
 
@@ -112,8 +162,11 @@ inline double sst_strain_rate_magnitude(const std::array<double, 9>& grad_u)
     double scale = 0.0;
     for (const double value : terms)
         scale = std::max(scale, std::abs(value));
-    if (scale == 0.0)
-        return 0.0;
+    // Below this bound a subnormal input/result may be flushed by hardware,
+    // or a rounded intermediate may cross the directed-rounding boundary.
+    // The normal fast path and larger scaled fallback remain unchanged.
+    if (scale < 0x1p-1019)
+        return sst_strain_detail::round_small_strain(grad_u);
     if (!std::isfinite(scale))
         throw std::invalid_argument("sst_strain_rate_magnitude: strain-rate magnitude overflow");
     double scaled_square = 0.0;
