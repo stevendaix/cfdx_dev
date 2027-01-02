@@ -5,6 +5,7 @@
 #include <cmath>
 #include <stdexcept>
 #include <string>
+#include <vector>
 
 namespace cfdx::core {
 
@@ -186,6 +187,8 @@ struct LinearSolverRequest {
     // Only used with BraessSarazin: M=alpha*diag(Auu). No auto tuning until
     // a qualified pilot contraction is available for the assembled operator.
     double braess_sarazin_alpha = 1.0;
+    // Native smoothed aggregation only; empty preserves legacy behavior.
+    std::vector<double> aggregation_strength_profile{};
 };
 
 struct MatrixCharacteristics {

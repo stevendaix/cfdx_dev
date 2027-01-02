@@ -3,6 +3,7 @@
 #include "cfdx/core/linalg/amg_preconditioner.h"
 #include "cfdx/core/linalg/linear_operator.h"
 
+#include <algorithm>
 #include <cmath>
 #include <limits>
 #include <stdexcept>
@@ -55,6 +56,7 @@ struct NativeAMGPreconditioner::Impl {
     bool directional_semicoarsening = false;
     bool energy_minimizing = false;
     double prolongator_filter = 0.0;
+    std::vector<double> aggregation_strength_profile;
     std::size_t cf_interpolation_limit = 0;
     double max_coarsening_fraction = 1.0;
     double max_image_ratio = 0.0;
@@ -92,6 +94,29 @@ void NativeAMGPreconditioner::configure(AMGMemoryPolicy policy) {
     }
     impl_->policy = policy;
     impl_->error.clear();
+}
+
+void NativeAMGPreconditioner::configure_aggregation_strength_profile(
+    std::vector<double> thresholds) {
+    if (!thresholds.empty() &&
+        (impl_->method != NativeAMGMethod::SmoothedAggregation ||
+         impl_->directional_semicoarsening || impl_->energy_minimizing ||
+         thresholds.size() > 25 ||
+         std::any_of(thresholds.begin(), thresholds.end(),
+                     [](double value) { return !std::isfinite(value) ||
+                                               value < 0.0 || value >= 1.0; }))) {
+        throw std::invalid_argument("invalid native SA aggregation strength profile");
+    }
+    if (impl_->aggregation_strength_profile != thresholds) {
+        impl_->amg.reset();
+        impl_->op.reset();
+        impl_->aggregation_strength_profile = std::move(thresholds);
+    }
+    impl_->error.clear();
+}
+
+bool NativeAMGPreconditioner::terminal_pivot_backoff() const noexcept {
+    return impl_->amg && impl_->amg->terminal_pivot_backoff();
 }
 
 void NativeAMGPreconditioner::configure_cf_interpolation_limit(std::size_t max_entries) {
@@ -216,7 +241,7 @@ bool NativeAMGPreconditioner::setup(const SparseMatrix& matrix) {
             : impl_->algebraic_line_smoother ? AMGSmootherPolicy::AlgebraicLines
                                             : AMGSmootherPolicy::DampedJacobi,
         impl_->prolongator_filter, impl_->cf_interpolation_limit,
-        impl_->max_coarsening_fraction);
+        impl_->max_coarsening_fraction, impl_->aggregation_strength_profile);
     if (!next_amg->setup(next_op->matrix())) {
         impl_->error = "native AMG hierarchy construction failed";
         const auto& detail = next_amg->last_setup_error();

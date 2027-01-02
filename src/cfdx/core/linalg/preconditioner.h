@@ -19,6 +19,9 @@ class Preconditioner {
 public:
     virtual ~Preconditioner() = default;
     virtual bool setup(const SparseMatrix& A) = 0;
+    // Stateful implementations may invalidate setup when reconfigured, even
+    // if the input matrix has not changed. Reusable contexts must then rebuild.
+    virtual bool requires_setup() const noexcept { return false; }
     // Refresh numerical coefficients while preserving symbolic state when the
     // CSR pattern is unchanged. Implementations without a split setup retain
     // the correct behavior by rebuilding through setup().
