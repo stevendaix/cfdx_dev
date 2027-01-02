@@ -11,11 +11,27 @@
 #include <iomanip>
 #include <iostream>
 #include <stdexcept>
+#include <string>
 #include <vector>
 
 using namespace cfdx::core;
 
 namespace {
+std::size_t parse_count(const std::string& raw, const char* name) {
+    // std::stoul alone wraps "-1" to a huge count and ignores trailing
+    // junk ("10abc" -> 10); require plain decimal digits, fully consumed.
+    if (raw.empty() ||
+        raw.find_first_not_of("0123456789") != std::string::npos)
+        throw std::invalid_argument(std::string(name) +
+                                    " must be a non-negative integer");
+    try {
+        return static_cast<std::size_t>(std::stoull(raw));
+    } catch (const std::exception&) {
+        throw std::invalid_argument(std::string(name) +
+                                    " must be a non-negative integer");
+    }
+}
+
 SparseMatrix stretched_diffusion(std::size_t side) {
     const std::size_t n = side * side;
     SparseMatrix A(n, n);
@@ -43,8 +59,8 @@ int main(int argc, char** argv) {
         return 2;
     }
     try {
-        const std::size_t side = std::stoul(argv[1]);
-        const int repeats = std::stoi(argv[2]);
+        const std::size_t side = parse_count(argv[1], "grid_side");
+        const std::size_t repeats = parse_count(argv[2], "repeats");
         if (side < 4 || side > 256 || repeats < 1 || repeats > 10000)
             throw std::invalid_argument("grid_side must be 4..256 and repeats 1..10000");
         const SparseMatrix A = stretched_diffusion(side);
@@ -62,7 +78,7 @@ int main(int argc, char** argv) {
         trial_ms.reserve(4);
         for (int trial = 0; trial < 4; ++trial) {
             const auto begin = std::chrono::steady_clock::now();
-            for (int i = 0; i < repeats; ++i)
+            for (std::size_t i = 0; i < repeats; ++i)
                 if (!pc.apply(rhs, out))
                     throw std::runtime_error("preconditioner application failed");
             const auto end = std::chrono::steady_clock::now();

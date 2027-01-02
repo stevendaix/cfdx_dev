@@ -1,9 +1,9 @@
 from pathlib import Path
 
 import pytest
+from cfdx.case_io import save_case
 
 from cfdx import CFDXSession, Project
-from cfdx.case_io import save_case
 
 
 def make_session() -> CFDXSession:
@@ -11,7 +11,7 @@ def make_session() -> CFDXSession:
     session.case.name = "channel"
     session.case.enable("incompressible")
     session.case.set_numerics(cfl=1.0)
-    session.case.set_boundary("inlet", type="inlet", value="1.0")
+    session.case.set_boundary("inlet", type="inlet", value=1.0)
     session.case_revision = 3
     session.mesh_revision = 2
     session.physics_revision = 4
@@ -62,3 +62,80 @@ def test_project_validate_delegates_to_case_bundle(tmp_path: Path) -> None:
     assert path == project.path
     with pytest.raises(ValueError, match="mesh data is missing"):
         project.validate()
+
+
+@pytest.mark.parametrize(
+    "bad",
+    [
+        123,
+        b"channel.cfdx.h5",
+        ".cfdx.h5",
+        "  .cfdx.h5",
+        "a\x00.cfdx.h5",
+        "a\ud800.cfdx.h5",
+        "",
+    ],
+)
+def test_project_rejects_malformed_paths(bad) -> None:
+    with pytest.raises(ValueError):
+        Project(bad)
+
+
+def test_project_rejects_existing_directory(tmp_path: Path) -> None:
+    # A directory wearing the canonical suffix is not a case artifact:
+    # exists() reported False for it and save() failed deep in HDF5.
+    directory = tmp_path / "channel.cfdx.h5"
+    directory.mkdir()
+    with pytest.raises(ValueError, match="must be a file"):
+        Project(directory)
+    link = tmp_path / "linked.cfdx.h5"
+    link.symlink_to(directory, target_is_directory=True)
+    with pytest.raises(ValueError, match="must be a file"):
+        Project(link)
+
+
+@pytest.mark.parametrize(
+    "bad",
+    [
+        # case_io rejects Cc/Cf path text on every save/load/validate, so a
+        # Project built around one was a dead artifact that only failed
+        # deep inside persistence instead of at this boundary.
+        "a\x01b.cfdx.h5",
+        "a\nb.cfdx.h5",
+        "a\tb.cfdx.h5",
+        "a\x7fb.cfdx.h5",
+        "a\u202eb.cfdx.h5",
+        "a\u200db.cfdx.h5",
+        "dir\x01/channel.cfdx.h5",
+        # Beyond the 4096-char path bound case_io enforces, and a single
+        # over-long component: both used to escape construction as a raw
+        # OSError from the exists() stat instead of the ValueError contract.
+        "/".join(["d"] * 2100) + "/channel.cfdx.h5",
+        "a" * 300 + ".cfdx.h5",
+    ],
+)
+def test_project_rejects_unclean_or_unusable_paths(bad) -> None:
+    with pytest.raises(ValueError):
+        Project(bad)
+
+
+def test_project_rejects_pathlike_returning_non_text() -> None:
+    class BadPath:
+        def __fspath__(self):
+            return 123
+
+    with pytest.raises(ValueError, match="string or path"):
+        Project(BadPath())
+
+
+def test_project_rejects_dangling_or_looping_symlink(tmp_path: Path) -> None:
+    # exists() is False for both, so they slipped past the directory/FIFO
+    # check and save() only failed deep inside HDF5 with FileExistsError.
+    dangling = tmp_path / "dangling.cfdx.h5"
+    dangling.symlink_to(tmp_path / "target.cfdx.h5")
+    with pytest.raises(ValueError, match="must be a file"):
+        Project(dangling)
+    loop = tmp_path / "loop.cfdx.h5"
+    loop.symlink_to(loop)
+    with pytest.raises(ValueError, match="must be a file"):
+        Project(loop)

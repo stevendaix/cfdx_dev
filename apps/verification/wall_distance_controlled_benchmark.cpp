@@ -231,8 +231,17 @@ std::vector<WallDistanceMethod> methods()
 std::vector<std::size_t> parse_sizes(const std::vector<std::string>& args)
 {
     std::vector<std::size_t> sizes;
-    for (const auto& arg : args)
-        sizes.push_back(static_cast<std::size_t>(std::stoul(arg)));
+    for (const auto& arg : args) {
+        // Strict: std::stoul alone wraps "-1" to a huge grid and
+        // accepts "16abc"; n < 2 underflows (n - 1) / divides by zero.
+        if (arg.empty() ||
+            arg.find_first_not_of("0123456789") != std::string::npos)
+            throw std::invalid_argument("invalid size: " + arg);
+        const auto n = static_cast<std::size_t>(std::stoull(arg));
+        if (n < 2)
+            throw std::invalid_argument("size must be >= 2: " + arg);
+        sizes.push_back(n);
+    }
 
     if (sizes.empty())
         sizes = {16, 32, 64};

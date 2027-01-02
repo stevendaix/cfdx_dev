@@ -9,16 +9,33 @@
 #include <iomanip>
 #include <iostream>
 #include <stdexcept>
+#include <string>
 
 using namespace cfdx::core;
+namespace {
+std::size_t parse_count(const std::string& raw, const char* name) {
+    // std::stoul alone wraps "-1" to a huge count and ignores trailing
+    // junk ("10abc" -> 10); require plain decimal digits, fully consumed.
+    if (raw.empty() ||
+        raw.find_first_not_of("0123456789") != std::string::npos)
+        throw std::invalid_argument(std::string(name) +
+                                    " must be a non-negative integer");
+    try {
+        return static_cast<std::size_t>(std::stoull(raw));
+    } catch (const std::exception&) {
+        throw std::invalid_argument(std::string(name) +
+                                    " must be a non-negative integer");
+    }
+}
+}  // namespace
 int main(int argc, char** argv) {
     if (argc != 3) {
         std::cerr << "usage: benchmark_galerkin_workspace nside refresh_count\n";
         return 2;
     }
     try {
-        const std::size_t side = std::stoul(argv[1]);
-        const int refreshes = std::stoi(argv[2]);
+        const std::size_t side = parse_count(argv[1], "nside");
+        const std::size_t refreshes = parse_count(argv[2], "refresh_count");
         if (side < 4 || side > 256 || refreshes < 1 || refreshes > 200)
             throw std::invalid_argument("size or refresh count out of range");
         const std::size_t n = side * side, coarse_n = n / 2;
@@ -50,7 +67,7 @@ int main(int argc, char** argv) {
         const double symbolic_setup_ms = std::chrono::duration<double,std::milli>(
             std::chrono::steady_clock::now()-t0).count();
         const auto t1 = std::chrono::steady_clock::now();
-        for (int t = 0; t < refreshes; ++t) {
+        for (std::size_t t = 0; t < refreshes; ++t) {
             for (std::size_t k = 0; k < A.nnz(); ++k)
                 A.values_data()[k] *= (t&1) ? (1.0/1.0001) : 1.0001;
             if (!plan.numeric_into_existing(A,P,coarse))

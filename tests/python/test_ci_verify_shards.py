@@ -54,6 +54,22 @@ class VerifyShardsTests(unittest.TestCase):
             summary = MODULE.verify(evidence(Path(tmp)), "long", 2)
             self.assertEqual(summary["long_tests_completed"], 3)
 
+    def test_ctest_status_must_evidence_execution(self):
+        for status in ("run", "notrun", "fail", "skipped", "unknown", ""):
+            with self.subTest(status=status), tempfile.TemporaryDirectory() as tmp:
+                root = evidence(Path(tmp))
+                (report,) = root.rglob("ctest-long-0.xml")
+                report.write_text(
+                    report.read_text().replace(
+                        '<testcase name="b"', f'<testcase name="b" status="{status}"'
+                    )
+                )
+                if status == "run":
+                    self.assertEqual(MODULE.verify(root, "long", 2)["status"], "PASS")
+                else:
+                    with self.assertRaisesRegex(ValueError, "non-passing test: b"):
+                        MODULE.verify(root, "long", 2)
+
     def test_missing_shard_fails(self):
         with tempfile.TemporaryDirectory() as tmp:
             root = evidence(Path(tmp))

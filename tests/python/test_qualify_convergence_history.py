@@ -167,3 +167,44 @@ def test_finite_reported_mass_diagnostics_remain_eligible():
     evidence = valid_evidence()
     evidence["history"][-1].update(mass_nonfinite_faces=0, mass_local_l2=4e-9)
     assert module.audit_history(evidence, LIMITS, 4)["qualified"]
+
+
+def test_gap_breaks_full_order_tail():
+    evidence = valid_evidence()
+    evidence["history"][-1]["iteration"] = 7
+    evidence["iterations"] = 7
+
+    report = module.audit_history(evidence, LIMITS, 4)
+
+    assert not report["qualified"]
+    assert report["full_order_tail"] == 1
+    assert "full_order_hold_insufficient" in report["failures"]
+
+
+def test_gap_before_documented_hold_does_not_prevent_qualification():
+    evidence = valid_evidence()
+    for entry in evidence["history"][2:]:
+        entry["iteration"] += 8
+    evidence["iterations"] += 8
+
+    report = module.audit_history(evidence, LIMITS, 4)
+
+    assert report["qualified"]
+    assert report["full_order_tail"] == 4
+
+
+def test_cli_rejects_gapped_full_order_tail(tmp_path):
+    evidence = valid_evidence()
+    evidence["history"][-1]["iteration"] = 7
+    evidence["iterations"] = 7
+    path = tmp_path / "history.json"
+    path.write_text(json.dumps(evidence), encoding="utf-8")
+    args = [sys.executable, str(SCRIPT), str(path)]
+    for name, value in LIMITS.items():
+        args.extend([f"--{name.replace('_', '-')}", str(value)])
+
+    result = subprocess.run(args, capture_output=True, text=True, check=False)
+
+    assert result.returncode == 1, result.stdout + result.stderr
+    report = json.loads(result.stdout)
+    assert report["failures"] == ["full_order_hold_insufficient"]

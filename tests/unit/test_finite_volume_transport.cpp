@@ -2,6 +2,7 @@
 #include "common/test_harness.h"
 #include <cmath>
 #include <limits>
+#include <string>
 
 using namespace cfdx::core;
 using namespace cfdx::physics;
@@ -168,6 +169,102 @@ static Mesh make_unit_cube()
 
 int main()
 {
+    for (const bool overflow : {false, true}) {
+        for (const int mode : {0, 2}) {
+            const std::string path = mode==0 ? "assembly" : "flux";
+            run_case("series_diffusion_" + path + (overflow ? "_overflow" : "_underflow"),
+                     [overflow,mode] {
+                const Mesh m=make_1d_chain(2);
+                auto g=build_fv_geometry(m);
+                const int axial=overflow ? 250 : -298;
+                const int transverse=overflow ? 250 : -200;
+                const auto scale_centres=[axial,transverse](auto& points) {
+                    for (auto& v : points) {
+                        v.x=std::scalbn(v.x,axial);
+                        v.y=std::scalbn(v.y,transverse);
+                        v.z=std::scalbn(v.z,transverse);
+                    }
+                };
+                scale_centres(g.cell_centres);
+                scale_centres(g.face_centres);
+                for (auto& v : g.face_area_vectors) {
+                    v.x=std::scalbn(v.x,2*transverse);
+                    v.y=std::scalbn(v.y,axial+transverse);
+                    v.z=std::scalbn(v.z,axial+transverse);
+                }
+                for (auto& v : g.cell_volumes)
+                    v=std::scalbn(v,axial+2*transverse);
+                Field<double,Location::FACE> flux(m.n_faces(),"flux","kg/s",1);
+                Field<double,Location::CELL> su(2,"Su","1/s",1), sp(2,"Sp","1/s",1);
+                Field<double,Location::CELL> psi(2,"psi","unit",1);
+                flux.fill(0.0); su.fill(0.0); sp.fill(0.0);
+                psi(0)=1.0; psi(1)=0.0;
+                const double gamma=std::scalbn(1.0,overflow ? -830 : 800);
+                // Analytical half distances: 2^(axial-2), area: 2^(2*transverse).
+                const double D=std::scalbn(1.0,overflow ? -579 : 699);
+                const std::vector<double> extra(2,D);
+                const std::vector<double> insulating{gamma,0.0}, equal{gamma,gamma};
+                const std::vector<double> unequal{gamma,2.0*gamma};
+                const double asymmetric=(4.0/3.0)*D;
+                if (mode==2) {
+                    std::size_t interior=m.n_faces();
+                    for (std::size_t f=0; f<m.n_faces(); ++f)
+                        if (m.ownership().neighbour(f)>=0) interior=f;
+                    EXPECT_TRUE(interior<m.n_faces());
+                    const auto reconstruct=[&](double uniform, const std::vector<double>* cell) {
+                        return reconstruct_scalar_transport_flux(m,g,flux,psi,uniform,{},true,
+                            ConvectionScheme::UPWIND,nullptr,cell);
+                    };
+                    EXPECT_TRUE(reconstruct(gamma,nullptr)(interior)==D);
+                    EXPECT_TRUE(reconstruct(0.0,&insulating)(interior)==0.0);
+                    const auto F=reconstruct(0.0,&equal);
+                    EXPECT_TRUE(F(interior)==D);
+                    for (std::size_t f=0; f<m.n_faces(); ++f)
+                        if (f!=interior) EXPECT_TRUE(F(f)==0.0);
+                    EXPECT_TRUE(reconstruct(0.0,&unequal)(interior)==asymmetric);
+                } else {
+                    const auto eq=[&](double uniform, const std::vector<double>* cell) {
+                        return assemble_scalar_equation(m,g,flux,uniform,su,sp,{},true,
+                            nullptr,&extra,nullptr,cell,ConvectionScheme::UPWIND,nullptr,nullptr,false);
+                    };
+                    EXPECT_TRUE(eq(gamma,nullptr).matrix(0,1)==-D);
+                    EXPECT_TRUE(eq(0.0,&insulating).matrix(0,1)==0.0);
+                    const auto A=eq(0.0,&equal);
+                    EXPECT_TRUE(A.matrix(0,1)==-D && A.matrix(1,0)==-D);
+                    EXPECT_TRUE(A.matrix(0,0)==2.0*D && A.matrix(1,1)==2.0*D);
+                    EXPECT_TRUE(eq(0.0,&unequal).matrix(0,1)==-asymmetric);
+                }
+            });
+        }
+    }
+
+    run_case("series_diffusion_keeps_finite_nonorthogonal_correction", [] {
+        const Mesh m=make_1d_chain(2);
+        auto g=build_fv_geometry(m);
+        for (auto& v : g.cell_centres) v *= std::scalbn(1.0,250);
+        for (auto& v : g.face_centres) v *= std::scalbn(1.0,250);
+        for (auto& v : g.face_area_vectors) v *= std::scalbn(1.0,500);
+        for (auto& v : g.cell_volumes) v *= std::scalbn(1.0,750);
+        std::size_t interior=m.n_faces();
+        for (std::size_t f=0; f<m.n_faces(); ++f)
+            if (m.ownership().neighbour(f)>=0) interior=f;
+        EXPECT_TRUE(interior<m.n_faces());
+        auto& surface=g.face_area_vectors[interior];
+        surface.y=0.5*surface.x;
+        Field<double,Location::CELL> psi(2,"psi","unit",1);
+        psi(0)=1.0; psi(1)=0.0;
+        ScalarBoundaryConditions bc;
+        bc["inlet"]={ScalarBoundaryType::FIXED_VALUE,1.5,0.0};
+        bc["outlet"]={ScalarBoundaryType::FIXED_VALUE,-0.5,0.0};
+        const double gamma=std::scalbn(1.0,-830);
+        const double analytic=std::scalbn(1.0,-581);
+        const auto uniform=compute_nonorthogonal_diffusion_face_fluxes(m,g,psi,gamma,bc);
+        EXPECT_NEAR(uniform[interior]/analytic,1.0,1e-12);
+        const std::vector<double> cell{gamma,gamma};
+        const auto variable=compute_nonorthogonal_diffusion_face_fluxes(m,g,psi,0.0,bc,&cell);
+        EXPECT_NEAR(variable[interior]/analytic,1.0,1e-12);
+    });
+
     run_case("flux_imbalance_metrics_do_not_hide_local_cancellation", [] {
         const auto metrics = flux_imbalance_metrics({10.0, -10.0});
         EXPECT_NEAR(metrics.signed_global, 0.0, 1e-14);

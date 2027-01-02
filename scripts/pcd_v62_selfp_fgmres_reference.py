@@ -11,6 +11,7 @@ from __future__ import annotations
 
 import argparse
 import hashlib
+import inspect
 import json
 import math
 from pathlib import Path
@@ -135,12 +136,18 @@ def analyze(
 
         matrix = LinearOperator(A.shape, matvec=action, dtype=np.float64)
         start = perf_counter()
+        # SciPy renamed gmres tol -> rtol in 1.12; CI allows scipy>=1.11.
+        tol_kwarg = (
+            {"rtol": relative_target}
+            if "rtol" in inspect.signature(gmres).parameters
+            else {"tol": relative_target}
+        )
         x, info = gmres(
             A,
             b,
             x0=x0,
             M=matrix,
-            rtol=relative_target,
+            **tol_kwarg,
             atol=0.0,
             restart=40,
             maxiter=40,

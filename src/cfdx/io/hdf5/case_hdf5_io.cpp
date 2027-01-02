@@ -35,6 +35,25 @@
 namespace cfdx {
 namespace io {
 
+// Strict unsigned parse for HDF5 metadata strings. std::stoull alone
+// accepts a leading '-' (wrapping to a huge value), a numeric prefix
+// with trailing garbage ("3abc" -> 3), and patch types above the
+// PatchType range truncated through its uint8_t underlying type
+// (256 -> WALL). Writers emit plain digits via std::to_string.
+static bool case_parse_u64_strict(const std::string& text,
+                                      std::uint64_t& out) {
+    if (text.empty()) return false;
+    for (char c : text) {
+        if (c < '0' || c > '9') return false;
+    }
+    try {
+        out = std::stoull(text);
+    } catch (...) {
+        return false;
+    }
+    return true;
+}
+
 // ---------------------------------------------------------------------------
 // File-access helper (parallel-aware, mirrors hdf5_reader/writer)
 // ---------------------------------------------------------------------------
@@ -1045,20 +1064,18 @@ bool read_case_cfdx_h5(const std::string& filename,
     // Validate versions if present
     if (has_format || has_schema) {
         if (has_format) {
-            try {
-                if (std::stoul(format_version) != CFDX_HDF5_FORMAT_VERSION)
-                    return fail("unsupported HDF5 format version " + format_version);
-            } catch (...) {
+            std::uint64_t version = 0;
+            if (!case_parse_u64_strict(format_version, version))
                 return fail("invalid HDF5 format version");
-            }
+            if (version != CFDX_HDF5_FORMAT_VERSION)
+                return fail("unsupported HDF5 format version " + format_version);
         }
         if (has_schema) {
-            try {
-                if (std::stoul(schema_version) != CFDX_HDF5_SCHEMA_VERSION)
-                    return fail("unsupported HDF5 schema version " + schema_version);
-            } catch (...) {
+            std::uint64_t version = 0;
+            if (!case_parse_u64_strict(schema_version, version))
                 return fail("invalid HDF5 schema version");
-            }
+            if (version != CFDX_HDF5_SCHEMA_VERSION)
+                return fail("unsupported HDF5 schema version " + schema_version);
         }
     }
 
@@ -1228,11 +1245,15 @@ bool read_case_cfdx_h5(const std::string& filename,
 
             cfdx::core::Patch patch;
             patch.name = entry.substr(0, p1);
+            std::uint64_t start = 0, count = 0, type_raw = 0;
+            if (!case_parse_u64_strict(entry.substr(p1 + 1, p2 - p1 - 1), start) ||
+                !case_parse_u64_strict(entry.substr(p2 + 1, p3 - p2 - 1), count) ||
+                !case_parse_u64_strict(entry.substr(p3 + 1), type_raw) ||
+                type_raw > static_cast<std::uint64_t>(cfdx::core::PatchType::UNKNOWN)) {
+                return fail("boundary patch metadata entry is malformed");
+            }
+            patch.type = static_cast<cfdx::core::PatchType>(type_raw);
             try {
-                const std::uint64_t start = std::stoull(entry.substr(p1 + 1, p2 - p1 - 1));
-                const std::uint64_t count = std::stoull(entry.substr(p2 + 1, p3 - p2 - 1));
-                patch.type = static_cast<cfdx::core::PatchType>(
-                    std::stoull(entry.substr(p3 + 1)));
 
                 const std::uint64_t offset_begin = patch_face_offsets[i];
                 const std::uint64_t offset_end = patch_face_offsets[i + 1];

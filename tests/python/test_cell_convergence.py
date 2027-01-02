@@ -246,3 +246,248 @@ def test_sampled_sparse_cell_map_preserves_unknown_cells(tmp_path):
     assert values[2] == 3.0
     with pytest.raises(ValueError, match="metric"):
         cell_trace_metric_name("wrong")
+
+
+def _rewrite(tmp_path, mutate):
+    source = fixture_trace(tmp_path)
+    rows = [json.loads(line) for line in source.read_text().splitlines()]
+    mutate(*rows, rows)
+    source.write_text("".join(json.dumps(row) + "\n" for row in rows))
+    return source
+
+
+@pytest.mark.parametrize(
+    "mutate,match",
+    [
+        (lambda h, f, e, r: h.update(schema_version=True), "supported"),
+        (lambda h, f, e, r: h.update(schema_version=1.0), "supported"),
+        (lambda h, f, e, r: h.update(reference_relative_tolerance=-1), "tolerance"),
+        (lambda h, f, e, r: h.pop("reference_relative_tolerance"), "tolerance"),
+        (lambda h, f, e, r: h.update(convergence_certificate=True), "certificate"),
+        # A streak of 4 at iteration 4 would need four transitions, but the
+        # first accepted iteration starts every streak at 0.
+        (lambda h, f, e, r: f["cells"][0].update(nondecrease_streak=4), "persistence"),
+        (lambda h, f, e, r: f.update(operator_comparable=False), "persistent"),
+        (
+            lambda h, f, e, r: f["cells"][0].update(center=[10**400, 0, 0]),
+            "center",
+        ),
+        # Sampled cells are a subset of the assessed/above/persistent totals.
+        (
+            lambda h, f, e, r: f.update(
+                momentum_above_reference=0, persistent_momentum_cells=0
+            ),
+            "above reference|persistent",
+        ),
+        (
+            lambda h, f, e, r: f.update(persistent_momentum_cells=0),
+            "persistent",
+        ),
+        (
+            lambda h, f, e, r: f.update(
+                assessed=0,
+                nonfinite=6,
+                momentum_above_reference=0,
+                persistent_momentum_cells=0,
+            ),
+            "top-K",
+        ),
+    ],
+)
+def test_native_recorder_invariants_fail_closed(tmp_path, mutate, match):
+    with pytest.raises(CellConvergenceError, match=match):
+        read_cell_trace(_rewrite(tmp_path, mutate))
+
+
+def test_rhs_scale_is_frozen_between_frames(tmp_path):
+    def mutate(h, f, e, rows):
+        second = json.loads(json.dumps(f))
+        second["iteration"] = 5
+        second["rhs_scale"] = [4, 1, 1]
+        second["cells"][0]["momentum_scaled"] = 0.05
+        second["cells"][0]["nondecrease_streak"] = 0
+        rows.insert(2, second)
+        e.update(iterations=5, last_frame_iteration=5)
+
+    with pytest.raises(CellConvergenceError, match="RHS scale changed"):
+        read_cell_trace(_rewrite(tmp_path, mutate))
+
+
+def test_api_guards_reject_malformed_arguments(tmp_path):
+    from cfdx.cell_convergence import CellFrame, CellSample
+
+    trace = read_cell_trace(fixture_trace(tmp_path))
+    with pytest.raises(ValueError, match="limit"):
+        trace.latest.ranked(limit=True)
+    with pytest.raises(ValueError, match="metric"):
+        cell_trace_metric_name(["momentum"])  # type: ignore[arg-type]
+    with pytest.raises(ValueError, match="budget"):
+        read_cell_trace(fixture_trace(tmp_path), max_bytes=100000.5)  # type: ignore[arg-type]
+    with pytest.raises(CellConvergenceError, match="path"):
+        read_cell_trace(123)  # type: ignore[arg-type]
+    for cell_id in (-1, True):
+        with pytest.raises(ValueError, match="cell_id"):
+            CellSample(cell_id, (0, 0, 0), (0, 0, 0), 9.9, 0, 0)  # type: ignore[arg-type]
+    frame = CellFrame(
+        4,
+        6,
+        0,
+        5,
+        2,
+        True,
+        (2.0, 1.0, 1.0),
+        (CellSample(trace.n_cells, (0, 0, 0), (0, 0, 0), 9.9, 0, 0),),
+    )
+    with pytest.raises(ValueError, match="cell ID"):
+        sampled_cell_scalar_map(trace, frame)
+
+
+def test_trace_rejects_unencodable_mesh_source_and_huge_counts(tmp_path) -> None:
+    header = {
+        "kind": "header",
+        "format": "CFDX-CELL-CONVERGENCE",
+        "schema_version": 1,
+        "mesh_source": "/work/mesh.cfdx.h5",
+        "n_cells": 6,
+        "n_faces": 20,
+        "every": 1,
+        "top_k": 3,
+        "reference_relative_tolerance": 1e-6,
+    }
+    for mutation in (
+        {"mesh_source": "\ud800mesh"},
+        {"mesh_source": "mesh\nname"},
+        {"n_faces": 10**400},
+    ):
+        path = tmp_path / "trace.jsonl"
+        # ensure_ascii keeps the lone surrogate as a JSON escape, as a
+        # malformed producer would emit it.
+        path.write_text(json.dumps({**header, **mutation}) + "\n", encoding="utf-8")
+        with pytest.raises(CellConvergenceError):
+            read_cell_trace(path)
+
+
+def test_direct_frame_rejects_nonfinite_metrics(tmp_path) -> None:
+    from cfdx.cell_convergence import CellFrame, CellSample
+
+    trace = read_cell_trace(fixture_trace(tmp_path))
+    for score in (float("nan"), float("inf"), -1.0, True):
+        # Direct construction rejects garbage metrics immediately.
+        with pytest.raises(ValueError, match="finite|numeric"):
+            CellSample(2, (0, 0, 0), (0, 0, 0), score, 0, 0)  # type: ignore[arg-type]
+    # A sample mutated after construction is still rejected by consumers.
+    # The frame stores a revalidated snapshot, so mutate the stored copy.
+    sample = CellSample(2, (0, 0, 0), (0, 0, 0), 1.0, 0, 0)
+    frame = CellFrame(4, 6, 0, 5, 2, True, (2.0, 1.0, 1.0), (sample,))
+    object.__setattr__(frame.cells[0], "momentum_scaled", float("nan"))
+    with pytest.raises(ValueError, match="finite"):
+        frame.ranked()
+    with pytest.raises(ValueError, match="finite"):
+        sampled_cell_scalar_map(trace, frame)
+
+
+def test_hostile_subclasses_and_format_text_fail_closed(tmp_path) -> None:
+    import os
+
+    from cfdx.cell_convergence import CellFrame, CellSample, CellTrace
+
+    class BoomInt(int):
+        def __lt__(self, other):
+            raise RuntimeError("boom")
+
+        __gt__ = __lt__
+
+    class LyingInt(int):
+        def __lt__(self, other):
+            return False
+
+        __gt__ = __lt__
+
+    class BoomFloat(float):
+        def __float__(self):
+            raise RuntimeError("boom")
+
+    class BoomStr(str):
+        def __hash__(self):
+            raise RuntimeError("boom")
+
+        __eq__ = __hash__
+
+        def __iter__(self):
+            raise RuntimeError("boom")
+
+    class BoomList(list):
+        def __iter__(self):
+            raise RuntimeError("boom")
+
+        __len__ = __iter__
+
+    class BoomIndex:
+        def __index__(self):
+            raise RuntimeError("boom")
+
+    class BoomPath(os.PathLike):
+        def __fspath__(self):
+            raise RuntimeError("boom")
+
+    # Hostile subclasses are normalised to exact values, never stored and
+    # never escaping as raw RuntimeError; a lying bound is really checked.
+    sample = CellSample(
+        BoomInt(2), BoomList([0, 0, 0]), (0, 0, 0), BoomFloat(0.5), 0, BoomInt(3)
+    )
+    assert type(sample.cell_id) is int and sample.cell_id == 2
+    assert type(sample.momentum_scaled) is float
+    assert type(sample.nondecrease_streak) is int
+    with pytest.raises(CellConvergenceError, match="cell_id"):
+        CellSample(LyingInt(10**30), (0, 0, 0), (0, 0, 0), 0.5, 0, 0)
+    frame = CellFrame(BoomInt(4), 6, 0, 5, 1, True, (2.0, 1.0, 1.0), BoomList([sample]))
+    assert type(frame.iteration) is int and type(frame.cells) is tuple
+    trace = CellTrace(
+        BoomStr("/work/mesh.h5"),
+        BoomInt(6),
+        20,
+        1,
+        3,
+        BoomList([frame]),
+        True,
+        BoomInt(4),
+        BoomStr("a" * 64),
+        "/work/cell_convergence.jsonl",
+    )
+    assert type(trace.mesh_source) is str and type(trace.sha256) is str
+    assert type(trace.n_cells) is int and type(trace.accepted_iterations) is int
+    assert cell_trace_metric_name(BoomStr("mass")) == "|mass defect|"
+    assert frame.ranked(BoomStr("momentum"), BoomInt(5)) == (sample,)
+    with pytest.raises(ValueError, match="limit"):
+        frame.ranked(limit=BoomIndex())  # type: ignore[arg-type]
+    with pytest.raises(ValueError, match="cell ID"):
+        trace.observed_history(BoomIndex())  # type: ignore[arg-type]
+    # Format/bidi/separator/blank text is refused, direct and via reader.
+    for bad in ("/work/\u202eevil.h5", "/work/a\u2028b.h5", "/work/a\x85b.h5", "  "):
+        with pytest.raises(CellConvergenceError, match="mesh_source"):
+            CellTrace(bad, 6, 20, 1, 3, (frame,), True, 4, "a" * 64, "/work/t.jsonl")
+    header = {
+        "kind": "header",
+        "format": "CFDX-CELL-CONVERGENCE",
+        "schema_version": 1,
+        "mesh_source": "/work/\u202eevil.h5",
+        "n_cells": 6,
+        "n_faces": 20,
+        "every": 1,
+        "top_k": 3,
+        "reference_relative_tolerance": 1e-6,
+    }
+    source = tmp_path / "trace.jsonl"
+    source.write_text(json.dumps(header) + "\n", encoding="utf-8")
+    with pytest.raises(CellConvergenceError, match="mesh source"):
+        read_cell_trace(source)
+    # Path and budget boundaries fail with the labelled error, not raw
+    # RuntimeError/TypeError/OSError.
+    for bad_path in (BoomPath(), "/tmp/a\x00b", "   ", "/tmp/\u202eevil.jsonl"):
+        with pytest.raises(CellConvergenceError, match="path"):
+            read_cell_trace(bad_path)  # type: ignore[arg-type]
+    with pytest.raises(CellConvergenceError, match="path"):
+        read_cell_trace("/tmp/" + "a" * 5000)
+    assert read_cell_trace(
+        fixture_trace(tmp_path), max_bytes=BoomInt(1024 * 1024)
+    ).complete

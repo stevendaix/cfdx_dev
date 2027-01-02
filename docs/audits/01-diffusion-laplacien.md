@@ -33,6 +33,7 @@ Terme source : linéarisation $S = S_c - S_p\\,\\phi_P$ pour préserver la born
 - Non-orthogonalité ≥ ~70–75° sans correction → perte d'ordre ; les corrections doivent être **comptées dans le budget de convergence** (itérations explicites).
 - Skewness : l'intersection $\\mathbf{e}_{PN}$–face doit être corrigée séparément de la non-orthogonalité ; confondre les deux détruit l'ordre 2.
 - Terme source sous forme purement explicite sans linéarisation → découplage/oscillations (leçon de l'audit « B1 » : la diffusion turbulente de k/ε doit transiter par la matrice, pas par le second membre).
+- Diffusivité cellulaire variable : les deux résistances en série sont pondérées par les demi-distances normales. Lorsque leur somme sort de la plage normale FP64, décomposer les opérandes par puissance de deux avant de sommer préserve une conductance finale représentable. Cet itinéraire est partagé par l’assemblage, la reconstruction du flux et la correction non orthogonale ; le chemin usuel et les seuils restent inchangés.
 - Maillage à fort rapport d'aspect : perte de diagonalité → préconditionnement à adapter (voir fiche 05).
 
 ## 6. Ordre de précision attendu et validation exigée

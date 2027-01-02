@@ -94,7 +94,11 @@ ThermalProbe parse_probe(const std::string& spec)
         const std::string token = point.substr(
             begin, comma == std::string::npos ? std::string::npos : comma - begin);
         try {
-            coordinates.push_back(std::stod(token));
+            std::size_t used = 0;
+            const double coordinate = std::stod(token, &used);
+            if (used != token.size() || !std::isfinite(coordinate))
+                throw std::invalid_argument("trailing or non-finite coordinate");
+            coordinates.push_back(coordinate);
         } catch (const std::exception&) {
             throw std::invalid_argument("--probe coordinates must be numeric: " + token);
         }

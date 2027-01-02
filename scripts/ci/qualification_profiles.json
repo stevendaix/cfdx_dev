@@ -162,10 +162,13 @@
         "test_anisotropic_line_integrity",
         "test_reusable_scaled_pressure_cg_v9"
       ],
-      "extended_regex": "^test_.*(amg|krylov|anisotrop|schur|galerkin|linear|pcd)",
+      "extended_regex": "^(test_(cg_solver|null_space|native_external_methods)$|test_.*(amg|krylov|anisotrop|schur|galerkin|linear|pcd))",
       "required_extended": [
         "test_anisotropic_krylov_matrix",
-        "test_amg_preconditioner_qualification"
+        "test_amg_preconditioner_qualification",
+        "test_cg_solver",
+        "test_null_space",
+        "test_native_external_methods"
       ]
     },
     {

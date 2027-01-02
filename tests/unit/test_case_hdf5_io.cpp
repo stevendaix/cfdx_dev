@@ -14,6 +14,7 @@
 #include "cfdx/core/field/field.h"
 #include "common/test_harness.h"
 #include <cstdio>
+#include <limits>
 #include <string>
 #include <hdf5.h>
 
@@ -652,6 +653,41 @@ int main() {
         EXPECT_TRUE(parsed.object.at("message").string == "hello world");
         EXPECT_TRUE(parsed.object.at("escaped").string == "with \"quotes\" and \\backslash");
         EXPECT_TRUE(parsed.object.at("num").number == 3.14);
+    });
+
+    run_case("mini_json_serialize_escapes_control_characters", []() {
+        value v(std::string("a\x01\x08\x0c\x1f b"));
+        const std::string serialized = v.serialize();
+        for (unsigned char c : serialized) {
+            EXPECT_TRUE(c >= 0x20);
+        }
+        EXPECT_TRUE(serialized.find("\\u0001") != std::string::npos);
+        EXPECT_TRUE(serialized.find("\\b") != std::string::npos);
+        EXPECT_TRUE(serialized.find("\\f") != std::string::npos);
+        EXPECT_TRUE(value::parse(serialized).string == v.string);
+    });
+
+    run_case("mini_json_serialize_number_roundtrip_precision", []() {
+        // The stream default of 6 significant digits used to store
+        // 1.23456789012345 as 1.23457 in case_setup_json.
+        for (double d : {1.23456789012345, 0.1, 1e30, 123456789.123456789,
+                         1.0 / 3.0, 5.0}) {
+            EXPECT_TRUE(value::parse(value(d).serialize()).number == d);
+        }
+    });
+
+    run_case("mini_json_serialize_nonfinite_throws", []() {
+        for (double d : {std::numeric_limits<double>::quiet_NaN(),
+                         std::numeric_limits<double>::infinity(),
+                         -std::numeric_limits<double>::infinity()}) {
+            bool threw = false;
+            try {
+                (void)value(d).serialize();
+            } catch (const std::runtime_error&) {
+                threw = true;
+            }
+            EXPECT_TRUE(threw);
+        }
     });
 
     run_case("mini_json_invalid_returns_null", []() {

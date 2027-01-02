@@ -22,7 +22,7 @@ def line(i, U, p, k, w, nut, conv=0):
 def test_sst_inner_progress_without_outer_commit_is_not_qualified():
     r = x.audit(
         "SST_JFNK_V22 iteration=10 selected=picard accepted=1\n"
-        "CFDX nonlinear iteration 1 rejected; retry=1\n"
+        "CFDX nonlinear iteration 1 rejected; retry=1 alpha_u=0.7 alpha_p=0.3 reason=rollback\n"
     )
     assert r["committed_outer_states"] == 0
     assert r["sst_internal_accepts"] == 1

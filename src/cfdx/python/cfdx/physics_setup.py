@@ -8,10 +8,87 @@ kernel as a production solver option.
 
 from __future__ import annotations
 
+import unicodedata
 from dataclasses import dataclass
 from enum import Enum
+from math import isfinite
 
 from .setup_model import Parameter, ParameterType
+
+_MAX_NAME_CHARS = 256
+_MAX_TEXT_CHARS = 4096
+
+
+def _is_clean_text(value: object, max_chars: int) -> bool:
+    # Exact str only: a subclass may carry a hostile __hash__/__eq__ into
+    # the catalogue, duplicate and mode lookups below.
+    return (
+        type(value) is str
+        and bool(value)
+        and len(value) <= max_chars
+        and not any(
+            unicodedata.category(char) in {"Cc", "Cf", "Cs"}
+            or char in {"\u2028", "\u2029"}
+            for char in value
+        )
+    )
+
+
+def _is_clean_key(value: object) -> bool:
+    return _is_clean_text(value, _MAX_NAME_CHARS) and not any(
+        char.isspace()
+        for char in value  # type: ignore[union-attr]
+    )
+
+
+def _is_finite_number(value: object) -> bool:
+    if isinstance(value, bool) or not isinstance(value, (int, float)):
+        return False
+    try:
+        # C slots: a hostile subclass __float__ must not leak a raw error.
+        number = (
+            float.__float__(value) if isinstance(value, float) else int.__float__(value)
+        )
+    except (OverflowError, ValueError):
+        return False
+    return isfinite(number)
+
+
+def _default_matches_kind(default: object, kind: ParameterType) -> bool:
+    if kind is ParameterType.BOOL:
+        return isinstance(default, bool)
+    if kind is ParameterType.INTEGER:
+        return (
+            isinstance(default, int)
+            and not isinstance(default, bool)
+            and abs(default) <= 2**63 - 1
+        )
+    if kind is ParameterType.REAL:
+        return _is_finite_number(default)
+    # STRING and CHOICE
+    return _is_clean_text(default, _MAX_TEXT_CHARS)
+
+
+def _snapshot_mapping(value: object) -> dict | None:
+    """Exact dict copy of a dict, read through the C slots.
+
+    A dict subclass with lying get/items/iter overrides is read on its
+    stored contents; any failure (hostile key hash/eq) is a clean
+    rejection instead of a raw exception.
+    """
+    if not isinstance(value, dict):
+        return None
+    try:
+        return {key: dict.__getitem__(value, key) for key in dict.__iter__(value)}
+    except Exception:  # noqa: BLE001 - hostile key hash/eq
+        return None
+
+
+def _clean_text_tuple(value: object, field: str) -> None:
+    if type(value) is not tuple or any(
+        not _is_clean_text(item, _MAX_TEXT_CHARS) for item in value
+    ):
+        raise ValueError(f"{field} must be a tuple of clean text")
 
 
 @dataclass(frozen=True)
@@ -21,6 +98,18 @@ class FieldSpec:
     unit: str | None = None
     default: object = None
 
+    def __post_init__(self) -> None:
+        if not _is_clean_key(self.name):
+            raise ValueError("physics field name must be clean text without spaces")
+        if not isinstance(self.kind, ParameterType):
+            raise ValueError(f"{self.name}: kind must be a ParameterType")  # noqa: TRY004
+        if self.unit is not None and not _is_clean_text(self.unit, _MAX_NAME_CHARS):
+            raise ValueError(f"{self.name}: unit must be clean text")
+        if self.default is not None and not _default_matches_kind(
+            self.default, self.kind
+        ):
+            raise ValueError(f"{self.name}: default does not match {self.kind.value}")
+
 
 @dataclass(frozen=True)
 class PhysicsSpec:
@@ -28,6 +117,27 @@ class PhysicsSpec:
     label: str
     fields: tuple[FieldSpec, ...] = ()
     requires: tuple[str, ...] = ()
+
+    def __post_init__(self) -> None:
+        if not _is_clean_key(self.key):
+            raise ValueError("physics spec key must be clean text without spaces")
+        if not _is_clean_text(self.label, _MAX_TEXT_CHARS):
+            raise ValueError(f"{self.key}: label must be clean text")
+        if type(self.fields) is not tuple or any(
+            not isinstance(field, FieldSpec) for field in self.fields
+        ):
+            raise ValueError(f"{self.key}: fields must be a tuple of FieldSpec")
+        for field in self.fields:
+            field.__post_init__()
+        names = [field.name for field in self.fields]
+        if len(set(names)) != len(names):
+            raise ValueError(f"{self.key}: duplicate physics field names")
+        if type(self.requires) is not tuple or any(
+            not _is_clean_key(item) for item in self.requires
+        ):
+            raise ValueError(f"{self.key}: requires must be a tuple of clean keys")
+        if len(set(self.requires)) != len(self.requires):
+            raise ValueError(f"{self.key}: duplicate physics requirements")
 
 
 class TurbulenceFamily(str, Enum):
@@ -57,6 +167,33 @@ class TurbulenceModelSpec:
     dimensions: tuple[int, ...]
     description: str
     caveats: tuple[str, ...] = ()
+
+    def __post_init__(self) -> None:
+        if not _is_clean_key(self.key):
+            raise ValueError("turbulence model key must be clean text without spaces")
+        if not _is_clean_text(self.label, _MAX_TEXT_CHARS):
+            raise ValueError(f"{self.key}: label must be clean text")
+        if not isinstance(self.family, TurbulenceFamily):
+            raise ValueError(f"{self.key}: family must be a TurbulenceFamily")  # noqa: TRY004
+        if not isinstance(self.status, TurbulenceStatus):
+            raise ValueError(f"{self.key}: status must be a TurbulenceStatus")  # noqa: TRY004
+        if self.equations is not None and (
+            type(self.equations) is not int or not 0 <= self.equations <= 1024
+        ):
+            raise ValueError(f"{self.key}: equations must be a non-negative integer")
+        for flag in ("wall_bounded", "steady", "transient"):
+            if type(getattr(self, flag)) is not bool:
+                raise ValueError(f"{self.key}: {flag} must be bool")
+        if (
+            type(self.dimensions) is not tuple
+            or not self.dimensions
+            or any(type(dim) is not int or dim not in (2, 3) for dim in self.dimensions)
+            or len(set(self.dimensions)) != len(self.dimensions)
+        ):
+            raise ValueError(f"{self.key}: dimensions must be a tuple of 2 and/or 3")
+        if not _is_clean_text(self.description, _MAX_TEXT_CHARS):
+            raise ValueError(f"{self.key}: description must be clean text")
+        _clean_text_tuple(self.caveats, f"{self.key}: caveats")
 
 
 # This catalogue is intentionally richer than the current dropdown. It is the
@@ -319,11 +456,20 @@ TURBULENCE_MODEL_GAPS: dict[str, tuple[tuple[str, ...], tuple[str, ...]]] = {
 }
 
 
+def _normalized_model_key(key: object) -> str:
+    # Exact bounded str only: a subclass may raise from strip/upper/hash/eq,
+    # and an unbounded key would be copied and echoed in the KeyError.
+    if type(key) is not str or len(key) > _MAX_NAME_CHARS:
+        raise KeyError("unknown turbulence model")
+    return key.strip().upper()
+
+
 def turbulence_model_requirements(
     key: str,
 ) -> tuple[tuple[str, ...], tuple[str, ...]]:
+    normalized = _normalized_model_key(key)
     try:
-        return TURBULENCE_MODEL_GAPS[key.upper()]
+        return TURBULENCE_MODEL_GAPS[normalized]
     except KeyError as exc:
         raise KeyError(key) from exc
 
@@ -341,6 +487,20 @@ class TurbulenceCorrectionSpec:
     label: str
     models: tuple[str, ...]
     description: str
+
+    def __post_init__(self) -> None:
+        if not _is_clean_key(self.key):
+            raise ValueError("turbulence correction key must be clean text")
+        if not _is_clean_text(self.label, _MAX_TEXT_CHARS):
+            raise ValueError(f"{self.key}: label must be clean text")
+        if type(self.models) is not tuple or any(
+            not _is_clean_key(model) for model in self.models
+        ):
+            raise ValueError(f"{self.key}: models must be a tuple of clean keys")
+        if len(set(self.models)) != len(self.models):
+            raise ValueError(f"{self.key}: duplicate turbulence models")
+        if not _is_clean_text(self.description, _MAX_TEXT_CHARS):
+            raise ValueError(f"{self.key}: description must be clean text")
 
 
 TURBULENCE_CORRECTIONS: tuple[TurbulenceCorrectionSpec, ...] = (
@@ -426,9 +586,11 @@ TURBULENCE_CORRECTIONS: tuple[TurbulenceCorrectionSpec, ...] = (
 def turbulence_corrections_for_model(
     key: str,
 ) -> tuple[TurbulenceCorrectionSpec, ...]:
-    key = key.upper()
+    normalized = _normalized_model_key(key)
     return tuple(
-        correction for correction in TURBULENCE_CORRECTIONS if key in correction.models
+        correction
+        for correction in TURBULENCE_CORRECTIONS
+        if normalized in correction.models
     )
 
 
@@ -457,10 +619,17 @@ class TurbulenceRecommendation:
     reasons: tuple[str, ...]
     warnings: tuple[str, ...] = ()
 
+    def __post_init__(self) -> None:
+        if not _is_clean_key(self.model):
+            raise ValueError("recommended model must be clean text without spaces")
+        _clean_text_tuple(self.reasons, f"{self.model}: reasons")
+        _clean_text_tuple(self.warnings, f"{self.model}: warnings")
+
 
 def turbulence_model(key: str) -> TurbulenceModelSpec:
+    normalized = _normalized_model_key(key)
     for model in TURBULENCE_CATALOG:
-        if model.key == key:
+        if model.key == normalized:
             return model
     raise KeyError(key)
 
@@ -474,10 +643,26 @@ def recommend_turbulence_models(
     automatic selector. Future models can be added to the catalogue without
     changing the case-file format.
     """
-    if context.dimensions not in (2, 3):
+    if not isinstance(context, TurbulenceSelectionContext):
+        raise ValueError("context must be a TurbulenceSelectionContext")  # noqa: TRY004
+    if not _is_clean_text(context.application, _MAX_NAME_CHARS):
+        raise ValueError("application must be clean text")
+    if type(context.dimensions) is not int or context.dimensions not in (2, 3):
         raise ValueError("dimensions must be 2 or 3")
-    if context.target_y_plus is not None and context.target_y_plus < 0:
-        raise ValueError("target_y_plus must be non-negative")
+    for flag in (
+        "steady",
+        "wall_bounded",
+        "strong_separation",
+        "strong_rotation",
+        "transition_expected",
+        "high_fidelity",
+    ):
+        if type(getattr(context, flag)) is not bool:
+            raise ValueError(f"{flag} must be bool")
+    if context.target_y_plus is not None and (
+        not _is_finite_number(context.target_y_plus) or context.target_y_plus < 0
+    ):
+        raise ValueError("target_y_plus must be a finite non-negative number")
 
     candidates = [
         "SST",
@@ -603,14 +788,30 @@ PHYSICS_SPECS = (INCOMPRESSIBLE, ENERGY, TURBULENCE)
 
 
 def default_parameters(spec: PhysicsSpec) -> tuple[Parameter, ...]:
-    choices = TURBULENCE_MODELS if spec.key == "turbulence" else ()
+    if not isinstance(spec, PhysicsSpec):
+        raise ValueError("spec must be a PhysicsSpec")  # noqa: TRY004
+    # Re-check: fields may have been assigned after construction through
+    # object.__setattr__ or unpickling.
+    spec.__post_init__()
     return tuple(
-        Parameter(field.name, field.default, field.kind, field.unit, choices)
+        Parameter(
+            field.name,
+            field.default,
+            field.kind,
+            field.unit,
+            TURBULENCE_MODELS
+            if spec.key == "turbulence"
+            and field.name == "model"
+            and field.kind is ParameterType.CHOICE
+            else (),
+        )
         for field in spec.fields
     )
 
 
 def physics_spec(key: str) -> PhysicsSpec:
+    if type(key) is not str or len(key) > _MAX_NAME_CHARS:
+        raise KeyError("unknown physics model")
     for spec in PHYSICS_SPECS:
         if spec.key == key:
             return spec
@@ -619,18 +820,28 @@ def physics_spec(key: str) -> PhysicsSpec:
 
 def turbulence_model_from_case(values: dict[str, object]) -> dict[str, object]:
     """Normalize legacy flat turbulence settings to the structured contract."""
-    model = str(values.get("model", "LAMINAR")).upper()
+    snapshot = _snapshot_mapping(values)
+    if snapshot is None:
+        raise ValueError("turbulence settings must be a mapping")
+    model = _normalized_model_key(snapshot.get("model", "LAMINAR"))
     spec = turbulence_model(model)
+    corrections = _snapshot_mapping(snapshot.get("corrections", {}))
+    if corrections is None:
+        raise ValueError("turbulence corrections must be a mapping")
+    transition = snapshot.get("transition", {"model": "none"})
+    transition_snapshot = _snapshot_mapping(transition)
+    if transition_snapshot is not None:
+        transition = transition_snapshot
     family = spec.family.value.upper()
     return {
-        **values,
+        **snapshot,
         "family": family,
         "model": model,
-        "wall_treatment": values.get(
+        "wall_treatment": snapshot.get(
             "wall_treatment", "resolved" if spec.wall_bounded else "none"
         ),
-        "transition": values.get("transition", {"model": "none"}),
-        "corrections": dict(values.get("corrections", {})),
+        "transition": transition,
+        "corrections": corrections,
     }
 
 
@@ -641,11 +852,13 @@ def validate_turbulence_selection(values: dict[str, object]) -> dict[str, object
     # Scale-resolving LES/hybrid closures require the transient 3-D driver.
     # Keep this guard explicit because manually authored case files bypass the
     # GUI filtering and must not be able to force a steady DES/DDES/IDDES case.
-    solver_type = (
-        str(values.get("solver_type", values.get("time_integration", "steady")))
-        .strip()
-        .lower()
+    # Read from the snapshot, never the caller's possibly lying mapping.
+    raw_solver_type = normalized.get(
+        "solver_type", normalized.get("time_integration", "steady")
     )
+    if type(raw_solver_type) is not str or len(raw_solver_type) > _MAX_NAME_CHARS:
+        raise ValueError("solver_type must be clean text")
+    solver_type = raw_solver_type.strip().lower()
     if solver_type in {"steady", "stationary"} and model.family in {
         TurbulenceFamily.LES,
         TurbulenceFamily.HYBRID,
@@ -659,15 +872,10 @@ def validate_turbulence_selection(values: dict[str, object]) -> dict[str, object
             f"{model.label} is {model.status.value}; it is not available in the production solver. "
             "No fallback to laminar is performed."
         )
-    if normalized["wall_treatment"] not in {
-        "resolved",
-        "wall_function",
-        "all_y_plus",
-        "none",
-    }:
+    if type(normalized["wall_treatment"]) is not str or normalized[
+        "wall_treatment"
+    ] not in {"resolved", "wall_function", "all_y_plus", "none"}:
         raise ValueError("unsupported turbulence wall treatment")
-    if not isinstance(normalized["corrections"], dict):
-        raise TypeError("turbulence corrections must be a mapping")
-    if not isinstance(normalized["transition"], dict):
-        raise TypeError("turbulence transition must be a mapping")
+    if type(normalized["transition"]) is not dict:
+        raise ValueError("turbulence transition must be a mapping")
     return normalized

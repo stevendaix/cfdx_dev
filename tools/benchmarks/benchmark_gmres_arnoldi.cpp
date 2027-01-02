@@ -8,11 +8,33 @@
 #include <chrono>
 #include <cmath>
 #include <iostream>
+#include <stdexcept>
+#include <string>
 #include <vector>
 
+namespace {
+
+std::size_t parse_count(const std::string& raw, const char* name) {
+    // std::stoul alone wraps "-1" to a huge count and ignores trailing
+    // junk ("10abc" -> 10); require plain decimal digits, fully consumed.
+    if (raw.empty() ||
+        raw.find_first_not_of("0123456789") != std::string::npos)
+        throw std::invalid_argument(std::string(name) +
+                                    " must be a non-negative integer");
+    try {
+        return static_cast<std::size_t>(std::stoull(raw));
+    } catch (const std::exception&) {
+        throw std::invalid_argument(std::string(name) +
+                                    " must be a non-negative integer");
+    }
+}
+}  // namespace
 int main(int argc, char** argv) {
  using namespace cfdx::core;
- std::size_t n = argc>1 ? static_cast<std::size_t>(std::stoul(argv[1])) : 2304;
+ try {
+ std::size_t n = argc>1 ? parse_count(argv[1], "n") : 2304;
+ if (n < 1 || n > 1000000)
+    throw std::invalid_argument("n must be within 1..1000000");
  SparseMatrix A(n,n);
  for (std::size_t i=0; i<n; ++i) {
     A.push_back(i,i,2.06);
@@ -53,4 +75,8 @@ int main(int argc, char** argv) {
  }
  std::sort(ms.begin(),ms.end());
  std::cout << "median_ms=" << 0.5*(ms[3]+ms[4]) << " min=" << ms[0] << " max=" << ms[7] << "\n";
+ } catch (const std::exception& error) {
+   std::cerr << "benchmark_gmres_arnoldi: " << error.what() << "\n";
+   return 2;
+ }
 }

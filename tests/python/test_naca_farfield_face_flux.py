@@ -25,8 +25,8 @@ def fixture_case(tmp_path: Path, *, matched: bool = False) -> tuple[Path, Path]:
         h.attrs["boundary_patches"] = "airfoil:0:1:0;farfield:1:2:7"
         h.attrs["n_cells"] = "1"
         h.attrs["n_faces"] = "3"
-        h.attrs["mesh_hash"] = "fixture-geometry"
-        h.attrs["topology_hash"] = "fixture-topology"
+        h.attrs["mesh_hash"] = "0123456789abcdef"
+        h.attrs["topology_hash"] = "fedcba9876543210"
         h.create_dataset("owner", data=np.array([0, 0, 0], dtype=np.int64))
         h.create_dataset("neighbour", data=np.array([-1, -1, -1], dtype=np.int64))
         h.create_dataset(

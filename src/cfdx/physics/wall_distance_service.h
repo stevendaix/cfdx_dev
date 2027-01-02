@@ -68,6 +68,8 @@ inline WallDistanceMethodTraits wall_distance_method_traits(WallDistanceMethod m
         return {"regularized_hamilton_jacobi", false, true, true};
     case WallDistanceMethod::ADVECTION_DIFFUSION:
         return {"regularized_advection_diffusion", false, true, true};
+    case WallDistanceMethod::ADVECTION_DIFFUSION_GODUNOV:
+        return {"godunov_advection_diffusion", false, true, true};
     case WallDistanceMethod::HYBRID_POISSON_EIKONAL:
         return {"poisson_hamilton_jacobi_hybrid", false, true, true};
     }

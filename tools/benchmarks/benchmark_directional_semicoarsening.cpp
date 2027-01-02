@@ -18,6 +18,21 @@
 
 using namespace cfdx::core;
 namespace {
+std::size_t parse_count(const std::string& raw, const char* name) {
+    // std::stoul alone wraps "-1" to a huge count and ignores trailing
+    // junk ("10abc" -> 10); require plain decimal digits, fully consumed.
+    if (raw.empty() ||
+        raw.find_first_not_of("0123456789") != std::string::npos)
+        throw std::invalid_argument(std::string(name) +
+                                    " must be a non-negative integer");
+    try {
+        return static_cast<std::size_t>(std::stoull(raw));
+    } catch (const std::exception&) {
+        throw std::invalid_argument(std::string(name) +
+                                    " must be a non-negative integer");
+    }
+}
+
 SparseMatrix make_matrix(std::size_t side,double ax,double ay,double ad) {
     SparseMatrix A(side*side,side*side);
     for (std::size_t y=0;y<side;++y)
@@ -61,8 +76,8 @@ std::unique_ptr<Preconditioner> make_pc(int id) {
 }
 int main(int argc,char** argv) {
     try {
-        const std::size_t side=argc>1?std::stoul(argv[1]):32;
-        const int trials=argc>2?std::stoi(argv[2]):3;
+        const std::size_t side=argc>1?parse_count(argv[1],"side"):32;
+        const std::size_t trials=argc>2?parse_count(argv[2],"trials"):3;
         const std::string selected=argc>3?argv[3]:"all";
         if (selected!="all" && selected!="anisotropic" &&
             selected!="isotropic")
@@ -91,7 +106,7 @@ int main(int argc,char** argv) {
                 int iterations=-1;
                 double residual=0.0, error=0.0,complexity=0.0;
                 std::size_t coverage=0,pairs=0;
-                for(int t=0;t<trials;++t) {
+                for(std::size_t t=0;t<trials;++t) {
                     auto pc=make_pc(sv.id);
                     const auto t0=std::chrono::steady_clock::now();
                     if (!pc->setup(A)) {

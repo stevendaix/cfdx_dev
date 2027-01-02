@@ -11785,7 +11785,7 @@ inline IncompressibleSolveResult solve_steady_incompressible(
                                     std::vector<double> dv(6*nc,0.);
                                     for(std::size_t b=0;b<6;++b)
                                         for(std::size_t i=0;i<nc;++i)
-                                            dv[b*nc+i]=0.01*(b+1)*
+                                            dv[b*nc+i]=0.01*static_cast<double>(b+1)*
                                                 std::max(1.,std::abs(x.fields[b*nc+i]));
                                     const auto chain=audit_physical_chain_v57(
                                         x,dv,evaluator_v51,1e-6,

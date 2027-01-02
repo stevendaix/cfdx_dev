@@ -38,7 +38,7 @@ inline PcdFpRefinementV16 refine_pcd_fp_v16(
     for (std::size_t attempt = 0; attempt < maximum_extra_solves; ++attempt) {
         // This is strictly tighter than the original tolerance, and must be
         // respected by the actual nested Krylov solver, not just the monitor.
-        const double tighter = original_tolerance * std::pow(0.1, attempt + 1.0);
+        const double tighter = original_tolerance * std::pow(0.1, static_cast<double>(attempt) + 1.0);
         if (!(tighter > 0.0) || tighter >= original_tolerance ||
             !std::isfinite(tighter)) break;
         const auto previous = iterate;

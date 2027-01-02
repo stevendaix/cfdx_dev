@@ -7,8 +7,10 @@ cell aspect ratio, which require complete cell geometry and adjacency.
 
 from __future__ import annotations
 
+import os
+import unicodedata
 from dataclasses import dataclass
-from math import prod
+from math import frexp, ldexp, prod
 from pathlib import Path
 from typing import Any
 
@@ -16,6 +18,189 @@ import numpy as np
 
 SURFACE_QUALITY_MAX_FACES = 20_000
 SURFACE_QUALITY_MAX_CONNECTIVITY = 2_000_000
+# Logical element cap per input array, checked before any scan or
+# conversion allocates in proportion to the size: a broadcast view is a
+# tiny object whose logical size would otherwise drive the allocation,
+# and raised caller limits must not reopen that hole. Same budget as
+# mesh_topology; the file reader's byte budget stays far below it.
+_MAX_ELEMENTS = 100_000_000
+_MAX_COUNT = 2**63 - 1
+_CHUNK = 65_536
+
+
+def _exact_int(value: Any) -> int | None:
+    if isinstance(value, (bool, np.bool_)):
+        return None
+    try:
+        # Direct call: operator.index would launder a bool result to 1.
+        result = value.__index__()
+    except Exception:  # noqa: BLE001 - a hostile __index__ is invalid input
+        return None
+    # A custom __index__ can return a bool or an int so large that
+    # formatting it in a later message fails outright; limits and stat
+    # fields are int64-bounded in the rest of the application.
+    if type(result) is not int or not -(2**63) <= result <= _MAX_COUNT:
+        return None
+    return result
+
+
+def _validated_limit(value: Any, label: str, *, minimum: int) -> int:
+    limit = _exact_int(value)
+    if limit is None:
+        raise ValueError(f"{label} must be an integer")
+    if limit < minimum:
+        raise ValueError(f"{label} must be at least {minimum}")
+    return limit
+
+
+def _snapshot_sequence(
+    values: list | tuple, *, message: str, name: str, depth: int, budget: list[int]
+) -> list:
+    """Copy a plain list/tuple once, rejecting coerced or hostile leaves.
+
+    Traversing the input a second time (once to reject bools, once in
+    ``np.asarray``) let a list subclass present clean values first and
+    bools second. Only exact sequences of exact scalars are copied, so
+    no user code runs during the later NumPy conversion either.
+    Containers count against the budget too, so a breadth of empty
+    nested lists cannot drive an unbounded copy.
+    """
+    if depth > 8:
+        raise ValueError(message)
+    budget[0] += 1
+    if budget[0] > _MAX_ELEMENTS:
+        raise ValueError(f"{name} exceeds the {_MAX_ELEMENTS}-element safety budget")
+    snapshot = []
+    for item in values:
+        if type(item) in (list, tuple):
+            snapshot.append(
+                _snapshot_sequence(
+                    item, message=message, name=name, depth=depth + 1, budget=budget
+                )
+            )
+            continue
+        if isinstance(item, (bool, np.bool_)) or not (
+            type(item) in (int, float) or isinstance(item, (np.integer, np.floating))
+        ):
+            raise ValueError(message)
+        budget[0] += 1
+        if budget[0] > _MAX_ELEMENTS:
+            raise ValueError(
+                f"{name} exceeds the {_MAX_ELEMENTS}-element safety budget"
+            )
+        snapshot.append(item)
+    return snapshot
+
+
+def _as_array(values: Any, *, name: str, message: str) -> np.ndarray:
+    """Return ``values`` as an ndarray without running user code.
+
+    Exact ndarrays and memoryviews are used as views (their dtype is
+    checked by the caller); plain lists/tuples are snapshot-copied once.
+    Anything else -- array subclasses such as masked arrays (whose mask
+    ``np.asarray`` silently drops), custom ``__array__`` objects, sets,
+    generators, bytes -- is rejected instead of coerced.
+    """
+    if type(values) is np.ndarray:
+        if values.size > _MAX_ELEMENTS:
+            raise ValueError(
+                f"{name} exceeds the {_MAX_ELEMENTS}-element safety budget"
+            )
+        return values
+    if type(values) is memoryview:
+        if values.format in (None, "B", "b", "c"):
+            raise ValueError(message)
+        if prod(values.shape) > _MAX_ELEMENTS:
+            raise ValueError(
+                f"{name} exceeds the {_MAX_ELEMENTS}-element safety budget"
+            )
+        try:
+            return np.asarray(values)
+        except Exception:  # noqa: BLE001 - malformed buffer
+            raise ValueError(message) from None
+    if type(values) in (list, tuple):
+        snapshot = _snapshot_sequence(
+            values, message=message, name=name, depth=0, budget=[0]
+        )
+        try:
+            return np.asarray(snapshot)
+        except Exception:  # noqa: BLE001 - malformed sequence
+            raise ValueError(message) from None
+    raise ValueError(message)
+
+
+def _validated_points(values: Any) -> np.ndarray:
+    message = "point coordinates must be real numeric values"
+    coordinates = _as_array(values, name="points", message=message)
+    if coordinates.ndim != 2 or coordinates.shape[1] != 3:
+        raise ValueError("points must have shape (n_points, 3)")
+    if coordinates.dtype.kind not in "fiu":
+        raise ValueError(message)
+    # Chunked so the finiteness temporary stays bounded on large views.
+    for start in range(0, coordinates.shape[0], _CHUNK):
+        if not np.isfinite(coordinates[start : start + _CHUNK]).all():
+            raise ValueError("point coordinates must all be finite")
+    if coordinates.dtype.kind == "f" and coordinates.dtype.itemsize > 8:
+        # Wider floats (longdouble) are computed in float64 below: a
+        # finite 1e4000 would overflow to inf/NaN metrics and 1e-4000
+        # would silently collapse the mesh to the origin.
+        for start in range(0, coordinates.shape[0], _CHUNK):
+            chunk = coordinates[start : start + _CHUNK]
+            with np.errstate(over="ignore", under="ignore"):
+                converted = chunk.astype(np.float64)
+            unrepresentable = (chunk != 0) & (
+                (converted == 0) | ~np.isfinite(converted)
+            )
+            if np.any(unrepresentable):
+                raise ValueError("point coordinates must be representable in float64")
+    return coordinates
+
+
+def _validated_signature(
+    expected_signature: tuple[int, int, int, int],
+) -> tuple[int, int, int, int]:
+    # Exact container only: a subclass may lie about its length or
+    # raise from iteration instead of yielding the four components.
+    if type(expected_signature) not in (tuple, list) or len(expected_signature) != 4:
+        raise ValueError("invalid expected signature")
+    values = [_exact_int(value) for value in expected_signature]
+    # st_mtime_ns (last component) is negative before the epoch; all
+    # four are int64 stat fields (same bounds as the case-file panel
+    # and mesh_health signature contracts).
+    if (
+        any(value is None for value in values)
+        or any(not 0 <= value <= _MAX_COUNT for value in values[:3])  # type: ignore[operator]
+        or not -(2**63) <= values[3] <= _MAX_COUNT  # type: ignore[operator]
+    ):
+        raise ValueError("invalid expected signature")
+    return values[0], values[1], values[2], values[3]  # type: ignore[return-value]
+
+
+def _validated_path(path: str | Path) -> Path:
+    """Clean text path identity, as the mesh catalog requires.
+
+    A hostile ``__fspath__`` must fail as invalid input rather than
+    propagate, and control/format/surrogate characters would make the
+    path unrenderable in the panel report that displays failures.
+    """
+    message = "path must be a non-empty string path"
+    try:
+        raw = os.fspath(path) if isinstance(path, (str, os.PathLike)) else None
+    except Exception:  # noqa: BLE001 - a hostile __fspath__ is invalid input
+        raise ValueError(message) from None
+    if not isinstance(raw, str):
+        raise ValueError(message)  # noqa: TRY004
+    try:
+        # Normalize to an exact str through the C encoder so a hostile
+        # str subclass cannot override strip/encode/iteration below.
+        text = str.encode(raw, "utf-8").decode("utf-8")
+    except UnicodeEncodeError:
+        raise ValueError(message) from None
+    if not text.strip() or any(
+        unicodedata.category(char) in {"Cc", "Cf", "Cs", "Zl", "Zp"} for char in text
+    ):
+        raise ValueError(message)
+    return Path(text)
 
 
 def _file_signature(path: Path) -> tuple[int, int, int, int]:
@@ -38,11 +223,16 @@ def analyze_cfdx_surface_file(
     """Read and analyze the supported root surface topology under strict budgets."""
     import h5py
 
-    if max_source_bytes <= 0 or max_block_bytes <= 0:
-        raise ValueError("surface quality byte budgets must be positive")
-    source = Path(path)
+    max_source_bytes = _validated_limit(max_source_bytes, "max_source_bytes", minimum=1)
+    max_block_bytes = _validated_limit(max_block_bytes, "max_block_bytes", minimum=1)
+    source = _validated_path(path)
+    expected = (
+        _validated_signature(expected_signature)
+        if expected_signature is not None
+        else None
+    )
     signature_before = _file_signature(source)
-    if expected_signature is not None and signature_before != expected_signature:
+    if expected is not None and signature_before != expected:
         raise RuntimeError("mesh file changed since metadata inspection")
     with h5py.File(source, "r") as h5:
         datasets = {}
@@ -144,17 +334,24 @@ def analyze_surface_quality(
 
     Arrays must already be in memory; callers own file-I/O byte budgets.
     """
-    if max_faces <= 0 or max_connectivity_entries <= 0 or max_reported_faces < 0:
-        raise ValueError("surface quality limits must be positive")
-    coordinates = np.asarray(points)
-    vertices = np.asarray(face_vertices)
-    offsets = np.asarray(face_offsets)
-    if coordinates.ndim != 2 or coordinates.shape[1] != 3:
-        raise ValueError("points must have shape (n_points, 3)")
-    if coordinates.dtype.kind not in "fiu":
-        raise ValueError("point coordinates must be real numeric values")
-    if not np.isfinite(coordinates).all():
-        raise ValueError("point coordinates must all be finite")
+    max_faces = _validated_limit(max_faces, "max_faces", minimum=1)
+    max_connectivity_entries = _validated_limit(
+        max_connectivity_entries, "max_connectivity_entries", minimum=1
+    )
+    max_reported_faces = _validated_limit(
+        max_reported_faces, "max_reported_faces", minimum=0
+    )
+    coordinates = _validated_points(points)
+    vertices = _as_array(
+        face_vertices,
+        name="face_vertices",
+        message="face_vertices must be a one-dimensional integer array",
+    )
+    offsets = _as_array(
+        face_offsets,
+        name="face_offsets",
+        message="face_offsets must be a one-dimensional integer array",
+    )
     if vertices.ndim != 1 or vertices.dtype.kind not in "iu":
         raise ValueError("face_vertices must be a one-dimensional integer array")
     if offsets.ndim != 1 or offsets.dtype.kind not in "iu":
@@ -187,7 +384,18 @@ def analyze_surface_quality(
     for face_id in range(face_count):
         start, end = int(offsets[face_id]), int(offsets[face_id + 1])
         polygon = coordinates[vertices[start:end]].astype(np.float64, copy=False)
-        edges = np.roll(polygon, -1, axis=0) - polygon
+        # Work in units of the largest coordinate magnitude so that edge,
+        # area-vector and warpage arithmetic cannot overflow or underflow
+        # for very large or very small (but finite) meshes.  Only the
+        # reported area is rescaled, via frexp/ldexp to keep subnormal
+        # areas as accurate as the format allows.
+        scale = float(np.max(np.abs(polygon)))
+        if scale == 0.0:
+            zero_edges.append(face_id)
+            degenerate.append(face_id)
+            continue
+        scaled = polygon / scale
+        edges = np.roll(scaled, -1, axis=0) - scaled
         edge_lengths = np.linalg.norm(edges, axis=1)
         longest = float(np.max(edge_lengths))
         shortest = float(np.min(edge_lengths))
@@ -197,17 +405,22 @@ def analyze_surface_quality(
         if has_zero_length_edge:
             zero_edges.append(face_id)
 
-        centered = polygon - np.mean(polygon, axis=0)
+        centered = scaled - np.mean(scaled, axis=0)
         area_vector = np.sum(np.cross(centered, np.roll(centered, -1, axis=0)), axis=0)
-        area = 0.5 * float(np.linalg.norm(area_vector))
+        scaled_area = 0.5 * float(np.linalg.norm(area_vector))
         area_tolerance = 64.0 * np.finfo(np.float64).eps * longest * longest
-        if has_zero_length_edge or area <= area_tolerance:
+        if has_zero_length_edge or scaled_area <= area_tolerance:
             degenerate.append(face_id)
             continue
 
+        mantissa, exponent = frexp(scale)
+        try:
+            area = ldexp(scaled_area * mantissa * mantissa, 2 * exponent)
+        except OverflowError:
+            area = float("inf")  # true area exceeds the float64 range
         areas.append(area)
         edge_ratios.append(longest / shortest)
-        normal = area_vector / (2.0 * area)
+        normal = area_vector / (2.0 * scaled_area)
         warpage = float(np.max(np.abs(centered @ normal)) / longest)
         warpages.append(warpage)
         worst_ids.append((warpage, face_id))
@@ -228,7 +441,9 @@ def analyze_surface_quality(
             worst_warpage_face_ids=(),
         )
 
-    worst_ids.sort(reverse=True)
+    # Stable descending order: equal warpages keep ascending face ids,
+    # as in mesh_health's worst cells.
+    worst_ids.sort(key=lambda item: (-item[0], item[1]))
     return SurfaceQualityReport(
         face_count=face_count,
         valid_face_count=len(areas),

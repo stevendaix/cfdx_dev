@@ -54,8 +54,13 @@ jobs:
       - name: Configure complete CTest inventory without building
         run: |
           sudo apt-get update
-          sudo apt-get install -y --no-install-recommends cmake ninja-build g++ libhdf5-dev
+          sudo apt-get install -y --no-install-recommends cmake ninja-build g++ libhdf5-dev \
+            python3-numpy python3-h5py python3-scipy python3-pytest
+          # Inventory must include all registered qualification anchors, including
+          # N9-S8's Python mesh contract. Use the interpreter with apt modules.
+          /usr/bin/python3 -c 'import numpy, h5py, scipy, pytest'
           cmake -S . -B build-qualification-inventory -G Ninja \
+            -DPython3_EXECUTABLE=/usr/bin/python3 \
             -DCMAKE_BUILD_TYPE=Release -DCFDX_BUILD_TESTS=ON \
             -DCFDX_ENABLE_LONG_VALIDATION=ON -DCFDX_ENABLE_MPI=OFF \
             -DCFDX_BUILD_PYTHON=OFF

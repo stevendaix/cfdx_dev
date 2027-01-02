@@ -91,6 +91,60 @@ def test_inspect_rejects_missing_case_directory(tmp_path):
         reader.inspect_openfoam_case(tmp_path / "missing")
 
 
+def _write_raw_field(path, internal, dimensions="[0 2 -2 0 0 0 0]"):
+    path.write_text(
+        "FoamFile { version 2.0; format ascii; class volScalarField; object p; }\n"
+        f"dimensions {dimensions};\n"
+        f"internalField {internal};\n"
+        "boundaryField { inlet { type fixedValue; value uniform 1; } }\n"
+    )
+
+
+def test_read_openfoam_field_accepts_counted_nonuniform_values(tmp_path):
+    time_dir = tmp_path / "0"
+    time_dir.mkdir()
+    _write_raw_field(time_dir / "p", "nonuniform List<scalar> 3 (1 2 3)")
+
+    result = reader.read_openfoam_field(tmp_path, 0, "p")
+
+    np.testing.assert_array_equal(result["internal"], [1.0, 2.0, 3.0])
+
+
+@pytest.mark.parametrize(
+    "internal",
+    [
+        "nonuniform List<scalar> 3 (1 2)",
+        "nonuniform List<scalar> 1 (1 2 3)",
+        "nonuniform List<scalar> -2 (1 2)",
+        "nonuniform List<scalar> 2 (1 2) junk",
+        "garbage tokens (1 2)",
+        "uniform nan",
+        "uniform inf",
+        "uniform 1e999",
+        "uniform 1 2 3",
+        "uniform (1 nan 0)",
+        "nonuniform List<scalar> 2 (1 nan)",
+    ],
+)
+def test_read_openfoam_field_rejects_malformed_internal_field(tmp_path, internal):
+    time_dir = tmp_path / "0"
+    time_dir.mkdir()
+    _write_raw_field(time_dir / "p", internal)
+
+    with pytest.raises(ValueError):
+        reader.read_openfoam_field(tmp_path, 0, "p")
+
+
+@pytest.mark.parametrize("dimensions", ["[0 2.9 -2 0 0 0 0]", "[0 a -2 0 0 0 0]", "3"])
+def test_read_openfoam_field_rejects_malformed_dimensions(tmp_path, dimensions):
+    time_dir = tmp_path / "0"
+    time_dir.mkdir()
+    _write_raw_field(time_dir / "p", "uniform 1", dimensions=dimensions)
+
+    with pytest.raises(ValueError, match="Malformed dimensions"):
+        reader.read_openfoam_field(tmp_path, 0, "p")
+
+
 def test_native_reader_rejects_binary_field(tmp_path):
     time_dir = tmp_path / "0"
     time_dir.mkdir()

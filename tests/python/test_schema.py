@@ -1,24 +1,20 @@
 """Unit tests for the CFDX I/O schema, interfaces, and GapAnalysis."""
-import pytest
-import numpy as np
 
-from cfdx.io.schema import (
-    CaseSetup,
-    BoundarySpec,
-    MaterialSpec,
-    SourceInfo,
-    MeshMetadata,
-    BCType,
-    BCValueType,
-    CFDX_SCHEMA_VERSION,
-    Severity,
-)
+from cfdx.io.gap_analysis import Finding, GapAnalysis, GapAnalysisReport
 from cfdx.io.interfaces import (
-    SolverAdapter,
     ConversionResult,
 )
-from cfdx.io.gap_analysis import GapAnalysis, GapAnalysisReport, Finding
 from cfdx.io.mapping_rules import MappingRules
+from cfdx.io.schema import (
+    CFDX_SCHEMA_VERSION,
+    BCType,
+    BCValueType,
+    BoundarySpec,
+    CaseSetup,
+    MaterialSpec,
+    Severity,
+    SourceInfo,
+)
 
 
 class TestSchema:
@@ -92,6 +88,48 @@ class TestMappingRules:
         rules = MappingRules()
         rules.add_bc_mapping("my_bc", BCType.INLET)
         assert rules.map_boundary_type("my_bc") == BCType.INLET
+
+    def test_outlet_mapping_is_coherent(self):
+        # "outlet" must agree across the three maps, as in the C++
+        # load_default final values (OUTLET / ZERO_GRADIENT / patch 2).
+        rules = MappingRules.load_default()
+        assert rules.map_boundary_type("outlet") == BCType.OUTLET
+        assert rules.map_bc_value_type("outlet") == BCValueType.ZERO_GRADIENT
+        assert rules.map_patch_type("outlet") == 2
+
+    def test_fluent_types_present_in_cpp_defaults(self):
+        rules = MappingRules.load_default()
+        assert rules.map_boundary_type("porous-jump") == BCType.WALL
+        assert rules.map_boundary_type("radial-inlet") == BCType.INLET
+        assert rules.map_boundary_type("vacuum-pressure") == BCType.PRESSURE_OUTLET
+        assert rules.map_turbulence("laminar") == "laminar"
+        assert rules.map_turbulence("sST-ko-Transport") == "k_omega_sst"
+
+    def test_load_from_file_ignores_malformed_entries(self, tmp_path):
+        cases = [
+            "",
+            "- a\n- b\n",
+            "bc: 42\n",
+            'bc:\n  "x": NOPE\n',
+            'bc:\n  "x": [WALL]\n',
+            'patches:\n  "x": abc\n',
+            'patches:\n  "x": -5\n',
+            'patches:\n  "x": 2.9\n',
+            'patches:\n  "x": true\n',
+        ]
+        for content in cases:
+            path = tmp_path / "rules.yaml"
+            path.write_text(content)
+            rules = MappingRules.load_from_file(str(path))
+            assert rules.map_patch_type("x") == -1
+            assert rules.map_boundary_type("wall") == BCType.WALL
+
+    def test_load_from_file_applies_valid_entries(self, tmp_path):
+        path = tmp_path / "rules.yaml"
+        path.write_text('bc:\n  "mywall": WALL\npatches:\n  "mywall": 0\n')
+        rules = MappingRules.load_from_file(str(path))
+        assert rules.map_boundary_type("mywall") == BCType.WALL
+        assert rules.map_patch_type("mywall") == 0
 
 
 class TestGapAnalysis:
@@ -172,3 +210,62 @@ class TestConversionResult:
         assert not result.gap_report.has_blocking()
         assert result.success
         assert not result.has_mesh
+
+
+class TestSchemaValidation:
+    """Non-finite floats serialised to JSON null and broke the round-trip;
+    negative counts, dimension 7 and 2-component vectors were accepted."""
+
+    def test_non_finite_floats_rejected(self):
+        import math
+
+        import pytest
+        from pydantic import ValidationError
+
+        for bad in (math.nan, math.inf, -math.inf):
+            with pytest.raises(ValidationError):
+                CaseSetup(time_step=bad)
+            with pytest.raises(ValidationError):
+                MaterialSpec(density=bad)
+            with pytest.raises(ValidationError):
+                BoundarySpec(velocity_vector=[bad, 0.0, 0.0])
+
+    def test_negative_counts_rejected(self):
+        import pytest
+        from cfdx.io.schema import MeshMetadata, NumericalScheme
+        from pydantic import ValidationError
+
+        with pytest.raises(ValidationError):
+            MeshMetadata(n_cells=-3)
+        with pytest.raises(ValidationError):
+            CaseSetup(max_time_steps=-1)
+        with pytest.raises(ValidationError):
+            NumericalScheme(max_iterations=-1)
+
+    def test_dimension_must_be_2_or_3(self):
+        import pytest
+        from cfdx.io.schema import MeshMetadata
+        from pydantic import ValidationError
+
+        assert MeshMetadata(dimension=2).dimension == 2
+        with pytest.raises(ValidationError):
+            MeshMetadata(dimension=7)
+
+    def test_vectors_empty_or_three_components(self):
+        import pytest
+        from pydantic import ValidationError
+
+        assert BoundarySpec().velocity_vector == []
+        assert BoundarySpec(velocity_vector=[1, 0, 0]).velocity_vector == [
+            1.0,
+            0.0,
+            0.0,
+        ]
+        with pytest.raises(ValidationError):
+            BoundarySpec(velocity_vector=[1, 2])
+        with pytest.raises(ValidationError):
+            CaseSetup(body_force=[0, -9.81])
+
+    def test_json_round_trip(self):
+        cs = CaseSetup()
+        assert CaseSetup.model_validate_json(cs.model_dump_json()) == cs

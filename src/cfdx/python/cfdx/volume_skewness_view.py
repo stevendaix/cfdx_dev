@@ -2,7 +2,12 @@
 
 from __future__ import annotations
 
+import os
+import unicodedata
+from math import isfinite
+from numbers import Real
 from pathlib import Path
+from typing import Any
 
 import numpy as np
 from PySide6.QtCore import Qt
@@ -22,13 +27,113 @@ from PySide6.QtWidgets import (
 from .mesh_health import summarize_mesh_health
 from .volume_mesh_quality import VolumeSkewnessReport, analyze_cfdx_volume_skewness
 
+_MAX_COUNT = 2**63 - 1
+
+
+def _exact_int(value: Any) -> int | None:
+    if isinstance(value, (bool, np.bool_)):
+        return None
+    try:
+        # Direct call: operator.index would launder a bool result to 1,
+        # and int() would run a hostile __int__ on an int subclass.
+        result = value.__index__()
+    except Exception:  # noqa: BLE001 - a hostile __index__ is invalid input
+        return None
+    # A custom __index__ can return a bool or an int so large that
+    # formatting it in a later message fails outright; stat fields and
+    # cell ids are int64-bounded in the rest of the application.
+    if type(result) is not int or not -(2**63) <= result <= _MAX_COUNT:
+        return None
+    return result
+
+
+def _validated_path(path: str | Path) -> Path:
+    """Clean text path identity, as volume_mesh_quality requires.
+
+    A hostile ``__fspath__`` must fail as invalid input rather than
+    propagate, and control/format/surrogate characters would make the
+    path unrenderable in the panel report that displays failures.
+    """
+    message = "path must be a non-empty string path"
+    try:
+        raw = os.fspath(path) if isinstance(path, (str, os.PathLike)) else None
+    except Exception:  # noqa: BLE001 - a hostile __fspath__ is invalid input
+        raise ValueError(message) from None
+    if not isinstance(raw, str):
+        raise ValueError(message)  # noqa: TRY004
+    try:
+        # Normalize to an exact str through the C encoder so a hostile
+        # str subclass cannot override strip/encode/iteration below.
+        text = str.encode(raw, "utf-8").decode("utf-8")
+    except UnicodeEncodeError:
+        raise ValueError(message) from None
+    if not text.strip() or any(
+        unicodedata.category(char) in {"Cc", "Cf", "Cs", "Zl", "Zp"} for char in text
+    ):
+        raise ValueError(message)
+    return Path(text)
+
+
+def _validated_signature(
+    expected_signature: tuple[int, int, int, int],
+) -> tuple[int, int, int, int]:
+    # Exact container only: a subclass may lie about its length or
+    # raise from iteration instead of yielding the four components.
+    if type(expected_signature) not in (tuple, list) or len(expected_signature) != 4:
+        raise ValueError("invalid expected signature")
+    values = [_exact_int(value) for value in expected_signature]
+    # st_dev/st_ino/st_size are non-negative, but st_mtime_ns is
+    # negative for a file timestamped before the epoch; all four are
+    # int64 stat fields (same bounds as volume_mesh_quality).
+    if (
+        any(value is None for value in values)
+        or any(not 0 <= value <= _MAX_COUNT for value in values[:3])  # type: ignore[operator]
+        or not -(2**63) <= values[3] <= _MAX_COUNT  # type: ignore[operator]
+    ):
+        raise ValueError("invalid expected signature")
+    return values[0], values[1], values[2], values[3]  # type: ignore[return-value]
+
+
+def _file_signature(source: Path) -> tuple[int, int, int, int]:
+    stat = source.stat()
+    return (
+        int(stat.st_dev),
+        int(stat.st_ino),
+        int(stat.st_size),
+        int(stat.st_mtime_ns),
+    )
+
+
+def _validated_threshold(value: float) -> float:
+    if isinstance(value, (bool, np.bool_)) or not isinstance(value, Real):
+        raise ValueError("mesh quality threshold must be a positive finite number")  # noqa: TRY004
+    try:
+        threshold = float(value)
+    except Exception:  # noqa: BLE001 - hostile/overflowing Real is invalid
+        raise ValueError(
+            "mesh quality threshold must be a positive finite number"
+        ) from None
+    if not isfinite(threshold) or threshold <= 0:
+        raise ValueError("mesh quality threshold must be a positive finite number")
+    return threshold
+
 
 class VolumeSkewnessDialog(QDialog):
     """Inspect a mesh cut and highlight the selected cell and its neighbours."""
 
     def __init__(
-        self, path: str | Path, *, expected_signature=None, parent=None
+        self,
+        path: str | Path,
+        *,
+        expected_signature: tuple[int, int, int, int] | None = None,
+        parent=None,
     ) -> None:
+        source = _validated_path(path)
+        expected = (
+            _validated_signature(expected_signature)
+            if expected_signature is not None
+            else None
+        )
         super().__init__(parent)
         self.setWindowTitle("Volumetric mesh skewness")
         self.resize(1100, 760)
@@ -41,18 +146,14 @@ class VolumeSkewnessDialog(QDialog):
                 "PyVista and PyVistaQt are required for volume inspection"
             ) from exc
         self._pv = pv
+        # Capture the signature before analysis even when the caller did
+        # not supply one, so the topology rendered below is provably the
+        # file the report was computed from.
+        signature = expected if expected is not None else _file_signature(source)
         self.report: VolumeSkewnessReport = analyze_cfdx_volume_skewness(
-            path, expected_signature=expected_signature
+            source, expected_signature=signature
         )
-        source = Path(path)
-        stat = source.stat()
-        signature = (
-            int(stat.st_dev),
-            int(stat.st_ino),
-            int(stat.st_size),
-            int(stat.st_mtime_ns),
-        )
-        if expected_signature is not None and signature != expected_signature:
+        if _file_signature(source) != signature:
             raise RuntimeError("mesh file changed before volume rendering")
         with h5py.File(source, "r") as h5:
             points = np.asarray(h5["points"][:], dtype=float)
@@ -60,14 +161,7 @@ class VolumeSkewnessDialog(QDialog):
             face_offsets = np.asarray(h5["face_offsets"][:], dtype=np.int64)
             cell_faces = np.asarray(h5["cell_faces"][:], dtype=np.int64)
             cell_offsets = np.asarray(h5["cell_offsets"][:], dtype=np.int64)
-        stat_after = source.stat()
-        after = (
-            int(stat_after.st_dev),
-            int(stat_after.st_ino),
-            int(stat_after.st_size),
-            int(stat_after.st_mtime_ns),
-        )
-        if after != signature:
+        if _file_signature(source) != signature:
             raise RuntimeError(
                 "mesh file changed while volume rendering topology was loaded"
             )
@@ -178,43 +272,62 @@ class VolumeSkewnessDialog(QDialog):
         self._update_threshold(self._threshold)
 
     def _active_scores(self):
-        if self._quality_metric == "non-orthogonality":
-            return self.report.cell_non_orthogonality_deg
-        return self.report.cell_skewness
+        # Exact str only: a subclass could lie in __eq__ or raise from
+        # __repr__ in the error message below.
+        if type(self._quality_metric) is str:
+            if self._quality_metric == "non-orthogonality":
+                return self.report.cell_non_orthogonality_deg
+            if self._quality_metric == "skewness":
+                return self.report.cell_skewness
+        raise ValueError("unsupported mesh quality metric")
 
     def _refresh_worst_cells(self) -> None:
         scores = self._active_scores()
         assessed = np.flatnonzero(np.isfinite(scores))
-        order = assessed[np.argsort(scores[assessed], kind="stable")[::-1]][:20]
-        self._cell_selector.blockSignals(True)
-        self._cell_selector.clear()
-        self._worst_table.setRowCount(len(order))
-        for row, cell_id in enumerate(order):
-            cell = int(cell_id)
-            self._cell_selector.addItem(f"Cell {cell} · {scores[cell]:.4g}", cell)
-            for col, text in enumerate(
-                (
-                    str(cell),
-                    f"{self.report.cell_skewness[cell]:.7g}",
-                    f"{self.report.cell_non_orthogonality_deg[cell]:.7g}",
-                )
-            ):
-                self._worst_table.setItem(row, col, QTableWidgetItem(text))
-        self._cell_selector.blockSignals(False)
+        # Stable descending order: ties keep ascending cell ids, like
+        # mesh_health worst cells and bad_cell_ids.
+        order = assessed[np.argsort(-scores[assessed], kind="stable")][:20]
+        was_blocked = self._cell_selector.blockSignals(True)
+        try:
+            self._cell_selector.clear()
+            self._worst_table.setRowCount(len(order))
+            for row, cell_id in enumerate(order):
+                cell = int(cell_id)
+                self._cell_selector.addItem(f"Cell {cell} · {scores[cell]:.4g}", cell)
+                for col, text in enumerate(
+                    (
+                        str(cell),
+                        f"{self.report.cell_skewness[cell]:.7g}",
+                        f"{self.report.cell_non_orthogonality_deg[cell]:.7g}",
+                    )
+                ):
+                    self._worst_table.setItem(row, col, QTableWidgetItem(text))
+        finally:
+            # A failure mid-refresh must not leave the selector muted.
+            self._cell_selector.blockSignals(was_blocked)
         self._show_selected_cell()
 
     def _switch_metric(self, name: str) -> None:
-        if name not in self._metric_thresholds:
-            raise ValueError(f"unsupported mesh quality metric: {name}")
+        # Normalize to an exact str first: a subclass could raise from
+        # __eq__/__hash__ in the membership test or be stored as the
+        # metric identity for later comparisons.
+        metric = str.__str__(name) if isinstance(name, str) else None
+        if metric not in self._metric_thresholds:
+            raise ValueError("unsupported mesh quality metric")
         self._metric_thresholds[self._quality_metric] = self._threshold
-        self._quality_metric = name
-        self._threshold_spin.blockSignals(True)
-        self._threshold_spin.setRange(
-            0.001, 180.0 if name == "non-orthogonality" else 10.0
-        )
-        self._threshold_spin.setSuffix(" deg" if name == "non-orthogonality" else "")
-        self._threshold_spin.setValue(self._metric_thresholds[name])
-        self._threshold_spin.blockSignals(False)
+        self._quality_metric = metric
+        was_blocked = self._threshold_spin.blockSignals(True)
+        try:
+            self._threshold_spin.setRange(
+                0.001, 180.0 if metric == "non-orthogonality" else 10.0
+            )
+            self._threshold_spin.setSuffix(
+                " deg" if metric == "non-orthogonality" else ""
+            )
+            self._threshold_spin.setValue(self._metric_thresholds[metric])
+        finally:
+            # A failure mid-switch must not leave the spin muted.
+            self._threshold_spin.blockSignals(was_blocked)
         self._refresh_worst_cells()
         self._update_threshold(self._threshold_spin.value())
 
@@ -222,19 +335,25 @@ class VolumeSkewnessDialog(QDialog):
         self._slice_position.setValue(500)
 
     def _update_threshold(self, value: float) -> None:
-        self._threshold = float(value)
+        # Validate and summarize before mutating anything: a rejected
+        # threshold must not leave _threshold, the alert table and the
+        # "bad" mask holding the invalid value while the overview is stale.
+        threshold = _validated_threshold(value)
         scores = self._active_scores()
-        self._grid.cell_data["bad"] = (
-            np.isfinite(scores) & (scores > self._threshold)
-        ).astype(np.uint8)
-        self._metric_thresholds[self._quality_metric] = self._threshold
+        candidate_thresholds = dict(self._metric_thresholds)
+        candidate_thresholds[self._quality_metric] = threshold
         summary = summarize_mesh_health(
             self.report,
             source_file="inspected volume",
             file_signature=(0, 0, 0, 0),
-            skewness_alert=self._metric_thresholds["skewness"],
-            non_orthogonality_alert_deg=self._metric_thresholds["non-orthogonality"],
+            skewness_alert=candidate_thresholds["skewness"],
+            non_orthogonality_alert_deg=candidate_thresholds["non-orthogonality"],
         )
+        self._threshold = threshold
+        self._metric_thresholds = candidate_thresholds
+        self._grid.cell_data["bad"] = (
+            np.isfinite(scores) & (scores > self._threshold)
+        ).astype(np.uint8)
         dist = (
             summary.non_orthogonality
             if self._quality_metric == "non-orthogonality"
@@ -250,17 +369,23 @@ class VolumeSkewnessDialog(QDialog):
         self._render_cut()
 
     def _render_cut(self, *_args) -> None:
-        axis = self._slice_axis.currentText().lower()
+        raw_axis = self._slice_axis.currentText()
+        # Exact str before lower(): a subclass could lie or raise.
+        axis = str.__str__(raw_axis).lower() if isinstance(raw_axis, str) else ""
+        axes = {
+            "x": (0, (1.0, 0.0, 0.0)),
+            "y": (1, (0.0, 1.0, 0.0)),
+            "z": (2, (0.0, 0.0, 1.0)),
+        }
+        if axis not in axes:
+            raise ValueError("unsupported cut axis")
+        index, normal = axes[axis]
         bounds = self._grid.bounds
-        index = {"x": 0, "y": 1, "z": 2}[axis]
         minimum, maximum = bounds[2 * index], bounds[2 * index + 1]
         fraction = self._slice_position.value() / 1000.0
         position = minimum + fraction * (maximum - minimum)
         origin = np.asarray(self._grid.center, dtype=float)
         origin[index] = position
-        normal = {"x": (1.0, 0.0, 0.0), "y": (0.0, 1.0, 0.0), "z": (0.0, 0.0, 1.0)}[
-            axis
-        ]
         self._cut_axis = axis
         self._cut_normal = normal
         self._cut_origin = origin
@@ -309,7 +434,18 @@ class VolumeSkewnessDialog(QDialog):
         if cell_id is None:
             self._details.setText("No internal-face cell is available for inspection.")
             return
-        cell_id = int(cell_id)
+        # Reject bools/floats/strings and out-of-range IDs instead of
+        # silently inspecting a coerced or wrapped (negative) cell.
+        # _exact_int resolves __index__ once without running a hostile
+        # __int__/__repr__ on a subclass.
+        exact_cell_id = (
+            _exact_int(cell_id) if isinstance(cell_id, (int, np.integer)) else None
+        )
+        if exact_cell_id is None:
+            raise TypeError("selected cell id must be an integer")
+        cell_id = exact_cell_id
+        if not 0 <= cell_id < len(self.report.cell_neighbours):
+            raise ValueError(f"selected cell id out of range: {cell_id}")
         neighbours = self.report.cell_neighbours[cell_id]
         selected_score = self._active_scores()[cell_id]
         selected_non_orth = self.report.cell_non_orthogonality_deg[cell_id]
@@ -357,5 +493,12 @@ class VolumeSkewnessDialog(QDialog):
             )
 
     def closeEvent(self, event) -> None:
-        self._plotter.close()
-        super().closeEvent(event)
+        # __init__ can fail after super().__init__() (missing optional
+        # dependency, unreadable mesh) before _plotter exists; closing such
+        # a partially constructed dialog must not mask the original error.
+        plotter = getattr(self, "_plotter", None)
+        try:
+            if plotter is not None:
+                plotter.close()
+        finally:
+            super().closeEvent(event)

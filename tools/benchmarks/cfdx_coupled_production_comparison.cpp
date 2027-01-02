@@ -37,6 +37,21 @@ using namespace cfdx::core;
 using namespace cfdx::physics;
 namespace {
 using Clock = std::chrono::steady_clock;
+std::size_t parse_count(const std::string& raw, const char* name) {
+    // std::stoul alone wraps "-1" to a huge count and ignores trailing
+    // junk ("10abc" -> 10); require plain decimal digits, fully consumed.
+    if (raw.empty() ||
+        raw.find_first_not_of("0123456789") != std::string::npos)
+        throw std::invalid_argument(std::string(name) +
+                                    " must be a non-negative integer");
+    try {
+        return static_cast<std::size_t>(std::stoull(raw));
+    } catch (const std::exception&) {
+        throw std::invalid_argument(std::string(name) +
+                                    " must be a non-negative integer");
+    }
+}
+
 using Tick = Clock::time_point;
 double ms(Tick since) { return std::chrono::duration<double,std::milli>(Clock::now()-since).count(); }
 Mesh make_cavity_mesh(std::size_t nx, std::size_t ny)
@@ -602,9 +617,9 @@ int main(int argc,char** argv){
         const auto first=std::string(argv[2]);
         const auto last=std::string(argv[3]);
         if(mode=="capture"){
-            const int nx=std::stoi(first);
+            const std::size_t nx=parse_count(first,"grid");
             if(nx<4||nx>64)throw std::invalid_argument("grid out of bounds");
-            auto s=run_physics(static_cast<std::size_t>(nx),static_cast<std::size_t>(nx),"pcd",3,true).snapshot;
+            auto s=run_physics(nx,nx,"pcd",3,true).snapshot;
             if(!s.valid||!(s.max_old_velocity>1e-8))throw std::runtime_error("stage3 snapshot missing convection");
             save_snapshot(s,last);
             const Snapshot check=load_snapshot(last); // byte exact, fail-closed
@@ -616,14 +631,17 @@ int main(int argc,char** argv){
         }else if(mode=="replay"){
             replay_snapshot(first,load_snapshot(last));
         }else if(mode=="linear"||mode=="physical"){
-            const int grid=std::stoi(last);
+            const std::size_t grid=parse_count(last,"grid");
             if(grid<4||grid>64)throw std::invalid_argument("grid out of bounds");
             if(mode=="linear"){
-                auto s=run_physics(static_cast<std::size_t>(grid),static_cast<std::size_t>(grid),"pcd",3,true).snapshot;
+                auto s=run_physics(grid,grid,"pcd",3,true).snapshot;
                 replay_snapshot(first,s);
             }else{
-                physical(first,static_cast<std::size_t>(grid),
-                    argc>4?static_cast<std::size_t>(std::stoul(argv[4])):350);
+                const std::size_t outer_budget=
+                    argc>4?parse_count(argv[4],"outer_budget"):350;
+                if(outer_budget<1)
+                    throw std::invalid_argument("outer_budget must be >= 1");
+                physical(first,grid,outer_budget);
             }
         }else throw std::invalid_argument("unknown mode");
         return 0;

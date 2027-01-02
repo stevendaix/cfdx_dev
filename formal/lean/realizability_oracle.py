@@ -1,7 +1,8 @@
 """Exact rational oracle for the principal-frame stress contract."""
 
 from fractions import Fraction as F
-from itertools import product
+from itertools import combinations, product
+from random import Random
 
 
 def run() -> None:
@@ -200,6 +201,44 @@ def check_divergence_counterexample() -> None:
     print(f"PASS: {count} discrete-divergence trace and production checks")
 
 
+def check_cartesian_sharpness() -> None:
+    """Independent rational Lagrange certificate and sharp rank-one limit."""
+    rng = Random(1248)
+    weights = (3, 1, 12, 12, 12)
+    count = 0
+    for case in range(2501):
+        values = tuple(F(rng.randint(-31, 31), rng.randint(1, 17)) for _ in range(8))
+        if case == 0:
+            values = (F(0),) * 8
+        a, b, d, e, f, x, y, z = values
+        c = -a - b
+        u = (a - b, a + b - 2 * c, d, e, f)
+        v = (x * x - y * y, x * x + y * y - 2 * z * z, x * y, x * z, y * z)
+        energy = a * a + b * b + c * c + 2 * (d * d + e * e + f * f)
+        norm2 = x * x + y * y + z * z
+        q = a * x * x + b * y * y + c * z * z + 2 * (d * x * y + e * x * z + f * y * z)
+        gap = sum(
+            weights[i] * weights[j] * (u[i] * v[j] - u[j] * v[i]) ** 2
+            for i, j in combinations(range(5), 2)
+        )
+        assert gap == 12 * (2 * energy * norm2**2 - 3 * q**2) >= 0
+        # Deviatoric part of xx^T: equality for arbitrary orientation.
+        a, b, c = (t * t - norm2 / 3 for t in (x, y, z))
+        d, e, f = x * y, x * z, y * z
+        q = a * x * x + b * y * y + c * z * z + 2 * (d * x * y + e * x * z + f * y * z)
+        energy = a * a + b * b + c * c + 2 * (d * d + e * e + f * f)
+        assert 3 * q**2 == 2 * energy * norm2**2
+        if norm2:
+            nu = 1 / (2 * norm2)
+            assert 6 * nu**2 * energy == 1
+            assert F(2, 3) * norm2 - 2 * nu * q == 0
+            # A larger viscosity breaks realizability in this direction.
+            assert F(2, 3) * norm2 - 4 * nu * q < 0
+        count += 1
+    assert count == 2501
+    print(f"PASS: {count} rational Cartesian gap and sharpness checks")
+
+
 if __name__ == "__main__":
     run()
     check_deviatoric()
@@ -208,3 +247,4 @@ if __name__ == "__main__":
     check_cartesian_psd()
     check_gradient_objectivity()
     check_divergence_counterexample()
+    check_cartesian_sharpness()

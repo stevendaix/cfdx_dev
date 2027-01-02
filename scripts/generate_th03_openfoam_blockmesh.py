@@ -19,9 +19,11 @@ from __future__ import annotations
 import argparse
 import json
 import math
+import os
 import sys
+import unicodedata
 from collections import OrderedDict
-from pathlib import Path
+from pathlib import Path, PosixPath, WindowsPath
 
 import h5py
 import numpy as np
@@ -58,6 +60,110 @@ OMEGA_IN = K_IN / (NU * INLET_TURBULENT_VISCOSITY_RATIO)
 OMEGA_INITIAL = OMEGA_IN
 OMEGA_LEGACY_V9 = 181728.0
 
+# Fail-closed bounds, aligned with the hardened TH family: exact types only,
+# bounded clean text, and outputs created exclusively (an existing case file
+# is evidence, never a scratch file to truncate).
+MAX_PATH_CHARS = 4096
+MAX_SOURCE_CHARS = 4096
+MAX_EDGE_CELLS = 100_000
+MAX_GRADING_SEGMENTS = 1024
+MAX_MESH_ELEMENTS = 100_000_000
+MAX_ITERATIONS = 100_000
+_PATH_TYPES = (Path, PosixPath, WindowsPath)
+_PRESSURE_SCALINGS = frozenset(("none", "row_column", "symmetric_diagonal"))
+_PRESSURE_KRYLOV = frozenset(("auto", "cg", "gmres", "fgmres", "bicgstab"))
+_PRESSURE_PRECONDITIONERS = frozenset(
+    (
+        "auto",
+        "none",
+        "jacobi",
+        "ilu0",
+        "native_amg",
+        "smoothed_aggregation_amg",
+        "anisotropic_line_amg",
+    )
+)
+
+
+def _is_clean_text(value: object, max_chars: int) -> bool:
+    return (
+        type(value) is str
+        and bool(value)
+        and len(value) <= max_chars
+        and value == value.strip()
+        and not any(
+            unicodedata.category(char) in {"Cc", "Cf", "Cs", "Zl", "Zp"}
+            for char in value
+        )
+    )
+
+
+def _exact_int(value: object) -> int | None:
+    return value if type(value) is int else None
+
+
+def _finite_float(value: object) -> float | None:
+    if type(value) not in (int, float):
+        return None
+    try:
+        result = float(value)
+    except OverflowError:
+        return None
+    return result if math.isfinite(result) else None
+
+
+def _path_text(value: object, label: str) -> str:
+    if type(value) is str:
+        text = value
+    elif type(value) in _PATH_TYPES:
+        text = str(value)
+    else:
+        raise ValueError(f"{label}: invalid path")
+    if (
+        not _is_clean_text(text, MAX_PATH_CHARS)
+        or text in (".", "..", "/")
+        or text.startswith("//")
+        or text.endswith("/")
+        or any(len(part.encode("utf-8")) > 255 for part in text.split("/"))
+    ):
+        raise ValueError(f"{label}: invalid path")
+    return text
+
+
+def _create_output(path_text: str):
+    """Create a brand-new output file; never overwrite or follow a symlink."""
+    parent = os.path.dirname(path_text)
+    if parent:
+        try:
+            os.makedirs(parent, exist_ok=True)
+        except OSError as exc:
+            raise ValueError("output directory cannot be created") from exc
+    try:
+        descriptor = os.open(
+            path_text,
+            os.O_RDWR | os.O_CREAT | os.O_EXCL | os.O_NONBLOCK,
+            0o644,
+        )
+    except FileExistsError as exc:
+        raise FileExistsError(
+            "output already exists; refusing to overwrite TH-03 case evidence"
+        ) from exc
+    except OSError as exc:
+        raise ValueError("output cannot be created") from exc
+    return os.fdopen(descriptor, "w+b")
+
+
+def _discard_created(path_text: str, stream) -> None:
+    """Remove a partial output we created, only if it is still that file."""
+    try:
+        created = os.fstat(stream.fileno())
+        current = os.stat(path_text)
+        if (created.st_dev, created.st_ino) == (current.st_dev, current.st_ino):
+            os.unlink(path_text)
+    except OSError:
+        pass
+
+
 # Local Cartesian coordinates are in step heights, not SI. Six blocks and
 # boundary names match the published v2606 OpenFOAM tutorial.
 PATCH_TYPES = OrderedDict(
@@ -89,42 +195,80 @@ def graded(
     (last/first cell size) ratio. Counts are assigned by largest remainder.
     This is a reproducible, independent approximation to blockMesh grading.
     """
-    if n < 1:
+    if _exact_int(n) is None or not 1 <= n <= MAX_EDGE_CELLS:
         raise ValueError("positive edge cell count required")
-    segments = grading if isinstance(grading, tuple) else ((1.0, 1.0, grading),)
-    if any(
-        not all(math.isfinite(float(v)) and float(v) > 0 for v in s) for s in segments
-    ):
-        raise ValueError("grading fractions and ratios must be finite and positive")
-    if len(segments) > n:
-        raise ValueError("insufficient cells for multigrading subsegments")
+    if type(grading) is tuple:
+        if not 1 <= len(grading) <= min(n, MAX_GRADING_SEGMENTS):
+            raise ValueError("insufficient cells for multigrading subsegments")
+        segments = []
+        for segment in grading:
+            if type(segment) is not tuple or len(segment) != 3:
+                raise ValueError(
+                    "grading fractions and ratios must be finite and positive"
+                )
+            values = tuple(_finite_float(value) for value in segment)
+            if any(value is None or value <= 0 for value in values):
+                raise ValueError(
+                    "grading fractions and ratios must be finite and positive"
+                )
+            segments.append(values)
+    else:
+        ratio = _finite_float(grading)
+        if ratio is None or ratio <= 0:
+            raise ValueError("grading fractions and ratios must be finite and positive")
+        segments = [(1.0, 1.0, ratio)]
+    # Normalise by the maximum first: segment scales near 1e308 or 5e-324
+    # would otherwise overflow/underflow the plain sums to inf/0.
     fractions = np.array([s[1] for s in segments], dtype=float)
+    fractions /= fractions.max()
     quotas = (n - len(segments)) * fractions / fractions.sum()
     extras = np.floor(quotas).astype(int)
     order = np.argsort(-(quotas - extras), kind="stable")
     extras[order[: n - len(segments) - int(extras.sum())]] += 1
     counts = extras + 1
     lengths = np.array([s[0] for s in segments], dtype=float)
+    lengths /= lengths.max()
     lengths /= lengths.sum()
     edges = [0.0]
     base = 0.0
     for length, (_, _, ratio), count in zip(lengths, segments, counts):
-        if count == 1 or math.isclose(ratio, 1.0):
+        if count == 1 or ratio == 1.0:
             local = np.linspace(0.0, 1.0, count + 1)
         else:
             logq = math.log(ratio) / (count - 1)
-            local = np.expm1(np.arange(count + 1) * logq) / math.expm1(count * logq)
+            index = np.arange(count + 1, dtype=float)
+            if logq > 0:
+                # (exp(i*L)-1)/(exp(c*L)-1) rewritten with expm1 of
+                # negative arguments only: the direct form overflows to
+                # inf/inf for large ratios instead of grading or failing
+                # cleanly as degenerate.
+                local = (
+                    np.exp((index - count) * logq)
+                    * (-np.expm1(-index * logq))
+                    / (-math.expm1(-count * logq))
+                )
+            else:
+                local = np.expm1(index * logq) / math.expm1(count * logq)
         edges.extend((base + length * local[1:]).tolist())
         base += length
     result = np.asarray(edges, dtype=np.float64)
     result[-1] = 1.0
-    if len(result) != n + 1 or not np.all(np.diff(result) > 0):
+    if (
+        len(result) != n + 1
+        or not np.all(np.isfinite(result))
+        or not np.all(np.diff(result) > 0)
+    ):
         raise ValueError("degenerate grading")
     return result
 
 
 def block_specs(resolution: str) -> list[dict]:
-    if resolution not in ("smoke", "coarse", "medium", "full"):
+    if type(resolution) is not str or resolution not in (
+        "smoke",
+        "coarse",
+        "medium",
+        "full",
+    ):
         raise ValueError("resolution must be smoke, coarse, medium or full")
     # All blocks sharing a geometric edge retain identical sampling counts.
     factors = {"smoke": 0.12, "coarse": 0.25, "medium": 0.5, "full": 1.0}[resolution]
@@ -370,7 +514,7 @@ def make_structured_mesh(resolution: str) -> dict:
             {"name": name, "type": kind, "face_ids": patches[name]}
             for name, kind in PATCH_TYPES.items()
         ],
-        "minimum_cell_area_m2": min_positive_area,
+        "minimum_cell_area_m2": float(min_positive_area),
     }
 
 
@@ -378,36 +522,48 @@ def load_openfoam_polymesh(case: Path) -> dict:
     """Import *actual* OpenFOAM ASCII polyMesh, preserving all CSR connections."""
     from cfdx.io.adapters.openfoam import OpenFOAMAdapter
 
-    root = case / "constant" / "polyMesh"
+    case_text = _path_text(case, "OpenFOAM case")
+    root = Path(case_text) / "constant" / "polyMesh"
     if not root.is_dir():
         raise ValueError(f"OpenFOAM ASCII polyMesh not found at {root}")
     reader = OpenFOAMAdapter()
     points, cells = reader._parse_mesh(root)
     if points is None or cells is None:
         raise ValueError(f"OpenFOAM mesh parse failed: {reader._mesh_parse_error}")
-    mesh = cells["cfdx_csr"]
-    names = {p["name"]: p["type"].lower() for p in mesh["boundary_patch_assignment"]}
+    if type(cells) is not dict or type(cells.get("cfdx_csr")) is not dict:
+        raise ValueError(f"OpenFOAM mesh parse failed: {reader._mesh_parse_error}")
+    mesh = dict(cells["cfdx_csr"])
+    assignment = _checked_patch_assignment(mesh)
+    names = [entry["name"] for entry in assignment]
     expected = {name: kind.lower() for name, kind in PATCH_TYPES.items()}
-    if set(names) != set(expected):
-        raise ValueError(f"unexpected OpenFOAM patch names/types: {names}")
-    for entry in mesh["boundary_patch_assignment"]:
+    if len(set(names)) != len(names) or set(names) != set(expected):
+        raise ValueError(f"unexpected OpenFOAM patch names/types: {sorted(set(names))}")
+    normalized_assignment = []
+    for entry in assignment:
         name = entry["name"]
         kind = entry["type"].lower()
         # OpenFOAM represents inlet and outlet as a generic patch; CFDX's
         # typed topology must use INLET/OUTLET, not UNKNOWN or WALL.
         if name in ("inlet", "outlet") and kind == "patch":
-            entry["type"] = name
+            entry_type = name
         elif kind != expected[name]:
             raise ValueError(f"unexpected OpenFOAM type {kind} for {name}")
-    bounds_min = np.min(points, axis=0) / H
-    bounds_max = np.max(points, axis=0) / H
+        else:
+            entry_type = PATCH_TYPES[name]
+        normalized_assignment.append(
+            {"name": name, "type": entry_type, "face_ids": list(entry["face_ids"])}
+        )
+    mesh["boundary_patch_assignment"] = normalized_assignment
+    checked_points = _checked_points({"points": points})
+    bounds_min = np.min(checked_points, axis=0) / H
+    bounds_max = np.max(checked_points, axis=0) / H
     if not np.allclose(bounds_min, [-130, 0, 0], atol=1e-5) or not np.allclose(
         bounds_max, [50, 9, 1], atol=1e-5
     ):
         raise ValueError(
             f"polyMesh domain does not match OpenFOAM BFS: {bounds_min}, {bounds_max}"
         )
-    return mesh
+    return _validate_mesh(mesh)
 
 
 def make_case_setup(
@@ -456,17 +612,54 @@ def make_case_setup(
         "second_order_upwind": "numerics.convection.second_order_upwind",
         "tvd_minmod": "numerics.convection.tvd.minmod",
     }
-    if convection_scheme not in convection_keys:
+    # Exact types only: bool is an int subclass, 1/"yes" used to enable
+    # experimental operators silently, and hostile subclasses could lie in
+    # comparisons. Every control is normalised before it reaches raw_settings.
+    for _name, _flag in (
+        ("sst_newton_sink", sst_newton_sink),
+        ("sst_omega_first", sst_omega_first),
+        ("openfoam_kqr_wall_v16", openfoam_kqr_wall_v16),
+        ("sst_provisional", sst_provisional),
+        ("sst_relative_gate", sst_relative_gate),
+        ("sst_compensated_gate", sst_compensated_gate),
+        ("sst_nonlinear_line_search", sst_nonlinear_line_search),
+        ("sst_molecular_wall_diffusion", sst_molecular_wall_diffusion),
+        ("v17_active_wall_operator", v17_active_wall_operator),
+        ("v18_omega_owner_cells", v18_omega_owner_cells),
+        ("v19_sst_equilibrated_defect", v19_sst_equilibrated_defect),
+        ("v19_omega_corner_equal_faces", v19_omega_corner_equal_faces),
+        ("v17_pressure_line_search", v17_pressure_line_search),
+        ("v17_flux_audit", v17_flux_audit),
+        ("v17_pseudo_momentum", v17_pseudo_momentum),
+        ("v18_full_flux_pressure_oracle", v18_full_flux_pressure_oracle),
+        ("v18_sparse_flux_pressure_jacobian", v18_sparse_flux_pressure_jacobian),
+        ("v19_full_pressure_flux_step", v19_full_pressure_flux_step),
+        ("v21_adaptive_relaxation", v21_adaptive_relaxation),
+    ):
+        if type(_flag) is not bool:
+            raise ValueError(f"{_name} must be a boolean")
+    if type(convection_scheme) is not str or convection_scheme not in convection_keys:
         raise ValueError("unsupported TH-03 convection scheme")
-    if not 1 <= pressure_restart <= 2048 or pressure_scaling not in (
-        "none",
-        "row_column",
-        "symmetric_diagonal",
+    if (
+        _exact_int(pressure_restart) is None
+        or not 1 <= pressure_restart <= 2048
+        or type(pressure_scaling) is not str
+        or pressure_scaling not in _PRESSURE_SCALINGS
+        or type(pressure_krylov) is not str
+        or pressure_krylov not in _PRESSURE_KRYLOV
+        or type(pressure_preconditioner) is not str
+        or pressure_preconditioner not in _PRESSURE_PRECONDITIONERS
     ):
         raise ValueError("invalid pressure Krylov controls")
-    if not (math.isfinite(pressure_tolerance) and pressure_tolerance > 0):
+    checked_tolerance = _finite_float(pressure_tolerance)
+    if checked_tolerance is None or not 0.0 < checked_tolerance <= 1.0:
+        # A relative-residual tolerance above 1 would accept the first
+        # iterate as converged; it is never a legitimate target.
         raise ValueError("invalid pressure tolerance")
-    if not isinstance(sst_inner_iterations, int) or sst_inner_iterations <= 0:
+    pressure_tolerance = checked_tolerance
+    if _exact_int(sst_inner_iterations) is None or not (
+        1 <= sst_inner_iterations <= MAX_ITERATIONS
+    ):
         raise ValueError("SST inner iterations must be a positive integer")
     if v19_full_pressure_flux_step and not (
         v18_sparse_flux_pressure_jacobian or v18_full_flux_pressure_oracle
@@ -476,19 +669,24 @@ def make_case_setup(
         raise ValueError("V19 full flux and pressure line search are exclusive")
     if v21_adaptive_relaxation and not v19_full_pressure_flux_step:
         raise ValueError("V21 adaptive relaxation requires V19 full flux step")
-    if sst_wall_factor not in (6, 60):
+    if _exact_int(sst_wall_factor) is None or sst_wall_factor not in (6, 60):
         raise ValueError("SST wall factor must be 6 or 60")
-    if not (math.isfinite(sst_picard_damping) and 0.0 < sst_picard_damping <= 1.0):
+    checked_damping = _finite_float(sst_picard_damping)
+    if checked_damping is None or not 0.0 < checked_damping <= 1.0:
         raise ValueError("SST Picard damping must be finite and in (0, 1]")
-    if (
-        not all(map(math.isfinite, (v17_initial_cfl, v17_min_cfl, v17_max_cfl)))
-        or not 0.0 < v17_min_cfl <= v17_initial_cfl <= v17_max_cfl
+    sst_picard_damping = checked_damping
+    checked_cfl = tuple(
+        _finite_float(value) for value in (v17_initial_cfl, v17_min_cfl, v17_max_cfl)
+    )
+    if any(value is None for value in checked_cfl) or not (
+        0.0 < checked_cfl[1] <= checked_cfl[0] <= checked_cfl[2]
     ):
         raise ValueError("V17 pseudo CFL bounds must be finite and ordered")
-    if not (
-        math.isfinite(sst_linear_relaxation) and 0.0 < sst_linear_relaxation <= 1.0
-    ):
+    v17_initial_cfl, v17_min_cfl, v17_max_cfl = checked_cfl
+    checked_relaxation = _finite_float(sst_linear_relaxation)
+    if checked_relaxation is None or not 0.0 < checked_relaxation <= 1.0:
         raise ValueError("SST scalar linear relaxation must be finite and in (0,1]")
+    sst_linear_relaxation = checked_relaxation
     if v19_omega_corner_equal_faces and not v18_omega_owner_cells:
         raise ValueError("V19 corner equal-faces requires V18 owner omega constraints")
     if v18_omega_owner_cells and not v17_active_wall_operator:
@@ -501,10 +699,49 @@ def make_case_setup(
         raise ValueError(
             "SST nonlinear line search and fixed Picard damping are exclusive"
         )
-    if not all(math.isfinite(v) and v > 0 for v in (inlet_omega, initial_omega)):
+    checked_inlet_omega = _finite_float(inlet_omega)
+    checked_initial_omega = _finite_float(initial_omega)
+    if (
+        checked_inlet_omega is None
+        or checked_initial_omega is None
+        or checked_inlet_omega <= 0
+        or checked_initial_omega <= 0
+    ):
         raise ValueError("inlet and initial omega must be finite and strictly positive")
-    if max_iterations <= 0 or not (0.0 < alpha_u <= 1.0 and 0.0 < alpha_p <= 1.0):
+    inlet_omega = checked_inlet_omega
+    initial_omega = checked_initial_omega
+    # Derived inlet quantities must stay representable: a subnormal omega
+    # makes the turbulence length scale overflow to inf in the schema.
+    try:
+        turbulence_length_scale = math.sqrt(K_IN) / (0.09**0.25 * inlet_omega)
+        inlet_nut_ratio = K_IN / (NU * inlet_omega)
+    except (OverflowError, ZeroDivisionError) as exc:
+        raise ValueError(
+            "inlet and initial omega must be finite and strictly positive"
+        ) from exc
+    if not (
+        math.isfinite(turbulence_length_scale)
+        and turbulence_length_scale > 0
+        and math.isfinite(inlet_nut_ratio)
+        and inlet_nut_ratio > 0
+    ):
+        raise ValueError("inlet and initial omega must be finite and strictly positive")
+    checked_alpha_u = _finite_float(alpha_u)
+    checked_alpha_p = _finite_float(alpha_p)
+    if (
+        _exact_int(max_iterations) is None
+        or not 1 <= max_iterations <= MAX_ITERATIONS
+        or checked_alpha_u is None
+        or checked_alpha_p is None
+        or not (0.0 < checked_alpha_u <= 1.0 and 0.0 < checked_alpha_p <= 1.0)
+    ):
         raise ValueError("invalid numerical controls")
+    alpha_u = checked_alpha_u
+    alpha_p = checked_alpha_p
+    if _exact_int(pressure_refinement_steps) is None or not (
+        0 <= pressure_refinement_steps <= 8
+    ):
+        raise ValueError("pressure refinement steps must be an integer in [0,8]")
     setup = CaseSetup(
         source=SourceInfo(
             solver="OpenFOAM",
@@ -563,7 +800,7 @@ def make_case_setup(
                 velocity_vector=[VELOCITY, 0.0, 0.0],
                 velocity_magnitude=VELOCITY,
                 turbulence_intensity=math.sqrt(K_IN / (1.5 * VELOCITY**2)),
-                turbulence_length_scale=math.sqrt(K_IN) / (0.09**0.25 * inlet_omega),
+                turbulence_length_scale=turbulence_length_scale,
                 sst_scalar_conditions=scalar,
             )
         elif name == "outlet":
@@ -675,11 +912,6 @@ def make_case_setup(
     setup.numerics.raw_settings["pressure_krylov"] = pressure_krylov
     setup.numerics.raw_settings["pressure_preconditioner"] = pressure_preconditioner
     setup.numerics.raw_settings["pressure_linear_tolerance"] = str(pressure_tolerance)
-    if (
-        not isinstance(pressure_refinement_steps, int)
-        or not 0 <= pressure_refinement_steps <= 8
-    ):
-        raise ValueError("pressure refinement steps must be an integer in [0,8]")
     if pressure_refinement_steps:
         setup.numerics.raw_settings["pressure_iterative_refinement_steps"] = str(
             pressure_refinement_steps
@@ -706,28 +938,235 @@ def make_case_setup(
     return setup
 
 
+_MESH_ARRAY_DTYPES = {
+    "points": np.dtype(np.float64),
+    "face_vertices": np.dtype(np.uint64),
+    "face_offsets": np.dtype(np.uint64),
+    "owner": np.dtype(np.uint64),
+    "neighbour": np.dtype(np.int64),
+    "cell_faces": np.dtype(np.uint64),
+    "cell_offsets": np.dtype(np.uint64),
+}
+_MESH_REQUIRED_KEYS = frozenset(_MESH_ARRAY_DTYPES) | {
+    "n_points",
+    "n_faces",
+    "n_cells",
+    "boundary_patch_assignment",
+}
+
+
+def _checked_points(mesh: dict) -> np.ndarray:
+    points = mesh.get("points")
+    if (
+        type(points) is not np.ndarray
+        or points.dtype != np.dtype(np.float64)
+        or points.ndim != 2
+        or points.shape[1] != 3
+        or not 1 <= points.shape[0] <= MAX_MESH_ELEMENTS
+        or not np.all(np.isfinite(points))
+    ):
+        raise ValueError("TH-03 mesh points are invalid")
+    return points
+
+
+def _checked_index_array(value: object, label: str) -> np.ndarray:
+    """Return an int64 view/copy of an exact integer CSR array."""
+    if (
+        type(value) is not np.ndarray
+        or value.ndim != 1
+        or value.dtype.kind not in "iu"
+        or value.dtype.itemsize > 8
+        or value.size > MAX_MESH_ELEMENTS
+    ):
+        raise ValueError(f"TH-03 mesh {label} is invalid")
+    if value.dtype.kind == "u" and value.size and int(value.max()) > 2**63 - 1:
+        raise ValueError(f"TH-03 mesh {label} is invalid")
+    return value.astype(np.int64, copy=False)
+
+
+def _checked_patch_assignment(mesh: dict) -> list[dict]:
+    assignment = mesh.get("boundary_patch_assignment")
+    if type(assignment) is not list or len(assignment) > 1024:
+        raise ValueError("TH-03 boundary patch assignment is invalid")
+    total = 0
+    for entry in assignment:
+        if type(entry) is not dict or set(entry) != {"name", "type", "face_ids"}:
+            raise ValueError("TH-03 boundary patch assignment is invalid")
+        if not _is_clean_text(entry["name"], 256) or not _is_clean_text(
+            entry["type"], 256
+        ):
+            raise ValueError("TH-03 boundary patch assignment is invalid")
+        face_ids = entry["face_ids"]
+        if type(face_ids) is not list or any(
+            _exact_int(face_id) is None for face_id in face_ids
+        ):
+            raise ValueError("TH-03 boundary patch assignment is invalid")
+        total += len(face_ids)
+        if total > MAX_MESH_ELEMENTS:
+            raise ValueError("TH-03 boundary patch assignment is invalid")
+    return assignment
+
+
+def _validate_mesh(mesh: dict) -> dict:
+    """Validate and snapshot a TH-03 CSR mesh before it reaches HDF5.
+
+    The writer used to trust the declared counts and topology: a lying
+    ``n_cells``, out-of-range owners, missing patches, or incoherent
+    ``cell_faces`` were written verbatim as solver evidence. Only the two
+    real producers are accepted: the structured reconstruction above and
+    the OpenFOAM adapter CSR (float64 points, uint64 CSR, int64 neighbour,
+    the eight TH-03 patches covering exactly the boundary faces).
+    """
+    if type(mesh) is not dict:
+        raise ValueError("TH-03 mesh is invalid")
+    keys = set(mesh)
+    if not _MESH_REQUIRED_KEYS <= keys or not keys <= _MESH_REQUIRED_KEYS | {
+        "minimum_cell_area_m2"
+    }:
+        raise ValueError("TH-03 mesh is invalid")
+    counts = {}
+    for key in ("n_points", "n_faces", "n_cells"):
+        value = mesh[key]
+        if _exact_int(value) is None or not 1 <= value <= MAX_MESH_ELEMENTS:
+            raise ValueError("TH-03 mesh counts are invalid")
+        counts[key] = value
+    arrays: dict[str, np.ndarray] = {}
+    for key, dtype in _MESH_ARRAY_DTYPES.items():
+        value = mesh[key]
+        if (
+            type(value) is not np.ndarray
+            or value.dtype != dtype
+            or value.size > MAX_MESH_ELEMENTS
+        ):
+            raise ValueError(f"TH-03 mesh {key} is invalid")
+        arrays[key] = np.array(value, dtype=dtype, copy=True, order="C")
+    points = arrays["points"]
+    if points.shape != (counts["n_points"], 3) or not np.all(np.isfinite(points)):
+        raise ValueError("TH-03 mesh points are invalid")
+    bounds_min = np.min(points, axis=0) / H
+    bounds_max = np.max(points, axis=0) / H
+    if not np.allclose(bounds_min, [-130, 0, 0], atol=1e-5) or not np.allclose(
+        bounds_max, [50, 9, 1], atol=1e-5
+    ):
+        raise ValueError("TH-03 mesh domain does not match the BFS geometry")
+    for key in _MESH_ARRAY_DTYPES:
+        if key != "points" and arrays[key].ndim != 1:
+            raise ValueError(f"TH-03 mesh {key} is invalid")
+    face_offsets = arrays["face_offsets"]
+    cell_offsets = arrays["cell_offsets"]
+    if (
+        len(face_offsets) != counts["n_faces"] + 1
+        or len(cell_offsets) != counts["n_cells"] + 1
+        or len(arrays["owner"]) != counts["n_faces"]
+        or len(arrays["neighbour"]) != counts["n_faces"]
+        or int(face_offsets[0]) != 0
+        or int(cell_offsets[0]) != 0
+        or int(face_offsets[-1]) != len(arrays["face_vertices"])
+        or int(cell_offsets[-1]) != len(arrays["cell_faces"])
+        or np.any(face_offsets > len(arrays["face_vertices"]))
+        or np.any(cell_offsets > len(arrays["cell_faces"]))
+        or np.any(np.diff(face_offsets.astype(np.int64)) < 3)
+        or np.any(np.diff(cell_offsets.astype(np.int64)) < 4)
+    ):
+        raise ValueError("TH-03 mesh CSR offsets are invalid")
+    if (
+        np.any(arrays["face_vertices"] >= counts["n_points"])
+        or np.any(arrays["cell_faces"] >= counts["n_faces"])
+        or np.any(arrays["owner"] >= counts["n_cells"])
+        or np.any(arrays["neighbour"] < -1)
+        or np.any(arrays["neighbour"] >= counts["n_cells"])
+        or np.any(arrays["owner"].astype(np.int64) == arrays["neighbour"])
+    ):
+        raise ValueError("TH-03 mesh CSR indices are invalid")
+    face_vertices = arrays["face_vertices"]
+    for face in range(counts["n_faces"]):
+        vertices = face_vertices[int(face_offsets[face]) : int(face_offsets[face + 1])]
+        if len(set(vertices.tolist())) != len(vertices):
+            raise ValueError("TH-03 mesh face repeats a vertex")
+    owner = arrays["owner"]
+    neighbour = arrays["neighbour"]
+    cell_faces = arrays["cell_faces"]
+    incidence = np.bincount(cell_faces.astype(np.int64), minlength=counts["n_faces"])
+    if not np.array_equal(incidence, 1 + (neighbour >= 0).astype(np.int64)):
+        raise ValueError("TH-03 mesh cell_faces are incoherent")
+    for cell in range(counts["n_cells"]):
+        faces = cell_faces[int(cell_offsets[cell]) : int(cell_offsets[cell + 1])]
+        if len(set(faces.tolist())) != len(faces):
+            raise ValueError("TH-03 mesh cell repeats a face")
+        for face in faces.tolist():
+            if int(owner[face]) != cell and int(neighbour[face]) != cell:
+                raise ValueError("TH-03 mesh cell_faces are incoherent")
+    assignment = _checked_patch_assignment(mesh)
+    if len(assignment) != len(PATCH_TYPES):
+        raise ValueError("TH-03 boundary patch assignment is invalid")
+    seen_names = set()
+    covered: list[int] = []
+    normalized_assignment = []
+    for entry in assignment:
+        name = entry["name"]
+        if (
+            name not in PATCH_TYPES
+            or name in seen_names
+            or entry["type"] != PATCH_TYPES[name]
+            or not entry["face_ids"]
+        ):
+            raise ValueError("TH-03 boundary patch assignment is invalid")
+        seen_names.add(name)
+        covered.extend(entry["face_ids"])
+        normalized_assignment.append(
+            {"name": name, "type": entry["type"], "face_ids": list(entry["face_ids"])}
+        )
+    boundary_faces = np.flatnonzero(neighbour < 0).tolist()
+    if sorted(covered) != boundary_faces:
+        raise ValueError("TH-03 boundary patches do not cover the boundary faces")
+    if "minimum_cell_area_m2" in mesh:
+        area = _finite_float(mesh["minimum_cell_area_m2"])
+        if area is None or area <= 0:
+            raise ValueError("TH-03 mesh minimum cell area is invalid")
+    return {
+        **arrays,
+        **counts,
+        "boundary_patch_assignment": normalized_assignment,
+    }
+
+
 def count_invalid_extrusion_patch_faces(mesh: dict) -> int:
     """Check actual polygon geometry against the TH-03 2-D patch contract.
 
     Share the *same* geometry gate between the independent mesh audit and the
     case writer.  Do not infer an EMPTY cap from a face's first edge or centre.
+    Structurally malformed meshes raise ``ValueError`` instead of crashing
+    with ``TypeError``/``KeyError`` or silently counting nothing; faces on an
+    unknown patch, or with out-of-range ids/vertices, count as invalid.
     """
-    points = np.asarray(mesh["points"], dtype=float)
-    offsets = np.asarray(mesh["face_offsets"], dtype=np.int64)
-    vertices = np.asarray(mesh["face_vertices"], dtype=np.int64)
-    nf = int(mesh["n_faces"])
+    if type(mesh) is not dict:
+        raise ValueError("TH-03 mesh is invalid")
+    points = _checked_points(mesh)
+    n_faces = mesh.get("n_faces")
+    if _exact_int(n_faces) is None or not 1 <= n_faces <= MAX_MESH_ELEMENTS:
+        raise ValueError("TH-03 mesh counts are invalid")
+    offsets = _checked_index_array(mesh.get("face_offsets"), "face_offsets")
+    vertices = _checked_index_array(mesh.get("face_vertices"), "face_vertices")
+    if (
+        len(offsets) != n_faces + 1
+        or int(offsets[0]) != 0
+        or int(offsets[-1]) != len(vertices)
+        or np.any(np.diff(offsets) < 0)
+    ):
+        raise ValueError("TH-03 mesh CSR offsets are invalid")
+    assignment = _checked_patch_assignment(mesh)
     invalid = 0
-    for patch in mesh["boundary_patch_assignment"]:
+    for patch in assignment:
         name = patch["name"]
         if name not in PATCH_TYPES:
+            invalid += len(patch["face_ids"])
             continue
         expects_cap = PATCH_TYPES[name].lower() == "empty"
         for face in patch["face_ids"]:
-            f = int(face)
-            if not 0 <= f < nf:
+            if not 0 <= face < n_faces:
                 invalid += 1
                 continue
-            face_vertices = vertices[offsets[f] : offsets[f + 1]]
+            face_vertices = vertices[offsets[face] : offsets[face + 1]]
             if (
                 face_vertices.size < 3
                 or np.any(face_vertices < 0)
@@ -793,11 +1232,17 @@ def write_case(
     convection_scheme: str = "upwind",
     pressure_refinement_steps: int = 0,
 ) -> dict:
+    # Validate and build everything before creating the output, so an
+    # invalid request can neither truncate an existing case nor leave a
+    # partial HDF5 file (or even a new parent directory) behind.
+    path_text = _path_text(path, "output")
+    if not _is_clean_text(mesh_source, MAX_SOURCE_CHARS):
+        raise ValueError("mesh_source is invalid")
+    mesh = _validate_mesh(mesh)
     # A mislabeled lateral wall must never reach the CFDX solver as EMPTY.
     # Audit and case writer intentionally use this single geometry contract.
     if count_invalid_extrusion_patch_faces(mesh):
         raise ValueError("TH-03 EMPTY/wall patch geometry is inconsistent")
-    path.parent.mkdir(parents=True, exist_ok=True)
     setup = make_case_setup(
         max_iterations,
         alpha_u,
@@ -838,6 +1283,9 @@ def write_case(
         convection_scheme=convection_scheme,
         pressure_refinement_steps=pressure_refinement_steps,
     )
+    inlet_omega = float(inlet_omega)
+    initial_omega = float(initial_omega)
+    pressure_tolerance = float(pressure_tolerance)
     setup.source.case_path = mesh_source
     setup.source_metadata["physical_qualification"] = "NOT_QUALIFIED"
     setup.source_metadata["inlet_omega_origin"] = (
@@ -856,48 +1304,33 @@ def write_case(
     metadata, face_ids, face_offsets = _boundary_patch_metadata(mesh)
     if metadata is None:
         raise ValueError("no boundary metadata for CFDX solver")
-    with h5py.File(path, "w") as h:
-        for name, value in {
-            "format": "CFDX-HDF5-mesh-v1",
-            "format_version": "1",
-            "schema_version": "1",
-            "cfdx_version": "0.7",
-            "mesh_topology": "cfdx-csr-v1",
-            "n_points": str(mesh["n_points"]),
-            "n_faces": str(mesh["n_faces"]),
-            "n_cells": str(mesh["n_cells"]),
-            "topology_hash": topology_hash,
-            "geometry_hash": geometry_hash,
-            "mesh_hash": mesh_hash,
-            "boundary_patches": metadata,
-            "source_solver": "OpenFOAM",
-            "source_format": "openfoam",
-            "source_version": "v2606",
-            "source_case_path": mesh_source,
-            "source_case_name": "backwardFacingStep2D",
-            "case_setup_json": json.dumps(setup.model_dump(mode="json")),
-        }.items():
-            h.attrs[name] = value
-        for key in (
-            "points",
-            "face_vertices",
-            "face_offsets",
-            "owner",
-            "neighbour",
-            "cell_faces",
-            "cell_offsets",
-        ):
-            h.create_dataset(
-                key, data=mesh[key], compression="gzip", compression_opts=2
-            )
-        h.create_dataset("patch_face_ids", data=face_ids)
-        h.create_dataset("patch_face_offsets", data=face_offsets)
-    return {
-        "case": str(path),
+    attributes = {
+        "format": "CFDX-HDF5-mesh-v1",
+        "format_version": "1",
+        "schema_version": "1",
+        "cfdx_version": "0.7",
+        "mesh_topology": "cfdx-csr-v1",
+        "n_points": str(mesh["n_points"]),
+        "n_faces": str(mesh["n_faces"]),
+        "n_cells": str(mesh["n_cells"]),
+        "topology_hash": topology_hash,
+        "geometry_hash": geometry_hash,
+        "mesh_hash": mesh_hash,
+        "boundary_patches": metadata,
+        "source_solver": "OpenFOAM",
+        "source_format": "openfoam",
+        "source_version": "v2606",
+        "source_case_path": mesh_source,
+        "source_case_name": "backwardFacingStep2D",
+        "case_setup_json": json.dumps(setup.model_dump(mode="json"), allow_nan=False),
+    }
+    summary = {
+        "case": path_text,
         "cells": mesh["n_cells"],
         "faces": mesh["n_faces"],
         "patch_faces": {
-            p["name"]: len(p["face_ids"]) for p in mesh["boundary_patch_assignment"]
+            patch["name"]: len(patch["face_ids"])
+            for patch in mesh["boundary_patch_assignment"]
         },
         "source_mesh": mesh_source,
         "momentum_convection_scheme": setup.numerics.selection.entries[
@@ -928,6 +1361,35 @@ def write_case(
             "initial profile and grid convergence not verified",
         ],
     }
+    # Exclusive creation by descriptor: an existing file, symlink, hardlink,
+    # directory or FIFO at the output path is never truncated or followed.
+    stream = _create_output(path_text)
+    try:
+        with h5py.File(stream, "w") as handle:
+            for name, value in attributes.items():
+                handle.attrs[name] = value
+            for key in (
+                "points",
+                "face_vertices",
+                "face_offsets",
+                "owner",
+                "neighbour",
+                "cell_faces",
+                "cell_offsets",
+            ):
+                handle.create_dataset(
+                    key, data=mesh[key], compression="gzip", compression_opts=2
+                )
+            handle.create_dataset("patch_face_ids", data=face_ids)
+            handle.create_dataset("patch_face_offsets", data=face_offsets)
+        stream.flush()
+        os.fsync(stream.fileno())
+    except (OSError, ValueError, RuntimeError) as exc:
+        _discard_created(path_text, stream)
+        raise ValueError("TH-03 case cannot be written") from exc
+    finally:
+        stream.close()
+    return summary
 
 
 def main() -> int:
@@ -1118,7 +1580,9 @@ def main() -> int:
     )
     args = parser.parse_args()
     try:
+        _path_text(args.output, "output")
         if args.openfoam_case is not None:
+            _path_text(args.openfoam_case, "OpenFOAM case")
             mesh = load_openfoam_polymesh(args.openfoam_case)
             source = f"OpenFOAM polyMesh, {args.openfoam_case}"
         else:
@@ -1169,7 +1633,7 @@ def main() -> int:
         )
     except (OSError, ValueError, RuntimeError) as exc:
         parser.exit(2, f"TH-03 mesh generation/import failed: {exc}\n")
-    print(json.dumps(summary, indent=2))
+    print(json.dumps(summary, indent=2, allow_nan=False))
     return 0
 
 

@@ -205,7 +205,7 @@ public:
                 Vector initial_residual(rhs.size());
                 mixed_precision_true_residual(
                     matrix, rhs, solution, initial_residual);
-                if (null_space) null_space->remove(initial_residual);
+                // Certify the original residual before the projected recurrence.
                 const double rhs_norm = krylov_norm2(
                     rhs, SolverPrecision::FP64, reduction);
                 const double residual_norm = krylov_norm2(

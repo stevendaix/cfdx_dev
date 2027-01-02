@@ -32,9 +32,25 @@ public:
                 throw std::invalid_argument("null space basis dimension mismatch");
             if (!vector.is_valid())
                 throw std::invalid_argument("null space basis contains non-finite values");
-            const double input_norm = stable_norm(vector);
+            double input_norm = stable_norm(vector);
             if (!(input_norm > 0.0))
                 throw std::invalid_argument("null space basis contains a zero vector");
+
+            // The supplied mode represents a direction, not a magnitude.
+            // Avoid losing that direction when its norm overflows or is
+            // subnormal and normal rounding would destroy normalization.
+            // Keep the existing arithmetic for ordinary representable norms.
+            if (!std::isfinite(input_norm) ||
+                input_norm < std::numeric_limits<double>::min()) {
+                const double scale = vector.norm_inf();
+                if (!(scale > 0.0) || !std::isfinite(scale))
+                    throw std::invalid_argument("null space basis has invalid scale");
+                for (std::size_t i = 0; i < dimension_; ++i)
+                    vector(i) /= scale;
+                input_norm = stable_norm(vector);
+                if (!(input_norm > 0.0) || !std::isfinite(input_norm))
+                    throw std::invalid_argument("null space basis has invalid scaled norm");
+            }
 
             // Two modified Gram-Schmidt passes limit loss of orthogonality for
             // user-provided near-null-space vectors.
@@ -51,7 +67,14 @@ public:
                                      input_norm;
             if (!(norm > threshold) || !std::isfinite(norm))
                 throw std::invalid_argument("null space basis is linearly dependent");
-            vector *= 1.0 / norm;
+            const double inverse_norm = 1.0 / norm;
+            if (std::isfinite(inverse_norm)) vector *= inverse_norm;
+            else {
+                for (std::size_t i = 0; i < dimension_; ++i)
+                    vector(i) /= norm;
+            }
+            if (!vector.is_valid())
+                throw std::invalid_argument("null space basis normalization is non-finite");
             basis_.push_back(std::move(vector));
         }
     }

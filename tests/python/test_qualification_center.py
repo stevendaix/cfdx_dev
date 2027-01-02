@@ -148,11 +148,20 @@ def test_qualification_panel_parallel_case_filters_and_failed_reload(
     assert "not certify" in panel.caution.text()
     panel.search.setText("naca")
     assert panel.table.rowCount() == 1
+    assert panel.selected_case_id() == "EXT-NACA0012"
     assert "EXT-NACA0012" in panel.details.toPlainText()
     assert "NOT CURRENT-HEAD CERTIFIED" in panel.details.toPlainText()
+    panel.search.setText("no such case")
+    assert panel.table.rowCount() == 0
+    assert panel.selected_case_id() is None
+    assert panel.details.toPlainText() == ""
+    panel.search.setText("naca")
+    assert panel.selected_case_id() == "EXT-NACA0012"
+    assert "EXT-NACA0012" in panel.details.toPlainText()
     panel.search.clear()
     panel.status_filter.setCurrentText("BLOCKED")
     assert panel.table.rowCount() == 1
+    assert panel.selected_case_id() == "TUR-CHANNEL"
     assert "TUR-CHANNEL" in panel.details.toPlainText()
     old_registry = panel.registry
     path.write_text("{not-json", encoding="utf-8")
@@ -218,3 +227,31 @@ def test_headless_cli_does_not_promote_registry_status_to_solver_evidence(
             "head_evidence": "unverified",
         }
     ]
+
+
+@pytest.mark.parametrize(
+    "edit",
+    [
+        lambda x: x.update(campaign="bad\udcff"),
+        lambda x: x["cases"][0].update(case="NACA\nFAKE PASS"),
+        lambda x: x["cases"][0].update(domain="\x1b[31mExternal"),
+        lambda x: x["cases"][0].update({"bad\udcff": "value"}),
+        lambda x: x["cases"][0].update({"": "value"}),
+        lambda x: x["cases"][0].update({"k" * 8193: "value"}),
+        lambda x: x["cases"][0].update(qoi="bad\x07value"),
+    ],
+)
+def test_reject_unencodable_or_control_registry_text(tmp_path: Path, edit) -> None:
+    data = _fixture_registry()
+    edit(data)
+    with pytest.raises(ValueError):
+        read_qualification_registry(_write(tmp_path, data))
+
+
+def test_detail_text_may_span_lines_and_filters_are_typed(tmp_path: Path) -> None:
+    data = _fixture_registry()
+    data["cases"][0]["qoi"] = "Cd\nCl"
+    registry = read_qualification_registry(_write(tmp_path, data))
+    assert registry.cases[0].details[0] == ("qoi", "Cd\nCl")
+    with pytest.raises(TypeError, match="filters must be strings"):
+        registry.filter(123)  # type: ignore[arg-type]

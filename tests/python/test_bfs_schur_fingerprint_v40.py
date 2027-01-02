@@ -22,9 +22,8 @@ class TestFingerprint(unittest.TestCase):
         self.assertIsNone(parse_fingerprint("not a capture"))
 
     def test_malformed_rejected(self):
-        self.assertIsNone(
+        with self.assertRaises(ValueError):
             parse_fingerprint(LINE.replace("fnv64_not_sha256=1", "fnv64_not_sha256=0"))
-        )
         with self.assertRaises(ValueError):
             parse_fingerprint(LINE + "\n" + LINE)
 
@@ -49,7 +48,7 @@ class TestFingerprint(unittest.TestCase):
             ]
         )
         rows[-1]["operator_fingerprint_v40"] = parse_fingerprint(
-            LINE.replace("rows=608", "rows=609")
+            LINE.replace("rows=608", "rows=612")
         )
         self.assertFalse(
             compare_six_fingerprints(rows, SCHUR_MODELS)[

@@ -30,6 +30,22 @@ struct Options {
     std::size_t final_iteration = 20;
 };
 
+std::size_t parse_count(const std::string& raw, const char* name)
+{
+    // std::stoull alone wraps "-1" to a huge count and ignores trailing
+    // junk ("10abc" -> 10); require plain decimal digits, fully consumed.
+    if (raw.empty() ||
+        raw.find_first_not_of("0123456789") != std::string::npos)
+        throw std::invalid_argument(std::string(name) +
+                                    " must be a non-negative integer");
+    try {
+        return static_cast<std::size_t>(std::stoull(raw));
+    } catch (const std::exception&) {
+        throw std::invalid_argument(std::string(name) +
+                                    " must be a non-negative integer");
+    }
+}
+
 Options parse(int argc, char** argv)
 {
     Options o;
@@ -42,9 +58,9 @@ Options parse(int argc, char** argv)
         if (arg == "--mode") o.mode = value("--mode");
         else if (arg == "--checkpoint") o.checkpoint = value("--checkpoint");
         else if (arg == "--reference") o.reference = value("--reference");
-        else if (arg == "--cells") o.cells = std::stoull(value("--cells"));
-        else if (arg == "--checkpoint-iteration") o.checkpoint_iteration = std::stoull(value("--checkpoint-iteration"));
-        else if (arg == "--final-iteration") o.final_iteration = std::stoull(value("--final-iteration"));
+        else if (arg == "--cells") o.cells = parse_count(value("--cells"), "--cells");
+        else if (arg == "--checkpoint-iteration") o.checkpoint_iteration = parse_count(value("--checkpoint-iteration"), "--checkpoint-iteration");
+        else if (arg == "--final-iteration") o.final_iteration = parse_count(value("--final-iteration"), "--final-iteration");
         else throw std::invalid_argument("unknown option: " + arg);
     }
     if ((o.mode != "writer" && o.mode != "reader") ||

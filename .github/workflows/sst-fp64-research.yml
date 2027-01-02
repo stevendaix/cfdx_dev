@@ -1,0 +1,51 @@
+name: SST FP64 Research Bridge
+
+on:
+  pull_request:
+    paths:
+      - "tests/unit/test_sst_fp64_research.cpp"
+      - "src/cfdx/physics/sst_strain_rate.h"
+      - "src/cfdx/physics/turbulence_models.h"
+      - "CMakeLists.txt"
+      - ".github/workflows/sst-fp64-research.yml"
+  push:
+    branches: [master]
+    paths:
+      - "tests/unit/test_sst_fp64_research.cpp"
+      - "src/cfdx/physics/sst_strain_rate.h"
+      - "src/cfdx/physics/turbulence_models.h"
+      - "CMakeLists.txt"
+      - ".github/workflows/sst-fp64-research.yml"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: sst-fp64-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  scalar-bridge:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    strategy:
+      fail-fast: false
+      matrix:
+        compiler: [g++, clang++]
+    steps:
+      - uses: actions/checkout@v4
+      - name: Configure research test
+        env:
+          CXX: ${{ matrix.compiler }}
+        run: |
+          cmake -S . -B build-fp64 -DCMAKE_BUILD_TYPE=Release \
+            -DCFDX_BUILD_TESTS=ON -DCFDX_ENABLE_SST_FP64_RESEARCH=ON \
+            -DCFDX_ENABLE_MPI=OFF -DCFDX_USE_HDF5_SERIAL=OFF \
+            -DCMAKE_CXX_FLAGS="-fno-fast-math -ffp-contract=off"
+      - name: Build true-header scalar bridge
+        run: cmake --build build-fp64 --target test_sst_fp64_research -j2
+      - name: Run and retain diagnostic output
+        run: |
+          ctest --test-dir build-fp64 -R '^test_sst_fp64_research$' \
+            --no-tests=error --output-on-failure -V

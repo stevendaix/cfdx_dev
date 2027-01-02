@@ -64,5 +64,28 @@ int main() {
         EXPECT_TRUE(gap.n_unavailable() == 0);
     });
 
+    run_case("json_escapes_control_characters", []() {
+        GapAnalysis gap;
+        gap.unsupported_blocking("mesh", "topo", "a\x01\x08\x0c\x1f\"b\\c", "fix");
+        const std::string json = gap.to_json();
+        // Raw control characters would make the JSON invalid.
+        for (unsigned char c : json) {
+            EXPECT_TRUE(c >= 0x20 || c == '\n');
+        }
+        EXPECT_TRUE(json.find("\\u0001") != std::string::npos);
+        EXPECT_TRUE(json.find("\\b") != std::string::npos);
+        EXPECT_TRUE(json.find("\\f") != std::string::npos);
+        EXPECT_TRUE(json.find("\\u001f") != std::string::npos);
+        EXPECT_TRUE(json.find("\\\"b\\\\c") != std::string::npos);
+    });
+
+    run_case("markdown_escapes_table_cells", []() {
+        GapAnalysis gap;
+        gap.unsupported_blocking("mesh|topo", "feat\nline", "a\\b\r\nc", "sug|gest");
+        const std::string md = gap.to_markdown();
+        EXPECT_TRUE(md.find("| mesh\\|topo | feat<br>line | a\\\\b<br>c | sug\\|gest |") !=
+                    std::string::npos);
+    });
+
     return run_all();
 }

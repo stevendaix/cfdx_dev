@@ -1422,6 +1422,24 @@ int main()
         EXPECT_TRUE(!step.committed);
         EXPECT_TRUE(!step.transport.converged);
         EXPECT_TRUE(step.transport.iterations == 1);
+        // The rejected metrics must remain round-trippable in the diagnostic.
+        // Six decimal places can print nonzero residuals as zero.
+        const auto reported_residual = [&](const std::string& tag) {
+            const auto key = step.reason.find(tag);
+            if (key == std::string::npos)
+                throw std::runtime_error("missing rejected SST residual: " + tag);
+            const auto first = key + tag.size();
+            const auto last = step.reason.find(',', first);
+            const auto field = step.reason.substr(first, last - first);
+            std::size_t parsed = 0;
+            const auto value = std::stod(field, &parsed);
+            EXPECT_TRUE(parsed == field.size());
+            return value;
+        };
+        EXPECT_TRUE(std::isfinite(step.transport.k_residual));
+        EXPECT_TRUE(std::isfinite(step.transport.second_residual));
+        EXPECT_TRUE(reported_residual("k_residual=") == step.transport.k_residual);
+        EXPECT_TRUE(reported_residual("omega_residual=") == step.transport.second_residual);
         EXPECT_NEAR(k(0), 0.4, 0.0);
         EXPECT_NEAR(omega(0), 8.0, 0.0);
         EXPECT_NEAR(nu_t(0), 0.02, 0.0);

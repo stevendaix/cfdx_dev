@@ -80,6 +80,37 @@ int main() {
         EXPECT_TRUE(pc.apply(rhs, after));
         EXPECT_TRUE(relative_inf(after, before) <= 1e-14);
     });
+    run_case("additive_line_reports_retained_coupling_on_setup_and_refresh", [] {
+        constexpr std::size_t nx=12, ny=9;
+        constexpr double along=100.0, oblique=0.01;
+        const auto expected=[](double across) {
+            const double selected=static_cast<double>((nx-1)*ny)*along;
+            const double transverse=static_cast<double>(nx*(ny-1))*across;
+            const double diagonals=2.0*static_cast<double>((nx-1)*(ny-1))*oblique;
+            return selected/(selected+transverse+diagonals);
+        };
+        AlgebraicLinePreconditioner pc;
+        const auto a=shifted_diffusion(nx,ny,along,1.0,oblique);
+        const auto b=shifted_diffusion(nx,ny,along,8.0,oblique);
+        EXPECT_TRUE(pc.setup(a));
+        EXPECT_TRUE(pc.covered_rows()==nx*ny);
+        EXPECT_NEAR(pc.coupling_share(),expected(1.0),2e-15);
+        EXPECT_TRUE(pc.update_values(b));
+        EXPECT_NEAR(pc.coupling_share(),expected(8.0),2e-15);
+        const double before=pc.coupling_share();
+        EXPECT_TRUE(!pc.update_values(shifted_diffusion(nx,ny,1.0,along,oblique)));
+        EXPECT_NEAR(pc.coupling_share(),before,0.0);
+    });
+    run_case("additive_line_coverage_does_not_imply_retaining_both_directions", [] {
+        const auto a=shifted_diffusion(16,16,0.01,0.01,100.0);
+        AlgebraicLinePreconditioner pc;
+        EXPECT_TRUE(pc.setup(a));
+        // Two equally strong diagonals: independent degree/cycle replay
+        // selects 240 of 450 strong edges and nearly every cell.
+        EXPECT_TRUE(pc.covered_rows()==254);
+        const double expected=(240.0*100.0)/(450.0*100.0+480.0*0.01);
+        EXPECT_NEAR(pc.coupling_share(),expected,2e-15);
+    });
     run_case("line_amg_failed_setup_preserves_previous_hierarchy", [] {
         const auto A = shifted_diffusion(16, 12, 1000.0, 1.0, 0.01);
         AnisotropicLineAMGPreconditioner pc;

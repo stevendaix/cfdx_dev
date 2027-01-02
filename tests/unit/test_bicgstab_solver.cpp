@@ -45,7 +45,59 @@ public:
     int setups = 0;
 };
 
+class CountSetupIdentity final : public Preconditioner {
+public:
+    bool setup(const SparseMatrix&) override { ++setups; return true; }
+    bool apply(const Vector& r, Vector& z) const override { z = r; return true; }
+    const char* name() const override { return "CountSetupIdentity"; }
+    int setups = 0;
+};
+
+class SingleSetupIdentity final : public Preconditioner {
+public:
+    bool setup(const SparseMatrix&) override { return ++setups == 1; }
+    bool apply(const Vector& r, Vector& z) const override { z = r; return true; }
+    const char* name() const override { return "SingleSetupIdentity"; }
+    int setups = 0;
+};
+
 int main() {
+    run_case("bicgstab_sets_up_active_preconditioner_once", [] {
+        const auto matrix = make_non_symmetric(5);
+        const Vector exact(5, 1.0);
+        const auto product = matrix.matvec(exact);
+        Vector rhs(exact.size());
+        for (std::size_t i = 0; i < exact.size(); ++i) rhs(i) = product[i];
+        Vector plain(5, 0.0), conditioned(5, 0.0);
+        CountSetupIdentity pc;
+        const auto baseline = solve_bicgstab(matrix, rhs, plain, 200, 1e-12);
+        const auto result = solve_bicgstab(matrix, rhs, conditioned, 200, 1e-12, &pc);
+        EXPECT_TRUE(baseline.status == SolverStatus::CONVERGED);
+        EXPECT_TRUE(result.status == baseline.status && result.iterations == baseline.iterations);
+        EXPECT_TRUE(result.residual == baseline.residual);
+        for (std::size_t i = 0; i < exact.size(); ++i)
+            EXPECT_TRUE(plain(i) == conditioned(i));
+        EXPECT_TRUE(pc.setups == 1);
+
+        // A satisfied warm start must not require a second setup either.
+        const auto warm = solve_bicgstab(matrix, rhs, conditioned, 200, 1e-12, &pc);
+        EXPECT_TRUE(warm.status == SolverStatus::CONVERGED && warm.iterations == 0);
+        EXPECT_TRUE(pc.setups == 1);
+    });
+
+    run_case("bicgstab_duplicate_setup_must_not_reject_usable_preconditioner", [] {
+        SparseMatrix a(1, 1);
+        a.push_back(0, 0, 2.0);
+        a.finalize();
+        const Vector rhs(1, 8.0);
+        Vector x(1, 0.0);
+        SingleSetupIdentity pc;
+        const auto result = solve_bicgstab(a, rhs, x, 20, 1e-12, &pc);
+        EXPECT_TRUE(result.status == SolverStatus::CONVERGED);
+        EXPECT_TRUE(result.iterations == 1 && pc.setups == 1);
+        EXPECT_TRUE(x(0) == 4.0 && result.residual == 0.0);
+    });
+
     run_case("bicgstab_homogeneous_system_uses_initial_residual_scale", []() {
         const auto A = make_non_symmetric(5);
         Vector zero_rhs(5, 0.0), x(5, 0.0);

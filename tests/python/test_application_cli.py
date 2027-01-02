@@ -3,7 +3,8 @@ from __future__ import annotations
 import json
 from pathlib import Path
 
-from cfdx.cli.application_cli import main
+import pytest
+from cfdx.cli.application_cli import build_parser, main
 
 
 def _case_file(tmp_path: Path) -> Path:
@@ -42,3 +43,15 @@ def test_cli_results_uses_application_results_contract(tmp_path: Path, capsys) -
     assert main(["results", str(case), str(results)]) == 0
     data = json.loads(capsys.readouterr().out)
     assert len(data["frames"]) == 1
+
+
+def test_cli_run_rejects_nonpositive_or_nonfinite_timeout() -> None:
+    for bad in ("nan", "inf", "-inf", "0", "-5"):
+        with pytest.raises(SystemExit):
+            build_parser().parse_args(
+                ["run", "--solver", "solver", "--timeout", bad, "case.cfdx.h5"]
+            )
+    args = build_parser().parse_args(
+        ["run", "--solver", "solver", "--timeout", "2.5", "case.cfdx.h5"]
+    )
+    assert args.timeout == 2.5
