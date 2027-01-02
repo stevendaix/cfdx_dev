@@ -4,6 +4,8 @@
 #include "cfdx/core/linalg/sparse_matrix.h"
 #include "cfdx/core/linalg/vector.h"
 
+#include <algorithm>
+#include <array>
 #include <cmath>
 #include <cstddef>
 #include <iostream>
@@ -248,7 +250,69 @@ static void print_amg_spectral_diagnostics(std::size_t n) {
     std::cerr << "\n";
 }
 
+static long double chebyshev_polynomial(std::size_t n, long double x) {
+    long double last = 1.0L;
+    long double current = x;
+    if (n == 0) return last;
+    for (std::size_t k = 1; k < n; ++k) {
+        const auto next = 2.0L * x * current - last;
+        last = current;
+        current = next;
+    }
+    return current;
+}
+
+static bool check_chebyshev_polynomial_oracle() {
+    using cfdx::core::ChebyshevSmoother;
+    constexpr std::size_t n = 33;
+    std::size_t cases = 0;
+    std::size_t failed = 0;
+    double worst = 0.0;
+    for (const int exponent : {-100, -4, 0, 9, 100}) {
+        for (const int spread : {1, 2, 4, 20, 128}) {
+            const double lo = std::ldexp(1.0, exponent);
+            const double hi = lo * spread;
+            const long double theta = (static_cast<long double>(lo) + hi) / 2.0L;
+            const long double delta = (static_cast<long double>(hi) - lo) / 2.0L;
+            std::array<double, n> lambda{};
+            for (std::size_t i = 0; i < n; ++i)
+                lambda[i] = lo + (hi - lo) * i / (n - 1);
+            FunctionalLinearOperator op(n, [&](const Vector& x, Vector& y) {
+                y.resize(n);
+                for (std::size_t i = 0; i < n; ++i) y(i) = lambda[i] * x(i);
+            });
+            for (std::size_t degree = 1; degree <= 12; ++degree) {
+                Vector rhs(n), solution(n);
+                for (std::size_t i = 0; i < n; ++i) {
+                    rhs(i) = 0.7 + i * 0.1;
+                    solution(i) = (i % 2 ? 0.25 : -0.9) / hi;
+                }
+                const Vector before = solution;
+                ChebyshevSmoother({degree, lo, hi, 1.0, 4}).apply(op, rhs, solution);
+                for (std::size_t i = 0; i < n; ++i) {
+                    ++cases;
+                    const long double eigenvalue = lambda[i];
+                    const long double initial = rhs(i) - eigenvalue * before(i);
+                    const long double oracle = delta == 0.0L ? 0.0L
+                        : initial * chebyshev_polynomial(degree, (theta - eigenvalue) / delta)
+                            / chebyshev_polynomial(degree, theta / delta);
+                    const double error = std::abs(static_cast<double>(
+                        rhs(i) - eigenvalue * solution(i) - oracle));
+                    worst = std::max(worst, error);
+                    if (!std::isfinite(error) ||
+                        error > 4e-13 * std::max(1.0, std::abs(static_cast<double>(initial))))
+                        ++failed;
+                }
+            }
+        }
+    }
+    std::cerr << "Chebyshev polynomial components=" << cases
+              << " failures=" << failed << " max error=" << worst << "\n";
+    return failed == 0;
+}
+
 int main() {
+    if (!check_chebyshev_polynomial_oracle()) return 51;
     using namespace cfdx::core;
 
     SparseMatrix A(4, 4);

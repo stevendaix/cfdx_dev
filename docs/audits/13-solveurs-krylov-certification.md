@@ -69,3 +69,17 @@ Les conditions aux limites physiques sont incorporées lors de l'assemblage FV d
 - 2026-12-13 — PR #1247 : séparation des résidus initial et projeté dans le CG Neumann. Le test `projected_cg_initial_certificate_uses_unprojected_residual` de `test_null_space` couvre des départs froids et chauds à deux échelles et les véritables succès à zéro itération. Aucun changement de seuil, de test initial de compatibilité ou de discrétisation ; pas de qualification physique ou MPI revendiquée.
 
 - 2026-12-14 — PR #1255 : pour le certificat CG à zéro itération, les normes FP64 du second membre et du résidu initial ainsi que la tolérance absolue calculée doivent être finies. Avec $A=I_2$, $x_0=0$ et deux composantes de $b$ à 80 % du plus grand FP64, le résidu relatif exact est un, mais les normes débordent et l’ancien test accepte `Inf <= Inf`. Le nouveau test natif refuse ce certificat dans les deux points d’entrée, sans appeler le préconditionneur dans le contexte réutilisable. Test ciblé local : 22/23 cas avant le correctif, 23/23 après. Aucun changement de seuil, ni qualification physique ou MPI revendiquée.
+
+### Oracle du lisseur autonome de Chebyshev
+
+Pour un spectre réel positif contenu dans `[a,b]` et un amortissement égal à 1,
+le résidu du degré `m` doit être multiplié, mode par mode, par
+`T_m((θ−λ)/δ)/T_m(θ/δ)`, avec `θ=(b+a)/2` et `δ=(b−a)/2`.
+Pour `a=b`, un pas exact annule le résidu. La récurrence de
+[Chebyshev](https://dlmf.nist.gov/18.9) peut être évaluée via le quotient
+des deux polynômes successifs, sans former les grands termes de `T_m(θ/δ)`.
+
+`test_amg_chebyshev` évalue le polynôme indépendamment sur 9 900 composantes,
+degrés de 1 à 12, spectres décalés d'échelle et intervalle dégénéré.
+Ce contrôle ne qualifie ni l'estimation des bornes spectrales ni un lisseur
+multigrille de production ; aucun réglage AMG ou critère de convergence ne change.
