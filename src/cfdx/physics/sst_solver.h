@@ -813,6 +813,11 @@ inline TurbulenceTransportResult solve_sst_transport(
         validate_transport_boundary_face_values(mesh, geometry, *omega_face_values, true);
 
     TurbulenceTransportResult result;
+    ScalarAssemblyWorkspace assembly_workspace;
+    ScalarEquation eqk,eqw;
+    cfdx::core::ScalarPreconditionerSession k_session, omega_session;
+    const char* reuse_flag = std::getenv("CFDX_SCALAR_PC_REUSE");
+    const bool reuse_pc = reuse_flag && std::string(reuse_flag) == "1";
     for(std::size_t iter=1;iter<=max_iterations;++iter) {
         // Keep the cross-diffusion source and outer blending on the same
         // gradient scheme. Previously opt-in WLS only affected F1/F2 in the
@@ -839,14 +844,16 @@ inline TurbulenceTransportResult solve_sst_transport(
             ? sst_face_diffusion_coefficients(mesh,geometry,gamma_w,omega_bcs,
                                               omega_face_values,controls)
             : std::vector<double>{};
-        auto eqk=assemble_scalar_equation(
+        assemble_scalar_equation_into(eqk,
             mesh,geometry,mass_flux,0.0,sk,spk,k_bcs,true,
             nullptr,nullptr,nullptr,&gamma_k, ConvectionScheme::UPWIND, &k,
-            nullptr,true,controls.sst_molecular_wall_diffusion ? &k_wall_gamma : nullptr);
-        auto eqw=assemble_scalar_equation(
+            nullptr,true,controls.sst_molecular_wall_diffusion ? &k_wall_gamma : nullptr,
+            1.0,&assembly_workspace);
+        assemble_scalar_equation_into(eqw,
             mesh,geometry,mass_flux,0.0,sw,spw,omega_bcs,true,
             omega_face_values,nullptr,nullptr,&gamma_w, ConvectionScheme::UPWIND, &omega,
-            nullptr,true,controls.sst_molecular_wall_diffusion ? &omega_wall_gamma : nullptr);
+            nullptr,true,controls.sst_molecular_wall_diffusion ? &omega_wall_gamma : nullptr,
+            1.0,&assembly_workspace);
         if (controls.sst_weighted_wall_matrix_v29_experimental)
             sst_apply_omega_owner_constraints_v29(eqw,wall_production);
         else
@@ -862,10 +869,12 @@ inline TurbulenceTransportResult solve_sst_transport(
             ? tolerance * k_scale : tolerance;
         const double omega_linear_target = controls.sst_scale_aware_convergence
             ? tolerance * omega_scale : tolerance;
-        const ScalarSolveControls k_sc{
+        ScalarSolveControls k_sc{
             2000,sst_linear_tolerance_for_solution_defect(eqk,k_linear_target),controls.sst_linear_relaxation};
-        const ScalarSolveControls omega_sc{
+        k_sc.reusable_preconditioner = reuse_pc ? &k_session : nullptr;
+        ScalarSolveControls omega_sc{
             2000,sst_linear_tolerance_for_solution_defect(eqw,omega_linear_target),controls.sst_linear_relaxation};
+        omega_sc.reusable_preconditioner = reuse_pc ? &omega_session : nullptr;
         cfdx::core::Vector k_solution(n, 0.0);
         cfdx::core::Vector omega_solution(n, 0.0);
         for (std::size_t i = 0; i < n; ++i) {
@@ -897,12 +906,14 @@ inline TurbulenceTransportResult solve_sst_transport(
             const auto updated_k_wall_gamma = controls.sst_molecular_wall_diffusion
                 ? sst_face_diffusion_coefficients(mesh,geometry,gamma_k,k_bcs,nullptr,controls)
                 : std::vector<double>{};
-            eqk=assemble_scalar_equation(
+            assemble_scalar_equation_into(eqk,
                 mesh,geometry,mass_flux,0.0,sk,spk,k_bcs,true,
                 nullptr,nullptr,nullptr,&gamma_k,ConvectionScheme::UPWIND,&k,
-                nullptr,true,controls.sst_molecular_wall_diffusion ? &updated_k_wall_gamma : nullptr);
-            const ScalarSolveControls updated_k_sc{
+                nullptr,true,controls.sst_molecular_wall_diffusion ? &updated_k_wall_gamma : nullptr,
+                1.0,&assembly_workspace);
+            ScalarSolveControls updated_k_sc{
                 2000,sst_linear_tolerance_for_solution_defect(eqk,k_linear_target),controls.sst_linear_relaxation};
+            updated_k_sc.reusable_preconditioner = reuse_pc ? &k_session : nullptr;
             rk=solve_scalar_equation(eqk,k_solution,updated_k_sc);
         } else {
             rk=solve_scalar_equation(eqk,k_solution,k_sc);

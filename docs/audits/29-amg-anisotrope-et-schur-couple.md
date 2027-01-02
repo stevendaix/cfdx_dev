@@ -72,3 +72,31 @@ Pour COUPLED, vérifier numériquement `S v` **et** l'action du solveur `S^{-1}b
 ## 8. Journal
 
 - 2026-11-06 : création sur archive locale lors du traitement des échecs CI signalés dans le document joint ; **DRAFT**.
+## Native anisotropic reuse A/B — 2026-12-12
+
+The new optional benchmark `cfdx_benchmark_anisotropic_reuse` compares Jacobi, algebraic lines, Line-AMG, native AMG, anisotropic SA and directional semi-coarsening on identical 64² and 128² graph-diffusion operators. It records cold setup, RHS-only reuse, scaled coefficient refresh and rotated dominant coupling, with original-system relative residual <= 1e-10 and manufactured relative solution error < 2e-6. All attempted cases are reported; failed solves make the campaign fail and are not admissible speedups. Context counters are not evidence of actual native hierarchy reuse unless the native hierarchy/numeric update counters confirm it. The dedicated workflow checks out the exact head and uploads CSV and provenance. Synthetic linear evidence does not establish turbulent CFD qualification.
+
+## 2026-12-12 — Native reuse rotation guard
+
+Exact-head `0ebcf647` produced 420 native solves, of which 364 passed both the true-residual and manufactured-solution gates. Algebraic lines, Line-AMG and native Boomer passed all 70 trials each. Jacobi failed on three strongly anisotropic N128 scenarios; anisotropic SA rejected isotropic setup on both grids; directional semi-coarsening rejected the oblique scenario on both grids and isotropic N128. No thresholds changed. In N128 x_1e5 rotated from x to y, reused Boomer took 115 iterations and 793.80 ms vs 8 iterations and 64.62 ms cold, both qualified. A valid CSR graph alone is not sufficient for efficient hierarchy reuse. Boomer-style native hierarchies now retain a compact bitmask of the exact finest coarsening strength classifier at setup. A changed strength graph rejects numeric refresh transactionally; existing reusable context explicitly rebuilds the same preconditioner. Guard compares against original setup, not the last numeric update. Existing line guard remains. Regression tests require scale-only reuse, rotated rejection without corrupting the old hierarchy, explicit rebuild and true residual certification. This conservative guard may rebuild more often on normal coefficient changes; benchmark and CI evidence required before claiming net speedup.
+
+### Rotation guard — measured on a9621b4a
+
+Run 48989245887: all 420 rows measured; 364 qualify. All 70 trials each for line, Line-AMG and native Boomer qualify. Same-model native Boomer x_1e5 N128 rotated stage now explicitly rebuilds (hierarchy_builds=2, numeric_updates=1) and takes 8 iterations / 39.733 ms vs 8 iterations / 40.086 ms cold on the same runner. Previous unguarded run took 115 iterations / 793.795 ms vs 8 / 64.615 ms cold. Do not compare absolute timings across runners; compare reuse/cold ratios 12.28 -> 0.991. Scale-only update retains one hierarchy, 10 iterations / 36.601 ms vs 10 / 47.780 ms cold. All these cases satisfy unchanged qualification gates. Remaining failures: Jacobi 21, anisotropic SA 14, directional 21. Campaign remains failed overall; no failed variant is removed. Setup diagnostics added in the subsequent commit. Physical matched cavity run 48989245838: both grids and both CFDX variants converge; velocity L2 discrepancy vs OF 2.836% (16²) / 1.368% (32²), mean-free pressure L2 4.716% / 3.893%. On 32², both CFDX field CSVs exactly equal; elapsed process 7.137 s legacy / 6.031 s CSR / 0.616 s OpenFOAM. Different stopping gates and I/O prevent an attribution of this gap to linear solver speed alone. New four-way A/B isolates momentum CSR and PC reuse; current physical comparison remains laminar and does not qualify BFS/SST.
+
+### 2026-12-14 — Échelle du bloc terminal Neumann
+
+Sur un bloc terminal à noyau constant, on impose la jauge de moyenne nulle
+via un multiplicateur. Multiplier la matrice physique et son second membre par
+la même puissance de deux avant l’augmentation laisse la correction inchangée ;
+seul le multiplicateur change d’échelle. Le pivot garde son seuil existant.
+Si la transformation perd une valeur par arrondi, sous-débordement ou
+débordement, le solveur rejette cette correction. Les systèmes ancrés gardent
+leur chemin existant.
+
+Validation locale : gradient conjugué projeté sur chaînes connectées de 8, 16
+et 64 inconnues, avec coarsening Galerkin à 64. Les cinq échelles
+(2^-55, 1, 2^200, 2^500 et 2^900) passent toutes après correction contre
+seulement l’échelle nominale auparavant. Le résidu original recalculé atteint
+au plus 1,04e-13 en norme infinie relative. Les cinq contrôles déconnectés
+restent rejetés. Cela ne qualifie ni le banc N128, ni un cas physique CFD.

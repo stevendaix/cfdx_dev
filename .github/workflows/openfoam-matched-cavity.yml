@@ -1,0 +1,60 @@
+name: Matched CFDX OpenFOAM laminar cavity
+on:
+  pull_request:
+    paths:
+      - 'scripts/benchmark_openfoam_cavity_matched.py'
+      - '.github/workflows/openfoam-matched-cavity.yml'
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: openfoam-matched-${{ github.event.pull_request.number || github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  compare:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 90
+    strategy:
+      fail-fast: false
+      matrix:
+        side: [16, 32]
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          ref: ${{ github.event.pull_request.head.sha || github.sha }}
+      - uses: actions/setup-python@v6
+        with:
+          python-version: '3.12'
+      - name: Install distribution OpenFOAM and CFDX dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y cmake ninja-build g++ libhdf5-dev openfoam
+          python -m pip install -e . numpy h5py
+          mkdir -p evidence
+          dpkg-query -W openfoam > evidence/openfoam-version.txt
+          git rev-parse HEAD > evidence/head.txt
+          lscpu > evidence/cpu.txt
+      - name: Build production solver
+        run: |
+          cmake -S . -B build-matched -G Ninja -DCMAKE_BUILD_TYPE=Release \
+            -DCFDX_BUILD_TESTS=OFF -DCFDX_BUILD_PYTHON=OFF \
+            -DCFDX_USE_HDF5_SERIAL=OFF -DCFDX_ENABLE_MPI=OFF
+          cmake --build build-matched --target cfdx_production_solver --parallel 2
+      - name: Execute both codes on the same OpenFOAM mesh
+        run: |
+          export WM_PROJECT_DIR=/usr/share/openfoam
+          export FOAM_ETC=/usr/share/openfoam/etc
+          PYTHONPATH="$PWD/src/cfdx/python${PYTHONPATH:+:$PYTHONPATH}" python -m scripts.benchmark_openfoam_cavity_matched \
+            --solver build-matched/cfdx_production_solver \
+            --out evidence/cavity --side ${{ matrix.side }}
+      - name: Archive raw cases, logs and comparison
+        if: always()
+        uses: actions/upload-artifact@v7
+        with:
+          name: matched-openfoam-${{ matrix.side }}-${{ github.event.pull_request.head.sha || github.sha }}
+          path: evidence/
+          if-no-files-found: error
+          retention-days: 30

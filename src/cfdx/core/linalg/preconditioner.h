@@ -15,6 +15,13 @@
 
 namespace cfdx::core {
 
+// The reusable FP64 CG context supplies this only when it has checked
+// the initial correction is exactly zero and no null-space is requested.
+struct ZeroStartCgRefreshBudget {
+    std::size_t max_iterations;
+    double rhs_relative_tolerance;
+};
+
 class Preconditioner {
 public:
     virtual ~Preconditioner() = default;
@@ -23,8 +30,17 @@ public:
     // CSR pattern is unchanged. Implementations without a split setup retain
     // the correct behavior by rebuilding through setup().
     virtual bool update_values(const SparseMatrix& A) { return setup(A); }
+    virtual bool update_values_for_zero_start_cg(
+        const SparseMatrix& A,const ZeroStartCgRefreshBudget&) {
+        return update_values(A);
+    }
     virtual bool apply(const Vector& r, Vector& z) const = 0;
     virtual const char* name() const = 0;
+    // A numeric refresh may be certified only for a particular CG request.
+    // Other preconditioners depend solely on the matrix snapshot.
+    virtual bool can_reuse_unchanged(const ZeroStartCgRefreshBudget*) const noexcept {
+        return true;
+    }
 };
 
 class IdentityPreconditioner final : public Preconditioner {

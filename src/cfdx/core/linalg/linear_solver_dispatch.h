@@ -224,6 +224,56 @@ inline std::unique_ptr<Preconditioner> make_scalar_preconditioner(
     throw std::invalid_argument("unknown preconditioner model");
 }
 
+// One scalar equation owns one session; no process-global cache.
+class ScalarPreconditionerSession final : public Preconditioner {
+public:
+    void select(PreconditionerModel model, bool constant_null_space,
+                bool require_smoother_certificate) {
+        if (context_ && model == model_ && constant_null_space == null_space_ &&
+            require_smoother_certificate == certificate_) return;
+        auto pc = make_scalar_preconditioner(
+            model, constant_null_space, require_smoother_certificate);
+        auto context = std::make_unique<ReusablePreconditionerContext>(*pc);
+        context_.reset();
+        pc_ = std::move(pc);
+        context_ = std::move(context);
+        model_ = model;
+        null_space_ = constant_null_space;
+        certificate_ = require_smoother_certificate;
+        ready_ = false;
+    }
+
+    bool setup(const SparseMatrix& matrix) override {
+        ready_ = false;
+        if (!context_) return false;
+        try {
+            ready_ = context_->prepare(matrix);
+            if (!ready_) context_->invalidate();
+            return ready_;
+        } catch (...) {
+            context_->invalidate();
+            throw;
+        }
+    }
+
+    bool apply(const Vector& r, Vector& z) const override {
+        return ready_ && pc_->apply(r, z);
+    }
+    const char* name() const override {
+        return pc_ ? pc_->name() : "UnselectedScalarSession";
+    }
+    LinearSolverContextStats stats() const noexcept {
+        return context_ ? context_->stats() : LinearSolverContextStats{};
+    }
+    const Preconditioner* implementation() const noexcept { return pc_.get(); }
+
+private:
+    std::unique_ptr<Preconditioner> pc_;
+    std::unique_ptr<ReusablePreconditionerContext> context_;
+    PreconditionerModel model_ = PreconditionerModel::Auto;
+    bool null_space_ = false, certificate_ = false, ready_ = false;
+};
+
 inline LinearSolveReport solve_linear_system(
     const SparseMatrix& matrix,
     const Vector& rhs,
@@ -231,7 +281,8 @@ inline LinearSolveReport solve_linear_system(
     LinearProblemKind problem,
     const LinearSolverRequest& request = {},
     std::size_t max_iterations = 1000,
-    double tolerance = 1e-12) {
+    double tolerance = 1e-12,
+    ScalarPreconditionerSession* reuse = nullptr) {
     LinearSolveReport report;
     if (!request.linear_capture_path.empty())
         write_linear_system_capture(
@@ -330,6 +381,7 @@ inline LinearSolveReport solve_linear_system(
 
     std::unique_ptr<Preconditioner> preconditioner;
     if (problem == LinearProblemKind::CoupledPressureVelocity) {
+        if (reuse) throw std::invalid_argument("scalar session cannot serve a coupled system");
         if (matrix.n_rows() % 4 != 0)
             throw std::invalid_argument("coupled pressure-velocity system must have 4N unknowns");
         if (report.plan.preconditioner == PreconditionerModel::CoupledBlockSchur)
@@ -355,12 +407,18 @@ inline LinearSolveReport solve_linear_system(
         // certificate; a general nonsymmetric Krylov solve (GMRES, FGMRES,
         // BiCGStab) uses the relaxed preconditioner policy whose outer
         // true-residual checks remain authoritative.
-        preconditioner = make_scalar_preconditioner(
-            report.plan.preconditioner,
-            report.plan.null_space == NullSpaceModel::Constant,
-            report.plan.krylov == KrylovModel::CG);
+        if (reuse) {
+            reuse->select(report.plan.preconditioner,
+                report.plan.null_space == NullSpaceModel::Constant,
+                report.plan.krylov == KrylovModel::CG);
+        } else {
+            preconditioner = make_scalar_preconditioner(
+                report.plan.preconditioner,
+                report.plan.null_space == NullSpaceModel::Constant,
+                report.plan.krylov == KrylovModel::CG);
+        }
     }
-    Preconditioner* pc = preconditioner.get();
+    Preconditioner* pc = reuse ? reuse : preconditioner.get();
     const Vector& solve_rhs =
         request.scaling == LinearScalingModel::None ? rhs : scaled_rhs;
     Vector& solve_solution =
@@ -417,7 +475,8 @@ inline LinearSolveReport solve_linear_system(
     // NOT_APPLICABLE without a cause previously made N128/N256 failures
     // indistinguishable from unsupported model dispatch.
     if (report.result.status == SolverStatus::NOT_APPLICABLE) {
-        if (const auto* native = dynamic_cast<const NativeAMGPreconditioner*>(pc))
+        if (const auto* native = dynamic_cast<const NativeAMGPreconditioner*>(
+                reuse ? reuse->implementation() : pc))
             report.preconditioner_error = native->last_error();
     }
     // Do not restart the solve or rebuild the preconditioner when the

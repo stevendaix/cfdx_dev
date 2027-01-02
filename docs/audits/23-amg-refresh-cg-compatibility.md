@@ -29,6 +29,31 @@ left|rac{A_{ij}}{sqrt{A_{ii}A_{jj}}}ight|.
 ]
 La PR #1149 recalcule cette borne pour chaque niveau après le montage initial de la hiérarchie et après chaque actualisation numérique. Le facteur est recalculé depuis la valeur configurée (omega_0), soit (omega=min(omega_0,1.8/lambda_borne)) : une matrice ultérieure moins restrictive peut retrouver le facteur configuré, sans conserver une réduction historique devenue inutile. Si la borne n’est pas calculable, le montage ou la mise à jour est refusé.
 
+Pour une pression épinglée, lorsque le niveau fin est exactement symétrique
+et le lisseur Jacobi soumis à certification, l’assemblage stocke la même
+moyenne arrondie dans les deux positions de chaque paire hors diagonale du
+produit de Galerkin. Les paires sont traitées avant la suppression des
+coefficients proches de zéro. Cela évite de perdre la symétrie par simple
+différence d’ordre d’accumulation ; la formule de Galerkin et le seuil de
+suppression ne changent pas. Une actualisation qui ne respecte plus la
+symétrie exacte du niveau fin est refusée avant d’écrire le niveau grossier.
+Les entrées initialement nonsymétriques ou seulement approximativement
+symétriques, les cas à espace nul constant et les autres lisseurs gardent leur
+arithmétique existante. Cette règle ne rend pas à elle seule une matrice
+définie positive et n’autorise pas à réutiliser un transfert non vérifié.
+
+Lorsque le graphe fort change, le contexte CG réutilisable ne transmet le
+budget réel au préconditionneur que pour une correction initialement nulle,
+un calcul FP64 et un système sans espace nul projeté. Sur les petites
+hiérarchies de Jacobi symétriques épinglées, le transfert retenu peut
+être vérifié par une borne d’approximation sur les chemins du graphe et
+une borne de l’écart à l’opérateur de Galerkin à chaque niveau. Le
+certificat donne une borne de travail CG en arithmétique exacte pour ce
+budget et ne se substitue jamais au résidu vrai FP64. Une hypothèse
+invalide, un graphe CSR différent ou une borne trop pessimiste conserve le
+refus et le remontage complet existants. Les autres solveurs n’utilisent
+pas cette preuve. Aucun seuil d’arrêt ni test physique n’est modifié.
+
 ## 4. Traitement des frontières
 
 Cette correction est algébrique : elle ne modifie aucune condition limite, aucun flux de face, aucune jauge de pression ni aucune ligne de matrice CFD. Elle ne modifie pas la discrétisation SIMPLE/SIMPLEC/COUPLED. Si une matrice de pression ou ses diagonales ne satisfont pas les hypothèses nécessaires au calcul de la borne, l’actualisation numérique échoue explicitement et le contexte propriétaire tente un setup complet ; aucune méthode de solveur de substitution n’est introduite.
