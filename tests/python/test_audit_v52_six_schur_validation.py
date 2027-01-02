@@ -3,26 +3,53 @@ from __future__ import annotations
 import copy
 import hashlib
 import json
+import struct
 import sys
 import tempfile
 import unittest
 from pathlib import Path
 
-ROOT = Path(__file__).resolve().parents[2]
-sys.path.insert(0, str(ROOT / "scripts"))
+import h5py
+
+sys.path.insert(0, str(Path(__file__).resolve().parents[2] / "scripts"))
 from audit_v52_six_schur import audit, main
 from generate_th03_bfs_case import SCHUR_MODELS
+from run_bfs_six_schur_v37 import physical_input_identity
 
-SHA = "a" * 64
+ROOT = Path(__file__).resolve().parents[2]
+
 CELLS = 100
-FINGERPRINT = {
-    "A": "0123456789abcdef",
-    "b": "fedcba9876543210",
-    "x0": "0011223344556677",
-    "rows": 4 * CELLS,
-    "nnz": 12345,
-    "hash_algorithm": "FNV64_NOT_CRYPTOGRAPHIC",
-}
+
+
+def fixture_capture(rows):
+    # Independent byte assembly for a diagonal CSR and two distinct vectors.
+    def fnv(payload):
+        value = 14695981039346656037
+        for byte in payload:
+            value = ((value ^ byte) * 1099511628211) % (1 << 64)
+        return f"{value:016x}"
+
+    words = struct.pack(f"<{rows + 4}Q", rows, rows, rows, *range(rows + 1))
+    a = words + b"".join(struct.pack("<Qd", i, 1.0) for i in range(rows))
+    b = struct.pack("<Q", rows) + struct.pack("<d", 0.0) * rows
+    x0 = struct.pack("<Q", rows) + struct.pack("<d", -0.0) * rows
+    values = {
+        "A": f"%%MatrixMarket matrix coordinate real general\n{rows} {rows} {rows}\n"
+        + "".join(f"{i} {i} 1\n" for i in range(1, rows + 1)),
+        "b": f"%%MatrixMarket matrix array real general\n{rows} 1\n" + "0\n" * rows,
+        "x0": f"%%MatrixMarket matrix array real general\n{rows} 1\n" + "-0\n" * rows,
+    }
+    return {
+        "A": fnv(a),
+        "b": fnv(b),
+        "x0": fnv(x0),
+        "rows": rows,
+        "nnz": rows,
+        "hash_algorithm": "FNV64_NOT_CRYPTOGRAPHIC",
+    }, values
+
+
+FINGERPRINT, CAPTURES = fixture_capture(4 * CELLS)
 COMPARISON = {
     "all_six_present": True,
     "all_six_original_operators_fingerprinted": True,
@@ -36,7 +63,7 @@ def sha256(path: Path) -> str:
     return hashlib.sha256(path.read_bytes()).hexdigest()
 
 
-def log_text(method: str, **overrides: str) -> str:
+def log_text(method: str, fp=None, **overrides: str) -> str:
     fields = {
         "status": "0",
         "iterations": "10",
@@ -49,10 +76,11 @@ def log_text(method: str, **overrides: str) -> str:
     linear = "BFS_PHASE_V10 iteration=1 phase=COUPLED_LINEAR_END " + " ".join(
         f"{key}={value}" for key, value in fields.items()
     )
+    fp = FINGERPRINT if fp is None else fp
     fingerprint = (
         "COUPLED_MATRIX_FINGERPRINT_V40 "
-        f"A={FINGERPRINT['A']} b={FINGERPRINT['b']} x0={FINGERPRINT['x0']} "
-        f"rows={FINGERPRINT['rows']} nnz={FINGERPRINT['nnz']} "
+        f"A={fp['A']} b={fp['b']} x0={fp['x0']} "
+        f"rows={fp['rows']} nnz={fp['nnz']} "
         "fnv64_not_sha256=1 physical_converged=0"
     )
     return fingerprint + "\n" + linear + "\n"
@@ -76,23 +104,40 @@ class CampaignFixture(unittest.TestCase):
         cases = {}
         results = []
         for method in SCHUR_MODELS:
+            # This remains a synthetic audit fixture, now containing a real
+            # HDF5 object so identity checks do not rely on invented hashes.
+            case_path = self.root / f"bfs_{method}.cfdx.h5"
+            entries = [
+                {
+                    "family": "pressure_velocity",
+                    "configuration_key": "pressure_velocity.coupled",
+                },
+                {
+                    "family": "preconditioner",
+                    "configuration_key": "preconditioner.coupled_block_schur",
+                },
+                {"family": "linear_solver", "configuration_key": "linear.fgmres"},
+                {"family": "schur", "configuration_key": f"schur.{method}"},
+            ]
+            with h5py.File(case_path, "w") as h5:
+                h5.attrs["case_setup_json"] = json.dumps(
+                    {"numerics": {"selection": {"entries": entries}}}
+                )
+                h5.attrs["n_cells"] = str(CELLS)
+                h5.attrs["n_faces"] = "300"
+                h5.attrs["topology_hash"] = "topo"
+                h5.attrs["geometry_hash"] = "geom"
+                h5.create_dataset("fixture", data=[0.0, 1.0])
             cases[method] = {
-                "case": str(self.root / f"bfs_{method}.cfdx.h5"),
-                "schur": method,
-                "preconditioner": "coupled_block_schur",
-                "physical_sha256": SHA,
-                "case_sha256": "b" * 64,
-                "n_cells": CELLS,
-                "n_faces": 300,
-                "topology_hash": "topo",
-                "geometry_hash": "geom",
+                "case": str(case_path),
+                **physical_input_identity(case_path),
             }
             log = self.root / f"bfs_{method}.log"
             log.write_text(log_text(method), encoding="utf-8")
             capture = {}
             for key in ("A", "b", "x0"):
                 path = self.root / f"{method}_{key}.mtx"
-                path.write_text(f"{key} operator\n", encoding="utf-8")
+                path.write_text(CAPTURES[key], encoding="utf-8")
                 capture[key] = {"path": str(path), "sha256": sha256(path)}
             results.append(
                 {
@@ -121,7 +166,7 @@ class CampaignFixture(unittest.TestCase):
             "operator_capture_requested": True,
             "operator_fingerprint_v40_requested": True,
             "identical_physical_inputs": True,
-            "common_physical_sha256": SHA,
+            "common_physical_sha256": cases["pcd"]["physical_sha256"],
             "cases": cases,
             "results": results,
             "all_six_nonlinear_converged": False,

@@ -18,9 +18,10 @@ import tempfile
 import unittest
 from pathlib import Path
 
-ROOT = Path(__file__).resolve().parents[2]
-sys.path.append(str(ROOT / "scripts"))
+sys.path.append(str(Path(__file__).resolve().parents[2] / "scripts"))
 from audit_v52_frozen_jfnk import NAMES, audit_logs
+
+ROOT = Path(__file__).resolve().parents[2]
 
 SCI = "0.000000000000e+00"
 BLOCKS = "(" + ",".join([SCI] * 6) + ")"
@@ -113,7 +114,7 @@ def log_text(name: str) -> str:
 
 def audit_4n() -> dict:
     return {
-        "schema": "CFDX-V52-SIX-SCHUR-COMMON-4N-AUDIT/1",
+        "schema": "CFDX-V52-SIX-SCHUR-COMMON-4N-AUDIT/2",
         "n_cells": 152,
         "same_physical_HDF5": True,
         "all_six_same_original_4N_A_b_x0_SHA256": True,
@@ -131,6 +132,7 @@ def audit_4n() -> dict:
                 "last_4n_true_relative": 1e-09,
                 "4n_linear_iterations": 10,
                 "4n_linear_solver_converged": True,
+                "nonlinear_convergence_reported": False,
                 "nonlinear_converged": False,
                 "6n_jfnk_preconditioner_qualified": False,
             }

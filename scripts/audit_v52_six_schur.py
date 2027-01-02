@@ -15,17 +15,25 @@ coherent, fingerprint in the log identical to the campaign capture).
 Anything else -- coerced truthy values, a ``None`` physical hash credited as
 identical, a substituted preconditioner, contradictory summaries, aliased
 evidence files -- fails closed instead of being reinterpreted or credited.
+Output schema /2 distinguishes the campaign's reported nonlinear flag from
+the independently revalidated persisted returned-state software certificate.
+/1 reports must be regenerated from their original evidence. The software
+claim requires the byte digests originally stored in the V37 returned-state
+proof; older V37 records without them retain the reported flag but cannot be
+promoted. Neither schema is a physical qualification.
 """
 
 from __future__ import annotations
 
 import argparse
 import hashlib
+import io
 import json
 import math
 import os
 import re
 import stat
+import struct
 import sys
 import tempfile
 from pathlib import Path
@@ -36,6 +44,12 @@ from bfs_schur_fingerprint_v40 import (
     valid_fingerprint_capture,
 )
 from generate_th03_bfs_case import SCHUR_MODELS
+from qualify_bfs_schur_evidence import (
+    _MAX_CONVERGENCE_BYTES,
+    _MAX_EXECUTION_BYTES,
+    validate_bfs_evidence,
+)
+from run_bfs_six_schur_v37 import physical_input_identity
 
 _CAMPAIGN_FORMAT = "CFDX-BFS-SIX-SCHUR-COMMON-INPUT/V37"
 _PRECONDITIONER = "coupled_block_schur"
@@ -115,7 +129,10 @@ def _close(actual: float, expected: float) -> bool:
 def _open_regular(path: Path, label: str) -> tuple[int, os.stat_result]:
     """Open a regular file without following a final symlink."""
     try:
-        fd = os.open(path, os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0))
+        fd = os.open(
+            path,
+            os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_NONBLOCK", 0),
+        )
     except OSError as exc:
         raise ValueError(f"missing or unreadable {label}: {path}") from exc
     info = os.fstat(fd)
@@ -136,7 +153,7 @@ def _path(value: object, label: str) -> Path:
     return Path(value)
 
 
-def _hash_file(path: Path, label: str, seen: set) -> str:
+def _hash_file(path: Path, label: str, seen: set, max_bytes: int | None = None) -> str:
     fd, info = _open_regular(path, label)
     identity = (info.st_dev, info.st_ino)
     if identity in seen:
@@ -144,8 +161,14 @@ def _hash_file(path: Path, label: str, seen: set) -> str:
         raise ValueError(f"aliased evidence file: {label}")
     seen.add(identity)
     digest = hashlib.sha256()
+    size = 0
     with os.fdopen(fd, "rb") as stream:
+        if max_bytes is not None and info.st_size > max_bytes:
+            raise ValueError(f"{label} exceeds audit size bound")
         for chunk in iter(lambda: stream.read(1024 * 1024), b""):
+            size += len(chunk)
+            if max_bytes is not None and size > max_bytes:
+                raise ValueError(f"{label} exceeds audit size bound")
             digest.update(chunk)
     return digest.hexdigest()
 
@@ -330,6 +353,199 @@ def _validate_execution(result: dict, method: str) -> None:
         raise ValueError(f"execution/exit-code pair inconsistent: {method}")
 
 
+def _fnv_bytes(value: int, data: bytes) -> int:
+    for byte in data:
+        value = ((value ^ byte) * 1099511628211) & ((1 << 64) - 1)
+    return value
+
+
+def _word(value: int, word: int) -> int:
+    return _fnv_bytes(value, struct.pack("<Q", word))
+
+
+def _binary64(text: str) -> bytes:
+    if (
+        len(text) > 64
+        or re.fullmatch(r"[+-]?(?:0|[1-9][0-9]*)(?:\.[0-9]+)?(?:e[+-][0-9]+)?", text)
+        is None
+    ):
+        raise ValueError("invalid original 4N coefficient")
+    number = float(text)
+    if not math.isfinite(number) or (
+        number == 0.0 and any(c in "123456789" for c in text.partition("e")[0])
+    ):
+        raise ValueError("nonfinite or underflowing original 4N coefficient")
+    return struct.pack("<d", number)
+
+
+def _records(stream, rows: int, nnz: int):
+    if stream.readline().strip() != "%%MatrixMarket matrix coordinate real general":
+        raise ValueError("invalid original 4N matrix format")
+    if stream.readline().split() != [str(rows), str(rows), str(nnz)]:
+        raise ValueError("original 4N matrix dimensions disagree with native log")
+    previous = (0, 0)
+    count = 0
+    for line in stream:
+        tokens = line.split()
+        if len(tokens) != 3:
+            raise ValueError("invalid original 4N matrix record")
+        i, j = (_integer(t, "capture coordinate") for t in tokens[:2])
+        if not (1 <= i <= rows and 1 <= j <= rows) or (i, j) <= previous:
+            raise ValueError("noncanonical original 4N matrix")
+        previous = i, j
+        count += 1
+        if count > nnz:
+            raise ValueError("extra original 4N matrix records")
+        yield i, j, _binary64(tokens[2])
+    if count != nnz:
+        raise ValueError("incomplete original 4N matrix")
+
+
+def _capture_fingerprint(stream, name: str, rows: int, nnz: int) -> str:
+    """Reconstruct native V40 digest from a frozen V16 byte snapshot."""
+    digest = _word(14695981039346656037, rows)
+    if name == "A":
+        digest = _word(_word(digest, rows), nnz)
+        offsets = [0] * (rows + 1)
+        for i, _, _ in _records(stream, rows, nnz):
+            offsets[i] += 1
+        for i in range(1, rows + 1):
+            offsets[i] += offsets[i - 1]
+        for offset in offsets:
+            digest = _word(digest, offset)
+        stream.seek(0)
+        for _, col, bits in _records(stream, rows, nnz):
+            digest = _fnv_bytes(_word(digest, col - 1), bits)
+    else:
+        if stream.readline().strip() != "%%MatrixMarket matrix array real general":
+            raise ValueError("invalid original 4N vector format")
+        if stream.readline().split() != [str(rows), "1"]:
+            raise ValueError("original 4N vector dimensions disagree with native log")
+        count = 0
+        for line in stream:
+            tokens = line.split()
+            count += 1
+            if len(tokens) != 1 or count > rows:
+                raise ValueError("invalid original 4N vector record")
+            digest = _fnv_bytes(digest, _binary64(tokens[0]))
+        if count != rows:
+            raise ValueError("incomplete original 4N vector")
+    return f"{digest:016x}"
+
+
+def _verified_capture(path, label, seen, name, rows, nnz, sha, fingerprint):
+    fd, info = _open_regular(path, label)
+    identity = (info.st_dev, info.st_ino)
+    if identity in seen:
+        os.close(fd)
+        raise ValueError(f"aliased evidence file: {label}")
+    seen.add(identity)
+    # Native capture is limited to 6000 unknowns; cap bytes generously for
+    # round-trip binary64 entries. Spill snapshots to temp storage, no reread
+    # of externally mutable path between SHA and two CSR passes.
+    max_bytes = 2 * 1024**3
+    with (
+        os.fdopen(fd, "rb") as source,
+        tempfile.SpooledTemporaryFile(max_size=8 * 1024**2) as snapshot,
+    ):
+        if info.st_size > max_bytes:
+            raise ValueError(f"capture too large: {label}")
+        digest = hashlib.sha256()
+        size = 0
+        for chunk in iter(lambda: source.read(1024 * 1024), b""):
+            size += len(chunk)
+            if size > max_bytes:
+                raise ValueError(f"capture too large: {label}")
+            digest.update(chunk)
+            snapshot.write(chunk)
+        actual = digest.hexdigest()
+        if actual != sha:
+            raise ValueError(f"mutated capture file: {label}")
+        snapshot.seek(0)
+        with io.TextIOWrapper(snapshot, encoding="ascii") as stream:
+            if _capture_fingerprint(stream, name, rows, nnz) != fingerprint:
+                raise ValueError(
+                    f"original 4N capture disagrees with native fingerprint: {label}"
+                )
+        return actual
+
+
+def _verified_nonlinear_state(
+    item: dict, method: str, physical: dict, seen_files: set
+) -> bool:
+    """The producer's reported flag is not an independent returned-state proof.
+
+    The known case is already bound to its original HDF5. Revalidate the
+    persisted execution/convergence files using the current strict evaluator.
+    No software proof is credited for missing, aliased or changing evidence.
+    Compare with digests recorded from the exact parsed bytes at V37
+    production. This detects replacement after observation, but is not a
+    signature of the campaign or proof of a physical native solve.
+    """
+    if item["nonlinear_convergence_proven"] is not True:
+        return False
+    reported = item.get("v8_evidence")
+    if (
+        not isinstance(reported, dict)
+        or reported.get("format") != "CFDX-BFS-SCHUR-EVIDENCE/v1"
+        or reported.get("case_sha256") != physical.get("case_sha256")
+        or reported.get("requested_algorithm") != "coupled"
+        or reported.get("requested_schur") != method
+        or reported.get("requested_preconditioner") != _PRECONDITIONER
+        or reported.get("nonlinear_v8_proven") is not True
+        or reported.get("execution_proven") is not True
+    ):
+        return False
+    claimed = reported.get("returned_state_sha256")
+    names = ("execution.json", "convergence.json")
+    if (
+        not isinstance(claimed, dict)
+        or set(claimed) != set(names)
+        or any(
+            not isinstance(value, str) or _SHA256.fullmatch(value) is None
+            for value in claimed.values()
+        )
+    ):
+        return False
+    try:
+        run = _path(item.get("run_dir"), f"returned state {method}")
+        if run.is_symlink() or not run.is_dir():
+            return False
+        paths = tuple(run / name for name in names)
+        # Use hashes before and after the independent verifier, and the same
+        # inode registry as captures/logs/cases. No permissive fallback.
+        limits = (_MAX_EXECUTION_BYTES, _MAX_CONVERGENCE_BYTES)
+        before = [
+            _hash_file(p, f"returned state {method}", seen_files, cap)
+            for p, cap in zip(paths, limits, strict=True)
+        ]
+        if before != [claimed[name] for name in names]:
+            return False
+        case_path = _path(physical.get("case"), f"case {method}")
+        result = validate_bfs_evidence(
+            run,
+            item["exit_code"],
+            algorithm="coupled",
+            schur=method,
+            preconditioner=_PRECONDITIONER,
+            case_sha256=physical["case_sha256"],
+            case_path=case_path,
+        )
+        return (
+            result["nonlinear_v8_proven"] is True
+            and result["execution_proven"] is True
+            and result["returned_state_sha256"] == claimed
+            and [
+                _hash_file(p, f"returned state {method}", set(), cap)
+                for p, cap in zip(paths, limits, strict=True)
+            ]
+            == before
+            and file_sha256(case_path) == physical["case_sha256"]
+        )
+    except (OSError, ValueError, KeyError, TypeError):
+        return False
+
+
 def audit(campaign: dict, require_captures: bool = True) -> dict:
     if type(require_captures) is not bool:
         raise ValueError("require_captures must be a bool")
@@ -362,6 +578,7 @@ def audit(campaign: dict, require_captures: bool = True) -> dict:
     topology = set()
     geometry = set()
     case_paths = set()
+    seen_files: set = set()
     for name in names:
         case = physical[name]
         if (
@@ -383,10 +600,25 @@ def audit(campaign: dict, require_captures: bool = True) -> dict:
             or not case["geometry_hash"]
         ):
             raise ValueError(f"malformed physical case: {name}")
-        _path(case.get("case"), f"case {name}")
+        case_path = _path(case.get("case"), f"case {name}")
         if case["case"] in case_paths:
             raise ValueError("aliased physical case path")
         case_paths.add(case["case"])
+        # The producer's physical signature is derived from the actual HDF5
+        # arrays and settings. Six agreeing metadata strings are not evidence.
+        original_sha = _hash_file(case_path, f"case {name}", seen_files)
+        try:
+            identity = physical_input_identity(case_path)
+        except (OSError, ValueError, KeyError, TypeError, AttributeError) as exc:
+            raise ValueError(
+                f"missing or malformed physical HDF5 input: {name}"
+            ) from exc
+        if (
+            original_sha != case["case_sha256"]
+            or any(case.get(key) != value for key, value in identity.items())
+            or file_sha256(case_path) != original_sha
+        ):
+            raise ValueError(f"stale or rebound physical HDF5 identity: {name}")
         n_cells.add(case["n_cells"])
         n_faces.add(case["n_faces"])
         physical_hashes.add(case["physical_sha256"])
@@ -424,7 +656,6 @@ def audit(campaign: dict, require_captures: bool = True) -> dict:
     elif "operator_fingerprint_v40_comparison" in campaign:
         raise ValueError("fingerprint summary inconsistent with results")
 
-    seen_files: set = set()
     hashes = []
     table = []
     for item in entries:
@@ -478,6 +709,10 @@ def audit(campaign: dict, require_captures: bool = True) -> dict:
                 if capture:
                     raise ValueError(f"incomplete 4N capture: {method}")
             else:
+                if fingerprint is None:
+                    raise ValueError(
+                        f"full 4N capture without native fingerprint: {method}"
+                    )
                 row = {}
                 for key in ("A", "b", "x0"):
                     entry = capture[key]
@@ -489,10 +724,16 @@ def audit(campaign: dict, require_captures: bool = True) -> dict:
                     ):
                         raise ValueError(f"incomplete 4N capture: {method}")
                     path = _path(entry.get("path"), f"capture {method} {key}")
-                    actual = _hash_file(path, f"capture {method} {key}", seen_files)
-                    if actual != entry["sha256"]:
-                        raise ValueError(f"mutated {key} capture file: {method}")
-                    row[key] = actual
+                    row[key] = _verified_capture(
+                        path,
+                        f"capture {method} {key}",
+                        seen_files,
+                        key,
+                        rows,
+                        fingerprint["nnz"],
+                        entry["sha256"],
+                        fingerprint[key],
+                    )
                 hashes.append(row)
 
         log_sha = item.get("log_sha256")
@@ -522,13 +763,16 @@ def audit(campaign: dict, require_captures: bool = True) -> dict:
                 "last_4n_true_relative": true_relative,
                 "4n_linear_iterations": solver_iterations,
                 "4n_linear_solver_converged": solver_converged,
-                "nonlinear_converged": nonlinear,
+                "nonlinear_convergence_reported": nonlinear,
+                "nonlinear_converged": _verified_nonlinear_state(
+                    item, method, physical[method], seen_files
+                ),
                 "6n_jfnk_preconditioner_qualified": False,
             }
         )
 
     if campaign.get("all_six_nonlinear_converged") is not all(
-        row["nonlinear_converged"] for row in table
+        row["nonlinear_convergence_reported"] for row in table
     ):
         raise ValueError("nonlinear summary inconsistent with results")
     same_sha = len(hashes) == 6 and all(
@@ -544,7 +788,7 @@ def audit(campaign: dict, require_captures: bool = True) -> dict:
     elif campaign.get("all_six_identical_original_operator", _MISSING) is not None:
         raise ValueError("operator capture summary inconsistent with results")
     return {
-        "schema": "CFDX-V52-SIX-SCHUR-COMMON-4N-AUDIT/1",
+        "schema": "CFDX-V52-SIX-SCHUR-COMMON-4N-AUDIT/2",
         "n_cells": cells,
         "same_physical_HDF5": True,
         "all_six_same_original_4N_A_b_x0_SHA256": same_sha,
@@ -591,12 +835,19 @@ def _load_campaign(path: Path) -> dict:
 
 def _evidence_paths(campaign: object) -> list[Path]:
     paths = []
+    if isinstance(campaign, dict) and isinstance(campaign.get("cases"), dict):
+        for case in campaign["cases"].values():
+            if isinstance(case, dict) and isinstance(case.get("case"), str):
+                paths.append(Path(case["case"]))
     if isinstance(campaign, dict) and isinstance(campaign.get("results"), list):
         for item in campaign["results"]:
             if not isinstance(item, dict):
                 continue
             if isinstance(item.get("log"), str):
                 paths.append(Path(item["log"]))
+            if isinstance(item.get("run_dir"), str) and item["run_dir"]:
+                run = Path(item["run_dir"])
+                paths.extend((run / "execution.json", run / "convergence.json"))
             capture = item.get("operator_capture")
             if isinstance(capture, dict):
                 for entry in capture.values():

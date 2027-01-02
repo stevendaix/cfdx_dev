@@ -563,6 +563,9 @@ def validate_bfs_evidence(
         "requested_schur": schur,
         "requested_preconditioner": preconditioner,
         "case_sha256": case_sha256,
+        # Hash the exact bytes parsed below; never re-open merely to hash a
+        # possibly different file after accepting an execution certificate.
+        "returned_state_sha256": None,
         "execution_proven": False,
         "nonlinear_v8_proven": False,
         "physical_validation": "NOT_EVALUATED_NO_EXPERIMENTAL_COMPARISON",
@@ -600,18 +603,19 @@ def validate_bfs_evidence(
 
     output_dir = Path(output_dir)
     try:
-        summary = _parse_json(
-            _read_regular(
-                output_dir / "execution.json", "execution", _MAX_EXECUTION_BYTES
-            )
+        execution_bytes = _read_regular(
+            output_dir / "execution.json", "execution", _MAX_EXECUTION_BYTES
         )
-        history = _parse_json(
-            _read_regular(
-                output_dir / "convergence.json",
-                "convergence",
-                _MAX_CONVERGENCE_BYTES,
-            )
+        convergence_bytes = _read_regular(
+            output_dir / "convergence.json", "convergence", _MAX_CONVERGENCE_BYTES
         )
+        proof["returned_state_sha256"] = {
+            "execution.json": hashlib.sha256(execution_bytes).hexdigest(),
+            "convergence.json": hashlib.sha256(convergence_bytes).hexdigest(),
+        }
+        summary = _parse_json(execution_bytes)
+        history = _parse_json(convergence_bytes)
+        del execution_bytes, convergence_bytes
     except (OSError, ValueError) as exc:
         return {
             **proof,

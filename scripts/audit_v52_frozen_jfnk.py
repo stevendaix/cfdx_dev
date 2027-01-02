@@ -10,7 +10,8 @@ scientific ``setprecision(12)`` form, free-text ``reason=`` tail from
 ``global_physical_newton_v52.h``), the exact
 ``COUPLED_MATRIX_FINGERPRINT_V40`` record from
 ``apps/production_solver/main.cpp`` preceding it, and the exact audit JSON
-emitted by ``scripts/audit_v52_six_schur.py``. Anything else -- duplicate
+emitted by ``scripts/audit_v52_six_schur.py`` (schema /2; regenerate old
+/1 reports from the original capture and execution evidence). Anything else -- duplicate
 fields resolved last-wins, missing/reordered/extra fields, coerced numbers
 (``033``, ``+33``, ``3_3``, underflow ``1e-999``), a missing fingerprint
 field credited as identical because ``None == None``, an acceptance flag
@@ -312,7 +313,7 @@ def _validate_audit_4n(audit_4n: object) -> None:
     if set(audit_4n) != expected:
         raise ValueError("missing verified common 4N A,b,x0 capture")
     if (
-        audit_4n["schema"] != "CFDX-V52-SIX-SCHUR-COMMON-4N-AUDIT/1"
+        audit_4n["schema"] != "CFDX-V52-SIX-SCHUR-COMMON-4N-AUDIT/2"
         or audit_4n["status"] != "COMPARABLE_4N_ONLY"
         or audit_4n["same_physical_HDF5"] is not True
         or audit_4n["all_six_same_original_4N_A_b_x0_SHA256"] is not True
@@ -333,6 +334,7 @@ def _validate_audit_4n(audit_4n: object) -> None:
         "last_4n_true_relative",
         "4n_linear_iterations",
         "4n_linear_solver_converged",
+        "nonlinear_convergence_reported",
         "nonlinear_converged",
         "6n_jfnk_preconditioner_qualified",
     }
@@ -344,7 +346,15 @@ def _validate_audit_4n(audit_4n: object) -> None:
             or set(row) != row_keys
             or row["schur"] != method
             or row["6n_jfnk_preconditioner_qualified"] is not False
-            or not isinstance(row["nonlinear_converged"], bool)
+            or type(row["nonlinear_convergence_reported"]) is not bool
+            or type(row["nonlinear_converged"]) is not bool
+            or (
+                row["nonlinear_converged"]
+                and (
+                    not row["nonlinear_convergence_reported"]
+                    or row["execution"] != "EXIT_ZERO"
+                )
+            )
             for row, method in zip(methods, _METHODS_4N, strict=True)
         )
     ):

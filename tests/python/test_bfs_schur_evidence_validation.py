@@ -16,10 +16,11 @@ from pathlib import Path
 
 import pytest
 
-ROOT = Path(__file__).resolve().parents[2]
-sys.path.insert(0, str(ROOT / "scripts"))
-sys.path.insert(0, str(ROOT / "src/cfdx/python"))
+sys.path.insert(0, str(Path(__file__).resolve().parents[2] / "scripts"))
+sys.path.insert(0, str(Path(__file__).resolve().parents[2] / "src/cfdx/python"))
 from qualify_bfs_schur_evidence import strict_load, validate_bfs_evidence
+
+ROOT = Path(__file__).resolve().parents[2]
 
 _NUMERIC_ENTRY_FIELDS = (
     "momentum_residual",
@@ -177,6 +178,44 @@ def test_producer_shaped_evidence_passes(tmp_path):
     got = _gate(tmp_path)
     assert got["nonlinear_v8_proven"] and got["execution_proven"]
     assert got["defects"] == []
+
+
+def test_observed_state_digest_is_of_the_exact_parsed_bytes(tmp_path, monkeypatch):
+    # After the gate has read both files, replace execution.json with a
+    # different still-valid JSON document during parsing. The proof must name
+    # the original bytes it evaluated, not hash the new path afterwards.
+    import qualify_bfs_schur_evidence as gate_module
+
+    _write(tmp_path, _evidence())
+    paths = [tmp_path / "execution.json", tmp_path / "convergence.json"]
+    original = {p.name: hashlib.sha256(p.read_bytes()).hexdigest() for p in paths}
+    parse_original = gate_module._parse_json
+    replaced = False
+
+    def replace_before_parse(payload):
+        nonlocal replaced
+        if not replaced:
+            s, _ = _evidence()
+            s["elapsed_wall_seconds"] = 0.125
+            paths[0].write_text(json.dumps(s))
+            replaced = True
+        return parse_original(payload)
+
+    monkeypatch.setattr(gate_module, "_parse_json", replace_before_parse)
+    got = _gate(tmp_path)
+    assert replaced and got["nonlinear_v8_proven"]
+    assert got["returned_state_sha256"] == original
+    assert (
+        hashlib.sha256(paths[0].read_bytes()).hexdigest() != original["execution.json"]
+    )
+
+
+def test_missing_state_file_has_no_complete_byte_receipt(tmp_path):
+    _write(tmp_path, _evidence())
+    (tmp_path / "convergence.json").unlink()
+    got = _gate(tmp_path)
+    assert not got["nonlinear_v8_proven"]
+    assert got["returned_state_sha256"] is None
 
 
 def _v8(history):

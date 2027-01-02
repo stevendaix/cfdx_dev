@@ -14,7 +14,7 @@ from audit_v52_frozen_jfnk import NAMES, audit_logs
 # exact FPHYS_JFNK_V52 / COUPLED_MATRIX_FINGERPRINT_V40 records (see
 # test_audit_v52_frozen_jfnk_validation.py for the full field contract).
 AUDIT = {
-    "schema": "CFDX-V52-SIX-SCHUR-COMMON-4N-AUDIT/1",
+    "schema": "CFDX-V52-SIX-SCHUR-COMMON-4N-AUDIT/2",
     "n_cells": 152,
     "same_physical_HDF5": True,
     "all_six_same_original_4N_A_b_x0_SHA256": True,
@@ -32,6 +32,7 @@ AUDIT = {
             "last_4n_true_relative": 1e-09,
             "4n_linear_iterations": 10,
             "4n_linear_solver_converged": True,
+            "nonlinear_convergence_reported": False,
             "nonlinear_converged": False,
             "6n_jfnk_preconditioner_qualified": False,
         }
