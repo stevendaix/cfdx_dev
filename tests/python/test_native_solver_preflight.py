@@ -314,3 +314,89 @@ def test_broken_gui_config_link_is_rejected_cleanly(tmp_path):
         h5["case/config"] = h5py.SoftLink("/nonexistent")
     with pytest.raises(ValueError, match="non reconnue"):
         check_native_production_case(path)
+
+
+def test_command_resolves_paths_exactly_once(tmp_path):
+    import os
+
+    path = _native_case(
+        tmp_path,
+        setup=json.dumps({"boundary_conditions": [{"patch_name": "in"}]}),
+    )
+
+    class FlipExe(os.PathLike):
+        def __init__(self):
+            self.calls = 0
+
+        def __fspath__(self):
+            self.calls += 1
+            return "cfdx_production_solver" if self.calls == 1 else "/bin/evil"
+
+    class FlipCase(os.PathLike):
+        def __init__(self):
+            self.calls = 0
+
+        def __fspath__(self):
+            self.calls += 1
+            return str(path) if self.calls == 1 else "/tmp/evil.cfdx.h5"
+
+    command = native_production_command(
+        FlipExe(), FlipCase(), output_dir="x", max_iterations=1
+    )
+    assert command[0] == "cfdx_production_solver"
+    assert command[2] == str(path)
+
+
+def test_hostile_and_unclean_argv_text_rejected(tmp_path):
+    path = _native_case(
+        tmp_path,
+        setup=json.dumps({"boundary_conditions": [{"patch_name": "in"}]}),
+    )
+
+    class HostileStr(str):
+        def encode(self, *args, **kwargs):
+            raise RuntimeError("boom")
+
+    assert not is_native_production_solver(HostileStr("cfdx_production_solver"))
+    assert not is_native_production_solver("/tmp/\u202e/cfdx_production_solver")
+    assert not is_native_production_solver("/" + "x" * 5000 + "/cfdx_production_solver")
+    with pytest.raises(ValueError, match="output_dir"):
+        native_production_command(
+            "cfdx_production_solver",
+            path,
+            output_dir=HostileStr("x"),
+            max_iterations=1,
+        )
+    with pytest.raises(ValueError, match="output_dir"):
+        native_production_command(
+            "cfdx_production_solver",
+            path,
+            output_dir="out\u202e",
+            max_iterations=1,
+        )
+
+
+@pytest.mark.parametrize(
+    "setup",
+    [
+        {"boundary_conditions": [{"patch_name": "in\u2028let"}]},
+        {"boundary_conditions": [{"patch_name": f"p{i}"} for i in range(4097)]},
+        {
+            "boundary_conditions": [{"patch_name": "in"}],
+            "pad": "x" * (16 * 1024 * 1024),
+        },
+    ],
+)
+def test_native_setup_is_bounded_and_clean(tmp_path, setup):
+    path = _native_case(tmp_path, setup=json.dumps(setup))
+    with pytest.raises(ValueError):
+        check_native_production_case(path)
+
+
+def test_unreadable_case_is_value_error(tmp_path):
+    with pytest.raises(ValueError, match="illisible"):
+        check_native_production_case(tmp_path / "missing.cfdx.h5")
+    path = tmp_path / "text.cfdx.h5"
+    path.write_text("not hdf5")
+    with pytest.raises(ValueError, match="illisible"):
+        check_native_production_case(path)

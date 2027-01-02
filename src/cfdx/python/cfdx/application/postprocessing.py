@@ -29,6 +29,13 @@ from typing import Protocol
 
 from ..derived import derived_vector_magnitude
 
+# Bounds mirror the results contracts frontends render this registry
+# alongside: displayed names/ids get the same 1024-char cap and clean-text
+# rules, and collections the same 4096 cap.
+_MAX_TEXT_CHARS = 1024
+_MAX_INPUTS = 4096
+_MAX_SPECS = 4096
+
 
 class FieldDataset(Protocol):
     """Minimal read interface for the dataset a derived field is computed over."""
@@ -53,18 +60,20 @@ def _vector_field(dataset: object, name: str) -> tuple[tuple[float, ...], ...]:
     raw = getter(name)
     if raw is None:
         raise KeyError(name)
-    if not isinstance(raw, (list, tuple)) or not raw:
+    # Exact list/tuple and exact numbers: hostile subclasses crashed
+    # iteration/conversion with a raw RuntimeError.
+    if type(raw) not in (list, tuple) or not raw:
         raise TypeError(f"field {name!r} is not a vector field")
     cells: list[tuple[float, ...]] = []
     for cell in raw:
-        if not isinstance(cell, (list, tuple)):
+        if type(cell) not in (list, tuple):
             raise TypeError(f"field {name!r} is not a vector field")
         components: list[float] = []
         for value in cell:
             # No coercion: a string cell ("345") or numeric strings must not
             # silently become components, and bool is not a velocity.
-            if isinstance(value, bool) or not isinstance(value, (int, float)):
-                raise ValueError(f"field {name!r} must contain finite numbers")  # noqa: TRY004
+            if type(value) not in (int, float):
+                raise ValueError(f"field {name!r} must contain finite numbers")
             try:
                 number = float(value)
             except OverflowError as exc:
@@ -98,11 +107,12 @@ def execute_derived(stable_id: str, dataset: FieldDataset) -> tuple[float, ...]:
     unregistered quantity. The function performs no numerical tolerance checks:
     it is a pure arithmetic helper, and validation is the caller's responsibility.
     """
-    if not isinstance(stable_id, str):
-        raise ValueError("derived stable_id must be a string")  # noqa: TRY004
+    if type(stable_id) is not str:
+        raise ValueError("derived stable_id must be a string")
     spec = _DERIVED_EXECUTABLE.get(stable_id)
     if spec is None:
-        raise KeyError(f"no executable derived field for: {stable_id!r}")
+        # No echo: an unknown id can be arbitrarily long.
+        raise KeyError("no executable derived field for the given stable_id")
     return spec.func(_vector_field(dataset, spec.source_field))
 
 
@@ -124,17 +134,31 @@ _ALLOWED_STATUS = frozenset(
 
 
 def _require_text(value: object, label: str, *, token: bool = False) -> str:
-    if not isinstance(value, str):
-        raise ValueError(f"post-processing {label} must be a string")  # noqa: TRY004
+    # Exact str: a hostile subclass overriding strip/hash crashed
+    # validation and the registry lookups with a raw RuntimeError.
+    if type(value) is not str:
+        raise ValueError(f"post-processing {label} must be a string")
     if not value.strip():
         raise ValueError(f"post-processing {label} must not be empty")
+    if len(value) > _MAX_TEXT_CHARS:
+        raise ValueError(f"post-processing {label} is too long")
     if token and value != value.strip():
         raise ValueError(f"post-processing {label} must not have surrounding space")
     if any(
-        unicodedata.category(char).startswith("C") or (token and char.isspace())
+        unicodedata.category(char).startswith("C")
+        or unicodedata.category(char) in {"Zl", "Zp"}
+        or (token and char.isspace())
         for char in value
     ):
         raise ValueError(f"post-processing {label} must not contain control characters")
+    return value
+
+
+def _require_choice(value: object, label: str, allowed: frozenset[str]) -> str:
+    # Exact str before the set lookup, and no echo of the rejected value
+    # (arbitrarily long, or a hostile __repr__) in the message.
+    if type(value) is not str or value not in allowed:
+        raise ValueError(f"unsupported post-processing {label}")
     return value
 
 
@@ -154,35 +178,19 @@ class PostProcessingSpec:
     def __post_init__(self) -> None:
         _require_text(self.stable_id, "stable_id", token=True)
         _require_text(self.name, "name")
-        if (
-            not isinstance(self.category, str)
-            or self.category not in _ALLOWED_CATEGORIES
-        ):
-            raise ValueError(f"unsupported post-processing category: {self.category!r}")
+        _require_choice(self.category, "category", _ALLOWED_CATEGORIES)
         if self.units is not None:
             _require_text(self.units, "units", token=True)
-        if not isinstance(self.inputs, (list, tuple)):
-            raise ValueError(  # noqa: TRY004
+        if type(self.inputs) not in (list, tuple) or len(self.inputs) > _MAX_INPUTS:
+            raise ValueError(
                 "post-processing inputs must be a list or tuple of strings"
             )
         inputs = tuple(_require_text(item, "input", token=True) for item in self.inputs)
         if len(set(inputs)) != len(inputs):
             raise ValueError("post-processing inputs must be unique")
         object.__setattr__(self, "inputs", inputs)
-        if (
-            not isinstance(self.availability, str)
-            or self.availability not in _ALLOWED_AVAILABILITY
-        ):
-            raise ValueError(
-                f"unsupported post-processing availability: {self.availability!r}"
-            )
-        if (
-            not isinstance(self.validation_status, str)
-            or self.validation_status not in _ALLOWED_STATUS
-        ):
-            raise ValueError(
-                f"unsupported post-processing validation status: {self.validation_status!r}"
-            )
+        _require_choice(self.availability, "availability", _ALLOWED_AVAILABILITY)
+        _require_choice(self.validation_status, "validation status", _ALLOWED_STATUS)
         _require_text(self.computation_owner, "computation_owner", token=True)
 
     def to_dict(self) -> dict[str, object]:
@@ -205,11 +213,15 @@ class PostProcessingRegistry:
     _specs: dict[str, PostProcessingSpec] = field(default_factory=dict)
 
     def __post_init__(self) -> None:
-        if not isinstance(self._specs, dict):
-            raise ValueError("post-processing registry specs must be a dict")  # noqa: TRY004
+        if type(self._specs) is not dict or len(self._specs) > _MAX_SPECS:
+            raise ValueError("post-processing registry specs must be a dict")
         specs: dict[str, PostProcessingSpec] = {}
         for stable_id, spec in self._specs.items():
-            if not isinstance(spec, PostProcessingSpec) or stable_id != spec.stable_id:
+            if (
+                type(stable_id) is not str
+                or not isinstance(spec, PostProcessingSpec)
+                or stable_id != spec.stable_id
+            ):
                 raise ValueError(
                     "post-processing registry keys must match spec stable_ids"
                 )
@@ -225,24 +237,23 @@ class PostProcessingRegistry:
             raise ValueError(
                 f"post-processing stable_id already registered: {spec.stable_id!r}"
             )
+        if len(self._specs) >= _MAX_SPECS:
+            raise ValueError("post-processing registry is full")
         self._specs[spec.stable_id] = spec
 
     def get(self, stable_id: str) -> PostProcessingSpec:
-        if not isinstance(stable_id, str):
-            raise ValueError("post-processing stable_id must be a string")  # noqa: TRY004
+        if type(stable_id) is not str:
+            raise ValueError("post-processing stable_id must be a string")
         try:
             return self._specs[stable_id]
         except KeyError as exc:
-            raise KeyError(
-                f"unknown post-processing capability: {stable_id!r}"
-            ) from exc
+            raise KeyError("unknown post-processing capability") from exc
 
     def all(self) -> tuple[PostProcessingSpec, ...]:
         return tuple(self._specs[key] for key in sorted(self._specs))
 
     def by_category(self, category: str) -> tuple[PostProcessingSpec, ...]:
-        if not isinstance(category, str) or category not in _ALLOWED_CATEGORIES:
-            raise ValueError(f"unsupported post-processing category: {category!r}")
+        _require_choice(category, "category", _ALLOWED_CATEGORIES)
         return tuple(spec for spec in self.all() if spec.category == category)
 
     def available(self) -> tuple[PostProcessingSpec, ...]:
@@ -251,12 +262,21 @@ class PostProcessingRegistry:
     def extend(self, specs: Iterable[PostProcessingSpec]) -> None:
         if isinstance(specs, (str, bytes)):
             raise ValueError("post-processing specs must be an iterable of specs")  # noqa: TRY004
+        # Bounded collection: an unbounded/hostile iterable must not be
+        # materialised whole before the registry cap applies.
+        collected: list[PostProcessingSpec] = []
         try:
-            batch = tuple(specs)
-        except TypeError as exc:
+            for spec in specs:
+                collected.append(spec)
+                if len(self._specs) + len(collected) > _MAX_SPECS:
+                    raise ValueError("post-processing registry is full")
+        except ValueError:
+            raise
+        except Exception as exc:
             raise ValueError(
                 "post-processing specs must be an iterable of specs"
             ) from exc
+        batch = tuple(collected)
         # Validate the whole batch before registering any of it, so a bad
         # or duplicate entry cannot leave a half-extended registry.
         seen: set[str] = set()

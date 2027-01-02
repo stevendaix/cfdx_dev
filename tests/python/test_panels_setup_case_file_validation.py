@@ -358,6 +358,12 @@ class _ListWidget(_Widget):
     def findItems(self, text, _flag=None):
         return [item for item in self._items if item.text() == text]
 
+    def clearSelection(self):
+        pass
+
+    def setCurrentRow(self, row):
+        self._set_current(self._items[row] if 0 <= row < len(self._items) else None)
+
 
 class _TableItem:
     def __init__(self, text=""):
@@ -1129,6 +1135,363 @@ def test_boundary_preset_index_guard_and_signal_blocking_restored():
     panel.boundary_preset.addItem("bool", True)
     panel.boundary_preset.setCurrentText("bool")
     panel._select_boundary_preset()  # bool is not a preset index
+
+
+def test_select_mesh_patch_loads_configured_and_names_unconfigured():
+    # gui.py calls this on every mesh patch pick; it must exist and route
+    # the pick into the Boundaries tab instead of raising AttributeError.
+    case = Case()
+    case.boundaries["inlet"] = {
+        "type": "inlet",
+        "fields": ["pressure"],
+        "scalar_type": "FIXED_VALUE",
+        "value": 2.5,
+        "gradient": 0.0,
+    }
+    panel = _setup_panel(case)
+    panel.tabs.setCurrentIndex(0)
+    panel.select_mesh_patch("inlet")
+    assert panel.tabs.currentIndex() == 2
+    assert panel.boundary_name.text() == "inlet"
+    assert panel.boundary_value.value() == 2.5
+    assert panel.boundary_list.currentItem().text() == "inlet"
+
+    panel.select_mesh_patch("wall-2")  # not configured yet: name it, no commit
+    assert panel.tabs.currentIndex() == 2
+    assert panel.boundary_name.text() == "wall-2"
+    assert panel.boundary_list.currentItem() is None
+    assert "wall-2" not in case.boundaries
+
+    for bad in (None, 42, "   ", ["inlet"]):
+        with pytest.raises((TypeError, ValueError)):
+            panel.select_mesh_patch(bad)
+        assert panel.boundary_name.text() == "wall-2"
+
+
+def test_construction_loads_first_boundary_like_set_case():
+    case = Case()
+    case.boundaries["inlet"] = {
+        "type": "inlet",
+        "fields": ["pressure"],
+        "scalar_type": "FIXED_VALUE",
+        "value": 2.5,
+        "gradient": 0.0,
+    }
+    panel = _setup_panel(case)
+    assert panel.boundary_name.text() == "inlet"
+    assert panel.boundary_value.value() == 2.5
+    assert panel.boundary_list.currentItem().text() == "inlet"
+
+
+def test_initialization_field_mode_round_trips_and_invalid_resets_editors():
+    case = Case()
+    panel = _setup_panel(case)
+    panel.initialization_mode.setCurrentText("field")
+    panel.initialization_field.setText("Usrc")
+    panel._apply_initialization()
+    # Field mode declares no value; storing value=None made the panel
+    # unable to reload its own apply ("value must be a finite number").
+    assert case.physics["initialization"] == {"mode": "field", "field": "Usrc"}
+    reloaded = _setup_panel(case)
+    assert reloaded.initialization_mode.currentText() == "field"
+    assert reloaded.initialization_field.text() == "Usrc"
+    assert "could not be loaded" not in reloaded.validation_summary.text()
+
+    # Legacy stored value=None (written by older panels) still loads.
+    legacy = Case()
+    legacy.physics["initialization"] = {"mode": "field", "field": "U", "value": None}
+    assert _setup_panel(legacy).initialization_mode.currentText() == "field"
+
+    # An invalid stored initialization must not leave the previous case's
+    # editors live: applying them would write stale values into the new case.
+    good = Case()
+    good.physics["initialization"] = {"mode": "uniform", "field": "p", "value": 5.0}
+    panel = _setup_panel(good)
+    for stored in (
+        {"mode": "bogus", "field": "q", "value": 9.0},
+        {"mode": "uniform"},  # missing field/value must not be invented
+        {"mode": "field", "field": "U", "value": 5.0},  # ignored value
+        {"mode": "uniform", "field": "U V", "value": 1.0},
+    ):
+        broken = Case()
+        broken.physics["initialization"] = stored
+        panel.set_case(broken)
+        assert panel.initialization_mode.currentText() == "uniform"
+        assert panel.initialization_field.text() == "U"
+        assert panel.initialization_value.value() == 0.0
+        assert "Initialization could not be loaded" in panel.validation_summary.text()
+
+
+def test_load_errors_combine_and_survive_diagnostics_clear():
+    case = Case()
+    case.physics["incompressible"] = {"enabled": True, "density": "bad"}
+    case.materials["air"] = {"density": "bad"}
+    case.physics["initialization"] = {"mode": "bogus"}
+    panel = _setup_panel(case)
+    summary = panel.validation_summary.text()
+    assert "Physics settings" in summary
+    assert "Material" in summary
+    assert "Initialization" in summary
+    assert not panel.physics_button.isEnabled()
+    # Clearing diagnostics must not claim "no diagnostics" while the
+    # physics apply is still blocked by an unloadable stored model.
+    panel.set_diagnostics([])
+    assert "Physics settings" in panel.validation_summary.text()
+    assert not panel.physics_button.isEnabled()
+    # A diagnostic that switches to an unloadable model keeps both messages.
+    case.physics["energy"] = "not-a-mapping"
+    panel.set_diagnostics(
+        [SetupDiagnostic("error", "E", "energy is broken", "physics.energy.cp")]
+    )
+    assert "energy is broken" in panel.validation_summary.text()
+    assert "Physics settings" in panel.validation_summary.text()
+    # Recovering physics clears only the physics load error.
+    panel.physics_model.setCurrentText("turbulence")
+    assert "Physics settings" not in panel.validation_summary.text()
+    assert "Material" in panel.validation_summary.text()
+
+
+def test_diagnostics_hostile_entries_rejected_before_mutation():
+    panel = _setup_panel()
+    panel.set_diagnostics(
+        [
+            SetupDiagnostic(
+                "error", "X", "density is invalid", "physics.incompressible.density"
+            )
+        ]
+    )
+    summary = panel.validation_summary.text()
+    tooltip = panel.physics_fields["density"].toolTip()
+    assert tooltip
+
+    class _UnhashableSeverity:
+        severity: ClassVar = ["error"]
+        code = "X"
+        message = "m"
+        path = ""
+
+    class _HostileProperty:
+        @property
+        def severity(self):
+            raise RuntimeError("boom")
+
+        code = "X"
+        message = "m"
+        path = ""
+
+    def _raising_generator():
+        yield SetupDiagnostic("error", "X", "m", "")
+        raise RuntimeError("boom-generator")
+
+    for bad in (
+        [_UnhashableSeverity()],
+        [_HostileProperty()],
+        _raising_generator(),
+        "abc",
+        None,
+        [SetupDiagnostic("error", "X", "m", "")] * 4097,
+    ):
+        with pytest.raises((TypeError, ValueError)):
+            panel.set_diagnostics(bad)
+        assert panel.validation_summary.text() == summary
+        assert panel.physics_fields["density"].toolTip() == tooltip
+
+    # A replaced widget is rejected before any feedback is cleared.
+    panel.material_name = object()
+    with pytest.raises(TypeError):
+        panel.set_diagnostics([])
+    assert panel.validation_summary.text() == summary
+    assert panel.physics_fields["density"].toolTip() == tooltip
+
+
+def test_diagnostics_do_not_highlight_wrong_model_material_or_patch():
+    case = Case()
+    case.materials["air"] = {"density": 1.0}
+    case.boundaries["inlet"] = {"type": "inlet", "fields": ["pressure"]}
+    panel = _setup_panel(case)
+    panel.set_diagnostics(
+        [
+            SetupDiagnostic("error", "E", "missing field", "physics.energy.nope"),
+            SetupDiagnostic("error", "E", "other material", "materials.water.density"),
+            SetupDiagnostic("error", "E", "ghost patch", "boundaries.ghost.type"),
+        ]
+    )
+    # None of these targets is on screen; the displayed editors must not
+    # be marked, and the physics model must not switch for a missing field.
+    assert panel.physics_model.currentText() == "incompressible"
+    assert panel.material_density.toolTip() == ""
+    assert panel.boundary_type.toolTip() == ""
+    assert "missing field" in panel.validation_summary.text()
+
+
+def test_hostile_subclasses_do_not_leak_raw_errors():
+    class _BadFloat(float):
+        def __float__(self):
+            raise RuntimeError("boom-float")
+
+    class _BadStr(str):
+        def strip(self, *args):
+            raise RuntimeError("boom-strip")
+
+    class _BadDict(dict):
+        def get(self, *args, **kwargs):
+            raise RuntimeError("boom-get")
+
+        def items(self):
+            raise RuntimeError("boom-items")
+
+    case = Case()
+    case.physics["incompressible"] = {"enabled": True, "density": _BadFloat(1.225)}
+    case.materials["air"] = {"density": _BadFloat(1.225)}
+    case.physics["initialization"] = {
+        "mode": "uniform",
+        "field": _BadStr("U"),
+        "value": 1.0,
+    }
+    panel = _setup_panel(case)  # stored values read through the C slots
+    assert panel.physics_fields["density"].value() == 1.225
+    assert panel.material_density.value() == 1.225
+    assert panel.initialization_field.text() == "U"
+
+    # Dict-subclass sections are snapshotted; applies still land in the case.
+    case = Case()
+    case.physics = _BadDict(incompressible={"enabled": True})
+    case.materials = _BadDict()
+    case.boundaries = _BadDict()
+    panel = _setup_panel(case)
+    panel._apply_physics()
+    assert case.physics["incompressible"]["enabled"] is True
+    panel.material_name.setText("air")
+    panel._apply_material()
+    assert case.materials["air"]["density"] == 1.0
+    panel.boundary_name.setText("inlet")
+    panel._apply_boundary()
+    assert "inlet" in case.boundaries
+
+    # A hostile Case subclass property is a clean rejection, and the
+    # current case survives a failed set_case.
+    class _HostileCase(Case):
+        @property
+        def physics(self):
+            raise RuntimeError("boom-physics")
+
+    panel = _setup_panel(case)
+    with pytest.raises((TypeError, ValueError)):
+        panel.set_case(object.__new__(_HostileCase))
+    assert panel.case is case
+
+
+def test_apply_slots_validate_widgets_case_and_exact_values_before_mutation():
+    case = Case()
+    case.physics["incompressible"] = {"enabled": True, "density": 1.0}
+    panel = _setup_panel(case)
+    changed = []
+    panel.changed.connect(lambda: changed.append(True))
+    panel.physics_fields["density"] = _Label("not an editor")
+    with pytest.raises(TypeError):
+        panel._apply_physics()
+    assert case.physics["incompressible"]["density"] == 1.0
+    assert changed == []
+
+    # A tampered exact-value property must not store inf/nan.
+    panel = _setup_panel(case)
+    panel.changed.connect(lambda: changed.append(True))
+    panel.physics_fields["density"].setProperty("cfdxExactValue", float("inf"))
+    panel._apply_physics()
+    assert case.physics["incompressible"]["density"] == 1.0
+    assert _MessageBox.warnings
+    panel.physics_fields["algorithm"].addItem("")
+    panel.physics_fields["algorithm"].setCurrentText("")
+    panel.physics_fields["density"].setProperty("cfdxExactValue", None)
+    panel._apply_physics()  # empty choice is not a storable algorithm
+    assert case.physics["incompressible"].get("algorithm") != ""
+
+    # Sections replaced after construction: warn, do not crash or mutate.
+    case = Case()
+    panel = _setup_panel(case)
+    panel.changed.connect(lambda: changed.append(True))
+    case.physics = []
+    panel._apply_physics()
+    case.materials = []
+    panel.material_name.setText("air")
+    panel._apply_material()
+    case.boundaries = []
+    panel.boundary_name.setText("inlet")
+    panel._apply_boundary()
+    assert _MessageBox.warnings
+    assert changed == []
+
+
+def test_boundary_name_clean_bounded_and_commit_errors_warn_not_raise():
+    case = Case()
+    panel = _setup_panel(case)
+    changed = []
+    panel.changed.connect(lambda: changed.append(True))
+    for bad_name in ("a\nb", "a" * 257, "a\u200bb"):
+        panel.boundary_name.setText(bad_name)
+        panel._apply_boundary()  # warning, not a raw ValueError from the slot
+        assert case.boundaries == {}
+        assert _MessageBox.warnings
+    assert changed == []
+
+    # Another patch with a non-text name (tampered after construction)
+    # blocks the apply before anything is written or announced.
+    case.boundaries[42] = {"type": "wall"}
+    panel.boundary_name.setText("inlet")
+    panel._apply_boundary()
+    assert "inlet" not in case.boundaries
+    assert changed == []
+
+    # Removing a field from a stored patch whose name cannot be committed
+    # back warns and leaves the stored patch untouched.
+    case = Case()
+    case.boundaries["a\nb"] = {
+        "type": "inlet",
+        "fields": ["pressure", "temperature"],
+        "field_conditions": {
+            "pressure": {"scalar_type": "FIXED_VALUE", "value": 1.0, "gradient": 0.0},
+            "temperature": {
+                "scalar_type": "FIXED_VALUE",
+                "value": 300.0,
+                "gradient": 0.0,
+            },
+        },
+    }
+    panel = _setup_panel(case)
+    panel._load_boundary("a\nb")
+    panel.boundary_matrix.setCurrentCell(0, 0)
+    _MessageBox.answer = _MessageBox.StandardButton.Yes
+    panel._remove_boundary_field()
+    assert case.boundaries["a\nb"]["fields"] == ["pressure", "temperature"]
+    assert _MessageBox.warnings
+
+
+def test_remove_boundary_clears_stale_matrix_and_slots_guard_types():
+    case = Case()
+    case.boundaries["inlet"] = {
+        "type": "inlet",
+        "fields": ["pressure"],
+        "scalar_type": "FIXED_VALUE",
+        "value": 1.0,
+        "gradient": 0.0,
+    }
+    panel = _setup_panel(case)
+    assert panel.boundary_matrix.rowCount() == 1
+    del case.boundaries["inlet"]  # removed behind the panel's back
+    panel._remove_boundary()
+    assert panel.boundary_list.count() == 0
+    assert panel.boundary_matrix.rowCount() == 0
+    assert panel._boundary_matrix_name is None
+
+    with pytest.raises(TypeError):
+        panel._load_boundary(["inlet"])
+    with pytest.raises(TypeError):
+        panel._update_boundary_field_controls(["velocity"])
+    summary = panel.validation_summary.text()
+    with pytest.raises(TypeError):
+        panel._rebuild_physics_fields(["incompressible"])
+    assert panel.validation_summary.text() == summary
+    assert panel.physics_button.isEnabled()
 
 
 # ------------------------------------------------------------ case-file panel

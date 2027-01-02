@@ -148,3 +148,53 @@ def test_setup_schema_rejects_malformed_metadata():
         build_setup_schema(None)
     with pytest.raises(TypeError):
         setup_fields_for_selection(Case(), 17)
+
+
+def test_setup_schema_long_boundary_name_is_unaddressable_not_broken():
+    # A boundary name too long for the field-key contract (Parameter names
+    # cap at 256 chars) must be skipped like dotted names, not exposed as
+    # fields whose value() always raises, nor abort the whole schema.
+    import pytest
+    from cfdx.setup_schema import SetupField
+
+    for length in (240, 300, 1024):
+        case = Case()
+        case.boundaries = {
+            "a" * length: {"type": "wall", "velocity_value": [1.0, 2.0, 3.0]},
+            "inlet": {"type": "inlet", "velocity_value": [4.0, 0.0, 0.0]},
+        }
+        schema = build_setup_schema(case)
+        boundary_keys = {field.key for field in schema.domain("boundaries").fields}
+        assert boundary_keys == {
+            "boundaries.inlet.value_x",
+            "boundaries.inlet.value_y",
+            "boundaries.inlet.value_z",
+        }
+        assert schema.field("boundaries.inlet.value_x").value(case) == 4.0
+    # The longest addressable name still works end to end.
+    case = Case()
+    name = "a" * 236
+    case.boundaries = {name: {"type": "wall", "velocity_value": [1.0, 2.0, 3.0]}}
+    schema = build_setup_schema(case)
+    assert schema.field(f"boundaries.{name}.value_x").value(case) == 1.0
+    # A directly built field key beyond the Parameter name limit is
+    # rejected at construction instead of failing on every value() call.
+    with pytest.raises(ValueError, match="setup field key"):
+        SetupField("k" * 257, "Label", ParameterType.REAL, lambda c: 1.0)
+
+
+def test_setup_schema_solver_reader_fails_closed_on_non_text():
+    import pytest
+
+    case = Case()
+    assert build_setup_schema(case).field("execution.solver").value(case) == ""
+    case.execution.solver = "/opt/cfdx/solver"
+    assert (
+        build_setup_schema(case).field("execution.solver").value(case)
+        == "/opt/cfdx/solver"
+    )
+    # Falsy non-text must not masquerade as "no solver configured".
+    for bad in (False, 0, [], {}):
+        case.execution.solver = bad
+        with pytest.raises(ValueError, match="expected string"):
+            build_setup_schema(case).field("execution.solver").value(case)

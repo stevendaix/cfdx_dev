@@ -268,6 +268,10 @@ def test_workbench_has_stable_docks() -> None:
     assert window._status_marker(WorkflowStatus.NOT_CONFIGURED) == "[ ]"
     assert window.objectName() == ""
     assert window.workflow_tree.objectName() == "workbench.workflow_tree"
+    assert all(
+        window.workflow_tree.topLevelItem(index).isExpanded()
+        for index in range(window.workflow_tree.topLevelItemCount())
+    )
     # READY means the solver has not run yet: Run is not complete.
     assert window.workflow_tree.topLevelItem(1).child(2).text(0).endswith("[ ]")
     assert window.workflow_tree.topLevelItem(0).child(4).text(0).endswith("[ ]")
@@ -344,7 +348,7 @@ def test_workbench_has_stable_docks() -> None:
     or importlib.util.find_spec("pyvistaqt") is None,
     reason="optional GUI stack",
 )
-def test_renderer_patch_pick_selects_shared_mesh_catalog_entry() -> None:
+def test_renderer_patch_pick_selects_shared_mesh_catalog_entry(monkeypatch) -> None:
     from cfdx.gui import create_application
     from cfdx.mesh_model import MeshCatalog, MeshPatch
 
@@ -363,7 +367,15 @@ def test_renderer_patch_pick_selects_shared_mesh_catalog_entry() -> None:
     assert selection.kind == "patch"
     assert selection.label == "wall"
     assert window.mesh_browser.patches.currentItem().text(0).startswith("wall")
-    window.close()
+    plotter = window.view3d.plotter
+    assert not plotter._closed
+    with monkeypatch.context() as context:
+        context.setattr(window, "_confirm_discard_changes", lambda: False)
+        assert not window.close()
+        assert not plotter._closed
+    assert window.close()
+    assert plotter._closed
+    assert not plotter.render_timer.isActive()
     app.quit()
 
 

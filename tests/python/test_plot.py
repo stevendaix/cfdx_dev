@@ -180,3 +180,72 @@ def test_create_metrics_plot_validates_contents(
     history.residuals = residuals  # type: ignore[assignment]
     with pytest.raises((TypeError, ValueError)):
         create_metrics_plot(history)
+
+
+class _LyingMetrics(SolverMetrics):
+    def residual(self, name: str) -> float | None:
+        return 999.0
+
+
+def test_metrics_history_judges_stored_residual_not_override() -> None:
+    # A subclass residual() override must not replace the stored value, and
+    # duplicate mutated pairs resolve last-wins like SolverMetrics itself.
+    history = MetricsHistory()
+    history.append(_LyingMetrics(iteration=1, residuals=(("p", 1.0),)), "p")
+    assert history.residuals == [1.0]
+    mutated = _mutated("residuals", (("p", 1.0), ("p", 2.0)))
+    history.append(mutated, "p")
+    assert history.residuals == [1.0, 2.0]
+
+
+def test_metrics_history_rejects_hostile_metrics_attribute() -> None:
+    class _Hostile(SolverMetrics):
+        @property
+        def iteration(self) -> int:  # type: ignore[override]
+            raise RuntimeError("boom-iteration")
+
+    metrics = object.__new__(_Hostile)
+    object.__setattr__(metrics, "residuals", (("p", 1.0),))
+    history = MetricsHistory()
+    with pytest.raises(TypeError, match="metrics"):
+        history.append(metrics, "p")
+    assert history.iterations == []
+
+
+def test_metrics_history_rejects_junk_already_stored_on_append() -> None:
+    history = MetricsHistory()
+    history.iterations = ["a"]  # type: ignore[list-item]
+    history.residuals = [float("nan")]
+    with pytest.raises((TypeError, ValueError)):
+        history.append(SolverMetrics(iteration=2, residuals=(("p", 1.0),)), "p")
+    assert history.iterations == ["a"]  # type: ignore[comparison-overlap]
+    assert len(history.residuals) == 1
+
+
+def test_metrics_history_normalizes_signed_zero() -> None:
+    import math
+
+    history = MetricsHistory()
+    history.append(_mutated("residuals", (("p", -0.0),)), "p")
+    assert math.copysign(1.0, history.residuals[0]) == 1.0
+
+
+def test_create_metrics_plot_enforces_history_bound() -> None:
+    # Mutated lists longer than max_points must be rejected before the
+    # optional dependency is touched, not plotted without limit.
+    history = MetricsHistory(max_points=2)
+    history.iterations = [0, 1, 2]
+    history.residuals = [1.0, 1.0, 1.0]
+    with pytest.raises(ValueError, match="max_points"):
+        create_metrics_plot(history)
+
+
+def test_create_metrics_plot_rejects_hostile_history_attribute() -> None:
+    class _Hostile(MetricsHistory):
+        @property
+        def iterations(self) -> list[int]:  # type: ignore[override]
+            raise RuntimeError("boom-iterations")
+
+    history = object.__new__(_Hostile)
+    with pytest.raises(TypeError, match="history"):
+        create_metrics_plot(history)

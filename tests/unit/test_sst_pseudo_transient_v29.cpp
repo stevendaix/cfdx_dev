@@ -83,6 +83,35 @@ int main() {
                 EXPECT_NEAR(coeff(q,row,col),coeff(original,row,col),0.);
         }
     });
+    run_case("v29_pseudo_mass_cached_diagonal_must_equal_csr_on_shifted_rows",[]{
+        cfdx::core::Vector old(2,1.);
+        for (double cfl : {0.125,1.,16.}) for (std::size_t row=0; row<2; ++row) {
+            for (double stale : {2.,8.,std::nextafter(row==0 ? 4. : 5.,
+                                                      std::numeric_limits<double>::infinity())}) {
+                auto q=two_cell();q.diagonal[row]=stale;
+                const auto before=q;
+                EXPECT_THROW_WITH(sst_add_local_pseudo_time_v29(q,old,cfl),
+                    std::invalid_argument,"inconsistent assembled diagonal");
+                for (std::size_t i=0;i<2;++i) {
+                    EXPECT_NEAR(q.rhs(i),before.rhs(i),0.);
+                    EXPECT_NEAR(q.diagonal[i],before.diagonal[i],0.);
+                    for (std::size_t j=0;j<2;++j)
+                        EXPECT_NEAR(coeff(q,i,j),coeff(before,i,j),0.);
+                }
+            }
+            // Fixed owner rows are not shifted, so stale cache there is
+            // outside this operation's active-row contract.
+            auto q=two_cell();q.diagonal[row]*=2.;
+            const auto before=q;
+            std::vector<unsigned char> mask(2,0); mask[row]=1;
+            const auto audit=sst_add_local_pseudo_time_v29(q,old,cfl,mask);
+            EXPECT_TRUE(audit.shifted_rows==1 && audit.skipped_wall_rows==1);
+            EXPECT_NEAR(q.rhs(row),before.rhs(row),0.);
+            EXPECT_NEAR(q.diagonal[row],before.diagonal[row],0.);
+            for (std::size_t j=0;j<2;++j)
+                EXPECT_NEAR(coeff(q,row,j),coeff(before,row,j),0.);
+        }
+    });
     run_case("v29_pseudo_mass_large_finite_diagonals_remain_valid",[]{
         auto q=two_cell();
         const double max=std::numeric_limits<double>::max();

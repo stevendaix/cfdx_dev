@@ -1,31 +1,93 @@
-"""V75 independent log countercheck; synthetic self-tests with --log omitted.
+"""Fail-closed V75 BFS152 SST-budget forensic audit.
 
-V75 observes the existing V74 private direction, not a native linear solve.
+Run with --baseline/--log/--output to audit a real BFS152 campaign
+(--any-cycles relaxes the historical pilot shape), or without
+options for falsification tests. V75 observes the existing V74
+private direction, not a native linear solve: no output can
+certify a physical BFS convergence or a native SST transport.
+
+Producer contract (``steady_incompressible_solver.h``,
+``bfs_single_direction_continuation_v74.h``,
+``bfs_sst_budget_forensics_v75.h``): the V75 opt-in requires the
+V74 fixed-direction continuation (hence V72/V71/V69/V68/V65, V70
+disabled; the V74 wall audit stays an independent opt-in). At
+iteration 23 retry 8, the observer runs inside each evaluated
+V74 cycle, before the V74 rows are printed, and emits per cycle
+one contiguous group: ``BFS_SST_ARGMAX_V75`` for k then omega
+(global normalized-residual maxima over the 152 cells), then
+``BFS_SST_BUDGET_V75`` for cell 0 (k, omega) and cell 12
+(k, omega), all ``scientific<<setprecision(12)`` in fixed field
+order. After the V74 cycle rows, exactly one
+``BFS_SST_BUDGET_SUMMARY_V75`` row precedes the V74 summary.
+A cycle failing before its merit evaluation is never observed,
+so it carries no V75 group; the summary still counts it. A
+continuation failing before its first cycle emits no V75 row at
+all, which is indistinguishable from a V74-only log and is not
+V75 evidence. The baseline is the V69 log, exactly as for the
+V72/V73/V74 audits: the candidate with its V75 rows removed must
+pass the hardened V74 audit against that baseline, so the full
+V65/V68/V69/V72(/V73)/V74 history is validated, not merely
+compared. V76 rows are a separate experiment on top of V75 and
+may not appear in either log. Anything else -- duplicated,
+extra or reordered fields, coerced numbers, a budget that does
+not close, broken state sharing or cycle chaining, counters or
+selection contradicting the V74 ledger, a qualification claim,
+symlinked or aliased evidence -- fails closed instead of being
+reinterpreted.
 """
 
 import argparse
 import json
-import math
-import pathlib
+import os
 import sys
-from collections import defaultdict
+from pathlib import Path
 
-TAG = "BFS_SST_BUDGET_V75 "
-REQUIRED = {
+sys.path.insert(0, str(Path(__file__).resolve().parents[2]))
+
+from scripts import audit_bfs_v69_sst_rc_picard as _v69
+from scripts import audit_bfs_v72_fixed_point as _v72
+from tests.python import test_bfs_v74_evidence as _v74
+
+ARGMAX = "BFS_SST_ARGMAX_V75"
+BUDGET = "BFS_SST_BUDGET_V75"
+SUMMARY = "BFS_SST_BUDGET_SUMMARY_V75"
+_TAGS = (ARGMAX, BUDGET, SUMMARY)
+
+# V76 is a separate experiment on top of V75; its rows may not
+# appear in either log of a V75 comparison.
+_FORBIDDEN = ("BFS_SST_BLOCK_V76",)
+
+_CELLS = (0, 12)
+_EQUATIONS = ("k", "omega")
+# Producer term names in the budget row; the dominant-term label
+# for the cross term is "cross_diffusion" (header label list),
+# not the field prefix "cross".
+_TERMS = ("convection", "diffusion", "production", "destruction", "cross")
+_LABELS = ("convection", "diffusion", "production", "destruction", "cross_diffusion")
+_ARGMAX_FIELDS = (
     "iteration",
+    "cycle",
+    "equation",
+    "before_cell",
+    "after_cell",
+    "before_abs",
+    "after_abs",
+    "source_cells_probed",
+    "committed",
+    "qualified",
+)
+_BUDGET_FIELDS = (
+    "iteration",
+    "retry",
     "cycle",
     "cell",
     "equation",
     "raw_before",
     "raw_after",
     "raw_delta",
+    *(f"{term}_{side}" for term in _TERMS for side in ("before", "after", "delta")),
     "terms_delta_sum",
     "closure_error",
-    "convection_delta",
-    "diffusion_delta",
-    "production_delta",
-    "destruction_delta",
-    "cross_delta",
     "largest_abs_delta",
     "k_before",
     "k_after",
@@ -37,439 +99,508 @@ REQUIRED = {
     "rAUx_after",
     "phi3_before",
     "phi3_after",
+    "normalized_before",
+    "normalized_after",
     "trace_selected",
     "independently_closed",
+    "limiter_branches_captured",
     "private_trial",
     "committed",
     "qualified",
-    "limiter_branches_captured",
-    "normalized_before",
-    "normalized_after",
-}
-PIECES = ("convection", "diffusion", "production", "destruction", "cross")
+)
+_SUMMARY_FIELDS = (
+    "iteration",
+    "cycles",
+    "private_accepted",
+    "status",
+    "native_momentum",
+    "native_sst",
+    "committed",
+    "qualified",
+)
+_STATE_FIELDS = (
+    "k_before",
+    "k_after",
+    "omega_before",
+    "omega_after",
+    "nut_before",
+    "nut_after",
+    "rAUx_before",
+    "rAUx_after",
+    "phi3_before",
+    "phi3_after",
+)
+# Producer closure gate (bfs_compare_sst_budget_v75 defaults).
+_CLOSURE_ATOL = 1e-12
+_CLOSURE_RTOL = 1e-8
 
 
-def check_close(a, b, scale=0.0, atol=1e-12, rtol=1e-8):
-    return abs(a - b) <= atol + rtol * max(abs(a), abs(b), scale)
+def _identity(value, expected, scale, field):
+    """Printed arithmetic identity within rounding of the tokens.
+
+    Each ``setprecision(12)`` token rounds by at most half a
+    mantissa ulp (relative 5e-13); an identity over a handful of
+    tokens therefore holds to ~1e-11 of its scale, and anything
+    further off is a falsified ledger, not print rounding.
+    """
+    if abs(value - expected) > 1e-11 * scale + 1e-300:
+        raise ValueError(f"V75 {field} contradicts its terms")
 
 
-def records(log):
-    out = []
-    for line in log.splitlines():
-        if not line.startswith(TAG):
-            continue
-        d = {}
-        for pair in line[len(TAG) :].split():
-            if "=" not in pair:
-                raise ValueError("unparsed evidence item")
-            k, v = pair.split("=", 1)
-            if k in d:
-                raise ValueError("duplicate evidence key")
-            d[k] = v
-        if not REQUIRED <= d.keys():
-            raise ValueError("missing V75 evidence fields")
-        for k in REQUIRED - {"equation", "largest_abs_delta"}:
-            x = float(d[k])
-            if not math.isfinite(x):
-                raise ValueError("nonfinite V75 evidence")
-        if d["equation"] not in ("k", "omega"):
-            raise ValueError("invalid SST equation name")
-        if d["largest_abs_delta"] not in (*PIECES, "none"):
-            raise ValueError("invalid dominant term")
-        for f in ("private_trial", "independently_closed"):
-            if d[f] != "1":
-                raise ValueError("V75 is not a closed private diagnostic")
-        for f in ("committed", "qualified", "limiter_branches_captured"):
-            if d[f] != "0":
-                raise ValueError("V75 falsely claimed production certification")
-        out.append(d)
-    return out
+def _argmax(line, cycle, equation):
+    raw = _v69._fields(line, ARGMAX, _ARGMAX_FIELDS)
+    if (
+        raw["iteration"] != "23"
+        or raw["cycle"] != str(cycle)
+        or raw["equation"] != equation
+        or raw["source_cells_probed"] != "0,12"
+        or raw["committed"] != "0"
+        or raw["qualified"] != "0"
+    ):
+        raise ValueError("V75 argmax outside its bounded pilot")
+    return {
+        "before_cell": _v69._count(raw["before_cell"], "before_cell", 151),
+        "after_cell": _v69._count(raw["after_cell"], "after_cell", 151),
+        "before_abs": _v69._scientific(
+            raw["before_abs"], "before_abs", nonnegative=True
+        ),
+        "after_abs": _v69._scientific(raw["after_abs"], "after_abs", nonnegative=True),
+        "tokens": raw,
+    }
 
 
-def verify(log, historical_pilot=True):
-    items = records(log)
-    if not items:
-        raise ValueError("no V75 evidence")
-    groups = defaultdict(dict)
-    for d in items:
-        key = (int(d["iteration"]), int(d["cycle"]), int(d["cell"]))
-        if d["equation"] in groups[key]:
-            raise ValueError("duplicate V75 equation row")
-        groups[key][d["equation"]] = d
-
-        def get(k, row=d):
-            return float(row[k])
-
-        pieces = []
-        for k in PIECES:
-            previous = "cross_before" if k == "cross" else k + "_before"
-            current = "cross_after" if k == "cross" else k + "_after"
-            # When auditing a real log, before/after terms must both exist.
-            if previous not in d or current not in d:
-                raise ValueError("missing before/after SST source terms")
-            delta = get(k + "_delta")
-            if not check_close(get(current) - get(previous), delta):
-                raise ValueError("term difference does not match raw before/after")
-            pieces.append(delta)
-        raw_delta = get("raw_after") - get("raw_before")
-        if not check_close(raw_delta, get("raw_delta")):
-            raise ValueError("physical raw delta mismatch")
-        if not check_close(sum(pieces), get("terms_delta_sum"), sum(map(abs, pieces))):
-            raise ValueError("SST budget sum corrupted")
-        if not check_close(
-            get("terms_delta_sum") - get("raw_delta"), get("closure_error")
-        ):
-            raise ValueError("SST budget signed closure error corrupted")
-        if not check_close(
-            get("terms_delta_sum"), get("raw_delta"), sum(map(abs, pieces))
-        ):
-            raise ValueError("SST physical budget did not close")
-        dominant = max(range(5), key=lambda i: abs(pieces[i]))
-        expected = PIECES[dominant] if abs(pieces[dominant]) > 0 else "none"
-        if d["largest_abs_delta"] != expected:
-            raise ValueError("dominant SST contribution field corrupted")
-        for field in ("k", "omega", "nut", "rAUx", "phi3"):
-            if field in ("k", "omega", "nut") and get(field + "_before") < 0:
-                raise ValueError("negative physical quantity")
-            if field == "omega" and get(field + "_before") <= 0:
-                raise ValueError("nonpositive omega")
-            if field == "rAUx" and get(field + "_before") <= 0:
-                raise ValueError("nonpositive momentum inverse diagonal")
-    for key, two in groups.items():
-        if set(two) != {"k", "omega"}:
-            raise ValueError("missing k or omega budget")
-        d = two["k"]
-        e = two["omega"]
-        for k in (
-            "trace_selected",
-            "phi3_before",
-            "phi3_after",
-            "rAUx_before",
-            "rAUx_after",
-            "nut_before",
-            "nut_after",
-            "k_before",
-            "k_after",
-            "omega_before",
-            "omega_after",
-        ):
-            if d[k] != e[k]:
-                raise ValueError("k and omega do not share the same state")
-    for cycle in {key[1] for key in groups}:
-        cells = {key[2] for key in groups if key[1] == cycle}
-        if cells != {0, 12}:
-            raise ValueError("V75 must cover both sensitive cells")
-    if historical_pilot:
-        if {key[0] for key in groups} != {23}:
-            raise ValueError("V74 pilot iteration 23 missing")
-        if {key[1] for key in groups} != {1, 2}:
-            raise ValueError("V74 pilot needs both cycles")
-        for key, eqs in groups.items():
-            chosen = eqs["k"]["trace_selected"]
-            if chosen != ("1" if key[1] == 1 else "0"):
-                raise ValueError("V74 accepted/rejected path was changed")
-    # Complete-domain maxima distinguish a truly local cause (cells 0/12)
-    # from a larger residual elsewhere in the BFS152 mesh.
-    max_rows = {}
-    for line in log.splitlines():
-        if not line.startswith("BFS_SST_ARGMAX_V75 "):
-            continue
-        parts = dict(piece.split("=", 1) for piece in line.split()[1:] if "=" in piece)
-        required = {
-            "iteration",
-            "cycle",
-            "equation",
-            "before_cell",
-            "after_cell",
-            "before_abs",
-            "after_abs",
-            "source_cells_probed",
-            "committed",
-            "qualified",
-        }
-        if not required <= parts.keys():
-            raise ValueError("incomplete V75 global SST maximum")
-        key = (int(parts["iteration"]), int(parts["cycle"]), parts["equation"])
-        if key in max_rows:
-            raise ValueError("duplicate global SST maximum")
-        if (
-            not 0 <= int(parts["before_cell"]) < 152
-            or not 0 <= int(parts["after_cell"]) < 152
-        ):
-            raise ValueError("invalid SST argmax cell")
-        if not all(
-            math.isfinite(float(parts[k])) and float(parts[k]) >= 0
-            for k in ("before_abs", "after_abs")
-        ):
-            raise ValueError("invalid SST argmax magnitude")
-        if (
-            parts["source_cells_probed"] != "0,12"
-            or parts["committed"] != "0"
-            or parts["qualified"] != "0"
-        ):
-            raise ValueError("V75 argmax certification falsified")
-        max_rows[key] = parts
-    if set(max_rows) != {
-        (key[0], key[1], eq) for key in groups for eq in ("k", "omega")
-    }:
-        raise ValueError("missing global SST argmax for an observed cycle")
-    # Independent cross-check against the already-existing V74 acceptance
-    # ledger. A self-consistent forged SST ledger is not sufficient.
-    v74 = {}
-    for line in log.splitlines():
-        if not line.startswith("BFS_FIXED_DIRECTION_V74 "):
-            continue
-        parts = dict(piece.split("=", 1) for piece in line.split()[1:] if "=" in piece)
-        if (
-            not {
-                "iteration",
-                "cycle",
-                "selected",
-                "phi3_before",
-                "phi3_after",
-                "rAU0_before",
-                "rAU0_after",
-                "rAU12_before",
-                "rAU12_after",
-                "nut0_before",
-                "nut0_after",
-                "nut12_before",
-                "nut12_after",
-                "k_before",
-                "k_after",
-                "omega_before",
-                "omega_after",
-            }
-            <= parts.keys()
-        ):
-            raise ValueError("incomplete V74 reference ledger")
-        key = (int(parts["iteration"]), int(parts["cycle"]))
-        if key in v74:
-            raise ValueError("duplicate V74 reference cycle")
-        v74[key] = parts
-    if not v74:
-        raise ValueError("missing independent V74 stage ledger")
-    for key, eqs in groups.items():
-        stage = v74.get(key[:2])
-        if stage is None:
-            raise ValueError("V75 row has no corresponding V74 cycle")
-        d = eqs["k"]
-        e = eqs["omega"]
-        if d["trace_selected"] != stage["selected"]:
-            raise ValueError("V75 selection differs from V74")
-        cell = key[2]
-        for prop, stageprop in (
-            ("phi3_before", "phi3_before"),
-            ("phi3_after", "phi3_after"),
-            ("rAUx_before", f"rAU{cell}_before"),
-            ("rAUx_after", f"rAU{cell}_after"),
-            ("nut_before", f"nut{cell}_before"),
-            ("nut_after", f"nut{cell}_after"),
-            ("normalized_before", "k_before"),
-            ("normalized_after", "k_after"),
-        ):
-            if not check_close(float(d[prop]), float(stage[stageprop])):
-                raise ValueError("V75 snapshot does not match independent V74 state")
-        for prop, stageprop in (
-            ("normalized_before", "omega_before"),
-            ("normalized_after", "omega_after"),
-        ):
-            if not check_close(float(e[prop]), float(stage[stageprop])):
-                raise ValueError("V75 omega norm differs from V74")
-    if set(v74) != {(k[0], k[1]) for k in groups}:
-        raise ValueError("V74/V75 observation set differs")
-    summaries = [
-        line
-        for line in log.splitlines()
-        if line.startswith("BFS_SST_BUDGET_SUMMARY_V75 ")
-    ]
-    if len(summaries) != 1:
-        raise ValueError("exactly one V75 diagnostic summary required")
-    summary = dict(
-        pair.split("=", 1) for pair in summaries[0].split()[1:] if "=" in pair
+def _budget(line, cycle, cell, equation, selected):
+    raw = _v69._fields(line, BUDGET, _BUDGET_FIELDS)
+    if (
+        raw["iteration"] != "23"
+        or raw["retry"] != "8"
+        or raw["cycle"] != str(cycle)
+        or raw["cell"] != str(cell)
+        or raw["equation"] != equation
+        or raw["independently_closed"] != "1"
+        or raw["limiter_branches_captured"] != "0"
+        or raw["private_trial"] != "1"
+        or raw["committed"] != "0"
+        or raw["qualified"] != "0"
+    ):
+        raise ValueError("V75 budget outside its bounded pilot")
+    if _v69._flag(raw["trace_selected"], "trace_selected") != (selected):
+        raise ValueError("V75 selection differs from V74")
+    row = {"tokens": raw}
+    for name in (
+        "raw_before",
+        "raw_after",
+        "raw_delta",
+        *(f"{term}_{side}" for term in _TERMS for side in ("before", "after", "delta")),
+        "terms_delta_sum",
+        "closure_error",
+        "phi3_before",
+        "phi3_after",
+        "rAUx_before",
+        "rAUx_after",
+    ):
+        row[name] = _v69._scientific(raw[name], name)
+    for name in (
+        "k_before",
+        "k_after",
+        "omega_before",
+        "omega_after",
+        "nut_before",
+        "nut_after",
+        "normalized_before",
+        "normalized_after",
+    ):
+        row[name] = _v69._scientific(raw[name], name, nonnegative=True)
+    # Producer state validation, before and after alike.
+    if row["omega_before"] == 0.0 or row["omega_after"] == 0.0:
+        raise ValueError("V75 omega evidence is not positive")
+    if row["rAUx_before"] <= 0.0 or row["rAUx_after"] <= 0.0:
+        raise ValueError("V75 rAUx evidence is not positive")
+    # The k row carries no cross-diffusion source on the
+    # producer; its cross term is identically zero.
+    if equation == "k" and any(
+        row[f"cross_{side}"] != 0.0 for side in ("before", "after", "delta")
+    ):
+        raise ValueError("V75 k budget carries a cross term")
+    deltas = []
+    for term in _TERMS:
+        before = row[f"{term}_before"]
+        after = row[f"{term}_after"]
+        delta = row[f"{term}_delta"]
+        _identity(
+            delta,
+            after - before,
+            max(abs(before), abs(after), abs(delta)),
+            f"{term}_delta",
+        )
+        deltas.append(delta)
+    _identity(
+        row["raw_delta"],
+        row["raw_after"] - row["raw_before"],
+        max(abs(row["raw_before"]), abs(row["raw_after"]), abs(row["raw_delta"])),
+        "raw_delta",
+    )
+    sum_abs = sum(abs(delta) for delta in deltas)
+    _identity(
+        row["terms_delta_sum"],
+        sum(deltas),
+        max(sum_abs, abs(row["terms_delta_sum"])),
+        "terms_delta_sum",
+    )
+    _identity(
+        row["closure_error"],
+        row["terms_delta_sum"] - row["raw_delta"],
+        max(
+            sum_abs,
+            abs(row["terms_delta_sum"]),
+            abs(row["raw_delta"]),
+            abs(row["closure_error"]),
+        ),
+        "closure_error",
+    )
+    # The producer throws unless the budget closes at its own
+    # gate; a printed ledger beyond it was never emitted.
+    scale = max(
+        abs(row["terms_delta_sum"]),
+        abs(row["raw_delta"]),
+        sum_abs,
     )
     if (
-        summary.get("status") != "forensic_only"
-        or summary.get("committed") != "0"
-        or summary.get("qualified") != "0"
-        or summary.get("native_momentum") != "0"
-        or summary.get("native_sst") != "0"
+        abs(row["closure_error"])
+        > (_CLOSURE_ATOL + _CLOSURE_RTOL * scale) * (1 + 2e-12) + 1e-300
+    ):
+        raise ValueError("V75 SST budget did not close")
+    largest = max(abs(delta) for delta in deltas)
+    if largest == 0.0:
+        if raw["largest_abs_delta"] != "none":
+            raise ValueError("V75 dominant term contradicts its deltas")
+    elif raw["largest_abs_delta"] not in _LABELS or (
+        abs(deltas[_LABELS.index(raw["largest_abs_delta"])]) < largest * (1 - 2e-12)
+    ):
+        raise ValueError("V75 dominant term contradicts its deltas")
+    return row
+
+
+def _summary(line):
+    raw = _v69._fields(line, SUMMARY, _SUMMARY_FIELDS)
+    if (
+        raw["iteration"] != "23"
+        or raw["status"] != "forensic_only"
+        or raw["native_momentum"] != "0"
+        or raw["native_sst"] != "0"
+        or raw["committed"] != "0"
+        or raw["qualified"] != "0"
     ):
         raise ValueError("V75 summary falsely claimed native certification")
-    if int(summary.get("cycles", "-1")) != len({k[1] for k in groups}):
-        raise ValueError("V75 summary cycle count differs from actual evidence")
-    if int(summary.get("private_accepted", "-1")) != sum(
-        eqs["k"]["trace_selected"] == "1" for k, eqs in groups.items() if k[2] == 0
+    return {
+        "cycles": _v69._count(raw["cycles"], "cycles", 8, 1),
+        "private_accepted": _v69._count(raw["private_accepted"], "private_accepted", 8),
+    }
+
+
+def audit(baseline, log, historical_pilot=True):
+    """Audit a V75 candidate log against its V69 baseline log."""
+    if not isinstance(historical_pilot, bool):
+        raise TypeError("historical_pilot must be a bool")
+    base_lines = _v69._lines(baseline, "baseline log")
+    cand_lines = _v69._lines(log, "experimental log")
+    for lines in (base_lines, cand_lines):
+        if any(marker in line for line in lines for marker in _FORBIDDEN):
+            raise ValueError("V76 evidence in V75 comparison")
+    if any(tag in line for line in base_lines for tag in _TAGS):
+        raise ValueError("baseline must not carry V75 probes")
+    block = []
+    for index, line in enumerate(cand_lines):
+        present = [tag for tag in _TAGS if tag in line]
+        if not present:
+            continue
+        if (
+            len(present) != 1
+            or line.count(present[0]) != 1
+            or not line.startswith(present[0] + " ")
+        ):
+            raise ValueError("malformed V75 evidence placement")
+        block.append(index)
+    if not block:
+        raise ValueError("no V75 evidence")
+    stripped_lines = [
+        line for index, line in enumerate(cand_lines) if index not in set(block)
+    ]
+    stripped = "\n".join(stripped_lines)
+    # The wall audit is an independent opt-in; V75 requires the
+    # fixed direction only, so a wall block is validated when
+    # present but never required here.
+    _v74.audit(baseline, stripped, require_wall=False)
+    v74_rows = [
+        (index, line)
+        for index, line in enumerate(cand_lines)
+        if line.startswith(_v74.ROW + " ")
+    ]
+    v74_summaries = [line for line in cand_lines if line.startswith(_v74.SUMMARY + " ")]
+    if not v74_rows or len(v74_summaries) != 1:
+        raise ValueError("V75 without its V74 fixed direction")
+    cycles = [_v74._row(line, index + 1) for index, (_, line) in enumerate(v74_rows)]
+    v74_summary = _v74._summary(v74_summaries[0])
+    if v74_summary["rejected"]:
+        raise ValueError("V75 rows under a rejected V74 summary")
+    summaries = [
+        index for index in block if cand_lines[index].startswith(SUMMARY + " ")
+    ]
+    observed = [index for index in block if index not in summaries]
+    if len(summaries) != 1:
+        raise ValueError("exactly one V75 summary required")
+    # Producer placement: observer groups immediately before the
+    # V74 rows, the V75 summary immediately after them and
+    # before the V74 summary.
+    first_row = v74_rows[0][0]
+    last_row = v74_rows[-1][0]
+    if (
+        summaries[0] != last_row + 1
+        or (cand_lines[summaries[0] + 1] if summaries[0] + 1 < len(cand_lines) else "")
+        != v74_summaries[0]
     ):
-        raise ValueError("V75 summary acceptance count differs")
+        raise ValueError("V75 summary is misplaced")
+    if observed and observed != list(range(first_row - len(observed), first_row)):
+        raise ValueError("V75 observer rows are not contiguous before the V74 rows")
+    summary = _summary(cand_lines[summaries[0]])
+    selected = sum(row["selected"] for row in cycles)
+    if (
+        summary["cycles"] != len(cycles)
+        or summary["private_accepted"] != selected
+        or summary["cycles"] != v74_summary["cycles"]
+        or summary["private_accepted"] != v74_summary["private_accepted"]
+    ):
+        raise ValueError("V75 summary contradicts its cycles")
+    evaluated = [index for index, row in enumerate(cycles) if row["evaluated"]]
+    if len(observed) != 6 * len(evaluated):
+        raise ValueError("V75 observer group missing or partial")
+    groups = {}
+    position = 0
+    for index in evaluated:
+        cycle = index + 1
+        group = {"argmax": {}, "budget": {}}
+        for equation in _EQUATIONS:
+            line = cand_lines[observed[position]]
+            position += 1
+            if not line.startswith(ARGMAX + " "):
+                raise ValueError("V75 argmax out of order")
+            group["argmax"][equation] = _argmax(line, cycle, equation)
+        for cell in _CELLS:
+            for equation in _EQUATIONS:
+                line = cand_lines[observed[position]]
+                position += 1
+                if not line.startswith(BUDGET + " "):
+                    raise ValueError("V75 budget out of order")
+                group["budget"][(cell, equation)] = _budget(
+                    line,
+                    cycle,
+                    cell,
+                    equation,
+                    cycles[index]["selected"],
+                )
+        groups[cycle] = group
+    for cycle, group in groups.items():
+        v74_tokens = cycles[cycle - 1]["tokens"]
+        for cell in _CELLS:
+            rows = {
+                equation: group["budget"][(cell, equation)] for equation in _EQUATIONS
+            }
+            # k and omega rows of one cell share the same state,
+            # printed from the same doubles.
+            for name in _STATE_FIELDS:
+                if rows["k"]["tokens"][name] != (rows["omega"]["tokens"][name]):
+                    raise ValueError("V75 k/omega rows do not share one state")
+            # Cross-check against the independent V74 ledger:
+            # same doubles, same printed tokens.
+            for name, stage in (
+                ("phi3_before", "phi3_before"),
+                ("phi3_after", "phi3_after"),
+                ("rAUx_before", f"rAU{cell}_before"),
+                ("rAUx_after", f"rAU{cell}_after"),
+                ("nut_before", f"nut{cell}_before"),
+                ("nut_after", f"nut{cell}_after"),
+            ):
+                if rows["k"]["tokens"][name] != v74_tokens[stage]:
+                    raise ValueError("V75 snapshot differs from the V74 state")
+            for equation in _EQUATIONS:
+                for side in ("before", "after"):
+                    if (
+                        rows[equation]["tokens"][f"normalized_{side}"]
+                        != v74_tokens[f"{equation}_{side}"]
+                    ):
+                        raise ValueError(
+                            "V75 normalized block differs from the V74 ledger"
+                        )
+        # Both cells share the interface flux and, per equation,
+        # the global normalized block.
+        for name in ("phi3_before", "phi3_after"):
+            if (
+                group["budget"][(0, "k")]["tokens"][name]
+                != (group["budget"][(12, "k")]["tokens"][name])
+            ):
+                raise ValueError("V75 cells do not share phi3")
+        for equation in _EQUATIONS:
+            for side in ("before", "after"):
+                if (
+                    group["budget"][(0, equation)]["tokens"][f"normalized_{side}"]
+                    != group["budget"][(12, equation)]["tokens"][f"normalized_{side}"]
+                ):
+                    raise ValueError("V75 cells do not share the normalized block")
+    # A selected cycle's trial state is the next cycle's before
+    # state, for the budget rows and the argmax alike.
+    for cycle in sorted(groups):
+        if cycle + 1 not in groups:
+            continue
+        if not cycles[cycle - 1]["selected"]:
+            raise ValueError("V75 continued after a rejected cycle")
+        current = groups[cycle]
+        following = groups[cycle + 1]
+        for equation in _EQUATIONS:
+            if (
+                current["argmax"][equation]["tokens"]["after_cell"]
+                != following["argmax"][equation]["tokens"]["before_cell"]
+                or current["argmax"][equation]["tokens"]["after_abs"]
+                != following["argmax"][equation]["tokens"]["before_abs"]
+            ):
+                raise ValueError("V75 argmax does not chain across cycles")
+        for cell in _CELLS:
+            for equation in _EQUATIONS:
+                before = following["budget"][(cell, equation)]
+                after = current["budget"][(cell, equation)]
+                for name in (
+                    "raw",
+                    *_TERMS,
+                    "k",
+                    "omega",
+                    "nut",
+                    "rAUx",
+                    "phi3",
+                    "normalized",
+                ):
+                    if (
+                        before["tokens"][f"{name}_before"]
+                        != (after["tokens"][f"{name}_after"])
+                    ):
+                        raise ValueError(
+                            "V75 cycle does not start where the previous ended"
+                        )
+    if historical_pilot and (
+        len(cycles) != 2
+        or not all(row["evaluated"] for row in cycles)
+        or [row["selected"] for row in cycles] != [True, False]
+    ):
+        raise ValueError("V75 historical pilot shape changed")
     return {
         "ok": True,
-        "equation_records": len(items),
-        "observations": len(groups),
-        "cycles": sorted({k[1] for k in groups}),
+        "equation_records": 4 * len(groups),
+        "observations": 2 * len(groups),
+        "cycles": sorted(groups),
         "native_certified": False,
     }
 
 
-def fixture():
-    def entry(cycle, cell, equation):
-        terms = {
-            "convection": 2.0,
-            "diffusion": -1.0,
-            "production": -3.0,
-            "destruction": 1.0,
-            "cross": 0.5,
-        }
-        updates = {
-            "convection": -0.5,
-            "diffusion": 0.5,
-            "production": 1.0,
-            "destruction": -0.5,
-            "cross": 0.2,
-        }
-        raw_before = sum(terms.values())
-        raw_after = raw_before + sum(updates.values())
-        d = {
-            "iteration": 23,
-            "cycle": cycle,
-            "cell": cell,
-            "equation": equation,
-            "raw_before": raw_before,
-            "raw_after": raw_after,
-            "raw_delta": raw_after - raw_before,
-            "terms_delta_sum": sum(updates.values()),
-            "closure_error": 0.0,
-            "largest_abs_delta": "production",
-            "k_before": 0.2,
-            "k_after": 0.21,
-            "omega_before": 2.0,
-            "omega_after": 2.01,
-            "nut_before": 0.03,
-            "nut_after": 0.028,
-            "rAUx_before": 500.0,
-            "rAUx_after": 510.0,
-            "phi3_before": 3e-4,
-            "phi3_after": 2.9e-4,
-            "normalized_before": 1e-5,
-            "normalized_after": 2e-5,
-            "trace_selected": 1 if cycle == 1 else 0,
-            "private_trial": 1,
-            "independently_closed": 1,
-            "committed": 0,
-            "qualified": 0,
-            "limiter_branches_captured": 0,
-        }
-        for key, val in terms.items():
-            kk = "cross" if key == "cross" else key
-            d[kk + "_before"] = val
-            d[kk + "_after"] = val + updates[key]
-            d[kk + "_delta"] = updates[key]
-        return TAG + " ".join(f"{k}={v}" for k, v in d.items())
-
-    lines = [
-        entry(c, cell, e) for c in (1, 2) for cell in (0, 12) for e in ("k", "omega")
-    ]
-    for cycle in (1, 2):
-        for equation in ("k", "omega"):
-            parts = {
-                "iteration": 23,
-                "cycle": cycle,
-                "equation": equation,
-                "before_cell": 0,
-                "after_cell": 12,
-                "before_abs": 1e-5,
-                "after_abs": 2e-5,
-                "source_cells_probed": "0,12",
-                "committed": 0,
-                "qualified": 0,
-            }
-            lines.append(
-                "BFS_SST_ARGMAX_V75 " + " ".join(f"{k}={v}" for k, v in parts.items())
-            )
-        v74 = {
-            "iteration": 23,
-            "cycle": cycle,
-            "selected": 1 if cycle == 1 else 0,
-            "phi3_before": 3e-4,
-            "phi3_after": 2.9e-4,
-            "rAU0_before": 500.0,
-            "rAU0_after": 510.0,
-            "rAU12_before": 500.0,
-            "rAU12_after": 510.0,
-            "nut0_before": 0.03,
-            "nut0_after": 0.028,
-            "nut12_before": 0.03,
-            "nut12_after": 0.028,
-            "k_before": 1e-5,
-            "k_after": 2e-5,
-            "omega_before": 1e-5,
-            "omega_after": 2e-5,
-        }
-        lines.append(
-            "BFS_FIXED_DIRECTION_V74 " + " ".join(f"{k}={v}" for k, v in v74.items())
-        )
-    lines.append(
-        "BFS_SST_BUDGET_SUMMARY_V75 iteration=23 cycles=2 private_accepted=1 "
-        "status=forensic_only native_momentum=0 native_sst=0 "
-        "committed=0 qualified=0"
+def falsify():
+    from tests.python.test_bfs_v75_evidence_validation import (
+        nominal_v75,
     )
-    # Historical V65 accepted transactions legitimately contain committed=1.
-    # They are NOT V75 commits and must never invalidate this witness.
-    lines.append(
-        "GLOBAL_SAME_OPERATOR_COMMITTED_V65 iteration=4 committed=1 qualified=1"
-    )
-    return "\n".join(lines)
 
-
-def self_test():
-    baseline = fixture()
-    assert verify(baseline)["equation_records"] == 8
-    mutations = [
-        baseline.replace("raw_delta=0.7000000000000002", "raw_delta=0.8", 1),
-        baseline.replace("production_delta=1.0", "production_delta=2.0", 1),
-        baseline.replace("convection_after=1.5", "convection_after=10.0", 1),
-        baseline.replace("committed=0", "committed=1", 1),
-        baseline.replace("independently_closed=1", "independently_closed=0", 1),
-        baseline.replace("cell=12", "cell=9"),
-        baseline.replace("trace_selected=0", "trace_selected=1"),
-        baseline.replace(
-            "limiter_branches_captured=0", "limiter_branches_captured=1", 1
+    baseline, log, expected = nominal_v75()
+    assert audit(baseline, log) == expected
+    for variant in (
+        "mass_closed",
+        "budget",
+        "unevaluated_last",
+        "unevaluated_first",
+        "fixed_only",
+        "rejected_wall",
+        "with_v73",
+    ):
+        base, candidate, wanted = nominal_v75(variant)
+        historical = variant == "with_v73"
+        assert audit(base, candidate, historical_pilot=historical) == wanted, variant
+    attacks = [
+        (
+            baseline,
+            log.replace(
+                "GLOBAL_SAME_OPERATOR_COMMITTED_V65 iteration=22",
+                "GLOBAL_SAME_OPERATOR_COMMITTED_V65 iteration=21",
+                1,
+            ),
         ),
-        baseline.replace("phi3_before=0.0003", "phi3_before=0.001", 1),
-        baseline.replace("rAU12_before=500.0", "rAU12_before=550.0", 1),
-        baseline.replace("after_cell=12", "after_cell=200", 1),
-        baseline.replace("native_sst=0", "native_sst=1", 1),
-        baseline.replace("private_accepted=1", "private_accepted=2", 1),
+        (baseline, log.replace("committed=0", "committed=1", 1)),
+        (baseline, log.replace("private_trial=1", "private_trial=0", 1)),
+        (baseline, log.replace("trace_selected=1", "trace_selected=0", 1)),
+        (baseline, log.replace("independently_closed=1", "independently_closed=0", 1)),
+        (
+            baseline,
+            log.replace(
+                "limiter_branches_captured=0", "limiter_branches_captured=1", 1
+            ),
+        ),
+        (baseline, log.replace("status=forensic_only", "status=qualified", 1)),
+        (baseline, log.replace("native_sst=0", "native_sst=1", 1)),
+        (baseline, log.replace("private_accepted=1", "private_accepted=2", 1)),
+        (baseline, log.replace("source_cells_probed=0,12", "source_cells_probed=0", 1)),
+        (baseline, log + "BFS_SST_BLOCK_V76 iteration=23 qualified=0\n"),
+        (log, log),
+        (baseline, baseline),
     ]
-    # Note: the first mutation checks a numeric token exactly as formatted by
-    # Python repr; use a guaranteed mutation fallback if absent.
-    if mutations[0] == baseline:
-        mutations[0] = baseline.replace("raw_delta=0.7", "raw_delta=0.8", 1)
-    for i, bad in enumerate(mutations):
-        if bad == baseline:
-            raise AssertionError(f"mutation {i} was not applied")
+    for i, (base, candidate) in enumerate(attacks):
         try:
-            verify(bad)
-        except (ValueError, AssertionError):
+            audit(base, candidate)
+        except (ValueError, TypeError):
             continue
-        raise AssertionError(f"evidence falsification {i} was accepted")
-    print(f"V75_EVIDENCE_PASS cases=1 counterfeit_rejected={len(mutations)}")
+        raise AssertionError(f"attack {i} passed")
+    print("V75_EVIDENCE_FALSIFICATION_PASS cases=" + str(len(attacks)))
+
+
+def _check_output(sources, output):
+    if output.is_symlink():
+        raise ValueError("output must not be a symlink")
+    for protected in (*sources, Path(__file__)):
+        if protected.resolve() == output.resolve():
+            raise ValueError("output must not overwrite the V75 evidence")
+        if (
+            output.exists()
+            and protected.exists()
+            and os.path.samefile(protected, output)
+        ):
+            raise ValueError("output must not overwrite the V75 evidence")
+
+
+def main(argv=None):
+    parser = argparse.ArgumentParser(description=__doc__, allow_abbrev=False)
+    parser.add_argument("--baseline", type=Path)
+    parser.add_argument("--log", type=Path)
+    parser.add_argument("--output", type=Path)
+    parser.add_argument("--any-cycles", action="store_true")
+    arguments = sys.argv[1:] if argv is None else argv
+    options = [token.split("=", 1)[0] for token in arguments if token.startswith("--")]
+    if len(options) != len(set(options)):
+        parser.error("duplicated option")
+    args = parser.parse_args(arguments)
+    if not arguments:
+        falsify()
+        return 0
+    if not (args.baseline and args.log and args.output):
+        parser.error("--baseline, --log and --output are required together")
+    try:
+        _check_output((args.baseline, args.log), args.output)
+        result = audit(
+            _v72._read_log(args.baseline),
+            _v72._read_log(args.log),
+            historical_pilot=not args.any_cycles,
+        )
+        serialized = (
+            json.dumps(result, indent=2, sort_keys=True, allow_nan=False) + "\n"
+        )
+        _v72._write_atomic(args.output, serialized)
+    except (OSError, ValueError, TypeError) as error:
+        print(f"V75_AUDIT_FAIL: {error}", file=sys.stderr)
+        return 3
+    print(json.dumps(result, sort_keys=True, allow_nan=False))
+    return 0
 
 
 if __name__ == "__main__":
-    parser = argparse.ArgumentParser()
-    parser.add_argument("--log", type=pathlib.Path)
-    parser.add_argument("--output", type=pathlib.Path)
-    parser.add_argument("--any-cycles", action="store_true")
-    args = parser.parse_args()
-    try:
-        if args.log is None:
-            self_test()
-        else:
-            r = verify(args.log.read_text(errors="replace"), not args.any_cycles)
-            if args.output:
-                args.output.write_text(json.dumps(r, indent=2) + "\n")
-            print(json.dumps(r, sort_keys=True))
-    except (ValueError, AssertionError) as e:
-        print(f"V75_EVIDENCE_FAIL {e}", file=sys.stderr)
-        raise SystemExit(1)
+    raise SystemExit(main())

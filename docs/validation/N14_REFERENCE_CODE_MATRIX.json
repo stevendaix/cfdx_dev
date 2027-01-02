@@ -44,7 +44,7 @@
       "id":"gradient.least_squares",
       "family":"gradient",
       "cfdx_method":"weighted/least-squares cell-centred reconstruction with explicit stencil rank/conditioning diagnostics",
-      "mesh_assumptions":["cell-centred FVM","neighbour/boundary reconstruction policy","conditioning checked"],
+      "mesh_assumptions":["cell-centred FVM","neighbour/boundary reconstruction policy","conditioning checked","Applicability depends on stencil quality, boundary reconstruction and conditioning; arbitrary-polyhedral qualification is reported separately."],
       "implementation_status":"verified",
       "verification_status":"verified",
       "validation_status":"partial",
@@ -57,7 +57,6 @@
         "starccm":{"method":"finite-volume gradient/reconstruction; exact public weighting not established","category":"similar_method","source_evidence":["official_documentation"]}
       },
       "mathematical_formulation":"CFDX solves a weighted local reconstruction problem of the form (M^T W M) a = M^T W b, with explicit rank/conditioning checks. Reference weights/stencils are not assumed identical.",
-      "mesh_assumptions":"Applicability depends on stencil quality, boundary reconstruction and conditioning; arbitrary-polyhedral qualification is reported separately.",
       "known_differences":["stencil definition","weighting definition","boundary treatment","storage location/node-vs-cell formulation"],
       "benchmark_evidence":["tests/validation/test_gradient_verification.cpp","tests/validation/test_polyhedral_gradient_campaign.cpp"],
       "parity_claim":false
@@ -66,7 +65,7 @@
       "id":"gradient.green_gauss",
       "family":"gradient",
       "cfdx_method":"point/cell Green-Gauss variants with explicit applicability domains",
-      "mesh_assumptions":["closed polyhedral control volumes","geometry consistency required"],
+      "mesh_assumptions":["closed polyhedral control volumes","geometry consistency required","The two-point cell-centred path is domain-restricted; point-linear reconstruction is the general polyhedral path."],
       "implementation_status":"verified",
       "verification_status":"verified",
       "validation_status":"partial",
@@ -79,7 +78,6 @@
         "starccm":{"method":"finite-volume face/volume reconstruction","category":"similar_method","source_evidence":["official_documentation"]}
       },
       "mathematical_formulation":"CFDX uses a discrete divergence-theorem/face-sum family; exact interpolation and point locations are method-specific.",
-      "mesh_assumptions":"The two-point cell-centred path is domain-restricted; point-linear reconstruction is the general polyhedral path.",
       "known_differences":["face interpolation","point versus cell storage","boundary treatment"],
       "benchmark_evidence":["tests/validation/test_gradient_verification.cpp"],
       "parity_claim":false

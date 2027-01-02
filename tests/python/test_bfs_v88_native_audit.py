@@ -25,11 +25,15 @@ def one(ratio, allowed=1, iteration=1, retry=0):
 
 def test_rejected_trial_stays_private():
     log = (
-        one(1.9, 0)
-        + "CFDX nonlinear iteration 1 rejected; retry=1\n"
-        + one(0.49, 1)
-        + "BFS_PHASE_V10 iteration=1 phase=SST_TRANSPORT_BEGIN\n"
-        + "GLOBAL_PROGRESS_COMMITTED_V85 iteration=1 committed=1 converged=0 qualified=0\n"
+        one(1.9, 0) + "CFDX nonlinear iteration 1 rejected; retry=1 alpha_u=0.0625 "
+        "alpha_p=0.025 reason=V88 local momentum increment: "
+        "local_velocity_increment_envelope\n"
+        + one(0.49, 1, retry=1)
+        + "BFS_PHASE_V10 iteration=1 phase=SST_TRANSPORT_BEGIN "
+        "budget=200 target=1e-06\n"
+        + "GLOBAL_PROGRESS_COMMITTED_V85 iteration=1 committed=1 "
+        "k_debt=0 omega_debt=0 merit=0.1 U=0.01 U_global=0.02 k=0.003 "
+        "omega=0.004 p_continuity=0.0005 converged=0 qualified=0\n"
     )
     rep = module.audit(log)
     assert rep["pre_sst_rejected"] == 1
@@ -72,12 +76,15 @@ def test_missing_required_evidence_rejected():
 def test_sst_on_rejected_trial_rejected():
     with pytest.raises(ValueError):
         module.audit(
-            one(1.9, 0) + "BFS_PHASE_V10 iteration=1 phase=SST_TRANSPORT_BEGIN\n"
+            one(1.9, 0) + "BFS_PHASE_V10 iteration=1 phase=SST_TRANSPORT_BEGIN "
+            "budget=200 target=1e-06\n"
         )
 
 
 def test_false_commit_sequence_rejected():
     with pytest.raises(ValueError):
         module.audit(
-            "GLOBAL_PROGRESS_COMMITTED_V85 iteration=2 converged=0 qualified=0\n"
+            one(0.49, 1) + "GLOBAL_PROGRESS_COMMITTED_V85 iteration=2 committed=2 "
+            "k_debt=0 omega_debt=0 merit=0.1 U=0.01 U_global=0.02 k=0.003 "
+            "omega=0.004 p_continuity=0.0005 converged=0 qualified=0\n"
         )

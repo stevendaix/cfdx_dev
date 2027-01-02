@@ -36,7 +36,12 @@ class V84Evidence(unittest.TestCase):
 
     def test_rejected_trial_is_not_accepted(self):
         p = self.write(
-            "GLOBAL_PROGRESS_TRIAL_V84 iteration=2 accepted=0 reason=k_growth_budget\n"
+            (
+                "GLOBAL_PROGRESS_TRIAL_V84 iteration={it} accepted={acc} baseline=0 "
+                "nonmonotone=0 reason={reason} U=0.995 U_global=0.4464 "
+                "p_continuity=1e-16 k=0.862 omega=0.008 merit=0.995 "
+                "k_debt=0 omega_debt=0 qualified=0\n"
+            ).format(it=2, acc=0, reason="k_growth_budget")
         )
         trials, records = M.scan_ledger(p)
         self.assertEqual(len(records), 0)
@@ -76,7 +81,14 @@ class V84Evidence(unittest.TestCase):
         self.assertTrue(np.all(np.isfinite(c)))
 
     def test_no_native_commit_no_plots(self):
-        p = self.write("GLOBAL_PROGRESS_TRIAL_V84 iteration=1 accepted=1\n")
+        p = self.write(
+            (
+                "GLOBAL_PROGRESS_TRIAL_V84 iteration={it} accepted={acc} baseline=0 "
+                "nonmonotone=0 reason={reason} U=0.995 U_global=0.4464 "
+                "p_continuity=1e-16 k=0.862 omega=0.008 merit=0.995 "
+                "k_debt=0 omega_debt=0 qualified=0\n"
+            ).format(it=1, acc=1, reason="ok")
+        )
         with tempfile.TemporaryDirectory() as d, self.assertRaises(RuntimeError):
             M.make_figures(p, Path(d), Path("unused.h5"), Path(d) / "figures", "vtk")
 

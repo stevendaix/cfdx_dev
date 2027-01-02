@@ -15,51 +15,84 @@ the panel editor that trusts the declared kind.
 from __future__ import annotations
 
 import math
+import unicodedata
 from dataclasses import dataclass
 from typing import Any
 
-from ..case import Case
+from ..case import Case, ExecutionConfig
 from ..mesh_model import MeshCatalog, MeshPatch, MeshRegion
 from ..selection import FACE_KIND, REGION_KIND, SelectionTarget, parse_selection_id
 from ..setup_model import ChangeImpact, ParameterType
 
+# Bounds mirror the neighbouring display contracts: names/labels rendered
+# by the panel get the same clean-text rules, paths and displayed values
+# the same 4096-char cap, and one editor row per section entry the same
+# 4096-entry cap. Counts cross into the native (uint64) mesh layer.
+_MAX_TEXT_CHARS = 1024
+_MAX_DISPLAY_CHARS = 4096
+_MAX_ROWS = 4096
+_MAX_COUNT = 2**64 - 1
+_UNCLEAN_CATEGORIES = frozenset({"Cc", "Cf", "Cs", "Zl", "Zp"})
 
-def _clean_text(value: object, field: str) -> str:
-    if not isinstance(value, str):
+
+def _is_unclean(text: str) -> bool:
+    return any(unicodedata.category(char) in _UNCLEAN_CATEGORIES for char in text)
+
+
+def _clean_text(value: object, field: str, max_chars: int = _MAX_TEXT_CHARS) -> str:
+    # Exact str: a hostile subclass overriding strip crashed validation
+    # with a raw RuntimeError, and bidi/format or line/paragraph
+    # separators were displayed verbatim unlike every neighbouring row.
+    if type(value) is not str:
         raise TypeError(f"{field} must be a string")
     if not value.strip():
         raise ValueError(f"{field} must not be empty")
-    if any(ord(char) < 0x20 or 0x7F <= ord(char) < 0xA0 for char in value):
+    if len(value) > max_chars:
+        raise ValueError(f"{field} is too long")
+    if _is_unclean(value):
         raise ValueError(f"{field} must not contain control characters")
-    try:
-        value.encode("utf-8")
-    except UnicodeEncodeError as exc:
-        raise ValueError(f"{field} must be valid UTF-8 text") from exc
     return value
 
 
 def _display_text(value: object, field: str) -> str:
     """Text for a read-only row: strings verbatim, other values stringified."""
-    text = value if isinstance(value, str) else str(value)
-    if any(ord(char) < 0x20 or 0x7F <= ord(char) < 0xA0 for char in text):
+    if type(value) is str:
+        text = value
+    elif value is None or type(value) is bool:
+        text = str(value)
+    elif type(value) is int:
+        if abs(value) > _MAX_COUNT:
+            raise ValueError(f"{field} is too long")
+        text = str(value)
+    elif type(value) is float:
+        if not math.isfinite(value):
+            raise ValueError(f"{field}: expected finite real")
+        text = repr(value + 0.0)
+    elif type(value) in (dict, list, tuple):
+        try:
+            text = str(value)
+        except Exception as exc:
+            raise ValueError(f"{field} must be displayable text") from exc
+    else:
+        raise ValueError(f"{field} must be displayable text")
+    if len(text) > _MAX_DISPLAY_CHARS:
+        raise ValueError(f"{field} is too long")
+    if _is_unclean(text):
         raise ValueError(f"{field} must not contain control characters")
-    try:
-        text.encode("utf-8")
-    except UnicodeEncodeError as exc:
-        raise ValueError(f"{field} must be valid UTF-8 text") from exc
     return text
 
 
 def _finite_real(value: object, field: str) -> float:
-    if isinstance(value, bool) or not isinstance(value, (int, float)):
-        raise ValueError(f"{field}: expected finite real")  # noqa: TRY004
+    # Exact int/float: a hostile subclass __float__ escaped as RuntimeError.
+    if type(value) not in (int, float):
+        raise ValueError(f"{field}: expected finite real")
     try:
         number = float(value)
     except OverflowError as exc:
         raise ValueError(f"{field}: expected finite real") from exc
     if not math.isfinite(number):
         raise ValueError(f"{field}: expected finite real")
-    return number
+    return number + 0.0
 
 
 def _cfl(value: object) -> float:
@@ -71,29 +104,40 @@ def _cfl(value: object) -> float:
 
 
 def _count(value: object, field: str) -> int:
-    if isinstance(value, bool) or not isinstance(value, int):
+    # Exact int inside the native unsigned range: an arbitrary-precision
+    # count crashed the panel's text rendering, a hostile subclass its
+    # formatting.
+    if type(value) is not int:
         raise TypeError(f"{field} must be an integer")
-    if value < 0:
-        raise ValueError(f"{field} must not be negative")
+    if value < 0 or value > _MAX_COUNT:
+        raise ValueError(f"{field} must be an integer in the native range")
     return value
 
 
 def _check_case(case: object) -> Case:
-    if not isinstance(case, Case):
+    if type(case) is not Case:
         raise TypeError("case must be a Case")
     return case
 
 
 def _check_key(key: object) -> str:
-    if not isinstance(key, str):
+    if type(key) is not str:
         raise TypeError("property key must be a string")
     return key
 
 
 def _mapping(case: Case, field: str) -> dict[str, Any]:
     value = getattr(case, field)
-    if not isinstance(value, dict):
-        raise ValueError(f"case.{field} must be a mapping")  # noqa: TRY004
+    if type(value) is not dict:
+        raise ValueError(f"case.{field} must be a mapping")
+    return value
+
+
+def _section(case: Case, field: str) -> dict[str, Any]:
+    """A Case section rendered as one editor row per entry, hence bounded."""
+    value = _mapping(case, field)
+    if len(value) > _MAX_ROWS:
+        raise ValueError(f"case.{field} has too many entries")
     return value
 
 
@@ -109,31 +153,36 @@ class PropertyState:
     message: str | None = None
 
     def __post_init__(self) -> None:
-        _clean_text(self.key, "property key")
-        _clean_text(self.label, "property label")
-        if not isinstance(self.kind, ParameterType):
+        _clean_text(self.key, "property key", _MAX_DISPLAY_CHARS)
+        _clean_text(self.label, "property label", _MAX_DISPLAY_CHARS)
+        if type(self.kind) is not ParameterType:
             raise TypeError("property kind must be a ParameterType")
         if self.unit is not None:
             _clean_text(self.unit, "property unit")
-        if not isinstance(self.editable, bool):
+        if type(self.editable) is not bool:
             raise TypeError("property editable must be boolean")
-        if not isinstance(self.impact, ChangeImpact):
+        if type(self.impact) is not ChangeImpact:
             raise TypeError("property impact must be a ChangeImpact")
         if self.message is not None:
             _clean_text(self.message, "property message")
-        if self.kind is ParameterType.BOOL and not isinstance(self.value, bool):
-            raise TypeError(f"{self.key}: expected bool value")
-        if self.kind is ParameterType.INTEGER and (
-            isinstance(self.value, bool) or not isinstance(self.value, int)
-        ):
-            raise TypeError(f"{self.key}: expected integer value")
+        if self.kind is ParameterType.BOOL and type(self.value) is not bool:
+            raise TypeError("property value: expected bool value")
+        if self.kind is ParameterType.INTEGER:
+            if type(self.value) is not int:
+                raise TypeError("property value: expected integer value")
+            if abs(self.value) > _MAX_COUNT:
+                raise ValueError("property value: integer out of range")
         if self.kind is ParameterType.REAL:
-            _finite_real(self.value, self.key)
+            # Store the normalised float so -0.0 and int inputs render
+            # exactly as the validated value.
+            object.__setattr__(
+                self, "value", _finite_real(self.value, "property value")
+            )
         if self.kind in {ParameterType.STRING, ParameterType.CHOICE}:
-            if not isinstance(self.value, str):
-                raise TypeError(f"{self.key}: expected string value")
+            if type(self.value) is not str:
+                raise TypeError("property value: expected string value")
             if self.value:
-                _display_text(self.value, self.key)
+                _display_text(self.value, "property value")
 
 
 def properties_for_selection(
@@ -151,9 +200,9 @@ def properties_for_selection(
     _check_case(case)
     if stable_id is None:
         return ()
-    if not isinstance(stable_id, str):
+    if type(stable_id) is not str:
         raise TypeError("stable_id must be a string or None")
-    if catalog is not None and not isinstance(catalog, MeshCatalog):
+    if catalog is not None and type(catalog) is not MeshCatalog:
         raise TypeError("catalog must be a MeshCatalog or None")
     if stable_id.startswith(("region:", "patch:")):
         parse_selection_id(stable_id)
@@ -184,7 +233,7 @@ def properties_for_selection(
                 ParameterType.STRING,
                 editable=False,
             )
-            for name, value in _mapping(case, "materials").items()
+            for name, value in _section(case, "materials").items()
         )
     if stable_id == "boundaries":
         return _boundary_properties(case)
@@ -197,15 +246,17 @@ def _entry_name(name: object, section: str) -> str:
 
 def _physics_properties(case: Case) -> tuple[PropertyState, ...]:
     rows = []
-    for name, value in _mapping(case, "physics").items():
+    for name, value in _section(case, "physics").items():
         _entry_name(name, "physics")
-        if not isinstance(value, dict):
+        if type(value) is not dict:
+            if isinstance(value, dict):
+                raise ValueError(f"physics.{name} must be a mapping")
             # Non-mapping physics entries (e.g. model = "incompressible")
             # carry no enabled toggle to expose.
             continue
         enabled = value.get("enabled", True)
-        if not isinstance(enabled, bool):
-            raise ValueError(f"physics.{name}.enabled must be boolean")  # noqa: TRY004
+        if type(enabled) is not bool:
+            raise ValueError(f"physics.{name}.enabled must be boolean")
         routable = "." not in name
         rows.append(
             PropertyState(
@@ -227,9 +278,11 @@ def _physics_properties(case: Case) -> tuple[PropertyState, ...]:
 
 def _boundary_properties(case: Case) -> tuple[PropertyState, ...]:
     rows = []
-    for name, value in _mapping(case, "boundaries").items():
+    for name, value in _section(case, "boundaries").items():
         _entry_name(name, "boundaries")
-        if not isinstance(value, dict):
+        if type(value) is not dict:
+            if isinstance(value, dict):
+                raise ValueError(f"boundaries.{name} must be a mapping")
             continue
         boundary_type = value.get("type", "")
         rows.append(
@@ -246,16 +299,24 @@ def _boundary_properties(case: Case) -> tuple[PropertyState, ...]:
     return tuple(rows)
 
 
+def _solver_value(value: object) -> str:
+    if type(value) is not str:
+        raise ValueError("solver executable must be a string")
+    solver = value.strip()
+    if solver:
+        _clean_text(solver, "solver executable", _MAX_DISPLAY_CHARS)
+    return solver
+
+
 def _solver_text(case: Case) -> str:
+    if type(case.execution) is not ExecutionConfig:
+        raise ValueError("case.execution must be an ExecutionConfig")
     solver = case.execution.solver
     if solver is None:
         return ""
-    if not isinstance(solver, str):
-        raise ValueError("execution.solver must be a string")  # noqa: TRY004
-    solver = solver.strip()
-    if solver:
-        _clean_text(solver, "execution.solver")
-    return solver
+    if type(solver) is not str:
+        raise ValueError("execution.solver must be a string")
+    return _solver_value(solver)
 
 
 def mesh_selection_properties(
@@ -266,9 +327,9 @@ def mesh_selection_properties(
     Mesh topology is owned by the C++/HDF5 layer: the inspector may
     describe it, never offer to edit it, so every row is read-only.
     """
-    if not isinstance(catalog, MeshCatalog):
+    if type(catalog) is not MeshCatalog:
         raise TypeError("catalog must be a MeshCatalog")
-    if not isinstance(stable_id, str):
+    if type(stable_id) is not str:
         raise TypeError("stable_id must be a string")
     target = parse_selection_id(stable_id)
     if target.kind == REGION_KIND:
@@ -277,7 +338,7 @@ def mesh_selection_properties(
     if target.kind == FACE_KIND:
         face_count = _count(patch.face_count, "mesh patch face_count")
         if target.face_index is None or target.face_index >= face_count:
-            raise ValueError(f"mesh face out of range: {target.stable_id}")
+            raise ValueError("mesh face out of range")
         return (
             _read_only("mesh.object", "Object type", "Face", ParameterType.STRING),
             _read_only(
@@ -298,24 +359,26 @@ def set_property(case: Case, key: str, value: Any) -> ChangeImpact:
         _mapping(case, "numerics")["cfl"] = _cfl(value)
         return ChangeImpact.HOT
     if key == "execution.solver":
-        if not isinstance(value, str):
-            raise ValueError("solver executable must be a string")
-        solver = value.strip()
-        if solver:
-            _clean_text(solver, "solver executable")
+        solver = _solver_value(value)
+        if type(case.execution) is not ExecutionConfig:
+            raise ValueError("case.execution must be an ExecutionConfig")
         case.execution.solver = solver or None
         return ChangeImpact.REQUIRES_RESTART
     if len(parts) == 3 and parts[0] == "physics" and parts[2] == "enabled":
         name = _physics_name(parts[1])
-        if not isinstance(value, bool):
+        if type(value) is not bool:
             raise ValueError("physics enabled must be boolean")
         physics = _mapping(case, "physics")
-        model = physics.setdefault(name, {})
-        if not isinstance(model, dict):
+        if name not in physics:
+            model: dict[str, Any] = {}
+            physics[name] = model
+        else:
+            model = physics[name]
+        if type(model) is not dict:
             raise ValueError(f"physics.{name} must be a mapping")
         model["enabled"] = value
         return ChangeImpact.REQUIRES_RESTART
-    raise KeyError(f"property is not editable: {key}")
+    raise KeyError("property is not editable")
 
 
 def get_property(case: Case, key: str) -> Any:
@@ -341,13 +404,13 @@ def get_property(case: Case, key: str) -> Any:
         model = _mapping(case, "physics").get(name)
         if model is None:
             return True
-        if not isinstance(model, dict):
+        if type(model) is not dict:
             raise ValueError(f"physics.{name} must be a mapping")
         enabled = model.get("enabled", True)
-        if not isinstance(enabled, bool):
+        if type(enabled) is not bool:
             raise ValueError(f"physics.{name}.enabled must be boolean")
         return enabled
-    raise KeyError(f"property is not editable: {key}")
+    raise KeyError("property is not editable")
 
 
 def _physics_name(name: str) -> str:
@@ -383,9 +446,18 @@ def _region_properties(region: MeshRegion) -> tuple[PropertyState, ...]:
             ParameterType.INTEGER,
         ),
         _read_only(
-            "mesh.patches", "Patches", len(region.patches), ParameterType.INTEGER
+            "mesh.patches",
+            "Patches",
+            _patch_count(region),
+            ParameterType.INTEGER,
         ),
     )
+
+
+def _patch_count(region: MeshRegion) -> int:
+    if type(region.patches) is not tuple:
+        raise TypeError("mesh region patches must be a tuple")
+    return len(region.patches)
 
 
 def _patch_properties(patch: MeshPatch) -> tuple[PropertyState, ...]:
@@ -403,23 +475,37 @@ def _patch_properties(patch: MeshPatch) -> tuple[PropertyState, ...]:
 
 
 def _region_in_catalog(catalog: MeshCatalog, name: str) -> MeshRegion:
-    matches = [region for region in catalog.regions if region.name == name]
+    if type(catalog.regions) is not tuple:
+        raise TypeError("mesh catalog regions must be a tuple")
+    matches = []
+    for region in catalog.regions:
+        if type(region) is not MeshRegion or type(region.name) is not str:
+            raise TypeError("mesh catalog regions must be MeshRegion entries")
+        if region.name == name:
+            matches.append(region)
     if not matches:
-        raise KeyError(f"mesh region not found: {name}")
+        raise KeyError("mesh region not found")
     if len(matches) > 1:
-        raise ValueError(f"mesh region is ambiguous in catalog: {name}")
+        raise ValueError("mesh region is ambiguous in catalog")
     return matches[0]
 
 
 def _patch_in_catalog(catalog: MeshCatalog, target: SelectionTarget) -> MeshPatch:
+    if type(catalog.patches) is not tuple:
+        raise TypeError("mesh catalog patches must be a tuple")
     region = target.region or "default"
-    matches = [
-        patch
-        for patch in catalog.patches
-        if patch.name == target.name and patch.region == region
-    ]
+    matches = []
+    for patch in catalog.patches:
+        if (
+            type(patch) is not MeshPatch
+            or type(patch.name) is not str
+            or type(patch.region) is not str
+        ):
+            raise TypeError("mesh catalog patches must be MeshPatch entries")
+        if patch.name == target.name and patch.region == region:
+            matches.append(patch)
     if not matches:
-        raise KeyError(f"mesh patch not found: {target.stable_id}")
+        raise KeyError("mesh patch not found")
     if len(matches) > 1:
-        raise ValueError(f"mesh patch is ambiguous in catalog: {target.stable_id}")
+        raise ValueError("mesh patch is ambiguous in catalog")
     return matches[0]

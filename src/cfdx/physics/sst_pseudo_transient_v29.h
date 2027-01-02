@@ -71,6 +71,12 @@ inline SSTV29PseudoTimeAudit sst_add_local_pseudo_time_v29(
         if (!found || !(diagonal>0.) || !std::isfinite(diagonal) ||
             !(equation.diagonal[i]>0.) || !std::isfinite(equation.diagonal[i]))
             throw std::invalid_argument("V29 pseudo-time: no positive row diagonal");
+        // The shifted frozen equation must maintain the same diagonal in
+        // numeric CSR storage and the assembled scalar coefficient cache.
+        // Reject stale input before preparing mass, even if both sums would
+        // remain finite or the shift happens to round away their mismatch.
+        if (diagonal!=equation.diagonal[i])
+            throw std::invalid_argument("V29 pseudo-time: inconsistent assembled diagonal");
         mass[i]=diagonal/cfl;
         if (!(mass[i]>0.) || !std::isfinite(mass[i]) ||
             !std::isfinite(mass[i]*previous(i)) ||

@@ -8,6 +8,7 @@ does not imply loading its scientific payload into RAM.
 from __future__ import annotations
 
 import json
+import os
 import re
 from dataclasses import dataclass
 from math import isfinite, prod
@@ -24,6 +25,13 @@ _FORMATS = {"CFDX", "CFDX-HDF5-mesh-v1"}
 # instead of producing a summary those consumers reject wholesale.
 _MAX_COUNT = 2**63 - 1
 
+# Summary consumers cap every displayed text and name tuple (case file
+# panel: 65,536 characters, 10,000 names); config-derived names beyond
+# those caps made the panel reject the whole summary, so the producer
+# bounds them here instead.
+_MAX_TEXT = 65_536
+_MAX_NAMES = 10_000
+
 
 def _bounded_count(value: int) -> int | None:
     return value if 0 <= value <= _MAX_COUNT else None
@@ -39,8 +47,18 @@ def _int_parameter(
     silently meant 1); numpy integers remain accepted.
     """
     if isinstance(value, bool) or not isinstance(value, Integral):
-        raise TypeError(f"{name} must be an integer, got {value!r}")
-    result = int(value)
+        raise TypeError(f"{name} must be an integer")
+    if isinstance(value, int):
+        # Judge a lying int subclass on its stored value; its __int__
+        # could raise or report a different budget than it carries.
+        result = int.__int__(value)
+    else:
+        try:
+            result = value.__index__()
+        except Exception:  # noqa: BLE001 - hostile __index__ is invalid
+            raise TypeError(f"{name} must be an integer") from None
+        if type(result) is not int:
+            raise TypeError(f"{name} must be an integer")
     if result < minimum or (maximum is not None and result > maximum):
         if maximum is not None:
             raise ValueError(f"{name} must be between {minimum} and {maximum}")
@@ -50,13 +68,40 @@ def _int_parameter(
 
 def _dataset_path_parameter(dataset_path: Any) -> str:
     if not isinstance(dataset_path, str):
-        raise TypeError(f"dataset_path must be a string, got {dataset_path!r}")
-    if not dataset_path.startswith("/") or dataset_path == "/":
+        raise TypeError("dataset_path must be a string")
+    # Exact text: a lying str subclass previously passed validation for
+    # a path it did not carry, and non-canonical forms ("/a/", "//a")
+    # were echoed back in the result record.
+    exact = str.__str__(dataset_path)
+    if len(exact) > _MAX_TEXT:
+        raise ValueError("dataset_path exceeds the bounded text limit")
+    if not exact.startswith("/") or exact == "/" or exact.endswith("/"):
         raise ValueError("dataset_path must be an absolute HDF5 dataset path")
-    parts = dataset_path.strip("/").split("/")
+    parts = exact[1:].split("/")
     if any(part in {"", ".", ".."} for part in parts):
         raise ValueError("dataset_path is not a safe HDF5 path")
-    return dataset_path
+    return exact
+
+
+def _path_parameter(path: Any) -> Path:
+    """Snapshot a filesystem path parameter to an exact bounded Path."""
+    if isinstance(path, str):
+        text = str.__str__(path)
+    elif isinstance(path, os.PathLike):
+        try:
+            raw = os.fspath(path)
+        except Exception:  # noqa: BLE001 - hostile __fspath__ is invalid
+            raise TypeError("path must be a string or path-like object") from None
+        if not isinstance(raw, str):
+            raise TypeError("path must be a string or path-like object")
+        text = str.__str__(raw)
+    else:
+        raise TypeError("path must be a string or path-like object")
+    if not text:
+        raise ValueError("path must not be empty")
+    if len(text) > _MAX_TEXT:
+        raise ValueError("path exceeds the bounded text limit")
+    return Path(text)
 
 
 def _text(value: Any) -> str:
@@ -184,6 +229,9 @@ def _root_attributes(
         if index >= max_count:
             truncated = True
             break
+        if len(name) > _MAX_TEXT:
+            truncated = True
+            continue
         attribute_id = h5.attrs.get_id(name)
         size = attribute_id.get_storage_size()
         if attribute_id.dtype.kind == "O" and name not in {
@@ -205,6 +253,8 @@ def _root_attributes(
                 value = "<omitted: oversized variable-length attribute>"
             else:
                 value = _text(raw)
+        if len(value) > _MAX_TEXT:
+            value = "<omitted: oversized attribute>"
         attributes.append((str(name), value))
     return tuple(sorted(attributes)), truncated
 
@@ -297,6 +347,9 @@ def _region_names(
             truncated = True
             break
         if not isinstance(region_group.get(name, getlink=True), h5py.HardLink):
+            truncated = True
+            continue
+        if len(name) > _MAX_TEXT:
             truncated = True
             continue
         value = region_group[name]
@@ -402,6 +455,9 @@ def _field_names(
         if not isinstance(field_group.get(name, getlink=True), h5py.HardLink):
             truncated = True
             continue
+        if len(name) > _MAX_TEXT:
+            truncated = True
+            continue
         value = field_group[name]
         if not isinstance(value, h5py.Dataset):
             truncated = True
@@ -490,7 +546,7 @@ def read_hdf5_dataset_statistics(
 
     import numpy as np
 
-    with h5py.File(Path(path), "r") as h5:
+    with h5py.File(_path_parameter(path), "r") as h5:
         dataset = _internal_object(h5, dataset_path)
         if dataset is None:
             raise ValueError(
@@ -607,7 +663,7 @@ def read_hdf5_dataset_sample(
     dataset_path = _dataset_path_parameter(dataset_path)
     max_values = _int_parameter(max_values, "max_values", minimum=1, maximum=256)
 
-    with h5py.File(Path(path), "r") as h5:
+    with h5py.File(_path_parameter(path), "r") as h5:
         dataset = _internal_object(h5, dataset_path)
         if dataset is None:
             raise ValueError(
@@ -660,6 +716,16 @@ def read_hdf5_dataset_sample(
         )
 
 
+def _config_names(config: dict[str, Any] | None, key: str) -> tuple[str, ...]:
+    """Bounded config section keys, or () when beyond consumer caps."""
+    if not config or not isinstance(config.get(key), dict):
+        return ()
+    names = config[key]
+    if len(names) > _MAX_NAMES or any(len(name) > _MAX_TEXT for name in names):
+        return ()
+    return tuple(sorted(names))
+
+
 def inspect_cfdx_file(path: str | Path, *, max_datasets: int = 300) -> CaseFileSummary:
     """Inspect CFDX HDF5 metadata without reading any scientific array values.
 
@@ -667,7 +733,7 @@ def inspect_cfdx_file(path: str | Path, *, max_datasets: int = 300) -> CaseFileS
     once the limit is reached and reports how many entries were omitted.
     """
     max_datasets = _int_parameter(max_datasets, "max_datasets", minimum=1, maximum=5000)
-    source = Path(path)
+    source = _path_parameter(path)
     if source.is_dir():
         # An existing directory is not a missing file; reporting
         # FileNotFoundError sent callers hunting for a path that exists.
@@ -715,17 +781,26 @@ def inspect_cfdx_file(path: str | Path, *, max_datasets: int = 300) -> CaseFileS
             if len(datasets) >= max_datasets:
                 datasets_truncated = True
                 return 1
+            if len(name) + 1 > _MAX_TEXT:
+                datasets_truncated = True
+                return None
             shape = tuple(int(size) for size in obj.shape)
             size_bytes = (
                 None
                 if obj.dtype.kind == "O"
                 else _bounded_count(int(prod(shape) * obj.dtype.itemsize))
             )
+            dtype_text = str(obj.dtype)
+            compression_text = str(obj.compression) if obj.compression else None
             datasets.append(
                 Hdf5DatasetInfo(
                     path="/" + name,
                     shape=shape,
-                    dtype=str(obj.dtype),
+                    dtype=(
+                        dtype_text
+                        if len(dtype_text) <= _MAX_TEXT
+                        else "<omitted: oversized dtype>"
+                    ),
                     size_bytes=size_bytes,
                     storage_bytes=(
                         _bounded_count(int(obj.id.get_storage_size()))
@@ -735,7 +810,12 @@ def inspect_cfdx_file(path: str | Path, *, max_datasets: int = 300) -> CaseFileS
                     chunks=tuple(int(size) for size in obj.chunks)
                     if obj.chunks
                     else None,
-                    compression=str(obj.compression) if obj.compression else None,
+                    compression=(
+                        compression_text
+                        if compression_text is None
+                        or len(compression_text) <= _MAX_TEXT
+                        else "<omitted: oversized compression>"
+                    ),
                 )
             )
 
@@ -868,8 +948,9 @@ def inspect_cfdx_file(path: str | Path, *, max_datasets: int = 300) -> CaseFileS
         )
         if signature_after != signature_before:
             raise RuntimeError("HDF5 file changed during metadata inspection")
+        resolved = source.resolve()
         return CaseFileSummary(
-            path=source.resolve(),
+            path=resolved if len(str(resolved)) <= _MAX_TEXT else source,
             format=file_format,
             schema_version=schema,
             is_cfdx=is_cfdx,
@@ -892,18 +973,14 @@ def inspect_cfdx_file(path: str | Path, *, max_datasets: int = 300) -> CaseFileS
             vector_fields=vector_fields,
             case_name=(
                 config["name"]
-                if config and isinstance(config.get("name"), str) and config["name"]
+                if config
+                and isinstance(config.get("name"), str)
+                and 0 < len(config["name"]) <= _MAX_TEXT
                 else attr_map.get("source_case_name")
             ),
-            physics=tuple(sorted(config["physics"]))
-            if config and isinstance(config.get("physics"), dict)
-            else (),
-            numerics=tuple(sorted(config["numerics"]))
-            if config and isinstance(config.get("numerics"), dict)
-            else (),
-            boundaries=tuple(sorted(config["boundaries"]))
-            if config and isinstance(config.get("boundaries"), dict)
-            else (),
+            physics=_config_names(config, "physics"),
+            numerics=_config_names(config, "numerics"),
+            boundaries=_config_names(config, "boundaries"),
             attributes=attrs,
             datasets=tuple(datasets),
             datasets_truncated=datasets_truncated,

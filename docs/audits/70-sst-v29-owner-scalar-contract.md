@@ -57,3 +57,7 @@ Ce test vérifie l'identité algébrique de la transformation et son contrat FP6
 ## 8. Journal des modifications de la fiche
 
 - 2026-12-24 — PR #1291 : audit du diagonal et de la représentabilité, preuves RED/GREEN ; mise au format de la fiche méthode après contrôle structurel.
+
+## 7. Cohérence du cache dans la continuation pseudo-temporelle
+
+La même identité entre cache et CSR s'applique à chaque ligne effectivement décalée par `sst_add_local_pseudo_time_v29`. Un cache positif déphasé est refusé avant la préparation de la masse, même si les deux additions restent finies (ou si leur différence disparaît lors de l'arrondi). Le témoin construit la vraie équation gelée de `sst_reassembled_equations_v22` sur des chaînes de 1, 3, 7 et 17 cellules, puis altère séparément le cache d'une seule ligne par un facteur deux ou un ULP. Le décalage sur les entrées valides reste identique ; les lignes owner explicitement masquées ne sont pas décalées, et leur cache est hors du contrat actif. La comparaison porte sur la transaction algébrique expérimentale, sans prétendre qu'un assemblage physique valide produise ce cache incohérent ni que le défaut explique un échec SST. Aucun changement de CFL, modèle physique ou seuil d'acceptation.

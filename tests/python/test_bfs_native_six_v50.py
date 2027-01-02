@@ -14,6 +14,8 @@ C = "NATIVE_SIX_COMMITTED_V50 iteration=1 cells=2 entries=12 fingerprint=1234 me
 G = "NATIVE_SIX_FINAL_GATE_V50 iteration=1 native_available=1 eligible=0 gap=0.03 tolerance=1e-8 experimental=1 qualified=0"
 V = "GLOBAL_NONLINEAR_COMMITTED_V13 iteration=1 U=1.9 p_continuity=0.01 k=1e-12 omega=1e-12 nut_closure=0 merit=1.9 converged=0 qualified=0"
 LOG = f"{T}\n{N}\n{C}\n{V}"
+# Producer order: the final gate precedes the committed record.
+GATED = f"{T}\n{N}\n{G}\n{C}\n{V}"
 
 
 class Forensics(unittest.TestCase):
@@ -28,13 +30,13 @@ class Forensics(unittest.TestCase):
             verify(bad)
 
     def test_final_gate_valid(self):
-        self.assertEqual(verify(LOG + "\n" + G)["committed_outer_states"], 1)
+        self.assertEqual(verify(GATED)["committed_outer_states"], 1)
 
     def test_final_gate_false_accept(self):
-        self.rejects(LOG + "\n" + G.replace("eligible=0", "eligible=1"))
+        self.rejects(GATED.replace("eligible=0", "eligible=1"))
 
     def test_final_gate_wrong_gap(self):
-        self.rejects(LOG + "\n" + G.replace("gap=0.03", "gap=0.04"))
+        self.rejects(GATED.replace("gap=0.03", "gap=0.04"))
 
     def test_missing_commit(self):
         self.rejects(LOG.replace(C, ""))
@@ -42,8 +44,11 @@ class Forensics(unittest.TestCase):
     def test_false_qualification(self):
         self.rejects(LOG.replace("qualified=0", "qualified=1"))
 
-    def test_fake_production_converged(self):
-        self.rejects(LOG.replace("converged=0 qualified=0", "converged=1 qualified=0"))
+    def test_production_converged_still_unqualified(self):
+        # GLOBAL_NONLINEAR_COMMITTED_V13 prints the production
+        # certificate's own converged flag; it never qualifies V50.
+        result = verify(LOG.replace("merit=1.9 converged=0", "merit=1.9 converged=1"))
+        self.assertFalse(result["qualified"])
 
     def test_mismatched_fingerprint(self):
         self.rejects(LOG.replace("fingerprint=1234 merit", "fingerprint=1235 merit"))

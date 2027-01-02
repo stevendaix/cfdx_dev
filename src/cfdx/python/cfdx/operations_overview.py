@@ -21,7 +21,7 @@ _MAX_DIAGNOSTICS = 100_000
 _MISSING = object()
 
 
-def _exact_text(value: object) -> str | None:
+def _exact_text(value: object, max_length: int | None = None) -> str | None:
     """Exact ``str`` via the C encoder, or None for non-text/hostile input.
 
     A hostile ``str`` subclass could override ``__iter__``/``__hash__``/
@@ -31,6 +31,10 @@ def _exact_text(value: object) -> str | None:
     the same exact text. Mirrors convergence_evidence/cell_convergence.
     """
     if not isinstance(value, str):
+        return None
+    # Bound before encoding: an unbounded rejected value must not be
+    # copied through the encoder just to be refused for its length.
+    if max_length is not None and str.__len__(value) > max_length:
         return None
     try:
         return str.encode(value, "utf-8").decode("utf-8")
@@ -59,7 +63,7 @@ def _validated_text(
     max_length: int = 4096,
     multiline: bool = False,
 ) -> str:
-    text = _exact_text(value)
+    text = _exact_text(value, max_length)
     if (
         text is None
         or not text.strip()
@@ -73,9 +77,11 @@ def _validated_text(
 def _choice(value: object, allowed: frozenset[str], name: str) -> str:
     # Exact text first: an unhashable or hostile-hash value must be a
     # labelled ValueError, never a raw TypeError/RuntimeError.
-    text = _exact_text(value)
+    text = _exact_text(value, max(len(item) for item in allowed))
     if text is None or text not in allowed:
-        raise ValueError(f"unsupported {name}: {value!r}")
+        # Never repr() the rejected value: a hostile __repr__ would
+        # escape as a raw error and a huge value would be echoed whole.
+        raise ValueError(f"unsupported {name}")
     return text
 
 
@@ -106,7 +112,7 @@ def _physical_time(value: object) -> float:
         raise ValueError("physical time must be finite and non-negative") from exc
     if not isfinite(number) or number < 0:
         raise ValueError("physical time must be finite and non-negative")
-    return number
+    return number + 0.0  # normalise -0.0
 
 
 def _exact_tuple(value: object, max_length: int) -> tuple | None:
@@ -120,7 +126,7 @@ def _exact_tuple(value: object, max_length: int) -> tuple | None:
 
 
 def _digest(value: object) -> str | None:
-    text = _exact_text(value)
+    text = _exact_text(value, 64)
     if (
         text is None
         or len(text) != 64
@@ -140,10 +146,13 @@ def _safe_getattr(obj: object, name: str) -> object:
 
 def _display_text(value: object, *, max_length: int) -> str | None:
     """Sanitised free text for a finding detail, or None if unusable."""
-    text = _exact_text(value)
+    if not isinstance(value, str):
+        return None
+    # Slice before validating so an unbounded message is never scanned
+    # or encoded whole just to display its first characters.
+    text = _exact_text(str.__getitem__(value, slice(max_length)))
     if text is None or not _is_clean(text, multiline=True):
         return None
-    text = text[:max_length]
     return text if text.strip() else None
 
 
@@ -218,7 +227,9 @@ class OperationsOverview:
             object.__setattr__(
                 self,
                 "project_path",
-                _validated_text(self.project_path, "project_path", multiline=True),
+                # A project name may carry newlines (case_io); a path
+                # may not (ProjectState rejects Cc in paths).
+                _validated_text(self.project_path, "project_path"),
             )
         if not isinstance(self.unsaved_changes, bool) or not isinstance(
             self.mesh_catalog_loaded, bool
@@ -278,6 +289,22 @@ class OperationsOverview:
             type(finding) is not OverviewFinding for finding in findings
         ):
             raise ValueError("findings must be OverviewFinding values")
+        # Snapshot each finding: storing the caller's objects would let
+        # a later mutation (or an already-mutated finding) poison the
+        # validated overview and its exported dict.
+        try:
+            findings = tuple(
+                OverviewFinding(
+                    finding.key,
+                    finding.title,
+                    finding.detail,
+                    finding.level,
+                    finding.workspace,
+                )
+                for finding in findings
+            )
+        except ValueError as exc:
+            raise ValueError("findings must be OverviewFinding values") from exc
         if len({finding.key for finding in findings}) != len(findings):
             raise ValueError("finding keys must be unique")
         object.__setattr__(self, "findings", findings)
@@ -324,7 +351,7 @@ class _RunWithoutEvidenceError:
 def _status_text(step: object) -> str:
     status = _safe_getattr(step, "status")
     value = _safe_getattr(status, "value") if status is not _MISSING else _MISSING
-    text = _exact_text(value if value is not _MISSING else status)
+    text = _exact_text(value if value is not _MISSING else status, 256)
     return text if text is not None else ""
 
 
@@ -357,8 +384,12 @@ def build_operations_overview(
         parent = _safe_getattr(step, "parent")
         if parent is None or parent is _MISSING:
             continue
-        step_id = _exact_text(_safe_getattr(step, "id"))
+        step_id = _exact_text(_safe_getattr(step, "id"), 256)
         if step_id in tracked:
+            if step_id in workflow:
+                # A duplicated tracked step could hide an error step
+                # behind a later complete one; producers emit unique ids.
+                raise ValueError("workflow steps must have unique tracked ids")
             workflow[step_id] = step
     configured = sum(
         1
@@ -375,8 +406,23 @@ def build_operations_overview(
         "geometry": "mesh",
         "execution": "run",
     }
-    project = state.project
-    if project.path is None:
+    # Resolve every state attribute exactly once through the safe
+    # reader: a hostile property must be a labelled ValueError (or a
+    # fail-closed flag), never a raw error escaping the panel refresh,
+    # and a flip-flopping attribute must not validate as one value and
+    # display as another.
+    project = _safe_getattr(state, "project")
+    project_name = _safe_getattr(project, "name")
+    project_path = _safe_getattr(project, "path")
+    project_dirty = _safe_getattr(project, "dirty")
+    if (
+        project is _MISSING
+        or project_name is _MISSING
+        or project_path is _MISSING
+        or project_dirty is _MISSING
+    ):
+        raise ValueError("project state must be readable")
+    if project_path is None:
         findings.append(
             OverviewFinding(
                 "unsaved",
@@ -386,7 +432,7 @@ def build_operations_overview(
                 "setup",
             )
         )
-    if project.dirty is True:
+    if project_dirty is True:
         findings.append(
             OverviewFinding(
                 "dirty",
@@ -396,7 +442,7 @@ def build_operations_overview(
                 "setup",
             )
         )
-    if state.requires_restart is True:
+    if _safe_getattr(state, "requires_restart") is True:
         findings.append(
             OverviewFinding(
                 "restart",
@@ -455,7 +501,7 @@ def build_operations_overview(
     errors = 0
     warnings = 0
     for diagnostic in diagnostics:
-        severity = _exact_text(_safe_getattr(diagnostic, "severity"))
+        severity = _exact_text(_safe_getattr(diagnostic, "severity"), 256)
         if severity is None:
             continue
         lowered = severity.lower()
@@ -463,8 +509,12 @@ def build_operations_overview(
             errors += 1
         elif lowered == "warning":
             warnings += 1
-    if state.validation_current is not True:
-        check_state = "stale" if state.validation_performed is True else "not_checked"
+    if _safe_getattr(state, "validation_current") is not True:
+        check_state = (
+            "stale"
+            if _safe_getattr(state, "validation_performed") is True
+            else "not_checked"
+        )
         findings.append(
             OverviewFinding(
                 "checks",
@@ -499,8 +549,15 @@ def build_operations_overview(
         )
     else:
         check_state = "passed"
-    check_scope = "case+mesh" if state.validation_with_mesh is True else "case_only"
+    check_scope = (
+        "case+mesh"
+        if _safe_getattr(state, "validation_with_mesh") is True
+        else "case_only"
+    )
 
+    execution = _safe_getattr(state, "execution")
+    iteration = _safe_getattr(execution, "iteration")
+    physical_time = _safe_getattr(execution, "time")
     evidence = None if run is None else _safe_getattr(run, "convergence_evidence")
     signatures = None
     overall = (
@@ -517,7 +574,7 @@ def build_operations_overview(
         if evidence is not None
         else None
     )
-    reason_text = _exact_text(reason) if evidence is not None else None
+    reason_text = _exact_text(reason, 4096) if evidence is not None else None
     if evidence is not None and not (
         isinstance(overall, bool)
         and reason_text is not None
@@ -596,7 +653,7 @@ def build_operations_overview(
                     "run",
                 )
             )
-        elif _bounded_int(state.execution.iteration, "iteration") > 0:
+        elif _bounded_int(iteration, "iteration") > 0:
             findings.append(
                 OverviewFinding(
                     "solver.evidence",
@@ -610,31 +667,27 @@ def build_operations_overview(
     # Keep a stable, bounded list: warnings/errors first, action items next.
     rank = {"error": 0, "warning": 1, "action": 2, "information": 3}
     findings.sort(key=lambda item: (rank[item.level], item.key))
-    raw_frames = _safe_getattr(state.results, "frames")
-    if (
-        isinstance(raw_frames, (str, bytes, dict))
-        or raw_frames is None
-        or raw_frames is _MISSING
-    ):
-        raise ValueError("results frames must be a sequence")
-    try:
-        frames = len(raw_frames)  # type: ignore[arg-type]
-    except Exception as exc:  # hostile __len__ is invalid input
-        raise ValueError("results frames must be a sequence") from exc
+    raw_frames = _safe_getattr(_safe_getattr(state, "results"), "frames")
+    # Every producer stores an exact tuple (list accepted upstream);
+    # a set/bytearray/range must not be counted as result frames, and
+    # an exact container's length cannot lie or raise.
+    if type(raw_frames) not in (tuple, list):
+        raise ValueError("results frames must be a tuple or list")
+    frames = len(raw_frames)
     simulation = _safe_getattr(state, "simulation_state")
     simulation_value = _safe_getattr(simulation, "value")
     execution_state = _exact_text(
-        simulation_value if simulation_value is not _MISSING else simulation
+        simulation_value if simulation_value is not _MISSING else simulation, 256
     )
     if execution_state is None:
         raise ValueError("execution_state must be clean non-empty text")
     return OperationsOverview(
-        project=project.name,
-        project_path=project.path,
-        unsaved_changes=project.dirty,
+        project=project_name,
+        project_path=project_path,
+        unsaved_changes=project_dirty,
         execution_state=execution_state,
-        iteration=state.execution.iteration,
-        physical_time=_physical_time(state.execution.time),
+        iteration=iteration,
+        physical_time=_physical_time(physical_time),
         configured_sections=configured,
         section_count=len(tracked),
         check_state=check_state,

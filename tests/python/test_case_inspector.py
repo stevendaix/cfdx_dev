@@ -852,3 +852,74 @@ def test_inspect_mesh_counts_require_plausible_topology_datasets(tmp_path):
     assert fallback.has_mesh
     assert fallback.n_points == 4
     assert fallback.n_faces == 4
+
+
+def test_inspector_bounds_summary_text_and_rejects_hostile_parameters(tmp_path):
+    # The summary consumer (case file panel) caps every text at 65,536
+    # characters and every name tuple at 10,000 entries; the inspector
+    # used to emit config-derived names/keys beyond both caps, so its
+    # own panel rejected the whole summary. Hostile parameter subclasses
+    # also leaked raw errors or bypassed the dataset-path validation.
+    import json
+
+    from cfdx.case_inspector import read_hdf5_dataset_statistics
+
+    path = tmp_path / "oversized-config-names.h5"
+    with h5py.File(path, "w") as h5:
+        h5.attrs["source_case_name"] = "fallback"
+        h5.attrs["case_setup_json"] = json.dumps(
+            {
+                "name": "n" * 70_000,
+                "physics": {f"k{i}": 0 for i in range(20_000)},
+                "numerics": {"cfl": 1.0},
+                "boundaries": {"b" * 70_000: {}},
+            }
+        )
+        h5.create_dataset("values", data=[1.0, 2.0])
+
+    summary = inspect_cfdx_file(path)
+    assert summary.has_case_config
+    assert summary.case_name == "fallback"
+    assert summary.physics == ()
+    assert summary.numerics == ("cfl",)
+    assert summary.boundaries == ()
+
+    class HostileInt(int):
+        def __int__(self):
+            raise RuntimeError("boom")
+
+    class HostileRepr:
+        def __repr__(self):
+            raise RuntimeError("boom")
+
+    class LyingStr(str):
+        def startswith(self, *args):
+            return True
+
+        def strip(self, *args):
+            return "values"
+
+        def split(self, *args):
+            return ["values"]
+
+    class HostilePath:
+        def __fspath__(self):
+            raise RuntimeError("boom")
+
+    # A lying int subclass is judged on its stored value.
+    assert inspect_cfdx_file(path, max_datasets=HostileInt(3)).datasets
+    with pytest.raises(TypeError, match="max_datasets must be an integer"):
+        inspect_cfdx_file(path, max_datasets=HostileRepr())
+    with pytest.raises(ValueError, match="absolute HDF5 dataset path"):
+        read_hdf5_dataset_sample(path, LyingStr("not-a-path"))
+    for bad_path in ("/values/", "//values", "/" + "x" * 70_000):
+        with pytest.raises(ValueError, match="dataset_path"):
+            read_hdf5_dataset_sample(path, bad_path)
+        with pytest.raises(ValueError, match="dataset_path"):
+            read_hdf5_dataset_statistics(path, bad_path)
+    with pytest.raises(TypeError, match="path must be"):
+        inspect_cfdx_file(HostilePath())
+    with pytest.raises(TypeError, match="path must be"):
+        inspect_cfdx_file(b"bytes-path")
+    with pytest.raises(ValueError, match="path must not be empty"):
+        inspect_cfdx_file("")

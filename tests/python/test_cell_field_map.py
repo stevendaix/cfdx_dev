@@ -147,5 +147,67 @@ def test_frame_after_close_is_clean(tmp_path):
 def test_tampered_frame_offset_is_a_clean_map_error(tmp_path):
     with CellFieldMap(_map(tmp_path / "map.bin")) as cell_map:
         cell_map.frames = (CellMapFrame(99, 10**9, True),)
-        with pytest.raises(CellMapError, match="offset"):
+        with pytest.raises(CellMapError, match="state"):
             cell_map.rows(99)
+
+
+def test_hostile_and_mutated_inputs_fail_closed(tmp_path):
+    # Provenance follows the trace reader rule: format/bidi and line
+    # separator characters are rejected, not only C0/C1 controls.
+    for mesh in ("/mesh\u202e.h5", "/mesh\u2028.h5", "/mesh\u200b.h5"):
+        with pytest.raises(CellMapError, match="provenance"):
+            CellFieldMap(_map(tmp_path / "mesh.bin", mesh=mesh.encode()))
+
+    class BoomPath:
+        def __fspath__(self):
+            raise RuntimeError("boom")
+
+    with pytest.raises(TypeError, match="path"):
+        CellFieldMap(BoomPath())
+
+    class BoomIndex:
+        def __index__(self):
+            raise RuntimeError("boom")
+
+    good = _map(tmp_path / "map.bin")
+    with pytest.raises(TypeError, match="max_bytes"):
+        CellFieldMap(good, max_bytes=BoomIndex())
+
+    class EvilStr(str):
+        def __contains__(self, _item):
+            raise RuntimeError("boom")
+
+        def __bool__(self):
+            raise RuntimeError("boom")
+
+    # A str subclass is judged and opened through its exact text snapshot.
+    with CellFieldMap(EvilStr(str(good))) as cell_map:
+        assert cell_map.summary()["assessed"] == 1
+        with pytest.raises(TypeError, match="iteration"):
+            cell_map.frame(BoomIndex())
+
+        class EvilMetric(str):
+            def __eq__(self, _other):
+                raise RuntimeError("boom")
+
+            __hash__ = str.__hash__
+
+        assert cell_map.scalar(EvilMetric("mass"))[1] == (-12.0, 0.0)
+
+        # Public state mutated after opening no longer matches the map:
+        # boundaries reject it instead of reporting forged values.
+        cell_map.n_cells = 1
+        with pytest.raises(CellMapError, match="state"):
+            cell_map.summary()
+        cell_map.n_cells = 2
+        cell_map.reference_tolerance = float("nan")
+        with pytest.raises(CellMapError, match="state"):
+            cell_map.rows()
+        cell_map.reference_tolerance = 1e-6
+        object.__setattr__(cell_map.frames[0], "iteration", "x")
+        with pytest.raises(CellMapError, match="state"):
+            cell_map.rows()
+        object.__setattr__(cell_map.frames[0], "iteration", 4)
+        cell_map.frames = [object()]
+        with pytest.raises(CellMapError, match="state"):
+            cell_map.frame()

@@ -291,3 +291,92 @@ class TestConversionResultValidation:
         masked = np.ma.array([[1.0, 0.0, 0.0]], mask=[[True, False, False]])
         assert mesh_has_points({"points": masked}) is False
         assert mesh_has_points({"points": [[1.0, 0.0, 0.0]]}) is True
+
+
+class TestInterfacesExactBounded:
+    """Hostile/subclass/unbounded inputs must fail closed, not leak."""
+
+    def test_mesh_has_points_hostile_and_longdouble(self):
+        class HostileDict(dict):
+            def get(self, *args):
+                raise RuntimeError("boom")
+
+        class HostileArray:
+            def __array__(self, *args, **kwargs):
+                raise RuntimeError("boom")
+
+        assert mesh_has_points(HostileDict(points=[[1.0, 0.0, 0.0]])) is False
+        assert mesh_has_points({"points": HostileArray()}) is False
+        huge = np.array([[np.longdouble(10) ** 4000, 0, 0]], dtype=np.longdouble)
+        assert mesh_has_points({"points": huge}) is True
+        broadcast = np.broadcast_to(np.array([1.0, 0.0, 0.0]), (40_000_000, 3))
+        assert mesh_has_points({"points": broadcast}) is False
+
+    def test_field_entries_exact_bounded_clean(self):
+        class EvilStr(str):
+            def encode(self, *args, **kwargs):
+                raise RuntimeError("boom")
+
+        bad = [
+            [(EvilStr("p"), np.zeros(1))],
+            [("p" * 5000, np.zeros(1))],
+            [("p\x00\x1b\u202e", np.zeros(1))],
+            [("p", np.zeros(1))] * 100_001,
+        ]
+        for fields in bad:
+            with pytest.raises((TypeError, ValueError)):
+                ConversionResult(source=SourceInfo(), scalar_fields=fields)
+        with pytest.raises(ValueError) as excinfo:
+            ConversionResult(
+                source=SourceInfo(),
+                scalar_fields=[("\ud800" + "x" * 100_000, np.zeros(1))],
+            )
+        assert len(str(excinfo.value)) < 500
+
+    def test_available_fields_exact_bounded_clean(self):
+        for available in (
+            {"": ["p"]},
+            {"scalar": [""]},
+            {"scalar": ["p\x1b"]},
+            {"c" * 5000: ["p"]},
+            {"scalar": ["p"] * 100_001},
+        ):
+            with pytest.raises((TypeError, ValueError)):
+                ConversionResult(source=SourceInfo(), available_fields=available)
+
+    def test_exact_component_types_and_no_mesh_alias(self):
+        class GapSub(GapAnalysis):
+            def has_blocking(self):
+                raise RuntimeError("boom")
+
+        normalised = ConversionResult(source=SourceInfo(), gap_report=GapSub())
+        assert type(normalised.gap_report) is GapAnalysis
+        assert normalised.success is True
+        mesh = {"points": [[0.0, 0.0, 0.0]]}
+        result = ConversionResult(source=SourceInfo(), mesh=mesh)
+        mesh["points"] = None
+        assert result.has_mesh is True
+        with pytest.raises(AttributeError):
+            result.succes = True  # type: ignore[attr-defined]
+
+    def test_field_data_source_pathlike_and_bounds(self):
+        import os
+
+        class GenericPath(os.PathLike):
+            def __fspath__(self):
+                return "/tmp/solution.dat"
+
+        class BytesPath(os.PathLike):
+            def __fspath__(self):
+                return b"/tmp/solution.dat"
+
+        class HostilePath(os.PathLike):
+            def __fspath__(self):
+                raise RuntimeError("boom")
+
+        result = ConversionResult(source=SourceInfo())
+        result.field_data_source = GenericPath()  # type: ignore[assignment]
+        assert result.field_data_source == "/tmp/solution.dat"
+        for bad in (BytesPath(), HostilePath(), "x" * 5000, "a\x00"):
+            with pytest.raises((TypeError, ValueError)):
+                result.field_data_source = bad  # type: ignore[assignment]

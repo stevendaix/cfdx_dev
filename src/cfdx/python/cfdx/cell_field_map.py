@@ -12,6 +12,7 @@ import operator
 import os
 import stat
 import struct
+import unicodedata
 from dataclasses import dataclass
 from pathlib import Path
 
@@ -33,9 +34,21 @@ def _exact_int(value, name: str) -> int:
     if isinstance(value, (bool, np.bool_)):
         raise TypeError(f"{name} must be an integer, not a boolean")
     try:
-        return operator.index(value)
-    except TypeError:
+        result = operator.index(value)
+    except Exception:  # noqa: BLE001 - hostile __index__ is invalid input
         raise TypeError(f"{name} must be an integer") from None
+    if isinstance(result, bool):
+        raise TypeError(f"{name} must be an integer, not a boolean")
+    # Snapshot through the C slot so an int subclass cannot lie later.
+    return int.__int__(result)
+
+
+def _is_clean(text: str) -> bool:
+    # Same provenance rule as the cell-convergence trace reader.
+    return not any(
+        unicodedata.category(char) in {"Cc", "Cf", "Cs"} or char in "\u2028\u2029"
+        for char in text
+    )
 
 
 @dataclass(frozen=True)
@@ -44,17 +57,34 @@ class CellMapFrame:
     offset: int
     operator_comparable: bool
 
+    def __post_init__(self):
+        iteration = _exact_int(self.iteration, "iteration")
+        offset = _exact_int(self.offset, "offset")
+        if iteration < 1 or offset < 0:
+            raise ValueError("cell frame iteration and offset are out of range")
+        if type(self.operator_comparable) is not bool:
+            raise TypeError("operator_comparable must be a boolean")
+        object.__setattr__(self, "iteration", iteration)
+        object.__setattr__(self, "offset", offset)
+
 
 class CellFieldMap:
     """Read-only, memory-mapped observations; uncommitted tail is omitted."""
 
     def __init__(self, path: str | Path, max_bytes: int = MAX_MAP_BYTES):
-        if isinstance(path, str):
-            text = path
-        elif isinstance(path, os.PathLike):
-            text = os.fspath(path)
+        if isinstance(path, (str, os.PathLike)):
+            try:
+                # Resolve exactly once; a hostile __fspath__ is invalid
+                # input, not a raw error for the caller to leak.
+                text = os.fspath(path)
+            except Exception:  # noqa: BLE001 - hostile __fspath__ hook
+                raise TypeError(
+                    "cell map path must be a string or path-like object"
+                ) from None
             if not isinstance(text, str):
                 raise TypeError("cell map path must be a string or path-like object")
+            # Judge and open the exact text, not str-subclass hooks.
+            text = str.__str__(text)
         else:
             raise TypeError("cell map path must be a string or path-like object")
         if not text or "\x00" in text:
@@ -72,16 +102,27 @@ class CellFieldMap:
         try:
             fd = os.open(self.path, flags)
         except OSError as exc:
-            raise CellMapError(f"cannot safely open map: {exc}") from exc
+            # Never echo the caller path (controls could forge log lines).
+            raise CellMapError(
+                f"cannot safely open map: {exc.strerror or 'open failed'}"
+            ) from exc
         try:
-            info = os.fstat(fd)
-            if (
-                not stat.S_ISREG(info.st_mode)
-                or info.st_size < 36
-                or info.st_size > max_bytes
-            ):
-                raise CellMapError("map must be a regular file within its size budget")
-            self._mapping = mmap.mmap(fd, 0, access=mmap.ACCESS_READ)
+            try:
+                info = os.fstat(fd)
+                if (
+                    not stat.S_ISREG(info.st_mode)
+                    or info.st_size < 36
+                    or info.st_size > max_bytes
+                ):
+                    raise CellMapError(
+                        "map must be a regular file within its size budget"
+                    )
+                self._mapping = mmap.mmap(fd, 0, access=mmap.ACCESS_READ)
+            except CellMapError:
+                raise
+            except (OSError, ValueError) as exc:
+                # The file shrank or vanished between fstat and mmap.
+                raise CellMapError("cannot safely open map") from exc
         finally:
             os.close(fd)
         try:
@@ -130,12 +171,10 @@ class CellFieldMap:
             self.mesh_source = raw[36:pos].decode("utf-8")
         except UnicodeDecodeError as exc:
             raise CellMapError("mesh provenance is not valid UTF-8") from exc
-        if not self.mesh_source or any(
-            ord(char) < 0x20 or 0x7F <= ord(char) <= 0x9F for char in self.mesh_source
-        ):
-            # Same provenance rule as the cell-convergence trace reader:
-            # a NUL breaks Path(mesh_source) in consumers and other
-            # controls can forge lines in reports.
+        if not self.mesh_source or not _is_clean(self.mesh_source):
+            # A NUL breaks Path(mesh_source) in consumers; controls,
+            # bidi/format characters and line separators can forge
+            # lines or reorder text in reports.
             raise CellMapError("invalid mesh provenance: empty or control characters")
         frames: list[CellMapFrame] = []
         self.complete = False
@@ -184,32 +223,90 @@ class CellFieldMap:
         # otherwise reach np.frombuffer as a raw ValueError.
         self.frames: tuple[CellMapFrame, ...] = tuple(frames)
         # Closing a frame stream does NOT establish physical or solver convergence.
+        # Authoritative snapshot: public attributes mutated after opening
+        # are detected at every boundary instead of being believed.
+        self._n_cells = self.n_cells
+        self._n_faces = self.n_faces
+        self._reference_tolerance = self.reference_tolerance
+        self._mesh_source = self.mesh_source
+        self._frames = self.frames
+        self._complete = self.complete
+        self._accepted_iterations = self.accepted_iterations
+
+    def _check_state(self) -> tuple[CellMapFrame, ...]:
+        """Return the opened frames, rejecting mutated public state."""
+        if not isinstance(getattr(self, "_mapping", None), mmap.mmap):
+            raise CellMapError("cell map is closed")
+        public_frames = getattr(self, "frames", None)
+        try:
+            if isinstance(public_frames, tuple):
+                items = tuple(
+                    tuple.__getitem__(public_frames, index)
+                    for index in range(tuple.__len__(public_frames))
+                )
+            elif isinstance(public_frames, list):
+                items = tuple(
+                    list.__getitem__(public_frames, index)
+                    for index in range(list.__len__(public_frames))
+                )
+            else:
+                raise CellMapError("cell map state does not match the opened map")
+            rebuilt = []
+            for frame in items:
+                if not isinstance(frame, CellMapFrame):
+                    raise CellMapError("cell map state does not match the opened map")
+                rebuilt.append(
+                    CellMapFrame(
+                        frame.iteration, frame.offset, frame.operator_comparable
+                    )
+                )
+            frames = tuple(rebuilt)
+        except CellMapError:
+            raise
+        except Exception:  # noqa: BLE001 - hostile/mutated frame state
+            raise CellMapError("cell map state does not match the opened map") from None
+        if (
+            frames != self._frames
+            or type(getattr(self, "n_cells", None)) is not int
+            or getattr(self, "n_cells", None) != self._n_cells
+            or type(getattr(self, "n_faces", None)) is not int
+            or getattr(self, "n_faces", None) != self._n_faces
+            or type(getattr(self, "reference_tolerance", None)) is not float
+            or getattr(self, "reference_tolerance", None) != self._reference_tolerance
+            or type(getattr(self, "mesh_source", None)) is not str
+            or getattr(self, "mesh_source", None) != self._mesh_source
+            or type(getattr(self, "complete", None)) is not bool
+            or getattr(self, "complete", None) != self._complete
+            or getattr(self, "accepted_iterations", None) != self._accepted_iterations
+            or type(getattr(self, "accepted_iterations", None))
+            is not type(self._accepted_iterations)
+        ):
+            raise CellMapError("cell map state does not match the opened map")
+        return frames
 
     def frame(self, iteration: int | None = None) -> CellMapFrame:
-        if self._mapping is None:
-            raise CellMapError("cell map is closed")
-        if not self.frames:
+        frames = self._check_state()
+        if not frames:
             raise CellMapError("no committed full-cell map frame")
         if iteration is None:
-            return self.frames[-1]
+            return frames[-1]
         iteration = _exact_int(iteration, "iteration")
-        for frame in self.frames:
+        for frame in frames:
             if frame.iteration == iteration:
                 return frame
         raise CellMapError("requested iteration has no full-cell snapshot")
 
     def rows(self, iteration: int | None = None):
-        if self._mapping is None:
-            raise CellMapError("cell map is closed")
+        self._check_state()
         frame = self.frame(iteration)
         if (
             not 0
             <= frame.offset
-            <= len(self._mapping) - self.n_cells * ROW_DTYPE.itemsize
+            <= len(self._mapping) - self._n_cells * ROW_DTYPE.itemsize
         ):
             raise CellMapError("cell frame offset is outside the map")
         rows = np.frombuffer(
-            self._mapping, dtype=ROW_DTYPE, count=self.n_cells, offset=frame.offset
+            self._mapping, dtype=ROW_DTYPE, count=self._n_cells, offset=frame.offset
         )
         if np.any(rows["valid"] > 1):
             raise CellMapError("invalid per-cell valid flag")
@@ -232,7 +329,7 @@ class CellFieldMap:
             raise CellMapError("invalid unassessed cell row")
         streaks = rows["streak"][valid]
         if np.any(streaks > min(frame.iteration - 1, 65535)) or np.any(
-            (streaks > 0) & (rows["momentum"][valid] <= self.reference_tolerance)
+            (streaks > 0) & (rows["momentum"][valid] <= self._reference_tolerance)
         ):
             raise CellMapError("invalid per-cell persistence streak")
         if not frame.operator_comparable and np.any(streaks > 0):
@@ -246,8 +343,10 @@ class CellFieldMap:
         This is a diagnostic threshold, not a local solution-error estimate.
         """
         rows = self.rows(iteration)
+        # Compare the exact text, not str-subclass __eq__ hooks.
+        metric = str.__str__(metric) if isinstance(metric, str) else None
         valid = rows["valid"] == 1
-        values = np.full(self.n_cells, np.nan, dtype=np.float64)
+        values = np.full(self._n_cells, np.nan, dtype=np.float64)
         if metric == "momentum":
             # Log domain: the ratio itself overflows/underflows for extreme
             # but finite residuals and tolerances, while the log ratio is
@@ -256,7 +355,7 @@ class CellFieldMap:
             scaled = np.full(momentum.shape, -12.0, dtype=np.float64)
             positive = momentum > 0
             scaled[positive] = np.maximum(
-                np.log10(momentum[positive]) - math.log10(self.reference_tolerance),
+                np.log10(momentum[positive]) - math.log10(self._reference_tolerance),
                 -12.0,
             )
             values[valid] = scaled
@@ -280,13 +379,13 @@ class CellFieldMap:
         return {
             "format": "CFDXMAP1",
             "iteration": self.frame(iteration).iteration,
-            "n_cells": self.n_cells,
+            "n_cells": self._n_cells,
             "assessed": int(valid.sum()),
-            "above_reference": int(np.sum(scores > self.reference_tolerance)),
+            "above_reference": int(np.sum(scores > self._reference_tolerance)),
             "persistent": int(np.sum(rows["streak"][valid] >= 3)),
             "unassessed": int((~valid).sum()),
-            "reference_tolerance": self.reference_tolerance,
+            "reference_tolerance": self._reference_tolerance,
             "operator_comparable": self.frame(iteration).operator_comparable,
-            "mesh_source": self.mesh_source,
+            "mesh_source": self._mesh_source,
             "convergence_certificate": False,
         }

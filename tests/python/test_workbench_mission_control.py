@@ -231,6 +231,41 @@ def test_recent_cases_survive_hostile_containers_and_entries(tmp_path: Path):
     assert remember_recent_project(str(case_a), HostileList()) == previous
 
 
+def test_recent_cases_require_clean_text_paths(tmp_path: Path):
+    case_a = tmp_path / "a.cfdx.h5"
+    case_a.write_bytes(b"x")
+    previous = (str(case_a),)
+    # Project paths elsewhere must be clean text; a bidi/control/format
+    # character would spoof the Recent menu label and tooltip and then
+    # fail to open, so such entries are skipped, never offered or stored.
+    for name in (
+        "bidi\u202efh.h5",
+        "newline\nname.h5",
+        "tab\tname.h5",
+        "control\x01.h5",
+        "zero\u200bwidth.h5",
+        "line\u2028separator.h5",
+    ):
+        unclean = tmp_path / name
+        unclean.write_bytes(b"x")
+        assert normalize_recent_projects([str(unclean), str(case_a)]) == previous
+        assert remember_recent_project(unclean, previous) == previous
+    assert (
+        normalize_recent_projects(
+            [str(tmp_path / "missing\u202e.h5")], require_existing=False
+        )
+        == ()
+    )
+    # A clean entry resolving through a parent symlink into an unclean
+    # directory is judged on the normalized path that would be offered.
+    unclean_dir = tmp_path / "dir\u202e"
+    unclean_dir.mkdir()
+    (unclean_dir / "case.h5").write_bytes(b"x")
+    alias_dir = tmp_path / "alias"
+    alias_dir.symlink_to(unclean_dir, target_is_directory=True)
+    assert normalize_recent_projects([str(alias_dir / "case.h5")]) == ()
+
+
 def test_new_project_emits_result_and_selection_reset_events():
     from cfdx.application import ResultsChanged, SelectionChanged
 
@@ -466,3 +501,75 @@ def test_overview_build_survives_malformed_run_evidence_and_errors():
     )
     assert board.solver_evidence == "missing_or_unverified"
     assert any(row.key == "solver.contradiction" for row in board.findings)
+
+
+def test_overview_rejects_hostile_repr_path_and_mutated_finding():
+    import copy
+    import math
+
+    class BadRepr:
+        def __repr__(self):
+            raise RuntimeError("hostile repr")
+
+    # A rejected choice must be a bounded labelled ValueError, never a
+    # raw hostile __repr__ or an echo of an unbounded rejected value.
+    with pytest.raises(ValueError, match="check state"):
+        _overview(check_state=BadRepr())
+    with pytest.raises(ValueError) as caught:
+        _overview(check_state="x" * 100_000)
+    assert len(str(caught.value)) < 200
+    # Project names may carry newlines (case_io), project paths may not.
+    assert _overview(project="a\nb").project == "a\nb"
+    with pytest.raises(ValueError, match="project_path"):
+        _overview(project_path="/tmp/a\nb")
+    # -0.0 is normalised like every other stored physical quantity.
+    assert math.copysign(1.0, _overview(physical_time=-0.0).physical_time) == 1.0
+    # Findings are snapshotted: mutating the caller's finding afterwards
+    # (or handing in an already-mutated one) cannot poison the overview.
+    finding = OverviewFinding(
+        key="k", title="t", detail="d", level="warning", workspace="run"
+    )
+    board = _overview(findings=(finding,))
+    object.__setattr__(finding, "level", "evil\u202e")
+    assert board.findings[0].level == "warning"
+    assert board.findings[0] is not finding
+    with pytest.raises(ValueError):
+        _overview(findings=(finding,))
+
+    app = Application(CFDXSession())
+    # Results frames are an exact tuple/list in every producer; a set or
+    # bytearray must not be counted as frames.
+    for frames in ({"a", "b"}, bytearray(b"ab"), range(3)):
+        state = copy.copy(app.state)
+        results = copy.copy(state.results)
+        object.__setattr__(results, "frames", frames)
+        object.__setattr__(state, "results", results)
+        with pytest.raises(ValueError, match="results frames"):
+            build_operations_overview(state)
+    # A duplicated tracked workflow step must not hide an error step
+    # behind a later complete one.
+    state = copy.copy(app.state)
+    steps = list(state.workflow)
+    physics = next(step for step in steps if step.id == "physics")
+    from cfdx.application.state import WorkflowStatus
+
+    error = copy.copy(physics)
+    object.__setattr__(error, "status", WorkflowStatus.ERROR)
+    complete = copy.copy(physics)
+    object.__setattr__(complete, "status", WorkflowStatus.COMPLETE)
+    object.__setattr__(state, "workflow", (error, complete))
+    with pytest.raises(ValueError, match="workflow"):
+        build_operations_overview(state)
+
+    # Hostile state properties are labelled ValueErrors / fail closed,
+    # never raw RuntimeErrors escaping the panel refresh.
+    class HostileState:
+        workflow = ()
+        diagnostics = ()
+
+        @property
+        def project(self):
+            raise RuntimeError("hostile project")
+
+    with pytest.raises(ValueError, match="project"):
+        build_operations_overview(HostileState())
