@@ -780,7 +780,8 @@ inline SSTCellSources sst_cell_sources(
     return s;
 }
 
-inline TurbulenceTransportResult solve_sst_transport(
+namespace sst_transport_detail {
+inline TurbulenceTransportResult solve_with_initial_cross(
     const cfdx::core::Mesh& mesh,
     const FvGeometry& geometry,
     const cfdx::core::Field<double,cfdx::core::Location::FACE>& mass_flux,
@@ -795,7 +796,9 @@ inline TurbulenceTransportResult solve_sst_transport(
     std::size_t max_iterations = 100,
     double tolerance = 1e-8,
     const ScalarBoundaryFaceValues* omega_face_values = nullptr,
-    const SSTWallProductionV17* wall_production = nullptr)
+    const SSTWallProductionV17* wall_production = nullptr,
+    const std::vector<double>* initial_cross = nullptr,
+    bool omit_discarded_k_work = false)
 {
     validate_turbulence_controls(controls);
     if (wall_production) wall_production->validate(mesh.n_cells());
@@ -812,34 +815,47 @@ inline TurbulenceTransportResult solve_sst_transport(
     if (omega_face_values)
         validate_transport_boundary_face_values(mesh, geometry, *omega_face_values, true);
 
+    if (initial_cross && initial_cross->size() != n)
+        throw std::invalid_argument("SST initial gradient contraction size mismatch");
+
     TurbulenceTransportResult result;
     for(std::size_t iter=1;iter<=max_iterations;++iter) {
         // Keep the cross-diffusion source and outer blending on the same
         // gradient scheme. Previously opt-in WLS only affected F1/F2 in the
         // outer loop while the inner omega equation still used Gauss.
-        const auto cross = sst_boundary_gradient_dot(
-            k, omega, mesh, geometry, k_bcs, omega_bcs, omega_face_values,
-            controls.sst_use_wls_boundary_gradients, controls.sst_gradient_dimension);
+        // The dynamic driver can pass the contraction it just used for F1/F2.
+        // On any later iterate the state has changed, so recompute from fields.
+        std::vector<double> recomputed_cross;
+        const auto* cross = iter == 1 ? initial_cross : nullptr;
+        if (!cross) {
+            recomputed_cross = sst_boundary_gradient_dot(
+                k, omega, mesh, geometry, k_bcs, omega_bcs, omega_face_values,
+                controls.sst_use_wls_boundary_gradients, controls.sst_gradient_dimension);
+            cross = &recomputed_cross;
+        }
         auto oldk=k;
         auto oldw=omega;
         cfdx::core::Field<double,cfdx::core::Location::CELL> sk(n,"Sk","W/m3",1),sw(n,"Sw","W/m3",1);
         cfdx::core::Field<double,cfdx::core::Location::CELL> spk(n,"Spk","kg/m3/s",1),spw(n,"Spw","kg/m3/s",1);
         std::vector<double> gamma_k(n),gamma_w(n);
         for(std::size_t i=0;i<n;++i) {
-            const auto q=sst_cell_sources(k(i),omega(i),strain_rate(i),F1(i),F2(i),cross[i],controls,
+            const auto q=sst_cell_sources(k(i),omega(i),strain_rate(i),F1(i),F2(i),(*cross)[i],controls,
                 wall_production ? wall_production->for_cell(i) : -1.0);
             sk(i)=q.sk; spk(i)=q.spk; sw(i)=q.sw; spw(i)=q.spw;
             gamma_k[i]=q.gamma_k; gamma_w[i]=q.gamma_w;
         }
 
-        const auto k_wall_gamma = controls.sst_molecular_wall_diffusion
+        const bool skip_initial_k = omit_discarded_k_work &&
+            controls.sst_sequential_omega_first;
+        const auto k_wall_gamma = !skip_initial_k && controls.sst_molecular_wall_diffusion
             ? sst_face_diffusion_coefficients(mesh,geometry,gamma_k,k_bcs,nullptr,controls)
             : std::vector<double>{};
         const auto omega_wall_gamma = controls.sst_molecular_wall_diffusion
             ? sst_face_diffusion_coefficients(mesh,geometry,gamma_w,omega_bcs,
                                               omega_face_values,controls)
             : std::vector<double>{};
-        auto eqk=assemble_scalar_equation(
+        ScalarEquation eqk;
+        if (!skip_initial_k) eqk=assemble_scalar_equation(
             mesh,geometry,mass_flux,0.0,sk,spk,k_bcs,true,
             nullptr,nullptr,nullptr,&gamma_k, ConvectionScheme::UPWIND, &k,
             nullptr,true,controls.sst_molecular_wall_diffusion ? &k_wall_gamma : nullptr);
@@ -863,7 +879,9 @@ inline TurbulenceTransportResult solve_sst_transport(
         const double omega_linear_target = controls.sst_scale_aware_convergence
             ? tolerance * omega_scale : tolerance;
         const ScalarSolveControls k_sc{
-            2000,sst_linear_tolerance_for_solution_defect(eqk,k_linear_target),controls.sst_linear_relaxation};
+            2000,skip_initial_k ? k_linear_target :
+                sst_linear_tolerance_for_solution_defect(eqk,k_linear_target),
+                controls.sst_linear_relaxation};
         const ScalarSolveControls omega_sc{
             2000,sst_linear_tolerance_for_solution_defect(eqw,omega_linear_target),controls.sst_linear_relaxation};
         cfdx::core::Vector k_solution(n, 0.0);
@@ -883,12 +901,15 @@ inline TurbulenceTransportResult solve_sst_transport(
                 enforce_turbulence_bounds(k,omega,controls));
             for (std::size_t cell=0; cell<n; ++cell)
                 omega_solution(cell)=omega(cell);
-            const auto updated_cross = sst_boundary_gradient_dot(
+            // The refreshed equation uses only sk, spk and gamma_k. None
+            // depends on the cross gradient, which is an omega source.
+            const auto updated_cross = skip_initial_k ? std::vector<double>{} :
+                sst_boundary_gradient_dot(
                 k, omega, mesh, geometry, k_bcs, omega_bcs, omega_face_values,
                 controls.sst_use_wls_boundary_gradients, controls.sst_gradient_dimension);
             for (std::size_t i=0;i<n;++i) {
                 const auto q=sst_cell_sources(k(i),omega(i),strain_rate(i),
-                    F1(i),F2(i),updated_cross[i],controls,
+                    F1(i),F2(i),skip_initial_k ? 0.0 : updated_cross[i],controls,
                     wall_production ? wall_production->for_cell(i) : -1.0);
                 sk(i)=q.sk;
                 spk(i)=q.spk;
@@ -986,6 +1007,30 @@ inline TurbulenceTransportResult solve_sst_transport(
         }
     }
     return result;
+}
+
+} // namespace sst_transport_detail
+
+inline TurbulenceTransportResult solve_sst_transport(
+    const cfdx::core::Mesh& mesh,
+    const FvGeometry& geometry,
+    const cfdx::core::Field<double,cfdx::core::Location::FACE>& mass_flux,
+    cfdx::core::Field<double,cfdx::core::Location::CELL>& k,
+    cfdx::core::Field<double,cfdx::core::Location::CELL>& omega,
+    const cfdx::core::Field<double,cfdx::core::Location::CELL>& strain_rate,
+    const cfdx::core::Field<double,cfdx::core::Location::CELL>& F1,
+    const cfdx::core::Field<double,cfdx::core::Location::CELL>& F2,
+    const TurbulenceTransportControls& controls,
+    const ScalarBoundaryConditions& k_bcs = {},
+    const ScalarBoundaryConditions& omega_bcs = {},
+    std::size_t max_iterations = 100,
+    double tolerance = 1e-8,
+    const ScalarBoundaryFaceValues* omega_face_values = nullptr,
+    const SSTWallProductionV17* wall_production = nullptr)
+{
+    return sst_transport_detail::solve_with_initial_cross(
+        mesh,geometry,mass_flux,k,omega,strain_rate,F1,F2,controls,k_bcs,omega_bcs,
+        max_iterations,tolerance,omega_face_values,wall_production);
 }
 
 // Reassemble the *nonlinear* SST operator for the state actually returned
@@ -1573,6 +1618,16 @@ inline TurbulenceTransportResult solve_sst_transport_dynamic_blending(
     if (controls.model!=TurbulenceModel::SST || max_iterations==0 ||
         !std::isfinite(tolerance) || tolerance<=0.0)
         throw std::invalid_argument("SST dynamic blending requires SST and valid iteration controls");
+    const int reuse_initial_cross = [] {
+        const char* value = std::getenv("CFDX_SST_REUSE_INITIAL_CROSS_V1");
+        if (!value) return 0;
+        if (std::string(value) == "1") return 1;
+        if (std::string(value) == "2") return 2;
+        throw std::invalid_argument("CFDX_SST_REUSE_INITIAL_CROSS_V1 requires 1 or 2");
+    }();
+    if (reuse_initial_cross)
+        std::cerr << "SST_INITIAL_CROSS_REUSE_V1 experimental=" << reuse_initial_cross
+                  << " gates_unchanged=1\n";
     TurbulenceTransportResult result;
     std::size_t consecutive_line_search_stalls=0;
     SSTFp64StallV14 fp64_stall;
@@ -1649,9 +1704,10 @@ inline TurbulenceTransportResult solve_sst_transport_dynamic_blending(
             const auto b=compute_sst_blending(k(i),omega(i),wall_distance(i),controls.molecular_viscosity,controls.beta_star,cross[i],controls.density,controls.sst_sigma_w2);
             F1(i)=b.first; F2(i)=b.second;
         }
-        const auto inner=solve_sst_transport(
+        const auto inner=sst_transport_detail::solve_with_initial_cross(
             mesh,geometry,mass_flux,k,omega,strain_rate,F1,F2,controls,
-            k_bcs,omega_bcs,1,tolerance,face_values_now(),sources_now());
+            k_bcs,omega_bcs,1,tolerance,face_values_now(),sources_now(),
+            reuse_initial_cross ? &cross : nullptr, reuse_initial_cross == 2);
         // Assemble a wall-consistent *raw Picard proposal* for Anderson and
         // line search. The old state remains untouched as the merit baseline.
         // Re-evaluation later uses the same refreshed omega/G operator.

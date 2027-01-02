@@ -216,6 +216,36 @@ int main() {
             require(std::abs(with_cross.spw-without_cross.spw)>1e-6,
                 "SST omega equation discarded the physical cross-diffusion source");
         }
+        for (const bool use_wls : {false,true}) for (const bool sequential : {false,true}) {
+            auto c=legacy_controls;
+            c.sst_use_wls_boundary_gradients=use_wls;
+            c.sst_gradient_dimension=3;
+            c.sst_sequential_omega_first=sequential;
+            auto ka=k,kb_cache=k,kc_cache=k,wa=omega,wb_cache=omega,wc_cache=omega;
+            const auto reused=sst_boundary_gradient_dot(
+                k,omega,mesh,geometry,kbc_solver,wbc_solver,nullptr,use_wls,3);
+            const auto a=solve_sst_transport(mesh,geometry,mass_flux,ka,wa,strain,F1,F2,
+                c,kbc_solver,wbc_solver,3,1e-9);
+            const auto b=sst_transport_detail::solve_with_initial_cross(
+                mesh,geometry,mass_flux,kb_cache,wb_cache,strain,F1,F2,c,
+                kbc_solver,wbc_solver,3,1e-9,nullptr,nullptr,&reused);
+            const auto o=sst_transport_detail::solve_with_initial_cross(
+                mesh,geometry,mass_flux,kc_cache,wc_cache,strain,F1,F2,c,
+                kbc_solver,wbc_solver,3,1e-9,nullptr,nullptr,&reused,true);
+            for (std::size_t i=0;i<mesh.n_cells();++i)
+                require(ka(i)==kb_cache(i)&&wa(i)==wb_cache(i)&&ka(i)==kc_cache(i)&&wa(i)==wc_cache(i),
+                    "cached first-iterate SST gradient changed the field");
+            require(a.iterations==b.iterations&&a.converged==b.converged&&
+                    a.k_residual==b.k_residual&&a.second_residual==b.second_residual&&
+                    a.last_k_linear_status==b.last_k_linear_status&&
+                    a.last_second_linear_status==b.last_second_linear_status,
+                    "cached first-iterate SST gradient changed a solver certificate");
+            require(a.iterations==o.iterations&&a.converged==o.converged&&
+                    a.k_residual==o.k_residual&&a.second_residual==o.second_residual&&
+                    a.last_k_linear_status==o.last_k_linear_status&&
+                    a.last_second_linear_status==o.last_second_linear_status,
+                    "deferred SST k work changed a solver certificate");
+        }
         // End-to-end dispatch certificate: forcing an intrinsic 2-D WLS
         // gradient on this genuinely 3-D stencil must reject the solve before
         // changing either field. Without the opt-in the dimension is unused.
