@@ -315,6 +315,7 @@ inline ChtSolveResult solve_two_region_cht(
     const auto T2_previous_time=T2;
     std::vector<double> previous_interface_temperature(pairs.size(), std::numeric_limits<double>::quiet_NaN());
 
+    std::vector<double> interface_step(pairs.size(), 0.0);
     for(std::size_t iter=1;iter<=controls.max_iterations;++iter) {
         ScalarBoundaryFaceValues fv1,fv2;
 
@@ -325,11 +326,8 @@ inline ChtSolveResult solve_two_region_cht(
         for(std::size_t i=0;i<pairs.size();++i) {
             const auto& p=pairs[i];
             const auto [h1,h2]=conductance[i];
-            const double Tint_new=(h1*T1(p.cell1)+h2*T2(p.cell2))/(h1+h2);
-            double Tint=Tint_new;
-            if(std::isfinite(previous_interface_temperature[i]))
-                Tint=controls.relaxation*Tint_new +
-                     (1.0-controls.relaxation)*previous_interface_temperature[i];
+            const double Tint=iter==1 ? (h1*T1(p.cell1)+h2*T2(p.cell2))/(h1+h2)
+                : previous_interface_temperature[i]+interface_step[i];
             auto& values1=fv1.values[controls.region1_patch];
             auto& values2=fv2.values[controls.region2_patch];
             if(values1.size()!=mesh1.n_faces()) values1.resize(mesh1.n_faces(),0.0);
@@ -343,19 +341,25 @@ inline ChtSolveResult solve_two_region_cht(
         if(!r1.converged || !r2.converged)
             throw std::runtime_error("CHT region energy solve did not converge");
 
+        const auto q1_face=reconstruct_energy_face_flux(mesh1,g1,flux1,T1,energy1,bcs1,&fv1);
+        const auto q2_face=reconstruct_energy_face_flux(mesh2,g2,flux2,T2,energy2,bcs2,&fv2);
         double qimb=0.0, qscale=1e-30, dtint=0.0;
         for(std::size_t i=0;i<pairs.size();++i) {
             const auto& p=pairs[i];
             const auto [h1,h2]=conductance[i];
             const double Tint=fv1.values.at(controls.region1_patch)[p.face1];
-            const double q1=h1*(T1(p.cell1)-Tint);
-            const double q2=h2*(Tint-T2(p.cell2));
+            const double q1=q1_face(p.face1);
+            const double q2=q2_face(p.face2);
             if (!std::isfinite(q1) || !std::isfinite(q2))
                 throw std::runtime_error("CHT interface power is non-finite");
-            qimb=std::max(qimb,std::abs(q1-q2));
+            const double gap=q1+q2;
+            if (!std::isfinite(gap))
+                throw std::runtime_error("CHT interface power mismatch is non-finite");
+            qimb=std::max(qimb,std::abs(gap));
+            interface_step[i]=controls.relaxation*(gap/(h1+h2));
             qscale=std::max(qscale,std::abs(q1));
             qscale=std::max(qscale,std::abs(q2));
-            const double current_tint=fv1.values.at(controls.region1_patch)[p.face1];
+            const double current_tint=Tint;
             if(std::isfinite(previous_interface_temperature[i]))
                 dtint=std::max(dtint,std::abs(current_tint-previous_interface_temperature[i]));
             previous_interface_temperature[i]=current_tint;
