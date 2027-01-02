@@ -84,7 +84,8 @@ class V49Evidence(unittest.TestCase):
     def test_failure_explicit_not_qualified(self):
         failure = (
             "NATIVE_RC_ORACLE_V49 iteration=1 retry=0 closed=0 "
-            "fixed_point_iterations=32 fixed_point_defect=0.4 "
+            "fixed_point_iterations=96 fixed_point_defect=0.4 "
+            "repeated_same_state=0 "
             "full_six_field_oracle_qualified=0 physical_converged=0 "
             "committed=0 qualified=0"
         )

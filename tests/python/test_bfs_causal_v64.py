@@ -4,13 +4,16 @@ from scripts.analyze_bfs_causal_v64 import parse
 
 SUMMARY = (
     "BFS_CAUSAL_V64 iteration=1 retry=0 cells=152 flow_changed=1 "
-    "sst_changed=1 relative_flow_delta=1e-2 relative_sst_delta=2e-2 "
-    "recomposition_error=1e-12 rc00=1e-15 rc10=1e-15 "
-    "rc01=1e-15 rc11=1e-15 qualified=0 committed=0 "
-    "four_corners_reassembled=1 phi_flow=0.1 phi_sst=0.01 "
-    "phi_interaction=0.02 phi_interaction_face=5 "
-    "nut_flow=0.001 nut_sst=0.003 nut_interaction=0.002 "
-    "nut_interaction_cell=1"
+    "sst_changed=1 relative_flow_delta=1.000000000000e-02 "
+    "relative_sst_delta=2.000000000000e-02 "
+    "recomposition_error=1.000000000000e-12 rc00=1.000000000000e-15 "
+    "rc10=1.000000000000e-15 rc01=1.000000000000e-15 "
+    "rc11=1.000000000000e-15 phi_flow=1.000000000000e-01 "
+    "phi_sst=1.000000000000e-02 phi_interaction=2.000000000000e-02 "
+    "phi_interaction_face=5 nut_flow=1.000000000000e-03 "
+    "nut_sst=3.000000000000e-03 nut_interaction=2.000000000000e-03 "
+    "nut_interaction_cell=1 qualified=0 committed=0 "
+    "four_corners_reassembled=1"
 )
 
 
@@ -18,9 +21,13 @@ def lines():
     return "\n".join(
         [SUMMARY]
         + [
-            f"BFS_CAUSAL_BLOCK_V64 iteration=1 block={i} raw00=1 "
-            f"raw10=0.8 raw01=1.1 raw11=0.9 flow_only_delta=0.2 "
-            f"sst_only_delta=0.1 interaction=0.05 interaction_relative=0.045 "
+            f"BFS_CAUSAL_BLOCK_V64 iteration=1 block={i} "
+            f"raw00=1.000000000000e+00 raw10=8.000000000000e-01 "
+            f"raw01=1.100000000000e+00 raw11=9.000000000000e-01 "
+            f"flow_only_delta=2.000000000000e-01 "
+            f"sst_only_delta=1.000000000000e-01 "
+            f"interaction=5.000000000000e-02 "
+            f"interaction_relative=4.545454545455e-02 "
             f"worst_after_cell={i} worst_interaction_cell={i} "
             f"qualified=0 committed=0"
             for i in range(6)
@@ -48,11 +55,11 @@ class TestBfsCausalV64(unittest.TestCase):
 
     def test_unclosed_rc(self):
         with self.assertRaises(ValueError):
-            parse(lines().replace("rc11=1e-15", "rc11=1e-5"))
+            parse(lines().replace("rc11=1.000000000000e-15", "rc11=1.000000000000e-05"))
 
     def test_nonfinite(self):
         with self.assertRaises(ValueError):
-            parse(lines().replace("interaction=0.05", "interaction=nan"))
+            parse(lines().replace("interaction=5.000000000000e-02", "interaction=nan"))
 
     def test_wrong_cell(self):
         with self.assertRaises(ValueError):

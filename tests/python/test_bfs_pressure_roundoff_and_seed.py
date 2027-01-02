@@ -19,7 +19,18 @@ def _floathex(value: float) -> str:
 
 
 def capture(path: Path, n: int, bad=False) -> None:
-    # A diagonal SPD matrix with fixed pressure reference and exact solution.
+    # A diagonal SPD matrix with fixed pressure reference and exact solution,
+    # in the exact producer form including the FNV-1a fingerprint line.
+    words = [n, n, n, 1, 0, 0, 100, int(_floathex(1e-11), 16)]
+    words.extend(range(n + 1))
+    for i in range(n):
+        words.extend([i, int(_floathex(0.0 if bad and i == 0 else 2.0), 16)])
+    for i in range(n):
+        words.extend([int(_floathex(2.0 + i * 0.01), 16), 0])
+    state = 14695981039346656037
+    for word in words:
+        for byte in int(word).to_bytes(8, "little"):
+            state = ((state ^ byte) * 1099511628211) & ((1 << 64) - 1)
     with path.open("w") as s:
         s.write("CFDX_LINEAR_REPLAY_V1\n1 0 0\n")
         s.write(f"{n} {n} {n} 100\n{_floathex(1e-11)}\n")
@@ -29,6 +40,7 @@ def capture(path: Path, n: int, bad=False) -> None:
             s.write(f"{i:x} {_floathex(0.0 if bad and i == 0 else 2.0)}\n")
         for i in range(n):
             s.write(f"{_floathex(2.0 + i * 0.01)} {_floathex(0.0)}\n")
+        s.write(f"{state:x}\n")
 
 
 def test_roundoff_audit_never_promotes_solver(tmp_path):
