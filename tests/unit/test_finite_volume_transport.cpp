@@ -1010,6 +1010,109 @@ int main()
         EXPECT_NEAR(net_reconstructed_flux,matrix_residual,1e-12);
     });
 
+    run_case("scalar_numeric_workspace_preserves_buffers_and_last_valid_equation", [] {
+        const Mesh mesh=make_1d_chain(3);
+        const auto geometry=build_fv_geometry_with_scalar_csr(mesh);
+        Field<double,Location::FACE> flux(mesh.n_faces(),"phi","kg/s",1);
+        Field<double,Location::CELL> su(mesh.n_cells(),"Su","1/s",1);
+        Field<double,Location::CELL> sp(mesh.n_cells(),"Sp","1/s",1);
+        flux.fill(0.0); su.fill(1.0); sp.fill(-1.0);
+        ScalarAssemblyWorkspace work;
+        ScalarEquation eq;
+        assemble_scalar_equation_into(eq,mesh,geometry,flux,1.0,su,sp,
+            {},true,nullptr,nullptr,nullptr,nullptr,ConvectionScheme::UPWIND,
+            nullptr,nullptr,true,nullptr,1.0,&work);
+        const auto* values=eq.matrix.values_data();
+        const auto* columns=eq.matrix.columns_data();
+        const auto* offsets=eq.matrix.row_offsets_data();
+        const auto* rhs=eq.rhs.data();
+        const auto* diag=eq.diagonal.data();
+        const auto* scratch=work.csr_values.data();
+        const auto* diffusion_scratch=work.nonorthogonal_diffusion_flux.data();
+        std::fill(work.nonorthogonal_diffusion_flux.begin(), work.nonorthogonal_diffusion_flux.end(), 99.0);
+        su.fill(2.0);
+        assemble_scalar_equation_into(eq,mesh,geometry,flux,2.0,su,sp,
+            {},true,nullptr,nullptr,nullptr,nullptr,ConvectionScheme::UPWIND,
+            nullptr,nullptr,true,nullptr,1.0,&work);
+        EXPECT_TRUE(eq.matrix.values_data()==values && eq.matrix.columns_data()==columns &&
+            eq.matrix.row_offsets_data()==offsets && eq.rhs.data()==rhs &&
+            eq.diagonal.data()==diag && work.csr_values.data()==scratch &&
+            work.nonorthogonal_diffusion_flux.data()==diffusion_scratch);
+        EXPECT_TRUE(std::all_of(work.nonorthogonal_diffusion_flux.begin(),
+            work.nonorthogonal_diffusion_flux.end(), [](double v){return v==0.0;}));
+        const auto expected=assemble_scalar_equation(
+            mesh,build_fv_geometry(mesh),flux,2.0,su,sp);
+        EXPECT_TRUE(eq.matrix.nnz()==expected.matrix.nnz());
+        for (std::size_t i=0;i<eq.matrix.nnz();++i)
+            EXPECT_TRUE(eq.matrix.values_data()[i]==expected.matrix.values_data()[i]);
+        for (std::size_t i=0;i<mesh.n_cells();++i)
+            EXPECT_TRUE(eq.rhs(i)==expected.rhs(i));
+        const double before=eq.matrix(0,0);
+        su(0)=std::numeric_limits<double>::quiet_NaN();
+        EXPECT_THROW(assemble_scalar_equation_into(eq,mesh,geometry,flux,2.0,su,sp),
+                     std::invalid_argument);
+        EXPECT_TRUE(eq.matrix(0,0)==before && eq.rhs(0)==expected.rhs(0));
+    });
+
+    run_case("symbolic_scalar_csr_exactly_matches_legacy_assembly", [] {
+        const Mesh m=make_1d_chain(3);
+        const auto legacy=build_fv_geometry(m);
+        const auto cached=build_fv_geometry_with_scalar_csr(m);
+        EXPECT_TRUE(cached.scalar_csr_pattern != nullptr);
+        Field<double,Location::FACE> flux(m.n_faces(),"phi","kg/s",1);
+        Field<double,Location::CELL> phi(m.n_cells(),"psi","1",1);
+        Field<double,Location::CELL> su(m.n_cells(),"Su","1/s",1);
+        Field<double,Location::CELL> sp(m.n_cells(),"Sp","1/s",1);
+        phi(0)=0.25; phi(1)=0.5; phi(2)=0.75;
+        su.fill(0.125); sp.fill(-0.2);
+        ScalarBoundaryConditions bc;
+        bc["inlet"]={ScalarBoundaryType::FIXED_VALUE,0.2,0.0};
+        bc["outlet"]={ScalarBoundaryType::ZERO_GRADIENT,0.0,0.0};
+        bc["wall"]={ScalarBoundaryType::ZERO_GRADIENT,0.0,0.0};
+        const std::vector<double> extra{1.0,2.0,3.0};
+        const std::vector<double> gamma{0.1,0.2,0.3};
+        const ConvectionScheme schemes[]={
+            ConvectionScheme::UPWIND,ConvectionScheme::CENTRAL,
+            ConvectionScheme::BLENDED,ConvectionScheme::QUICK,
+            ConvectionScheme::QUICK_BOUNDED,ConvectionScheme::SECOND_ORDER_UPWIND,
+            ConvectionScheme::TVD,ConvectionScheme::TVD_VANLEER,
+            ConvectionScheme::TVD_VANALBADA,ConvectionScheme::MUSCL_CELL_LIMITED};
+        for (const double sign : {-1.0,0.0,1.0}) {
+            flux.fill(0.0);
+            for (std::size_t f=0; f<m.n_faces(); ++f)
+                if (m.ownership().neighbour(f)>=0) flux(f)=sign*0.4;
+            for (const bool bounded : {false,true})
+            for (const bool variable_diffusion : {false,true})
+            for (const auto scheme : schemes) {
+                const auto assemble=[&](const FvGeometry& g) {
+                    return assemble_scalar_equation(m,g,flux,0.0,su,sp,bc,bounded,
+                        nullptr,&extra,nullptr,variable_diffusion ? &gamma : nullptr,
+                        scheme,&phi);
+                };
+                const auto a=assemble(legacy), b=assemble(cached);
+                EXPECT_TRUE(a.matrix.nnz()==b.matrix.nnz());
+                EXPECT_TRUE(a.has_deferred_nonorthogonal_diffusion==b.has_deferred_nonorthogonal_diffusion);
+                EXPECT_TRUE(b.matrix.is_consistent());
+                for (std::size_t i=0; i<=m.n_cells(); ++i)
+                    EXPECT_TRUE(a.matrix.row_offsets_data()[i]==b.matrix.row_offsets_data()[i]);
+                for (std::size_t k=0; k<a.matrix.nnz(); ++k) {
+                    EXPECT_TRUE(a.matrix.columns_data()[k]==b.matrix.columns_data()[k]);
+                    EXPECT_NEAR(a.matrix.values_data()[k],b.matrix.values_data()[k],0.0);
+                }
+                for (std::size_t c=0; c<m.n_cells(); ++c) {
+                    EXPECT_NEAR(a.rhs(c),b.rhs(c),0.0);
+                    EXPECT_NEAR(a.diagonal[c],b.diagonal[c],0.0);
+                }
+                EXPECT_NEAR(a.signed_global_imbalance,b.signed_global_imbalance,0.0);
+                EXPECT_NEAR(a.global_l1_imbalance,b.global_l1_imbalance,0.0);
+                EXPECT_NEAR(a.max_local_imbalance,b.max_local_imbalance,0.0);
+            }
+        }
+        const Mesh different=m;
+        EXPECT_THROW(cached.scalar_csr_pattern->require_match(different),std::invalid_argument);
+        EXPECT_THROW(cached.scalar_csr_pattern->slot(0,2),std::logic_error);
+    });
+
     run_case("all_reconstruction_schemes_have_initialized_gradients", [] {
         const Mesh m = make_1d_chain(3);
         const FvGeometry g = build_fv_geometry(m);

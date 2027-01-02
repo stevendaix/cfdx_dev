@@ -36,6 +36,24 @@ int main() {
         EXPECT_TRUE(A(1, 0) == 0.0);
     });
 
+    run_case("numeric_csr_refresh_retains_storage_and_rejects_bad_candidate", []() {
+        const std::vector<SparseMatrix::Index> offsets{0,2,4}, columns{0,1,0,1};
+        auto A=SparseMatrix::from_sorted_csr(2,2,offsets,columns,{4.,-1.,-1.,4.});
+        const auto* values=A.values_data();
+        const auto* rows=A.row_offsets_data();
+        const auto* cols=A.columns_data();
+        A.replace_sorted_csr_values(offsets,columns,{5.,-2.,-2.,5.});
+        EXPECT_TRUE(A.values_data()==values && A.row_offsets_data()==rows &&
+                    A.columns_data()==cols);
+        EXPECT_TRUE(A(0,0)==5. && A(1,0)==-2.);
+        EXPECT_THROW(A.replace_sorted_csr_values(offsets,columns,
+            {8.,-2.,-2.,std::numeric_limits<double>::quiet_NaN()}),std::invalid_argument);
+        EXPECT_THROW(A.replace_sorted_csr_values(offsets,{1,0,0,1},
+            {8.,-2.,-2.,8.}),std::invalid_argument);
+        EXPECT_TRUE(A(0,0)==5. && A(1,1)==5.);
+        EXPECT_TRUE(A.is_consistent());
+    });
+
     run_case("sparse_matrix_consistent", []() {
         SparseMatrix A(2, 2);
         A.push_back(0, 0, 1.0);

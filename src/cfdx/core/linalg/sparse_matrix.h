@@ -162,6 +162,24 @@ public:
         return result;
     }
 
+    // Numeric refresh on the exact retained CSR graph. Validate all values
+    // before publication; on rejection the previous matrix stays intact.
+    bool has_sorted_csr_pattern(const std::vector<Index>& offsets,
+                                const std::vector<Index>& columns) const noexcept {
+        return finalized_ && row_offsets_ == offsets && columns_ == columns;
+    }
+
+    void replace_sorted_csr_values(const std::vector<Index>& offsets,
+                                   const std::vector<Index>& columns,
+                                   const std::vector<Value>& values) {
+        if (!has_sorted_csr_pattern(offsets, columns) ||
+            values.size() != values_.size() ||
+            !std::all_of(values.begin(), values.end(),
+                         [](Value v) { return std::isfinite(v); }))
+            throw std::invalid_argument("SparseMatrix: invalid numeric CSR refresh");
+        std::copy(values.begin(), values.end(), values_.begin());
+    }
+
     // --- Accès ---
 
     // Accès à l'entrée (row, col). Retourne 0.0 si absente.
